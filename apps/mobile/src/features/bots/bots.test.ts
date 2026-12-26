@@ -17,8 +17,6 @@ import {
   type BotWorkerSummary,
   type BotWorkspaceSnapshotView,
 } from "@t3tools/contracts";
-// Reads the hook source to assert loading is only cleared for a current answer.
-import * as NodeFS from "node:fs";
 import {
   applyBotSnapshotUpdate,
   botGroupMessageIntentKey,
@@ -1070,16 +1068,6 @@ describe("cross-machine mobile bot chat bindings", () => {
     ).toBe(true);
     expect(coordinator).toBe("bot-1:active");
     expect(refreshes).toBe(1);
-
-    const hookSource = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    const cancelSwitch = hookSource.slice(
-      hookSource.indexOf("const cancelSwitch = async"),
-      hookSource.indexOf("\n  };\n", hookSource.indexOf("const cancelSwitch = async")),
-    );
-    expect(cancelSwitch).toContain("const cancelToken =");
-    expect(cancelSwitch).toContain("beginBotMoveRequest(environmentId, botId)");
-    expect(cancelSwitch).toContain("completeBotMoveIfCurrent(cancelToken, () => {");
-    expect(cancelSwitch).toContain("client[BOT_WS_METHODS.switchCancel](payload.value)");
   });
 
   it("navigates home and side chats through their real coordinator environment and thread", () => {
@@ -1209,60 +1197,10 @@ describe("bot thread ownership resolution", () => {
       }),
     ).toBeNull();
   });
-
-  it("reads the current ready binding through the existing thread.resolve RPC and ignores stale answers", () => {
-    const hookSource = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    expect(hookSource).toContain(
-      "client[BOT_WS_METHODS.threadResolve]({ threadId: input.threadId })",
-    );
-    expect(hookSource).toContain("botThreadHomeRouteTarget({");
-    expect(hookSource).toContain("let cancelled = false;");
-    expect(hookSource).toContain("if (cancelled) return;");
-    expect(hookSource).toContain("setResolved({ key: requestKey, target });");
-    expect(hookSource).toContain(
-      "return requestKey !== null && resolved?.key === requestKey ? resolved.target : null;",
-    );
-  });
 });
 
 describe("bot chat header entry", () => {
-  const read = (path: string): string =>
-    NodeFS.readFileSync(new URL(path, import.meta.url), "utf8");
-
-  it("shows the entry only for a resolved, permitted, same-environment bot thread", () => {
-    const headerSource = read("../threads/ThreadHeader.tsx");
-    const routeSource = read("../threads/ThreadRouteScreen.tsx");
-    expect(routeSource).toContain("useThreadBotHomeTarget(");
-    expect(routeSource).toContain("selectedThread?.environmentId ?? null");
-    expect(routeSource).toContain("selectedThread?.id ?? null");
-    expect(routeSource).toContain("canOperateThread,");
-    expect(routeSource).toContain("botHomeTarget={botHomeTarget}");
-
-    const start = headerSource.indexOf("const botHomeTarget = props.botHomeTarget;");
-    const end = headerSource.indexOf("if (props.hasThreadCwd)", start);
-    expect(start).toBeGreaterThan(-1);
-    expect(end).toBeGreaterThan(start);
-    const entry = headerSource.slice(start, end);
-    expect(entry).toContain("botHomeTarget != null");
-    expect(entry).toContain("canOperate");
-    expect(entry).toContain("botHomeTarget.environmentId === String(environmentId)");
-    expect(entry).toContain("actions.push({");
-    expect(entry).toContain("accessibilityLabel: gt`Open bot workspace`");
-    expect(entry).toContain('icon: "robot"');
-    expect(entry).toContain('navigation.navigate("BotHome", botHomeTarget)');
-    expect(entry).not.toContain("overflowOnly");
-  });
-
   it("opens the existing BotHome with the same params the bots strip passes", async () => {
-    const stripSource = read("./BotStrip.tsx");
-    const stripStart = stripSource.indexOf("const openBotHome = (bot: BotSummary) => {");
-    const stripEnd = stripSource.indexOf("const openBot = async", stripStart);
-    expect(stripStart).toBeGreaterThan(-1);
-    expect(stripEnd).toBeGreaterThan(stripStart);
-    const stripEntry = stripSource.slice(stripStart, stripEnd);
-    expect(stripEntry).toContain("const target = botHomeRouteTarget(bot.id, environmentId);");
-    expect(stripEntry).toContain('navigation.navigate("BotHome", target)');
-
     const threadTarget = await resolveBotThreadHomeTarget(ENVIRONMENT_ID, THREAD_ID, {
       invoke: async () => ({
         ok: true,
@@ -1273,6 +1211,44 @@ describe("bot chat header entry", () => {
     });
     expect(threadTarget).toEqual({ botId: String(BOT_ID), environmentId: String(ENVIRONMENT_ID) });
     expect(threadTarget).toEqual(botHomeRouteTarget(BOT_ID, ENVIRONMENT_ID));
+  });
+
+  it("resolves a ready Home thread target and reports an unbound or superseded read as null", async () => {
+    const ready = await resolveBotHomeThreadTarget(ENVIRONMENT_ID, BOT_ID, {
+      invoke: async () => ({ ok: true, value: { homeChat: snapshotChat() } }),
+    });
+    expect(ready).toEqual({
+      ok: true,
+      value: { environmentId: ENVIRONMENT_ID, threadId: THREAD_ID },
+    });
+
+    const unbound = await resolveBotHomeThreadTarget(ENVIRONMENT_ID, BOT_ID, {
+      invoke: async () => ({
+        ok: true,
+        value: {
+          homeChat: snapshotChat({
+            threadId: null,
+            environmentId: null,
+            locationState: "preparing",
+          }),
+        },
+      }),
+    });
+    expect(unbound).toEqual({ ok: true, value: null });
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const pending = resolveBotHomeThreadTarget(ENVIRONMENT_ID, BOT_ID, {
+      invoke: async () => {
+        await gate;
+        return { ok: true, value: { homeChat: snapshotChat() } };
+      },
+    });
+    beginBotHomeRequest(ENVIRONMENT_ID, BotId.make("bot-2"));
+    release();
+    expect(await pending).toBeNull();
   });
 
   it("probes active bots for Hand to Bot without caching failed or empty answers", async () => {
@@ -1315,21 +1291,6 @@ describe("bot chat header entry", () => {
     expect(payload.environmentId).toBe(ENVIRONMENT_ID);
     expect(payload.threadId).toBe(THREAD_ID);
     expect(payload.goal).toBe("Continue");
-  });
-
-  it("puts the bot entry in the 44pt native toolbar action slot on both platforms", () => {
-    const headerSource = read("../threads/ThreadHeader.tsx");
-    const appBarSource = read("../../components/ui/AppBar.tsx");
-    const androidHeaderSource = read("../../components/ui/AndroidScreenHeader.android.tsx");
-    const iconButtonSource = read("../../components/ui/IconButton.tsx");
-    expect(headerSource).toContain("actions={actions}");
-    // iOS renders header actions as native toolbar buttons (44pt system hit target).
-    expect(appBarSource).toContain("props.actions ?? []");
-    expect(appBarSource).toContain("{actions.map(");
-    expect(appBarSource).toContain("<ScreenHeaderButton");
-    // Android renders the same action through IconButton's 48dp (size-12) hit target.
-    expect(androidHeaderSource).toContain("AndroidHeaderIconButton");
-    expect(iconButtonSource).toContain("size-12 items-center justify-center");
   });
 });
 
@@ -1526,40 +1487,6 @@ describe("bot request guards", () => {
     // The first read arrives before the second resolves; it must not land on the re-selected bot.
     expect(acceptBotHomeResult(firstBotOne)).toBe(false);
     expect(acceptBotHomeResult(secondBotOne)).toBe(true);
-  });
-});
-
-describe("mobile bot loading state", () => {
-  const hookSource = (): string =>
-    NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-
-  const effectBody = (source: string, tokenLine: string): string => {
-    const start = source.indexOf(tokenLine);
-    expect(start).toBeGreaterThan(-1);
-    const end = source.indexOf("return () => {", start);
-    expect(end).toBeGreaterThan(start);
-    return source.slice(start, end);
-  };
-
-  // The hook needs a React renderer this project only wires for `*.test.tsx`, so the ordering the
-  // fix depends on is asserted at the source: a stale answer returns before clearing `loading`.
-  it("clears loading only after an answer passes the environment guard", () => {
-    const source = hookSource();
-
-    const listEffect = effectBody(source, "const token = beginBotListRequest(environmentId);");
-    const listAccepted = listEffect.indexOf("acceptBotListResult(token)");
-    const listLoading = listEffect.indexOf("setLoading(false)");
-    expect(listAccepted).toBeGreaterThan(-1);
-    expect(listLoading).toBeGreaterThan(listAccepted);
-
-    const homeEffect = effectBody(
-      source,
-      "const token = beginBotHomeRequest(environmentId, botId);",
-    );
-    const homeAccepted = homeEffect.indexOf("acceptBotHomeResult(token)");
-    const homeLoading = homeEffect.indexOf("setLoading(false)");
-    expect(homeAccepted).toBeGreaterThan(-1);
-    expect(homeLoading).toBeGreaterThan(homeAccepted);
   });
 });
 
@@ -2002,72 +1929,6 @@ describe("side chat ensure-ready request", () => {
   });
 });
 
-describe("bot recovery RPC wiring", () => {
-  const source = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-
-  const hookFunction = (declaration: string): string => {
-    const start = source.indexOf(declaration);
-    expect(start).toBeGreaterThan(-1);
-    const end = source.indexOf("\n  };\n", start);
-    expect(end).toBeGreaterThan(start);
-    return source.slice(start, end);
-  };
-
-  it("answers waits, rechecks actions and ensures chat threads through the exact new RPCs", () => {
-    const answer = hookFunction("const answerWait = async");
-    expect(source).toContain("const botWaitAnswers = createBotIdempotencyRegistry();");
-    expect(answer).toContain("botWaitAnswers.clientRequestIdFor(");
-    expect(answer).toContain("BOT_WAIT_ANSWER_OPERATION");
-    expect(answer).toContain("expectedVersion: input.expectedVersion ?? null");
-    expect(answer).toContain("client[BOT_WS_METHODS.waitsAnswer](payload.value)");
-    expect(answer).toContain("botWaitAnswers.acknowledge(BOT_WAIT_ANSWER_OPERATION, intentKey)");
-
-    const recheck = hookFunction("const recheckAction = async");
-    expect(recheck).toContain("client[BOT_WS_METHODS.actionsRecheck](request.value)");
-    expect(recheck).toContain("upsertBotActionTrace(current, result.value.action)");
-    expect(recheck).toContain("refresh();");
-
-    const ensure = hookFunction("const ensureChatReady = async");
-    expect(ensure).toContain("client[BOT_WS_METHODS.chatsEnsureReady](request.value)");
-    expect(ensure).toContain("setSideChats(");
-  });
-
-  it("reads actions from the workspace snapshot into bot home state", () => {
-    expect(source).toContain("actions: view.actions ?? []");
-    expect(source).toContain("setActions(snapshot.actions)");
-  });
-
-  it("restores a backup only after maintenance confirmation and refreshes the bot home", () => {
-    const restore = hookFunction("const restoreBackup = async");
-    expect(restore).toContain("if (!confirmMaintenanceRestore)");
-    expect(restore).toContain("client[BOT_WS_METHODS.backupRestore](");
-    expect(restore).toContain("confirmMaintenanceRestore: true");
-    expect(restore).toContain("refresh();");
-
-    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-    expect(screen).toContain("Restore backup (maintenance mode)");
-    expect(screen).toContain("Pauses background ticks, saves a rollback copy");
-    expect(screen).toContain("Confirm maintenance restore");
-    expect(screen).toContain("onRestore={home.restoreBackup}");
-  });
-
-  it("sends a group message with a stable replay key from the shared registry", () => {
-    expect(source).toContain("const botGroupMessages = createBotIdempotencyRegistry();");
-    const send = hookFunction("const sendGroupMessageOnce = async");
-    expect(send).toContain("botGroupMessages.clientRequestIdFor(");
-    expect(send).toContain("BOT_GROUP_MESSAGE_OPERATION");
-    expect(send).toContain("client[BOT_WS_METHODS.groupsMessageSend](");
-    expect(send).toContain("buildBotGroupMessagePayload(");
-    // Stage 4c's wire contract: the replay key travels with the message, not just in memory.
-    expect(send).toContain("clientRequestId: payload.value.clientRequestId");
-    expect(send).toContain("botGroupMessages.acknowledge(BOT_GROUP_MESSAGE_OPERATION, intentKey)");
-    // One intent, one RPC: the wrapper hands a repeat tap the send already in flight.
-    const shared = hookFunction("const sendGroupMessage = async");
-    expect(shared).toContain("sendGroupMessageOnce(input, intentKey)");
-    expect(shared).toContain("if (inFlight !== undefined) return inFlight;");
-  });
-});
-
 describe("group message send payload", () => {
   it("pins the owner author and forwards the replay key", () => {
     expect(
@@ -2215,26 +2076,6 @@ describe("multi-bot group chat helpers", () => {
     expect(botGroupThreadsForGroup([thread, other], "group-1")).toEqual([thread]);
     expect(botGroupThreadsForGroup([thread, other], " group-1 ")).toEqual([thread]);
     expect(botGroupThreadsForGroup([thread, other], "")).toEqual([]);
-  });
-
-  it("never offers a send-as-bot control and calls the real group RPCs", () => {
-    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-    for (const source of [hook, screen]) {
-      expect(source).not.toContain('senderKind: "bot"');
-      expect(source).not.toContain("As bot");
-    }
-    expect(hook).toContain("const botGroupMessages = createBotIdempotencyRegistry();");
-    expect(hook).toContain("botGroupMessages.clientRequestIdFor(");
-    expect(hook).toContain("botGroupMessages.acknowledge(BOT_GROUP_MESSAGE_OPERATION, intentKey);");
-    expect(hook).toContain('senderKind: "user"');
-    expect(hook).toContain("client[BOT_WS_METHODS.groupsCreate](payload.value)");
-    expect(hook).toContain("client[BOT_WS_METHODS.groupsThreadNew](payload.value)");
-    expect(hook).toContain("client[BOT_WS_METHODS.groupsMessageSend](");
-    expect(hook).toContain("client[BOT_WS_METHODS.groupsRunStop](payload.value)");
-    expect(screen).toContain("onSend={home.sendGroupMessage}");
-    expect(screen).toContain("onStop={home.stopGroupRun}");
-    expect(screen).toContain("Group messages always come from you");
   });
 });
 
@@ -2562,102 +2403,6 @@ describe("coordinator switch gate", () => {
       buildBotSwitchReconfirmPayload({ botId: String(BOT_ID), targetEnvironmentId: "" }),
     ).toEqual({ ok: false, message: "Enter the machine to switch to." });
   });
-
-  it("keeps preflight, initiate and commit controls off the primary bot screen", () => {
-    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    expect(hook).toContain("client[BOT_WS_METHODS.switchPreflight](payload.value)");
-    expect(hook).toContain(
-      "botSwitchGateAfterPreflight(current, targetEnvironmentId, result.value)",
-    );
-    expect(hook).toContain("client[BOT_WS_METHODS.switchInitiate](payload.value)");
-    expect(hook).toContain("client[BOT_WS_METHODS.switchCommit](payload.value)");
-    expect(hook).toContain("botCoordinatorStateFromSwitch(current, result.value)");
-
-    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-    expect(screen).not.toContain("label={gt`Preflight`}");
-    expect(screen).not.toContain("label={gt`Initiate switch`}");
-    expect(screen).not.toContain("label={gt`Commit switch`}");
-    expect(screen).toContain("Run on");
-    expect(screen).toContain("onMove={home.moveBot}");
-  });
-
-  it("wires one-step move and recovery reconfirm through the real switch RPCs", () => {
-    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    expect(hook).toContain("buildBotSwitchMovePayload(");
-    expect(hook).toContain("client[BOT_WS_METHODS.switchMove](payload.value)");
-    expect(hook).toContain("client[BOT_WS_METHODS.switchReconfirm](payload.value)");
-    // A retried move asks for the stored result instead of moving the bot a second time.
-    expect(hook).toContain("botSwitchMoves.clientRequestIdFor(");
-    expect(hook).toContain("botSwitchMoves.acknowledge(BOT_WS_METHODS.switchMove, intentKey)");
-    const moveBot = hook.slice(
-      hook.indexOf("const moveBot = async"),
-      hook.indexOf("\n  };\n", hook.indexOf("const moveBot = async")),
-    );
-    // Moving is one step: no manual preflight gate blocks `bots.switch.move`.
-    expect(moveBot).not.toContain("botSwitchInitiateBlockedReason(");
-    expect(moveBot).not.toContain("botSwitchPreflightSatisfied(");
-    expect(moveBot).toContain("client[BOT_WS_METHODS.switchMove](payload.value)");
-
-    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-    expect(screen).toContain("Run on");
-    expect(screen).toContain("onMove={home.moveBot}");
-    expect(screen).toContain("active workers may be interrupted");
-    expect(screen).toContain("Confirm on");
-    expect(screen).toContain("onReconfirm={home.reconfirmCoordinator}");
-    // Reconfirm is offered exactly while a commit or restore left the coordinator recovering.
-    expect(screen).toContain('props.coordinator?.status === "recovering"');
-    expect(screen).toContain("Cancel switch");
-    expect(screen).not.toContain("label={gt`Reconfirm coordinator`}");
-    expect(screen).toContain("botSwitchMovesAllowed(");
-    expect(screen).toContain("resolveBotReconfirmTargetEnvironmentId(");
-    expect(screen).toContain("Pause Bot");
-    expect(screen).toContain("Resume Bot");
-  });
-
-  it("clears every per-bot scratch state when the bot or environment changes", () => {
-    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    const reset = hook.slice(
-      hook.indexOf("setSwitchGate({ preflight: null, switch: null });"),
-      hook.indexOf("}, [environmentId, botId]);"),
-    );
-    for (const setter of [
-      "setBot(null)",
-      "setHomeChat(null)",
-      "setItems([])",
-      "setNow(null)",
-      "setWaits([])",
-      "setWorkers([])",
-      "setActions([])",
-      "setAutomations([])",
-      "setConnectorAccounts([])",
-      "setGroups([])",
-      "setCoordinatorStatus(null)",
-      "setSelectedGroupId(null)",
-      "setSelectedGroupThreadId(null)",
-      "setGroupThreads([])",
-      "setGroupThreadsCursor(null)",
-      "setGroupMessages([])",
-      "setGroupMessagesHasMoreOlder(false)",
-      "setGroupMessagesLoaded(false)",
-      "setGroupMessagesAfterSequence(0)",
-      "setGroupRunStop(null)",
-      "setBackupManifest(null)",
-      "setBackupVerification(null)",
-      "setImportPlan(null)",
-      "setImportApplyResult(null)",
-    ]) {
-      expect(reset).toContain(setter);
-    }
-  });
-
-  it("shares one in-flight send per group message intent", () => {
-    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    expect(hook).toContain("const botGroupMessageSends = new Map<");
-    expect(hook).toContain("const inFlight = botGroupMessageSends.get(inFlightKey);");
-    expect(hook).toContain("if (inFlight !== undefined) return inFlight;");
-    expect(hook).toContain("botGroupMessageSends.set(inFlightKey, pending);");
-    expect(hook).toContain("botGroupMessageSends.delete(inFlightKey);");
-  });
 });
 
 describe("backup create/verify and import plan/apply", () => {
@@ -2777,26 +2522,6 @@ describe("backup create/verify and import plan/apply", () => {
       warningCount: 1,
     });
   });
-
-  it("wires backup create/verify and import plan/apply through the real RPCs", () => {
-    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    expect(hook).toContain("client[BOT_WS_METHODS.backupCreate](payload.value)");
-    expect(hook).toContain("client[BOT_WS_METHODS.backupVerify](payload.value)");
-    expect(hook).toContain("client[BOT_WS_METHODS.importPlan](payload.value)");
-    expect(hook).toContain("client[BOT_WS_METHODS.importApply](payload.value)");
-    expect(hook).toContain("setBackupManifest(result.value)");
-    expect(hook).toContain("setBackupVerification(result.value)");
-    expect(hook).toContain("setImportPlan(result.value)");
-    expect(hook).toContain("setImportApplyResult(result.value)");
-
-    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-    expect(screen).toContain("label={gt`Create backup`}");
-    expect(screen).toContain("label={gt`Verify backup`}");
-    expect(screen).toContain("label={gt`Preview import plan`}");
-    expect(screen).toContain("label={gt`Apply import`}");
-    expect(screen).toContain("onPlan={home.planImport}");
-    expect(screen).toContain("onApply={home.applyImport}");
-  });
 });
 
 describe("Orca bot create semantics", () => {
@@ -2830,47 +2555,9 @@ describe("Orca bot create semantics", () => {
     expect(automatic.goal).toBe("Watches deploys");
     expect(automatic.soulContent).toContain(deviceTimeZone());
   });
-
-  it("replaces the goal field with avatar, purpose, model, run on and collapsed advanced time zone", () => {
-    const screen = NodeFS.readFileSync(new URL("./BotCreateScreen.tsx", import.meta.url), "utf8");
-    expect(screen).toContain("BOT_MASCOT_CHOICES");
-    expect(screen).toContain("Purpose");
-    expect(screen).toContain("What is this bot responsible for? You can change it later.");
-    expect(screen).toContain(
-      "Start with just a name and purpose, without preset skills or schedules.",
-    );
-    expect(screen).toContain("modelSelection");
-    expect(screen).toContain("Run on");
-    expect(screen).toContain("Project");
-    expect(screen).toContain("useState(false)");
-    expect(screen).toContain("deviceTimeZone()");
-    expect(screen).toContain("setShowAdvanced");
-    expect(screen).toContain("border border-primary");
-    expect(screen).not.toContain("border-2 border-primary");
-    expect(screen).toContain("selectTemplate");
-    expect(screen).toContain("botTemplatePrefill(");
-    expect(screen).toContain("botCreateDisabled(");
-    expect(screen).toContain("onSelect={selectTemplate}");
-    // The template picker sits above the form card.
-    expect(screen.indexOf("Search templates")).toBeLessThan(screen.indexOf("Bot name"));
-    expect(screen).not.toContain("Who is this bot & what is it responsible for?");
-    expect(screen).not.toContain("What should this bot look after?");
-    expect(screen).not.toContain("Goal and time zone are saved when the bot is created.");
-  });
 });
 
 describe("Orca machine switcher and chat-first mobile navigation", () => {
-  it("uses one-step bots.switch.move with only user-impacting notices", () => {
-    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-    expect(screen).toContain("Run on");
-    expect(screen).toContain("active workers may be interrupted");
-    expect(screen).toContain("Confirm on");
-    expect(screen).toContain("onReconfirm={home.reconfirmCoordinator}");
-    expect(screen).not.toContain("label={gt`Preflight`}");
-    expect(screen).not.toContain("label={gt`Initiate switch`}");
-    expect(screen).not.toContain("label={gt`Commit switch`}");
-  });
-
   it("orders workers by native runStatus, never controlState", () => {
     const makeWorker = (
       id: string,
@@ -2926,52 +2613,10 @@ describe("Orca machine switcher and chat-first mobile navigation", () => {
     ).toBe("Studio Mac");
     expect(botMachineLabel([], String(ENVIRONMENT_ID), "Unknown machine")).toBe("Unknown machine");
   });
-
-  it("opens a bot's bound native thread directly from BotStrip with an explicit info fallback", () => {
-    const strip = NodeFS.readFileSync(new URL("./BotStrip.tsx", import.meta.url), "utf8");
-    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    expect(strip).toContain("const openThread = useOpenThread();");
-    expect(strip).toContain("resolveBotHomeThreadTarget(environmentId, bot.id)");
-    expect(strip).toContain("Bot info and settings for");
-    expect(strip).toContain("openBotHome(bot)");
-    expect(hook).toContain("export async function resolveBotHomeThreadTarget");
-    expect(hook).toContain("const home = botChatThreadState(result.value.homeChat)");
-    expect(hook).toContain('home.locationState === "ready" ? home.target : null');
-    expect(hook).toContain("if (!acceptBotHomeResult(requestToken)) return null;");
-  });
-
-  it("removes developer jargon from primary mobile surfaces", () => {
-    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-    for (const jargon of [
-      "need.kind",
-      "Upsert a wait",
-      "Wait kind",
-      "Wait ID",
-      "Operation → action → command → run",
-      "Sent as the owner",
-      "Replies:",
-      "label={gt`Preflight`}",
-      "Initiate switch",
-      "Commit switch",
-    ]) {
-      expect(screen).not.toContain(jargon);
-    }
-    expect(screen).toContain("Needs you");
-    expect(screen).toContain("In progress");
-    expect(screen).toContain("Waiting");
-    expect(screen).toContain("Chats & Groups");
-    expect(screen).toContain("Settings & Diagnostics");
-    expect(screen).toContain("Run on");
-  });
 });
 
 describe("bot summaries and change sync", () => {
-  it("loads real needs-you and working counts from bots.summaries.list", () => {
-    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    expect(hook).toContain("BOT_WS_METHODS.summariesList");
-    expect(hook).toContain("botSummaryFromRecord(summary.bot, summary.now)");
-    expect(hook).not.toContain("client[BOT_WS_METHODS.list]({})");
-
+  it("maps needs-you and working counts from a bot summary record", () => {
     const summary = botSummaryFromRecord(
       {
         botId: String(BOT_ID),
@@ -3027,28 +2672,7 @@ describe("bot summaries and change sync", () => {
     expect(needsYou).toBe(0);
     expect(sync.getCursor()).toBe(5);
     expect(guard.latestSeq()).toBe(5);
-
-    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    expect(hook).toContain("createBotChangesSync({");
-    expect(hook).toContain("guard: botHomeGuard");
-    expect(hook).toContain("client[BOT_WS_METHODS.changesList]");
-    expect(hook).toContain("observeBotSnapshotSeq(snapshot.changeSeq)");
-    expect(hook).toContain("retainBotChangesSync()");
     expect(botChangeTouchesBot({ resourceKind: "wait", botId: BOT_ID }, String(BOT_ID))).toBe(true);
-  });
-
-  it("offers an explicit Home re-bind from the bot screen instead of leaving the record unreachable", () => {
-    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    expect(hook).toContain("client[BOT_WS_METHODS.homeAuthorityRebind]");
-    expect(hook).toContain("buildBotHomeAuthorityRebindDraft(");
-    expect(hook).toContain("setHomeAuthorityRebind(result.value);");
-    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-    expect(screen).toContain("HomeAuthorityCard");
-    expect(screen).toContain(
-      "useEnvironmentScope(props.localEnvironmentId, AuthOrchestrationOperateScope)",
-    );
-    expect(screen).toContain("home.rebindHomeAuthority");
-    expect(screen).toContain("isBotHomeAuthorityMismatchText");
   });
 
   it("prefers the structured recordedHomeMachineId over regex fallback", () => {
@@ -3057,11 +2681,6 @@ describe("bot summaries and change sync", () => {
     expect(preferredRecordedHomeMachineId("machine-recorded", mismatch)).toBe("machine-recorded");
     expect(preferredRecordedHomeMachineId(null, mismatch)).toBe("machine-old");
     expect(preferredRecordedHomeMachineId("  ", mismatch)).toBe("machine-old");
-    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-    expect(screen).toContain(
-      "preferredRecordedHomeMachineId(props.recordedHomeMachineId, props.mismatchText)",
-    );
-    expect(screen).toContain("recordedHomeMachineId={");
   });
 
   it("maps active workers to their stop targets and keeps dispatched remote workers stoppable", () => {
@@ -3104,64 +2723,7 @@ describe("bot summaries and change sync", () => {
     });
   });
 
-  it("shows pending Home writes in the Bot memory UI with retry, conflict and abandon exits", () => {
-    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    expect(hook).toContain("botHomeWriteIntentsList(client, { botId })");
-    expect(hook).toContain("botHomeWriteIntentRetry(client, { botId, intentId })");
-    expect(hook).toContain("botHomeWriteIntentAbandon(client, { botId, intentId })");
-    expect(hook).toContain("botHomeWriteIntentsList(client, { botId, includeClosed: true })");
-    expect(hook).toContain("openBotHomeWriteIntents(");
-    expect(hook).toContain("closedBotHomeWriteIntents(");
-    expect(hook).toContain("setHomeWriteIntents(");
-    expect(hook).toContain("setClosedHomeWriteIntents(");
-    expect(hook).toContain("homeWriteIntents,");
-    expect(hook).toContain("closedHomeWriteIntents,");
-    expect(hook).toContain("retryHomeWriteIntent,");
-    expect(hook).toContain("abandonHomeWriteIntent,");
-    expect(hook).toContain("loadClosedHomeWriteIntents,");
-
-    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-    expect(screen).toMatch(/<MemoryCard[\s\S]*?<HomeWriteIntentsCard/);
-    expect(screen).toContain("intents={home.homeWriteIntents}");
-    expect(screen).toContain("closedIntents={home.closedHomeWriteIntents}");
-    expect(screen).toContain("onRetry={home.retryHomeWriteIntent}");
-    expect(screen).toContain("onAbandon={home.abandonHomeWriteIntent}");
-    expect(screen).toContain("onLoadClosed={home.loadClosedHomeWriteIntents}");
-    expect(screen).toContain("Home was not overwritten");
-    expect(screen).toContain("botHomeWriteIntentConflictReasonBody");
-    expect(screen).toContain("botHomeWriteIntentAbandonCopy");
-    expect(screen).toContain("botHomeWriteIntentAbandonReasonNotice");
-    expect(screen).toContain("botHomeWriteIntentCommittedRevisionLabel");
-    expect(screen).toContain("botHomeWriteIntentUnverifiedCommitNotice");
-    expect(screen).toContain("clientRequestId");
-    expect(screen).toContain("setActionError(result.error.message)");
-    expect(screen).not.toContain("Overwrite Home");
-
-    const card = screen.slice(
-      screen.indexOf("function HomeWriteIntentsCard"),
-      screen.indexOf("function UndeliveredResultsCard"),
-    );
-    expect(card).toContain(
-      "useEnvironmentScope(props.localEnvironmentId, AuthOrchestrationOperateScope)",
-    );
-    expect(card).not.toContain('size="compact"');
-    expect(card).toContain("Dialog.confirm({");
-
-    // The recently closed section is read-only: no retry or abandon exits, but it keeps the
-    // unverified warning, the committed revision and the owner-abandon explanation.
-    const closedStart = card.indexOf("Recently closed");
-    expect(closedStart).toBeGreaterThan(-1);
-    const closedCard = card.slice(closedStart);
-    expect(closedCard).toContain("botHomeWriteIntentUnverifiedCommitNotice");
-    expect(closedCard).toContain("botHomeWriteIntentCommittedRevisionLabel");
-    expect(closedCard).toContain("botHomeWriteIntentAbandonReasonNotice");
-    expect(closedCard).not.toContain("botHomeWriteIntentRetryLabel");
-    expect(closedCard).not.toContain("botHomeWriteIntentAbandonLabel");
-    expect(closedCard).not.toContain("props.onRetry");
-    expect(closedCard).not.toContain("props.onAbandon");
-    expect(closedCard).not.toContain("confirmAbandon");
-    expect(closedCard).not.toContain("void retry(");
-
+  it("offers Home write conflict and abandon copy that never promises an undo", () => {
     expect(botHomeWriteIntentConflictReasonBody("latest is 3")).toContain("both versions are kept");
     expect(botHomeWriteIntentConflictReasonBody("latest is 3")).toContain("not overwritten");
     const abandonCopy = botHomeWriteIntentAbandonCopy();
@@ -3192,58 +2754,13 @@ describe("bot summaries and change sync", () => {
         { id: "m-8", sequence: 8 },
       ]).map((message) => message.id),
     ).toEqual(["m-3", "m-4", "m-5", "m-6", "m-7", "m-8"]);
-
-    const hook = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-    for (const token of [
-      "client[BOT_WS_METHODS.groupsThreadsList]",
-      "client[BOT_WS_METHODS.groupsMessagesList]",
-      "beforeSequence",
-      "afterSequence",
-      "setGroupThreads(result.value.threads)",
-      "setSelectedGroupThreadId(result.value.threads[0]?.id ?? null)",
-      "setGroupMessages(result.value.messages)",
-      "loadEarlierGroupMessages",
-      "loadMoreGroupThreads",
-    ]) {
-      expect(hook).toContain(token);
-    }
-    const screen = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-    expect(screen).toContain("Load earlier");
-    expect(screen).toContain("More threads");
-    expect(screen).toContain("home.loadMoreGroupThreads");
-    expect(screen).toContain("home.loadEarlierGroupMessages");
-    expect(screen).not.toContain("groupRoute");
   });
 });
 
 describe("R3 mobile bot regression guards", () => {
-  const hookSource = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-  const screenSource = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-  const createSource = NodeFS.readFileSync(
-    new URL("./BotCreateScreen.tsx", import.meta.url),
-    "utf8",
-  );
-  const stripSource = NodeFS.readFileSync(new URL("./BotStrip.tsx", import.meta.url), "utf8");
-
-  const hookFunction = (declaration: string): string => {
-    const start = hookSource.indexOf(declaration);
-    expect(start).toBeGreaterThan(-1);
-    const end = hookSource.indexOf("\n  };\n", start);
-    expect(end).toBeGreaterThan(start);
-    return hookSource.slice(start, end);
-  };
-
-  it("advances the group poll cursor to nextAfterSequence and drains hasMoreNewer", () => {
+  it("advances the group poll cursor to nextAfterSequence", () => {
     expect(nextBotGroupAfterSequence({ nextAfterSequence: 7 })).toBe(7);
     expect(nextBotGroupAfterSequence({ nextAfterSequence: 12 })).toBe(12);
-    expect(hookSource).toContain("nextBotGroupAfterSequence(page)");
-    expect(hookSource).toContain("hasMoreNewer");
-    expect(hookSource).toContain("afterSequence: cursor");
-    expect(hookSource).toContain("setGroupMessagesHasMoreOlder(result.value.hasMoreOlder)");
-    expect(hookSource).not.toContain("Math.max(page.latestSequence");
-    expect(hookSource).not.toContain("setGroupMessagesLatestSequence");
-    expect(screenSource).toContain("messagesHasMoreOlder");
-    expect(screenSource).not.toContain("messagesHasMore={");
   });
 
   it("guards group thread, earlier-page and send state updates with the captured scope token", () => {
@@ -3255,20 +2772,6 @@ describe("R3 mobile bot regression guards", () => {
     expect(
       botGroupScopeMatches({ environmentId: null, groupId: null, threadId: null }, scope),
     ).toBe(false);
-    expect(hookSource).toContain("activeGroupScopeRef");
-    for (const declaration of [
-      "const loadMoreGroupThreads = async",
-      "const loadEarlierGroupMessages = async",
-      "const sendGroupMessageOnce = async",
-    ]) {
-      const body = hookFunction(declaration);
-      const scopeAt = body.indexOf("const scope: BotGroupScopeToken");
-      const awaitAt = body.indexOf("await runBotAction");
-      const guardAt = body.indexOf("botGroupScopeMatches(activeGroupScopeRef.current, scope)");
-      expect(scopeAt).toBeGreaterThan(-1);
-      expect(awaitAt).toBeGreaterThan(scopeAt);
-      expect(guardAt).toBeGreaterThan(awaitAt);
-    }
   });
 
   it("resolves recovery sentinels to a real environment before reconfirming", () => {
@@ -3305,46 +2808,6 @@ describe("R3 mobile bot regression guards", () => {
     expect(botSwitchMovesAllowed({ status: "active" })).toBe(true);
     expect(botSwitchMovesAllowed({ status: "recovering" })).toBe(false);
     expect(botSwitchMovesAllowed({ status: "paused_switching" })).toBe(false);
-
-    const reconfirm = hookFunction("const reconfirmCoordinator = async");
-    expect(reconfirm).toContain("resolveBotReconfirmTargetEnvironmentId(");
-    expect(reconfirm).toContain('target ?? ""');
-    expect(reconfirm).not.toContain("restore-pending");
-    expect(reconfirm).not.toContain("revoked-superseded");
-    expect(hookSource).not.toContain("restore-pending");
-    expect(screenSource).not.toContain("restore-pending");
-    expect(screenSource).toContain("resolveBotReconfirmTargetEnvironmentId(");
-    expect(screenSource).toContain("botSwitchMovesAllowed(");
-    expect(screenSource).toContain("onCancelSwitch={home.cancelSwitch}");
-    expect(screenSource).toContain("onSetStatus={home.setBotStatus}");
-    expect(hookSource).toContain("client[BOT_WS_METHODS.update]");
-  });
-
-  it("resets every bot-scoped field in useBotHome when botId or environment changes", () => {
-    const start = hookSource.indexOf("groupMessagesAfterSequenceRef.current = 0;");
-    expect(start).toBeGreaterThan(-1);
-    const reset = hookSource.slice(start, hookSource.indexOf("}, [environmentId, botId]);", start));
-    for (const setter of [
-      "setBot(null)",
-      "setHomeChat(null)",
-      "setItems([])",
-      "setNow(null)",
-      "setSideChats([])",
-      "setComments({})",
-      "setWaits([])",
-      "setThreadControl(null)",
-      "setWorkers([])",
-      "setWorkerBindings({})",
-      "setActions([])",
-      "setAutomations([])",
-      "setConnectorAccounts([])",
-      "setGroups([])",
-      "setCoordinatorStatus(null)",
-      "setGroupMessagesHasMoreOlder(false)",
-      "setGroupMessagesAfterSequence(0)",
-    ]) {
-      expect(reset).toContain(setter);
-    }
   });
 
   it("branches approval waits into Approve/Reject and keeps other answers progressive", () => {
@@ -3357,28 +2820,6 @@ describe("R3 mobile bot regression guards", () => {
       { id: "approval", kind: "approval" },
     ]);
     expect(sorted.map((need) => need.id)).toEqual(["approval", "question", "sign-in"]);
-
-    const waitRow = screenSource.slice(
-      screenSource.indexOf("function WaitAnswerRow"),
-      screenSource.indexOf("function NeedsYouSection"),
-    );
-    expect(waitRow).toContain("const isApproval = botIsApprovalWaitKind(props.kind);");
-    const approvalBranchStart = waitRow.indexOf("{isApproval ? (");
-    const nonApprovalBranchStart = waitRow.indexOf(") : (", approvalBranchStart);
-    expect(approvalBranchStart).toBeGreaterThan(-1);
-    expect(nonApprovalBranchStart).toBeGreaterThan(approvalBranchStart);
-    const approvalBranch = waitRow.slice(approvalBranchStart, nonApprovalBranchStart);
-    expect(approvalBranch).toContain("label={gt`Approve`}");
-    expect(approvalBranch).toContain("label={gt`Reject`}");
-    expect(approvalBranch).not.toContain("AppTextInput");
-    const nonApprovalBranch = waitRow.slice(nonApprovalBranchStart);
-    expect(nonApprovalBranch).toContain("showAnswerInput");
-    expect(nonApprovalBranch).toContain("gt`Answer`");
-    expect(nonApprovalBranch).not.toContain("label={gt`Approve`}");
-    expect(nonApprovalBranch).not.toContain("label={gt`Reject`}");
-    expect(screenSource).toContain("sortBotNeedsApprovalFirst(props.now?.needs ?? [])");
-    expect(screenSource).toContain("botWorkerRunStatusLabel(props.worker.status)");
-    expect(screenSource).not.toContain("{gt`Worker`}");
   });
 
   it("gates create on name or template and prefills untouched template fields", () => {
@@ -3436,37 +2877,9 @@ describe("R3 mobile bot regression guards", () => {
       mascot: null,
       purpose: "",
     });
-    expect(createSource).toContain("const createBlocked = botCreateDisabled({");
-    expect(createSource).toContain("disabled={createBlocked}");
-    expect(createSource).toContain("onSelect={selectTemplate}");
-    expect(createSource).toContain("botTemplatePrefill(nextTemplate,");
   });
 
-  it("uses shared status copy, safe recovery UI and calmer secondary styling", () => {
-    expect(screenSource).toContain("botItemStatusLabel(props.item.status)");
-    expect(screenSource).toContain("title: botItemStatusLabel(status)");
-    expect(screenSource).toContain("botConnectorStatusLabel(account.status)");
-    expect(screenSource).toContain("botActionStatusLabel(action.status)");
-    expect(screenSource).toContain("botWaitKindLabel(props.kind)");
-    expect(screenSource).not.toContain("function itemStatusLabel");
-    expect(screenSource).not.toContain("function actionStatusLabel");
-    expect(screenSource).not.toContain("function connectorStatusLabel");
-    expect(screenSource).toContain("sortBotWorkersForProgress(activeBotWorkers(props.workers))");
-    expect(screenSource).toContain("defaultAutomationTimeZone()");
-    expect(screenSource).not.toContain("Asia/Shanghai");
-    expect(screenSource).toContain(
-      'label={gt`Stop replies`}\n                  size="compact"\n                  tone="secondary"',
-    );
-    expect(screenSource).toContain("min-h-11 flex-row items-center gap-1 rounded-full bg-subtle");
-    expect(screenSource).toContain("botImportApplyReady(props.plan, sourceDir)");
-    expect(screenSource).toContain("connectorPlatformLabel(account.platform, gt)");
-    expect(screenSource).not.toContain("(expected v");
-    expect(screenSource).not.toContain("${{ kind: revision.kind }}");
-    expect(screenSource).not.toContain("Home files with revisioned writes and undo");
-    expect(createSource).toContain("Purpose");
-    expect(stripSource).toContain("border-warning-border bg-warning");
-    expect(stripSource).toContain("props.bot.needsYou > 0");
-    expect(stripSource).toContain(": props.bot.name;");
+  it("gates import apply on the exact previewed directory", () => {
     expect(defaultAutomationTimeZone().length).toBeGreaterThan(0);
     expect(botImportApplyReady({ sourceDir: "/bots/alpha" }, " /bots/alpha ")).toBe(true);
     expect(botImportApplyReady({ sourceDir: "/bots/alpha" }, "/bots/beta")).toBe(false);
@@ -3475,11 +2888,6 @@ describe("R3 mobile bot regression guards", () => {
 });
 
 describe("R4 visual schedules, proactive upkeep, write-only credentials and folders", () => {
-  const hookSource = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-  const logicSource = NodeFS.readFileSync(new URL("./botLogic.ts", import.meta.url), "utf8");
-  const screenSource = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-  const stripSource = NodeFS.readFileSync(new URL("./BotStrip.tsx", import.meta.url), "utf8");
-
   it("parses stored schedules into visual drafts and back without losing the expression", () => {
     const daily = botScheduleDraftFromSchedule("30 7 * * *");
     expect(daily).toMatchObject({ kind: "daily", hour: "07", minute: "30" });
@@ -3570,28 +2978,6 @@ describe("R4 visual schedules, proactive upkeep, write-only credentials and fold
     expect(humanizeBotSchedule("event:pr.changed")).toBe("When PR changes");
     expect(humanizeBotSchedule("event:ci")).toBe("When CI changes");
     expect(humanizeBotSchedule("0 9 * * *")).toContain("Every day at 9:00 AM");
-
-    expect(logicSource).toContain("parseScheduleToPreset(trimmed, kind)");
-    expect(logicSource).toContain("schedulePresetToCron(");
-    expect(logicSource).toContain("humanizeBotSchedule(");
-    expect(screenSource).toContain("humanizeBotSchedule(");
-    expect(screenSource).toContain("SchedulePresetPicker");
-    expect(screenSource).toContain("defaultBotScheduleDraft()");
-    expect(screenSource).toContain("botScheduleDraftFromAutomation(automation)");
-    expect(screenSource).toContain("botScheduleDraftToExpression(scheduleDraft)");
-    expect(screenSource).not.toContain("Schedule, such as 0 9 * * *");
-    for (const label of [
-      "Daily",
-      "Weekdays",
-      "Weekly",
-      "Every N hours",
-      "Event",
-      "Custom",
-      "Advanced",
-    ]) {
-      expect(screenSource).toContain(label);
-    }
-    expect(screenSource).not.toContain("label={gt`Hourly`}");
   });
 
   it("builds proactive save payloads and validates their schedules", () => {
@@ -3659,38 +3045,6 @@ describe("R4 visual schedules, proactive upkeep, write-only credentials and fold
     ];
     expect(openBotSuggestions(rows).map((row) => row.suggestionId)).toEqual(["s1", "s3"]);
     expect(removeBotSuggestion(rows, "s1").map((row) => row.suggestionId)).toEqual(["s2", "s3"]);
-  });
-
-  it("wires all ten new RPCs plus suggestions, proactive upkeep and undo in the screen", () => {
-    for (const method of [
-      "proactiveGet",
-      "proactiveSave",
-      "proactiveRunNow",
-      "suggestionsList",
-      "suggestionsAccept",
-      "suggestionsDismiss",
-      "tidyUpUndo",
-      "foldersList",
-      "foldersUpsert",
-      "foldersDelete",
-    ]) {
-      expect(hookSource).toContain(`client[BOT_WS_METHODS.${method}](`);
-    }
-    expect(hookSource).toContain("buildBotProfileUpdatePayload(");
-    expect(hookSource).toContain("setLastTidyRevisionId(revisionId)");
-    expect(hookSource).toContain("setSuggestions(");
-    expect(screenSource).toContain("home.suggestions.length > 0 ?");
-    expect(screenSource).toContain("onAccept={home.acceptSuggestion}");
-    expect(screenSource).toContain("onDismiss={home.dismissSuggestion}");
-    expect(screenSource).toContain("label={gt`Start`}");
-    expect(screenSource).toContain("label={gt`Dismiss`}");
-    expect(screenSource).toContain("Look Around");
-    expect(screenSource).toContain("Look now");
-    expect(screenSource).toContain("Memory Upkeep");
-    expect(screenSource).toContain("Tidy now");
-    expect(screenSource).toContain("Undo last tidy");
-    expect(screenSource).toContain("lastTidyRevisionId === null");
-    expect(screenSource).toContain("onUndoTidy={home.undoLastTidy}");
   });
 
   it("sends only the selected platform's write-only connector credentials", () => {
@@ -3773,71 +3127,6 @@ describe("R4 visual schedules, proactive upkeep, write-only credentials and fold
     expect(botLarkWebhookUrl(" acct/1 ", "https://host.test/")).toBe(
       "https://host.test/bot-connectors/lark/webhook/acct%2F1",
     );
-  });
-
-  it("keeps write-only secrets private, clears them only after success, and scopes them to the target", () => {
-    expect(screenSource).toContain("secureTextEntry");
-    expect(screenSource).toContain("Paste the token from @BotFather in Telegram.");
-    expect(screenSource).toContain("Lark App secret");
-    expect(screenSource).toContain("Lark verification token");
-    expect(screenSource).toContain("Lark signing secret");
-    expect(screenSource).toContain("Verification token (required)");
-    expect(screenSource).toContain("App ID (required)");
-    expect(screenSource).toContain("App secret (required)");
-    expect(screenSource).toContain("botLarkWebhookUrl(accountId, props.serverBaseUrl)");
-    expect(screenSource).toContain("Short label used in the webhook URL path.");
-    expect(screenSource).toContain("Allowed sender IDs");
-    expect(screenSource).toContain("Pairing code");
-    expect(screenSource).toContain("accessibilityState={{ expanded: advancedOpen }}");
-    // Lark App ID is a public identifier, so it stays visible.
-    const appIdBlock = screenSource.slice(
-      screenSource.indexOf("accessibilityLabel={gt`Lark App ID`}"),
-      screenSource.indexOf("accessibilityLabel={gt`Lark App secret`}"),
-    );
-    expect(appIdBlock).not.toContain("secureTextEntry");
-    // Display name and signing secret live inside Advanced, like Desktop's primary fields.
-    const advancedAt = screenSource.indexOf("accessibilityLabel={gt`Advanced connector options`}");
-    const advancedOpenAt = screenSource.indexOf("{advancedOpen ? (", advancedAt);
-    const connectLabelAt = screenSource.indexOf("label={gt`Connect`}", advancedOpenAt);
-    const primary = screenSource.slice(screenSource.indexOf("function ConnectorsCard"), advancedAt);
-    expect(primary).not.toContain("Connector display name");
-    expect(primary).not.toContain("Lark signing secret");
-    const advancedBlock = screenSource.slice(advancedOpenAt, connectLabelAt);
-    expect(advancedBlock).toContain("Connector display name");
-    expect(advancedBlock).toContain("Lark signing secret");
-    // Secrets survive a failed connect and clear only after a successful one.
-    const connect = screenSource.slice(
-      screenSource.indexOf("const connect = async"),
-      screenSource.indexOf("const disconnect = (account"),
-    );
-    const submitAt = connect.indexOf("props.onConnect({");
-    expect(submitAt).toBeGreaterThan(-1);
-    const awaitAt = connect.indexOf("const result = await pending");
-    expect(awaitAt).toBeGreaterThan(submitAt);
-    const okAt = connect.indexOf("if (result.ok)", awaitAt);
-    expect(okAt).toBeGreaterThan(awaitAt);
-    for (const setter of [
-      'setBotToken("")',
-      'setAppSecret("")',
-      'setVerificationToken("")',
-      'setSigningSecret("")',
-    ]) {
-      expect(connect.indexOf(setter)).toBeGreaterThan(okAt);
-    }
-    // Changing bot, environment or platform (or closing the screen) drops secrets.
-    const effect = screenSource.slice(
-      screenSource.indexOf("const secretScope"),
-      screenSource.indexOf("const larkWebhookUrl"),
-    );
-    for (const setter of [
-      'setBotToken("")',
-      'setAppSecret("")',
-      'setVerificationToken("")',
-      'setSigningSecret("")',
-    ]) {
-      expect(effect).toContain(setter);
-    }
-    expect(screenSource).toContain("}, [props.botId, props.environmentId, platform]);");
   });
 
   const folderRows = [
@@ -3958,38 +3247,10 @@ describe("R4 visual schedules, proactive upkeep, write-only credentials and fold
       ok: false,
     });
   });
-
-  it("shows folder filter pills only when folders exist and keeps pin/folder controls in Settings", () => {
-    expect(stripSource).toContain("folders.length > 0 ?");
-    expect(stripSource).toContain("mobileBotsForFolderView(bots, folders, activeFolderFilter)");
-    expect(stripSource).toContain("FolderPill");
-    expect(stripSource).toContain("label={gt`All`}");
-    expect(hookSource).toContain("BOT_WS_METHODS.foldersList");
-    expect(hookSource).toContain("BOT_WS_METHODS.foldersUpsert");
-    expect(hookSource).toContain("BOT_WS_METHODS.foldersDelete");
-    expect(screenSource).toContain("<FoldersCard");
-    expect(screenSource).toContain("Pin this bot");
-    expect(screenSource).toContain("No folder");
-    expect(screenSource).toContain("Manage folders");
-    expect(screenSource).toContain("onUpdateProfile={updateBotProfile}");
-  });
 });
 
 describe("R4 mobile closeout fixes", () => {
-  const hookSource = NodeFS.readFileSync(new URL("./useMobileBots.ts", import.meta.url), "utf8");
-  const logicSource = NodeFS.readFileSync(new URL("./botLogic.ts", import.meta.url), "utf8");
-  const screenSource = NodeFS.readFileSync(new URL("./BotHomeScreen.tsx", import.meta.url), "utf8");
-  const stripSource = NodeFS.readFileSync(new URL("./BotStrip.tsx", import.meta.url), "utf8");
-
-  const section = (source: string, start: string, end: string): string => {
-    const startAt = source.indexOf(start);
-    expect(startAt).toBeGreaterThan(-1);
-    const endAt = source.indexOf(end, startAt + start.length);
-    expect(endAt).toBeGreaterThan(startAt);
-    return source.slice(startAt, endAt);
-  };
-
-  it("returns startedThreadId and startedRunId from accept and offers Open chat", () => {
+  it("returns startedThreadId and startedRunId from accept", () => {
     expect(botSuggestionAcceptOutcome({})).toEqual({
       startedThreadId: null,
       startedRunId: null,
@@ -4001,65 +3262,12 @@ describe("R4 mobile closeout fixes", () => {
       }),
     ).toEqual({ startedThreadId: THREAD_ID, startedRunId: RunId.make("run-1") });
 
-    const accept = section(
-      hookSource,
-      "const acceptSuggestion = async",
-      "const dismissSuggestion = async",
-    );
-    expect(accept).toContain("client[BOT_WS_METHODS.suggestionsAccept]({ suggestionId })");
-    expect(accept).toContain("if (!result.ok) return { ok: false, error: result.error };");
-    expect(accept).toContain("return { ok: true, ...botSuggestionAcceptOutcome(result.value) }");
-    expect(accept).toContain("removeBotSuggestion(current, settled.suggestionId)");
-
     expect(safeSuggestionLink("javascript:alert(1)")).toBeNull();
     expect(safeSuggestionLink("https://user:pass@example.com/x")).toBeNull();
     expect(suggestionLinkLabel("https://www.example.com/docs")).toBe("Open example.com");
-
-    const suggestions = section(
-      screenSource,
-      "function SuggestionsSection",
-      "function ProactiveSettingsCard",
-    );
-    expect(suggestions).toContain('Started "${{ title: started.title }}"');
-    expect(suggestions).toContain("openStarted(started.startedThreadId)");
-    expect(suggestions).toContain("props.onOpenHomeChat()");
-    expect(suggestions).toContain("accessibilityLabel={gt`Open chat`}");
-    expect(suggestions).toContain(
-      "min-h-11 flex-row items-center gap-2 self-start rounded-full bg-secondary",
-    );
-    expect(suggestions).toContain("safeSuggestionLink(suggestion.link)");
-    expect(suggestions).toContain("suggestionLinkLabel(link)");
-    expect(suggestions).toContain("Linking.openURL(link)");
-    expect(suggestions).toContain('accessibilityRole="link"');
-    expect(suggestions).toContain(
-      "min-h-11 flex-row items-center gap-2 self-start rounded-full bg-subtle",
-    );
-    expect(suggestions).not.toContain('size="compact"');
-    expect(screenSource).toContain("onOpenHomeChat={home.openHomeChat}");
-    expect(screenSource).toContain("environmentId={environmentId}");
   });
 
-  it("hydrates lastTidyRevisionId, clears it on unchanged/undo runs, and confirms undo", () => {
-    const load = section(
-      hookSource,
-      "client[BOT_WS_METHODS.proactiveGet]",
-      "observeBotSnapshotSeq(snapshot.changeSeq)",
-    );
-    expect(load).toContain(
-      "setLastTidyRevisionId(proactiveResult.value.lastTidyRevisionId ?? null)",
-    );
-    const runNow = section(
-      hookSource,
-      "const runProactiveNow = async",
-      "const undoLastTidy = async",
-    );
-    expect(runNow).toContain('if (kind === "tidy_up")');
-    expect(runNow).toContain("const revisionId = tidyRevisionIdFromRun(result.value.run);");
-    expect(runNow).toContain("setLastTidyRevisionId(revisionId);");
-    expect(runNow).not.toContain("if (revisionId !== null)");
-    const undo = section(hookSource, "const undoLastTidy = async", "const createBackup = async");
-    expect(undo).toContain("setLastTidyRevisionId(null);");
-
+  it("reads the tidy revision from unchanged and changed tidy-up runs", () => {
     expect(
       tidyRevisionIdFromRun({
         trigger: "tidy-up",
@@ -4079,14 +3287,15 @@ describe("R4 mobile closeout fixes", () => {
       }),
     ).toBe(7);
 
-    const proactive = section(
-      screenSource,
-      "function ProactiveSettingsContent",
-      "function FoldersCard",
-    );
-    expect(proactive).toContain("Dialog.confirm({");
-    expect(proactive).toContain("Undo last tidy?");
-    expect(proactive).toContain("onPress={confirmUndoLastTidy}");
+    const undo = buildBotTidyUpUndoPayload({ botId: " bot-1 ", revisionId: 7 });
+    expect(undo).toEqual({
+      ok: true,
+      value: { botId: BOT_ID, revisionId: 7 },
+    });
+    expect(buildBotTidyUpUndoPayload({ botId: "bot-1", revisionId: 0 })).toMatchObject({
+      ok: false,
+    });
+    expect(buildBotTidyUpUndoPayload({ botId: "", revisionId: 3 })).toMatchObject({ ok: false });
   });
 
   it("gates proactive Save on dirty state, keeps errors in each sub-card, and previews UTC", () => {
@@ -4106,30 +3315,6 @@ describe("R4 mobile closeout fixes", () => {
     expect(humanizeBotSchedule("0 9 * * *", BOT_PROACTIVE_TIME_ZONE)).toBe(
       "Every day at 9:00 AM UTC",
     );
-
-    const proactive = section(
-      screenSource,
-      "function ProactiveSettingsContent",
-      "function FoldersCard",
-    );
-    expect(proactive.match(/previewTimeZone=\{BOT_PROACTIVE_TIME_ZONE\}/g) ?? []).toHaveLength(2);
-    expect(proactive.match(/allowEvent=\{false\}/g) ?? []).toHaveLength(2);
-    expect(proactive).toContain("disabled={disabled || !lookAroundDirty}");
-    expect(proactive).toContain("disabled={disabled || !tidyUpDirty}");
-    expect(proactive).toContain("Saved and looking around...");
-    expect(proactive).toContain("Looking around...");
-    expect(proactive).toContain("Saved and tidying memory...");
-    expect(proactive).toContain("Tidying memory...");
-
-    const lookPickerAt = proactive.indexOf("<SchedulePresetPicker");
-    const lookErrorAt = proactive.indexOf("message={lookAroundError}");
-    const lookFocusAt = proactive.indexOf("accessibilityLabel={gt`Look Around focus`}");
-    expect(lookErrorAt).toBeGreaterThan(lookPickerAt);
-    expect(lookErrorAt).toBeLessThan(lookFocusAt);
-    const tidyPickerAt = proactive.indexOf("<SchedulePresetPicker", lookPickerAt + 1);
-    const tidyErrorAt = proactive.indexOf("message={tidyUpError}");
-    expect(tidyErrorAt).toBeGreaterThan(tidyPickerAt);
-    expect(proactive).not.toContain('size="compact"');
   });
 
   it("round-trips once: schedules without dropping them into the custom cron box", () => {
@@ -4165,16 +3350,11 @@ describe("R4 mobile closeout fixes", () => {
       kind: "daily",
     });
     expect(botRecurringScheduleDraftFromSchedule("event:ci")).toMatchObject({ kind: "daily" });
-    expect(logicSource).not.toContain('return { ...base, kind: "custom", custom: trimmed }');
-    expect(logicSource).toContain('kind: "once"');
-    expect(screenSource).toContain("Runs once");
 
     expect(formatBotScheduleTimeField("9")).toBe("09");
     expect(formatBotScheduleTimeField("5")).toBe("05");
     expect(formatBotScheduleTimeField("09")).toBe("09");
     expect(formatBotScheduleTimeField("")).toBe("");
-    expect(screenSource).toContain("formatBotScheduleTimeField(props.draft.hour)");
-    expect(screenSource).toContain("formatBotScheduleTimeField(props.draft.minute)");
   });
 
   it("hides the Lark webhook URL until an account ID exists and copies the encoded full URL", () => {
@@ -4184,21 +3364,6 @@ describe("R4 mobile closeout fixes", () => {
       "https://host.test/bot-connectors/lark/webhook/main%20lark%2Fbot",
     );
     expect(botLarkWebhookUrl("main-lark-bot")).toBe("/bot-connectors/lark/webhook/main-lark-bot");
-
-    const connectors = section(
-      screenSource,
-      "function ConnectorsCard",
-      "type BotProfileUpdateInput",
-    );
-    expect(connectors).toContain("larkWebhookUrl === null ? null : (");
-    expect(connectors).not.toContain(":accountId");
-    expect(connectors).toContain("Clipboard.setStringAsync(larkWebhookUrl)");
-    expect(connectors).toContain("copiedWebhook ? gt`Copied` : gt`Copy`");
-    expect(connectors).toContain(
-      "min-h-11 flex-row items-center gap-2 self-start rounded-full bg-subtle",
-    );
-    expect(connectors).toContain("verificationError === null ? null : (");
-    expect(connectors).toContain("Enter the Lark verification token.");
   });
 
   it("gates Disconnect on paired/configured and falls back blank display names", () => {
@@ -4221,15 +3386,6 @@ describe("R4 mobile closeout fixes", () => {
     expect(
       botConnectorAccountSummaryFromView({ ...account, displayName: "Release bot" }).displayName,
     ).toBe("Release bot");
-
-    const connectors = section(
-      screenSource,
-      "function ConnectorsCard",
-      "type BotProfileUpdateInput",
-    );
-    expect(connectors).toContain("botConnectorAccountCanDisconnect(account.status)");
-    expect(connectors).not.toContain('account.status === "revoked"');
-    expect(connectors).toContain("account.displayName.trim().length > 0");
   });
 
   it("offers recurring-only proactive recipes and appends the zone label once", () => {
@@ -4253,14 +3409,6 @@ describe("R4 mobile closeout fixes", () => {
     const rowLabel = `${withoutZone} · ${zoneLabel}`;
     expect(rowLabel.split(zoneLabel)).toHaveLength(2);
     expect(rowLabel).not.toContain(zone);
-
-    const row = section(screenSource, "function AutomationRow", "function AutomationsCard");
-    expect(row).toContain("includeTimeZone: false");
-    expect(row).toContain("friendlyTimeZoneLabel(automation.timeZone)");
-    expect(row).toContain("automation.onceAt");
-    expect(row).toContain("`once:${automation.onceAt}`");
-    expect(row).not.toContain("· ${{ timeZone: automation.timeZone }}");
-    expect(row).not.toContain("timeZone: automation.timeZone");
   });
 
   it("curates the timezone picker and keeps pinned bots inside their assigned folders", () => {
@@ -4286,17 +3434,6 @@ describe("R4 mobile closeout fixes", () => {
       "Asia/Tokyo",
     ]);
     expect(localOptions.every((option) => option.label.length > 0)).toBe(true);
-
-    const automations = section(
-      screenSource,
-      "function AutomationsCard",
-      "function BackupAndImportCard",
-    );
-    expect(automations).toContain("botTimeZoneOptions()");
-    expect(automations).toContain("{gt`Custom`}");
-    expect(automations).toContain("isValidIanaTimeZone(timeZone)");
-    expect(screenSource).not.toContain("The time zone is an IANA name");
-    expect(screenSource).not.toContain("placeholder={gt`UTC`}");
 
     const pinnedInFolder = [
       botSummary({
@@ -4330,45 +3467,5 @@ describe("R4 mobile closeout fixes", () => {
     expect(
       mobileBotsForFolderView(pinnedInFolder, folderRows, null).map((bot) => bot.name),
     ).toEqual(["Pinned early", "Pinned later", "Plain early"]);
-  });
-
-  it("gives standalone BotStrip and BotHome actions 44pt touch targets", () => {
-    expect(stripSource).toContain(
-      "min-h-11 flex-row items-center gap-2 self-start rounded-full bg-subtle",
-    );
-    expect(stripSource).toContain(
-      "min-h-11 flex-row items-center gap-2 self-start rounded-full border border-dashed",
-    );
-    const suggestions = section(
-      screenSource,
-      "function SuggestionsSection",
-      "function ProactiveSettingsCard",
-    );
-    expect(suggestions).not.toContain('size="compact"');
-    const folders = section(screenSource, "function FoldersCard", "function automationStatusLabel");
-    expect(folders).not.toContain('size="compact"');
-    // Connecting an account is a standalone Bot card action too, so it keeps the 44pt Button.
-    const connectors = section(
-      screenSource,
-      "function ConnectorsCard",
-      "type BotProfileUpdateInput",
-    );
-    expect(connectors).not.toContain('size="compact"');
-    expect(connectors).toContain("label={gt`Connect`}");
-    expect(connectors).toContain("label={gt`Disconnect`}");
-  });
-
-  it("never lets the weekly picker drop its last selected day", () => {
-    const picker = section(
-      screenSource,
-      "function SchedulePresetPicker",
-      "function connectorPlatformLabel",
-    );
-    expect(picker).toContain(
-      "if (props.draft.days.includes(day) && props.draft.days.length <= 1) return;",
-    );
-    expect(picker).toContain(
-      "disabled={props.disabled || (selected && props.draft.days.length <= 1)}",
-    );
   });
 });

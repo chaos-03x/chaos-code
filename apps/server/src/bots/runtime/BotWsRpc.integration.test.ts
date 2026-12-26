@@ -27,6 +27,7 @@ import {
 } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -59,6 +60,7 @@ import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
+import * as BotChatHistoryMirror from "./BotChatHistoryMirror.ts";
 import * as BotRuntimeLayer from "./BotRuntimeLayer.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
@@ -1132,7 +1134,7 @@ it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata d
 it.effect("exposes every bot RPC once, under the bots prefix", () =>
   Effect.sync(() => {
     const tags = [...BotWsRpcGroup.requests.keys()];
-    assert.equal(tags.length, 80);
+    assert.equal(tags.length, 90);
     assert.equal(new Set(tags).size, tags.length);
     for (const tag of tags) assert.isTrue(tag.startsWith("bots."), tag);
   }),
@@ -3014,7 +3016,10 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
   );
 };
 
-type BotHarnessServices = Layer.Success<ReturnType<typeof makeBotBaseLayer>> | Path.Path;
+type BotHarnessServices =
+  | Layer.Success<ReturnType<typeof makeBotBaseLayer>>
+  | FileSystem.FileSystem
+  | Path.Path;
 
 type BotWsClient = Effect.Success<
   ReturnType<typeof RpcTest.makeClient<RpcGroup.Rpcs<typeof Ws.BotOnlyWsRpcGroup>, false>>
@@ -3073,6 +3078,55 @@ const withBotWsClient = <A, E>(
     return yield* Effect.gen(function* () {
       const client = yield* RpcTest.makeClient(Ws.BotOnlyWsRpcGroup);
       return yield* use({ client, stateDir, sendCalls });
+    }).pipe(
+      Effect.provide(appLayer),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          yield* BotRuntimeLayer.makeBotStateDirWritable(stateDir);
+          yield* fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore);
+        }).pipe(Effect.ignore),
+      ),
+      Effect.provideService(Path.Path, path),
+      Effect.scoped,
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+
+/** Same real WS handler stack, with `BotChatHistoryMirror` absent from the handler context. */
+const withBotWsClientWithoutHistoryMirror = <A, E>(
+  scopes: ReadonlyArray<AuthEnvironmentScope>,
+  use: (context: {
+    readonly client: BotWsClient;
+    readonly stateDir: string;
+  }) => Effect.Effect<A, E, never>,
+): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bots-ws-rpc-no-mirror-" });
+    const baseLayer = makeBotBaseLayer(stateDir, {});
+    const baseLayerWithoutMirror = Layer.effectContext(
+      Effect.gen(function* () {
+        const context = yield* Effect.context<Layer.Success<typeof baseLayer>>();
+        return Context.omit(BotChatHistoryMirror.BotChatHistoryMirror)(context);
+      }),
+    ).pipe(Layer.provide(baseLayer));
+    const session = {
+      sessionId: AuthSessionId.make(`bots-ws-${scopes.join("-") || "none"}`),
+      subject: "bots-ws-integration",
+      method: "browser-session-cookie" as const,
+      scopes: [...scopes],
+    };
+    const middlewareLayer = RpcInstrumentation.makeRpcInstrumentationLayer({
+      userAgent: undefined,
+      surface: undefined,
+    });
+    const appLayer = Ws.layerBotOnlyWsRpc(session).pipe(
+      Layer.provideMerge(baseLayerWithoutMirror),
+      Layer.provideMerge(middlewareLayer),
+    );
+    return yield* Effect.gen(function* () {
+      const client = yield* RpcTest.makeClient(Ws.BotOnlyWsRpcGroup);
+      return yield* use({ client, stateDir });
     }).pipe(
       Effect.provide(appLayer),
       Effect.ensuring(
@@ -10386,4 +10440,451 @@ it.effect(
       { peerLinks },
     );
   },
+);
+
+it.effect("A5-1: saves, lists and deletes custom templates over the bot RPCs", () =>
+  withBotWsClient(stage2Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const initial = yield* client[WS_METHODS.botTemplatesListCustom]({});
+      decodeWire(WS_METHODS.botTemplatesListCustom, initial);
+      assert.lengthOf(initial.templates, 0);
+
+      const templateDefinition = {
+        soul: "# A5-1 custom template soul\n",
+        skills: [{ name: "release-check", content: "# Release check\n" }],
+        schedules: [],
+      };
+      const saved = yield* client[WS_METHODS.botTemplatesSave]({
+        name: "A5-1 Custom Template",
+        description: "Saved by the A5-1 integration test",
+        category: "release",
+        mascot: "fox",
+        template: templateDefinition,
+      });
+      decodeWire(WS_METHODS.botTemplatesSave, saved);
+      assert.isTrue(saved.template.templateId.startsWith("template-"));
+      assert.equal(saved.template.name, "A5-1 Custom Template");
+      assert.equal(saved.template.description, "Saved by the A5-1 integration test");
+      assert.equal(saved.template.category, "release");
+      assert.equal(saved.template.mascot, "fox");
+      assert.deepEqual(saved.template.template, templateDefinition);
+
+      const listed = yield* client[WS_METHODS.botTemplatesListCustom]({});
+      decodeWire(WS_METHODS.botTemplatesListCustom, listed);
+      assert.deepEqual(
+        listed.templates.map((template) => template.templateId),
+        [saved.template.templateId],
+      );
+      assert.deepEqual(listed.templates[0]?.template, templateDefinition);
+
+      const deleted = yield* client[WS_METHODS.botTemplatesDelete]({
+        templateId: saved.template.templateId,
+      });
+      decodeWire(WS_METHODS.botTemplatesDelete, deleted);
+      assert.deepEqual(deleted, {
+        templateId: saved.template.templateId,
+        deleted: true,
+      });
+
+      const afterDelete = yield* client[WS_METHODS.botTemplatesListCustom]({});
+      decodeWire(WS_METHODS.botTemplatesListCustom, afterDelete);
+      assert.lengthOf(afterDelete.templates, 0);
+      const deletedAgain = yield* client[WS_METHODS.botTemplatesDelete]({
+        templateId: saved.template.templateId,
+      });
+      decodeWire(WS_METHODS.botTemplatesDelete, deletedAgain);
+      assert.isFalse(deletedAgain.deleted);
+    }),
+  ),
+);
+
+it.effect(
+  "A5-1: lists automation runs without internal channels, cancels a run and deletes an automation",
+  () =>
+    withBotWsClient(stage2Scopes, ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "A5-1 Automation Bot",
+          clientRequestId: "a5-automation-create",
+        });
+        const botId = created.bot.botId;
+        const saved = yield* client[WS_METHODS.botAutomationsUpsert]({
+          automationId: "auto-a5-1",
+          botId,
+          title: "A5-1 automation",
+          prompt: "Check the queue",
+          schedule: "0 9 * * *",
+          timeZone: "UTC",
+        });
+        decodeWire(WS_METHODS.botAutomationsUpsert, saved);
+        const automationId = saved.automation.automationId;
+        const createdAt = "2026-12-01T00:00:00.000Z";
+        const internalAutomations = [
+          [`auto-pr-watch:${botId}`, "run-a5-pr-watch"] as const,
+          [`look-around:${botId}`, "run-a5-look-around"] as const,
+          [`tidy-up:${botId}`, "run-a5-tidy-up"] as const,
+        ] as const;
+        const database = yield* BotDatabase.BotDatabase;
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO bot_automation_runs (
+                run_id, automation_id, bot_id, trigger, dedupe_key, status, created_at, updated_at
+              ) VALUES
+                ('run-a5-user-pending', ${automationId}, ${botId}, 'manual', 'dedupe-a5-user-1',
+                 'pending', ${createdAt}, ${createdAt}),
+                ('run-a5-user-second', ${automationId}, ${botId}, 'manual', 'dedupe-a5-user-2',
+                 'pending', ${createdAt}, ${createdAt}),
+                ('run-a5-pr-watch', ${internalAutomations[0][0]}, ${botId}, 'event',
+                 'dedupe-a5-pr', 'completed', ${createdAt}, ${createdAt}),
+                ('run-a5-look-around', ${internalAutomations[1][0]}, ${botId}, 'look-around',
+                 'dedupe-a5-look', 'completed', ${createdAt}, ${createdAt}),
+                ('run-a5-tidy-up', ${internalAutomations[2][0]}, ${botId}, 'tidy-up',
+                 'dedupe-a5-tidy', 'completed', ${createdAt}, ${createdAt})
+            `,
+          ),
+        );
+
+        const listed = yield* client[WS_METHODS.botAutomationsListRuns]({ botId });
+        decodeWire(WS_METHODS.botAutomationsListRuns, listed);
+        assert.deepEqual(
+          listed.runs.map((run) => run.runId),
+          ["run-a5-user-pending", "run-a5-user-second"],
+        );
+
+        for (const [internalAutomationId, expectedRunId] of internalAutomations) {
+          const internal = yield* client[WS_METHODS.botAutomationsListRuns]({
+            automationId: internalAutomationId,
+          });
+          decodeWire(WS_METHODS.botAutomationsListRuns, internal);
+          assert.deepEqual(
+            internal.runs.map((run) => run.runId),
+            [expectedRunId],
+          );
+        }
+
+        const cancelled = yield* client[WS_METHODS.botAutomationsCancelRun]({
+          runId: "run-a5-user-pending",
+        });
+        decodeWire(WS_METHODS.botAutomationsCancelRun, cancelled);
+        assert.equal(cancelled.run.runId, "run-a5-user-pending");
+        assert.equal(cancelled.run.status, "cancelled");
+        assert.equal(cancelled.run.errorCode, "cancelled");
+
+        const deleted = yield* client[WS_METHODS.botAutomationsDelete]({ automationId });
+        decodeWire(WS_METHODS.botAutomationsDelete, deleted);
+        assert.deepEqual(deleted, { automationId, deleted: true });
+        const remaining = yield* client[WS_METHODS.botAutomationsList]({ botId });
+        decodeWire(WS_METHODS.botAutomationsList, remaining);
+        assert.lengthOf(remaining.automations, 0);
+        const runsAfterDelete = yield* client[WS_METHODS.botAutomationsListRuns]({
+          automationId,
+        });
+        decodeWire(WS_METHODS.botAutomationsListRuns, runsAfterDelete);
+        const deletedPendingRun = runsAfterDelete.runs.find(
+          (run) => run.runId === "run-a5-user-second",
+        );
+        assert.equal(deletedPendingRun?.status, "cancelled");
+        assert.equal(deletedPendingRun?.errorCode, "automation_deleted");
+      }),
+    ),
+);
+
+it.effect(
+  "A5-1: bots.import.apply honors selectedIds, rejects unknown IDs and keeps apply-all",
+  () =>
+    withBotWsClient(
+      [
+        AuthOrchestrationReadScope,
+        AuthOrchestrationOperateScope,
+        AuthFilesystemReadScope,
+        AuthFilesystemWriteScope,
+      ],
+      ({ client, stateDir }) =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "A5-1 Import Bot",
+            clientRequestId: "a5-import-create",
+          });
+          const botId = created.bot.botId;
+          const importDir = path.join(stateDir, "a5-1-import-source");
+          yield* fs.makeDirectory(path.join(importDir, "skills", "release-check"), {
+            recursive: true,
+          });
+          yield* fs.writeFileString(path.join(importDir, "SOUL.md"), "# Imported A5-1 Soul\n");
+          yield* fs.writeFileString(path.join(importDir, "MEMORY.md"), "# Imported A5-1 Memory\n");
+          yield* fs.writeFileString(
+            path.join(importDir, "skills", "release-check", "SKILL.md"),
+            "# Release Check\n",
+          );
+
+          const plan = yield* client[WS_METHODS.botImportPlan]({ sourceDir: importDir });
+          decodeWire(WS_METHODS.botImportPlan, plan);
+          const findFileItem = (targetPath: string) => {
+            const item = plan.items.find(
+              (entry) => entry.kind !== "schedule" && entry.targetPath === targetPath,
+            );
+            if (item === undefined) throw new Error(`missing import item for ${targetPath}`);
+            return item;
+          };
+          const soul = findFileItem("SOUL.md");
+          const memory = findFileItem("MEMORY.md");
+          const skill = findFileItem("skills/release-check/SKILL.md");
+
+          const subset = yield* client[WS_METHODS.botImportApply]({
+            sourceDir: importDir,
+            botId,
+            selectedIds: [soul.id],
+          });
+          decodeWire(WS_METHODS.botImportApply, subset);
+          assert.deepEqual(
+            subset.applied.map((item) => item.id),
+            [soul.id],
+          );
+          assert.equal(subset.applied[0]?.targetPath, "SOUL.md");
+          assert.deepEqual(
+            subset.skipped
+              .filter((item) => item.reason === "not_selected")
+              .map((item) => item.id)
+              .toSorted(),
+            [memory.id, skill.id].toSorted(),
+          );
+          assert.equal(
+            (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "SOUL.md" })).content,
+            "# Imported A5-1 Soul\n",
+          );
+          assert.isNull(
+            (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
+          );
+          assert.isNull(
+            (yield* client[WS_METHODS.botHomeFileRead]({
+              botId,
+              path: "skills/release-check/SKILL.md",
+            })).content,
+          );
+
+          const unknown = yield* Effect.exit(
+            client[WS_METHODS.botImportApply]({
+              sourceDir: importDir,
+              botId,
+              selectedIds: ["file:does-not-exist"],
+            }),
+          );
+          expectFailureTag(unknown, "BotValidationError", "selectedIds");
+
+          const second = yield* client[WS_METHODS.botCreate]({
+            name: "A5-1 Import All Bot",
+            clientRequestId: "a5-import-all-create",
+          });
+          const all = yield* client[WS_METHODS.botImportApply]({
+            sourceDir: importDir,
+            botId: second.bot.botId,
+          });
+          decodeWire(WS_METHODS.botImportApply, all);
+          assert.deepEqual(
+            all.applied.map((item) => item.id).toSorted(),
+            plan.items.map((item) => item.id).toSorted(),
+          );
+          assert.isFalse(all.skipped.some((item) => item.reason === "not_selected"));
+          for (const item of plan.items) {
+            if (item.kind === "schedule") continue;
+            assert.equal(
+              (yield* client[WS_METHODS.botHomeFileRead]({
+                botId: second.bot.botId,
+                path: item.targetPath,
+              })).content,
+              item.content,
+            );
+          }
+        }),
+    ),
+);
+
+it.effect(
+  "A5-1: creates groups with cross-machine members and lists, adds and removes members",
+  () =>
+    withBotWsClient(stage2Scopes, ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "A5-1 Group Bot",
+          clientRequestId: "a5-group-create",
+        });
+        const localBotId = created.bot.botId;
+        const remoteBotId = "bot-a5-1-remote";
+        const createdGroup = yield* client[WS_METHODS.botGroupsCreate]({
+          name: "A5-1 Cross Machine Room",
+          members: [
+            { botId: localBotId, handle: "Local" },
+            { botId: remoteBotId, machineId: "mac-mini", handle: "Remote" },
+          ],
+        });
+        decodeWire(WS_METHODS.botGroupsCreate, createdGroup);
+        const groupId = createdGroup.group.id;
+        const initialMembers = createdGroup.group.members ?? [];
+        assert.lengthOf(initialMembers, 2);
+        const localMember = initialMembers.find((member) => member.botId === localBotId);
+        assert.equal(localMember?.machineId, "local");
+        assert.equal(localMember?.mentionKey, localBotId);
+        const remoteMember = initialMembers.find((member) => member.botId === remoteBotId);
+        assert.equal(remoteMember?.machineId, "mac-mini");
+        assert.equal(remoteMember?.handle, "Remote");
+        assert.equal(remoteMember?.mentionKey, `remote:mac-mini:${remoteBotId}`);
+
+        const listed = yield* client[WS_METHODS.botGroupsMembersList]({ groupId });
+        decodeWire(WS_METHODS.botGroupsMembersList, listed);
+        assert.deepEqual(
+          listed.members.map((member) => member.botId).toSorted(),
+          [localBotId, remoteBotId].toSorted(),
+        );
+
+        const added = yield* client[WS_METHODS.botGroupsMembersAdd]({
+          groupId,
+          botId: "bot-a5-1-third",
+          machineId: "build-box",
+          handle: "Third",
+        });
+        decodeWire(WS_METHODS.botGroupsMembersAdd, added);
+        assert.equal(added.member.groupId, groupId);
+        assert.equal(added.member.botId, "bot-a5-1-third");
+        assert.equal(added.member.machineId, "build-box");
+        assert.equal(added.member.mentionKey, "remote:build-box:bot-a5-1-third");
+        assert.isTrue(added.member.active);
+
+        const removed = yield* client[WS_METHODS.botGroupsMembersRemove]({
+          groupId,
+          botId: remoteBotId,
+          machineId: "mac-mini",
+        });
+        decodeWire(WS_METHODS.botGroupsMembersRemove, removed);
+        assert.equal(removed.groupId, groupId);
+        assert.equal(removed.botId, remoteBotId);
+        assert.isTrue(removed.removed);
+        assert.isNotNull(removed.member);
+        assert.isFalse(removed.member?.active);
+        assert.isNotNull(removed.member?.leftAt);
+
+        const afterRemove = yield* client[WS_METHODS.botGroupsMembersList]({ groupId });
+        decodeWire(WS_METHODS.botGroupsMembersList, afterRemove);
+        const inactiveRemote = afterRemove.members.find((member) => member.botId === remoteBotId);
+        assert.isFalse(inactiveRemote?.active);
+        assert.isNotNull(inactiveRemote?.leftAt);
+        assert.isTrue(
+          afterRemove.members.some((member) => member.botId === localBotId && member.active),
+        );
+        assert.isTrue(
+          afterRemove.members.some((member) => member.botId === "bot-a5-1-third" && member.active),
+        );
+      }),
+    ),
+);
+
+it.effect(
+  "A5-1: bots.chats.history returns the latest segments in order and rejects foreign chats",
+  () =>
+    withBotWsClient(stage2Scopes, ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "A5-1 History Bot",
+          clientRequestId: "a5-history-create",
+        });
+        const other = yield* client[WS_METHODS.botCreate]({
+          name: "A5-1 Other History Bot",
+          clientRequestId: "a5-history-other-create",
+        });
+        const botId = created.bot.botId;
+        const chatId = created.homeChat.chatId;
+        const mirror = yield* BotChatHistoryMirror.BotChatHistoryMirror;
+        const occurredAt = "2026-12-01T10:00:00.000Z";
+        yield* mirror.ingestRemoteEvents({
+          chatId,
+          generation: 1,
+          environmentId: String(environmentId),
+          threadId: "thread:a5-history",
+          events: [
+            {
+              originEventId: "evt-a5-1",
+              originSeq: 1,
+              role: "user",
+              text: "one",
+              status: "complete",
+              occurredAt,
+            },
+            {
+              originEventId: "evt-a5-2",
+              originSeq: 2,
+              role: "assistant",
+              text: "two",
+              status: "complete",
+              occurredAt,
+            },
+            {
+              originEventId: "evt-a5-3",
+              originSeq: 3,
+              role: "user",
+              text: "three",
+              status: "complete",
+              occurredAt,
+            },
+            {
+              originEventId: "evt-a5-4",
+              originSeq: 4,
+              role: "assistant",
+              text: "four",
+              status: "complete",
+              occurredAt,
+            },
+          ],
+        });
+
+        const all = yield* client[WS_METHODS.botChatsHistory]({ botId, chatId });
+        decodeWire(WS_METHODS.botChatsHistory, all);
+        assert.equal(all.chatId, chatId);
+        assert.deepEqual(
+          all.segments.map((segment) => segment.originSeq),
+          [1, 2, 3, 4],
+        );
+
+        const latest = yield* client[WS_METHODS.botChatsHistory]({ botId, chatId, limit: 2 });
+        decodeWire(WS_METHODS.botChatsHistory, latest);
+        assert.equal(latest.chatId, chatId);
+        assert.deepEqual(
+          latest.segments.map((segment) => segment.originSeq),
+          [3, 4],
+        );
+        assert.deepEqual(
+          latest.segments.map((segment) => segment.text),
+          ["three", "four"],
+        );
+        assert.deepEqual(
+          latest.segments.map((segment) => segment.role),
+          ["user", "assistant"],
+        );
+
+        const foreign = yield* Effect.exit(
+          client[WS_METHODS.botChatsHistory]({ botId: other.bot.botId, chatId }),
+        );
+        expectFailureTag(foreign, "BotNotFoundError");
+      }),
+    ),
+);
+
+it.effect("A5-1: bots.chats.history fails cleanly when the history mirror is absent", () =>
+  withBotWsClientWithoutHistoryMirror(stage2Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const created = yield* client[WS_METHODS.botCreate]({
+        name: "A5-1 No Mirror Bot",
+        clientRequestId: "a5-no-mirror-create",
+      });
+      const exit = yield* Effect.exit(
+        client[WS_METHODS.botChatsHistory]({
+          botId: created.bot.botId,
+          chatId: created.homeChat.chatId,
+        }),
+      );
+      expectFailureTag(exit, "BotRuntimeError");
+    }),
+  ),
 );

@@ -37,8 +37,6 @@ import {
   schedulePresetToCron,
   sortBotsForHeader,
 } from "@t3tools/client-runtime/bots";
-// oxlint-disable effecttsgo/node-builtin-import -- reads Bot UI source files to assert placeholder copy is gone.
-import * as NodeFS from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vite-plus/test";
@@ -65,7 +63,6 @@ import {
   resolveReconfirmTargetMachineId,
 } from "./BotWorkspaceView";
 import { BotWorkerList } from "./BotWorkerList";
-import { HandToBotDialog } from "./HandToBotDialog";
 import {
   type BotActionTraceView,
   type BotAutomationRunView,
@@ -112,6 +109,7 @@ import {
   switchSidebarView,
   threadControlToWorker,
   tidyRevisionFromRun,
+  type BotChatView,
   type BotsControllerState,
   type BotRecord,
   type BotRpcResult,
@@ -2012,17 +2010,6 @@ describe("bots live Stage 2-5 controller actions", () => {
         .getState()
         .controller.homeWriteIntents.some((row) => row.intentId === "intent-conflict"),
     ).toBe(false);
-
-    const controllerSource = NodeFS.readFileSync(
-      new URL("./useBotsController.ts", import.meta.url),
-      "utf8",
-    );
-    expect(controllerSource).toContain("botHomeWriteIntentsList(client,");
-    expect(controllerSource).toContain("botHomeWriteIntentRetry(client,");
-    expect(controllerSource).toContain("botHomeWriteIntentAbandon(client,");
-    expect(controllerSource).toContain("loadClosedHomeWriteIntents:");
-    expect(controllerSource).toContain("includeClosed: true");
-    expect(controllerSource).toContain("closedBotHomeWriteIntents(");
   });
 
   const renderMemoryPanel = (controller: BotsControllerState, canOperate: boolean): string => {
@@ -2608,48 +2595,9 @@ describe("bots live Stage 2-5 controller actions", () => {
     expect(html).not.toContain('data-testid="worker-stop-thread-done"');
     expect(html).toContain("Stop");
   });
-
-  it("wires the handoff dialog without a not-wired warning", () => {
-    // Unit tests have no DOM; Base UI portals mount client-side, so assert the dialog source.
-    const source = NodeFS.readFileSync(new URL("./HandToBotDialog.tsx", import.meta.url), "utf8");
-    expect(source).toContain('data-testid="hand-to-bot-dialog"');
-    expect(source).not.toContain('data-testid="handoff-rpc-warning"');
-    expect(source).not.toContain("not connected yet");
-    expect(HandToBotDialog).toBeTypeOf("function");
-  });
-
-  it("removes placeholder WS RPC copy from Bot UI sources", () => {
-    const files = [
-      "BotWorkspaceView.tsx",
-      "HandToBotDialog.tsx",
-      "BotWorkerList.tsx",
-      "BotCreateDialog.tsx",
-      "useBotsController.ts",
-    ];
-    const phrases = [
-      "Not yet connected on WS RPC",
-      "Thread control handoff is not connected",
-      "not connected yet",
-      "no list-workers RPC yet",
-      "not connected on the current WS RPC surface",
-      "Automation scheduling RPCs are not connected yet",
-      "tracked for this browser session",
-      "in this session",
-      "not a full wait history read",
-      "not a comment list read",
-    ];
-    for (const file of files) {
-      const source = NodeFS.readFileSync(new URL(`./${file}`, import.meta.url), "utf8");
-      for (const phrase of phrases) {
-        expect(source).not.toContain(phrase);
-      }
-    }
-  });
 });
 
 describe("desktop Machine controls unified switch flow", () => {
-  const readSource = (file: string): string =>
-    NodeFS.readFileSync(new URL(`./${file}`, import.meta.url), "utf8");
   const controllerFixture = (
     overrides: Partial<BotsControllerState> = {},
   ): BotsControllerState => ({
@@ -2671,35 +2619,6 @@ describe("desktop Machine controls unified switch flow", () => {
     renderToStaticMarkup(createElement(MachinePanel, { controller, botId: BOT_ID, machines }));
 
   it("switches machines through one direct control without a preflight gate and keeps legacy bypasses out", () => {
-    const controllerSource = readSource("useBotsController.ts");
-    expect(controllerSource).toContain("client[BOT_WS_METHODS.switchMove]");
-    expect(controllerSource).toContain("client[BOT_WS_METHODS.switchCancel]");
-    expect(controllerSource).toContain("client[BOT_WS_METHODS.switchReconfirm]");
-    expect(controllerSource).toMatch(
-      /idempotency\.clientRequestIdFor\(\s*BOT_WS_METHODS\.switchMove/,
-    );
-    expect(controllerSource).toMatch(/idempotency\.acknowledge\(BOT_WS_METHODS\.switchMove/);
-    expect(controllerSource).not.toContain("switchInitiate");
-    expect(controllerSource).not.toContain("switchCommit");
-    // moveBot no longer blocks on a manual client preflight gate.
-    expect(controllerSource).not.toContain("switchPreflightSatisfied(controller.switchPreflight");
-
-    const homeSource = readSource("BotHomePanel.tsx");
-    expect(homeSource).toContain('data-testid="bot-machine-switcher"');
-    expect(homeSource).toContain("gt`Run on:`");
-    expect(homeSource).toContain("useBotsStore.getState().moveBot(");
-    expect(homeSource).toContain("useBotsStore.getState().cancelSwitch(");
-    expect(homeSource).toContain("useBotsStore.getState().reconfirmCoordinator(");
-    expect(homeSource).not.toContain("Run preflight");
-    expect(homeSource).not.toContain("Target environment ID");
-
-    const viewSource = readSource("BotWorkspaceView.tsx");
-    expect(viewSource).toContain("BotMachineSwitcher");
-    expect(viewSource).not.toContain("Run preflight");
-    expect(viewSource).not.toContain("Target environment ID");
-    expect(viewSource).not.toContain("Initiate switch");
-    expect(viewSource).not.toContain("Commit switch");
-
     const activeHtml = renderMachine(
       controllerFixture({
         coordinatorState: coordinatorStateFixture({
@@ -2849,25 +2768,49 @@ describe("desktop Machine controls unified switch flow", () => {
 });
 
 describe("bots Stage 1 Wave 1-B shared client runtime", () => {
-  const readBotSource = (file: string): string =>
-    NodeFS.readFileSync(new URL(`./${file}`, import.meta.url), "utf8");
-
   it("never offers a send-as-Bot control in the Groups panel", () => {
-    const view = readBotSource("BotWorkspaceView.tsx");
-    expect(view).not.toContain('senderKind: "bot"');
-    expect(view).not.toContain("As bot");
-    expect(view).not.toContain("Group sender kind");
-    expect(view).not.toContain('<SelectItem value="bot">');
-
-    const controller = readBotSource("useBotsController.ts");
-    expect(controller).not.toContain("senderKind: input.senderKind");
     // The owner author is pinned by the shared payload builder, so no surface can pick it.
-    expect(controller).toContain("botGroupMessageSendPayload(input)");
-    const payload = NodeFS.readFileSync(
-      new URL("../../../../../packages/client-runtime/src/bots/botGroups.ts", import.meta.url),
-      "utf8",
-    );
-    expect(payload).toContain('senderKind: "user"');
+    const payload = botGroupMessageSendPayload({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "Check the build",
+    });
+    expect(payload).toMatchObject({ senderKind: "user", senderId: "user" });
+    expect(payload).not.toHaveProperty("senderBotId");
+
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      shell: { ...createInitialBotsControllerState().shell, bots: [botSummary()] },
+      groups: [groupFixture()],
+      groupThreads: [groupThreadFixture()],
+      selectedGroupId: "group-1",
+      selectedGroupThreadId: "group-thread-1",
+      groupMessages: [
+        groupMessageFixture({
+          id: "message-owner",
+          senderKind: "user",
+          senderBotId: null,
+          text: "From the owner",
+        }),
+        groupMessageFixture({
+          id: "message-bot",
+          senderKind: "bot",
+          senderBotId: BOT_ID,
+          text: "From Alpha",
+        }),
+      ],
+    };
+    const html = renderToStaticMarkup(createElement(GroupsPanel, { controller }));
+    expect(html).toContain("From the owner");
+    expect(html).toContain("From Alpha");
+    expect(html).toContain("You");
+    expect(html).toContain("Alpha");
+    expect(html).not.toContain("As bot");
+    expect(html).not.toContain("Group sender kind");
+    expect(html).not.toContain('value="bot"');
+    expect(html).not.toContain("senderKind");
   });
 
   it("reads a selected Bot in exactly one bots.workspace.get, comments included", async () => {
@@ -3057,11 +3000,24 @@ describe("bots Stage 1 Wave 1-B shared client runtime", () => {
     ).toBeNull();
     expect(botChatThreadRef(null)).toBeNull();
 
-    const view = readBotSource("BotWorkspaceView.tsx");
-    expect(view).toContain('data-testid="bot-chat-open-thread"');
-    expect(view).toContain('data-testid="bot-chat-thread-retry"');
-    expect(view).toContain('to: "/$environmentId/$threadId"');
-    expect(view).toContain("openBotHomeThread");
+    // A bound thread opens directly; an unbound chat retries.
+    const renderThread = (chat: BotChatView): string =>
+      renderToStaticMarkup(
+        createElement(NativeChatThread, {
+          chat,
+          disabled: false,
+          onOpen: () => {},
+          onRetry: () => {},
+        }),
+      );
+    const readyHtml = renderThread(ready);
+    expect(readyHtml).toContain('data-testid="bot-chat-open-thread"');
+    expect(readyHtml).not.toContain('data-testid="bot-chat-thread-retry"');
+    const preparingHtml = renderThread(chatFixture({ locationState: "preparing" }));
+    expect(preparingHtml).toContain('data-testid="bot-chat-thread-retry"');
+    expect(preparingHtml).not.toContain('data-testid="bot-chat-open-thread"');
+    const failedHtml = renderThread(chatFixture({ locationState: "failed" }));
+    expect(failedHtml).toContain('data-testid="bot-chat-thread-retry"');
 
     // Retrying goes through bots.homeChat.open and reports whatever binding it produced.
     setBotRpcInvokerFactoryForTest(() =>
@@ -3326,8 +3282,6 @@ describe("desktop Bot UI Stage 2 Wave 2-C2 recovery actions", () => {
 
 describe("desktop Orca Bot home, create and live sync flows", () => {
   const noop = () => {};
-  const readSource = (file: string): string =>
-    NodeFS.readFileSync(new URL(`./${file}`, import.meta.url), "utf8");
 
   it("renders Needs you, In progress and Waiting without developer jargon", () => {
     const needs = needsFromBotNow(
@@ -3500,17 +3454,6 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
     expect(
       useBotsStore.getState().controller.threadBindings[`${ENVIRONMENT_ID}:${THREAD_ID}`]?.botId,
     ).toBe(BOT_ID);
-
-    const sidebar = NodeFS.readFileSync(new URL("../Sidebar.tsx", import.meta.url), "utf8");
-    expect(sidebar).toContain("openBotHomeThread");
-    expect(sidebar).toContain("navigateToThread(opened.threadRef)");
-    const route = NodeFS.readFileSync(new URL("../../routes/_chat.tsx", import.meta.url), "utf8");
-    expect(route).toContain("workspaceOpen || preparingBotId !== null");
-    expect(route).not.toContain("selectedBotId !== null && !modalOpen");
-
-    const chatView = readSource("../ChatView.tsx");
-    expect(chatView).toContain("resolveBotThread(activeThreadRef)");
-    expect(chatView).toContain("openBotHome(activeThreadRef)");
   });
 
   it("recognises a Bot-bound native thread after a direct reload from summaries and workspace bindings", async () => {
@@ -3615,26 +3558,25 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
     expect(input.soulContent).toContain("## Goal\nOwn release notes and watch CI");
     expect(input.soulContent).toContain(`## Time zone\n${defaultAutomationTimeZone()}`);
 
-    const dialog = readSource("BotCreateDialog.tsx");
-    expect(dialog).toContain('id="bot-create-purpose"');
-    expect(dialog).toContain('id="bot-create-model"');
-    expect(dialog).toContain('data-testid="bot-create-advanced"');
-    expect(dialog).toContain('id="bot-create-timezone"');
-    expect(dialog).toContain("Intl.DateTimeFormat().resolvedOptions().timeZone");
-    expect(dialog).toContain("templates.length > 0");
-    expect(dialog).toContain("What is this bot responsible for? You can change it later.");
-    expect(dialog).toContain("grid-cols-[5rem_minmax(0,1fr)]");
-    expect(dialog).toContain("group-open:rotate-180");
-    expect(dialog).toContain("TEMPLATE_CHIP_LIMIT = 10");
-    expect(dialog).toContain('data-testid="bot-create-template-more"');
-    expect(dialog).toContain("More templates");
-    expect(dialog).toContain("Show fewer");
-    expect(dialog).toContain('data-testid="bot-create-submit"');
-    expect(dialog).toContain('data-testid="bot-create-error"');
-    expect(dialog).not.toContain("No templates from server");
-    expect(dialog).not.toContain("A non-empty goal also creates");
-    expect(dialog).not.toContain("Sent with the goal");
-    expect(dialog).not.toContain('id="bot-create-goal"');
+    const templates = [
+      template({
+        id: "release-notes",
+        name: "Release notes",
+        category: "releases",
+        connectors: ["github"],
+      }),
+      template({ id: "incident", name: "Incident helper", category: "ops", connectors: ["slack"] }),
+      template({ id: "support-triage", name: "Support triage", category: "support" }),
+    ];
+    expect(
+      filterTemplatesByCategoryAndQuery(templates, "ops", "slack").map((row) => row.id),
+    ).toEqual(["incident"]);
+    expect(
+      filterTemplatesByCategoryAndQuery(templates, "all", "release").map((row) => row.id),
+    ).toEqual(["release-notes"]);
+    expect(
+      filterTemplatesByCategoryAndQuery(templates, "releases", "").map((row) => row.id),
+    ).toEqual(["release-notes"]);
   });
 
   it("batches homepage summaries in one bots.summaries.list call instead of per-bot bots.now.get", async () => {
@@ -3861,11 +3803,10 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
     await useBotsStore.getState().pollGroupMessages();
     await useBotsStore.getState().loadOlderGroupMessages();
     expect(messageInputs).toHaveLength(inputCountBeforeSwitch);
-
-    const view = readSource("BotWorkspaceView.tsx");
-    expect(view).not.toContain("groupRoutes.slice(0, 6)");
-    expect(view).not.toContain("{route.message.senderKind}");
-    expect(view).not.toContain("{group.replyMode.kind}");
+    const switchedHtml = renderToStaticMarkup(createElement(GroupsPanel, { controller }));
+    expect(switchedHtml).toContain("Other Room");
+    expect(switchedHtml).not.toContain("Third message");
+    expect(switchedHtml).not.toContain("Older message");
   });
 
   it("clears an answered wait when bots.changes.list reports a wait update", async () => {
@@ -3951,18 +3892,6 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
     expect(controller.shell.bots[0]?.needsYou).toBe(0);
     expect(summariesCalls).toBe(2);
     expect(workspaceCalls).toBe(2);
-
-    const view = readSource("BotWorkspaceView.tsx");
-    expect(view).toContain('data-testid="bot-diagnostics"');
-    expect(view).toContain("Recheck target receipt");
-    expect(view).toContain("manifestDigest");
-    expect(view).not.toContain("Operation → action → command → run");
-    expect(view).not.toContain("From bots.now.get");
-    expect(view).not.toContain("Comments load from persisted item history.");
-    expect(view).not.toContain("Active waits load from persisted Bot waits.");
-    expect(view).not.toContain("Run status comes from the thread's native run");
-    expect(view).not.toContain("Target environment ID");
-    expect(view).not.toContain("Run preflight");
   });
 });
 
@@ -4507,8 +4436,6 @@ describe("desktop Bot R3 race and calmness regressions", () => {
       }),
     );
     expect(loadedHtml).not.toContain('data-testid="bot-home-loading"');
-    const homeSource = NodeFS.readFileSync(new URL("./BotHomePanel.tsx", import.meta.url), "utf8");
-    expect(homeSource).toContain("selectBot(boundSelectionTarget)");
   });
 
   it("gives sibling workspace panels distinct keys and renders one General or Memory panel", () => {
@@ -4578,14 +4505,9 @@ describe("desktop Bot R3 race and calmness regressions", () => {
     expect(count(memory, "bot-general-panel")).toBe(0);
     expect(count(memory, "bot-home-authority-panel")).toBe(1);
 
-    const viewSource = NodeFS.readFileSync(
-      new URL("./BotWorkspaceView.tsx", import.meta.url),
-      "utf8",
-    );
-    expect(viewSource).not.toContain("key={selectedBot.botId}");
-    expect(viewSource).toContain("key={keys.general}");
-    expect(viewSource).toContain("key={keys.memory}");
-    expect(viewSource).toContain("key={keys.homeAuthority}");
+    const otherKeys = Object.values(botWorkspacePanelKeys(OTHER_BOT_ID));
+    expect(new Set(otherKeys).size).toBe(otherKeys.length);
+    expect(otherKeys.some((key) => values.includes(key))).toBe(false);
   });
 
   it("registers bot home without stealing an active panel tab", () => {
@@ -5705,19 +5627,26 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     );
     expect(emptyHtml).not.toContain('data-testid="bot-home-suggestions"');
 
-    const homeSource = NodeFS.readFileSync(new URL("./BotHomePanel.tsx", import.meta.url), "utf8");
-    expect(homeSource).toContain("acceptSuggestion(suggestion.suggestionId)");
-    expect(homeSource).toContain('data-testid="bot-home-suggestion-started"');
-    expect(homeSource).toContain('data-testid="bot-home-suggestion-open-chat"');
-    expect(homeSource).toContain("openStartedSuggestionChat");
-    expect(homeSource).toContain("suggestionLinkLabel(link)");
-    expect(homeSource).toContain("line-clamp-3");
-    expect(homeSource).toContain("Show more");
-    expect(homeSource).toContain("Show less");
-    expect(homeSource).toContain("suggestionNotice.title");
-    expect(homeSource).toContain("setSuggestionNotice(null);");
-    expect(homeSource).toContain("boundThreadKey");
-    expect(homeSource).not.toContain("function safeSuggestionLink");
+    const resolvedHtml = renderToStaticMarkup(
+      createElement(BotHomePanel, {
+        threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+        controller: {
+          ...base,
+          suggestions: [
+            suggestionFixture({ status: "accepted", resolvedAt: T1 }),
+            suggestionFixture({
+              suggestionId: "suggestion-dismissed",
+              title: "Dismissed suggestion",
+              status: "dismissed",
+              resolvedAt: T1,
+            }),
+          ],
+        },
+        onOpenThread: noop,
+      }),
+    );
+    expect(resolvedHtml).not.toContain('data-testid="bot-home-suggestions"');
+    expect(resolvedHtml).not.toContain("Dismissed suggestion");
   });
 
   it("submits write-only connector credentials and never keeps secrets in controller state", async () => {
@@ -5773,11 +5702,49 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
       signingSecret: "",
     });
 
-    let connectInput: unknown;
+    const submitted = {
+      botToken: "write-only-secret-token",
+      apiBaseUrl: " https://api.telegram.org ",
+      appId: "cli_123",
+      appSecret: "app-secret",
+      verificationToken: "verify-me",
+      signingSecret: "sign-me",
+    };
+    expect(buildBotConnectorCredentials("telegram", submitted)).toEqual({
+      botToken: "write-only-secret-token",
+      apiBaseUrl: "https://api.telegram.org",
+    });
+    // Building the write-only payload never mutates the form fields, so a failed connect keeps them.
+    expect(submitted).toEqual({
+      botToken: "write-only-secret-token",
+      apiBaseUrl: " https://api.telegram.org ",
+      appId: "cli_123",
+      appSecret: "app-secret",
+      verificationToken: "verify-me",
+      signingSecret: "sign-me",
+    });
+    // Success clears only the secrets from the form helper, keeping non-secret fields.
+    expect(clearBotConnectorSecretFields(submitted)).toEqual({
+      botToken: "",
+      apiBaseUrl: " https://api.telegram.org ",
+      appId: "cli_123",
+      appSecret: "",
+      verificationToken: "",
+      signingSecret: "",
+    });
+
+    const connectInputs: unknown[] = [];
+    let failConnect = false;
     setBotRpcInvokerFactoryForTest(() =>
       mockInvoker({
         connectorsConnect: async (input) => {
-          connectInput = input;
+          connectInputs.push(input);
+          if (failConnect) {
+            return {
+              ok: false,
+              error: { kind: "validation", message: "Telegram rejected the bot token." },
+            };
+          }
           return { ok: true, value: { account: connectorFixture({ accountId: "tg-1" }) } };
         },
       }),
@@ -5789,7 +5756,7 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
       credentials: { botToken: "write-only-secret-token" },
     });
     expect(connected.ok).toBe(true);
-    expect(connectInput).toEqual({
+    expect(connectInputs[0]).toEqual({
       botId: BOT_ID,
       platform: "telegram",
       accountId: "tg-1",
@@ -5800,14 +5767,43 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     );
     expect(useBotsStore.getState().controller.connectors[0]?.accountId).toBe("tg-1");
 
-    const controller: BotsControllerState = {
-      ...createInitialBotsControllerState(),
-      environmentId: ENVIRONMENT_ID,
-      selectedBotId: BOT_ID,
+    failConnect = true;
+    const failedCredentials = {
+      botToken: "bad-secret-token",
+      apiBaseUrl: "https://api.telegram.org",
     };
+    const failed = await useBotsStore.getState().connectConnector(BOT_ID, {
+      platform: "telegram",
+      accountId: "tg-failed",
+      credentials: failedCredentials,
+    });
+    expect(failed).toEqual({
+      ok: false,
+      error: { kind: "validation", message: "Telegram rejected the bot token." },
+    });
+    expect(connectInputs[1]).toEqual({
+      botId: BOT_ID,
+      platform: "telegram",
+      accountId: "tg-failed",
+      credentials: { botToken: "bad-secret-token", apiBaseUrl: "https://api.telegram.org" },
+    });
+    // A failed connect leaves the existing accounts untouched and never caches the rejected secret.
+    expect(failedCredentials).toEqual({
+      botToken: "bad-secret-token",
+      apiBaseUrl: "https://api.telegram.org",
+    });
+    expect(JSON.stringify(useBotsStore.getState().controller)).not.toContain("bad-secret-token");
+    expect(
+      useBotsStore.getState().controller.connectors.map((account) => account.accountId),
+    ).toEqual(["tg-1"]);
+
+    const controller = useBotsStore.getState().controller;
     const panelHtml = renderToStaticMarkup(
       createElement(ConnectorsPanel, { controller, botId: BOT_ID }),
     );
+    expect(panelHtml).toContain('data-testid="bot-connectors-panel"');
+    expect(panelHtml).toContain('data-testid="bot-connector-tg-1"');
+    expect(panelHtml).toContain("Telegram Bot");
     expect(panelHtml).toContain('data-testid="bot-connector-token"');
     expect(panelHtml).toContain('type="password"');
     expect(panelHtml).toContain('autoComplete="off"');
@@ -5817,51 +5813,8 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(panelHtml).toContain('placeholder="my-lark-bot"');
     expect(panelHtml).toContain('data-testid="bot-connector-reset"');
     expect(panelHtml).not.toContain("&lt;accountId&gt;");
-
-    const viewSource = NodeFS.readFileSync(
-      new URL("./BotWorkspaceView.tsx", import.meta.url),
-      "utf8",
-    );
-    expect(viewSource).toContain("setCredentials(EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS)");
-    expect(viewSource).toContain("clearBotConnectorSecretFields");
-    expect(viewSource).toContain("finally {");
-    expect(viewSource).toContain("clearSecretFields();");
-    expect(viewSource).toContain("window.location.origin");
-    expect(viewSource).not.toContain("<accountId>");
-    expect(viewSource).toContain('data-testid="bot-connector-lark-webhook"');
-    expect(viewSource).toContain('data-testid="bot-connector-copy-webhook"');
-    expect(viewSource).toContain('data-testid="bot-connector-lark-verification-error"');
-    expect(viewSource).toContain("Verification token is required for Lark.");
-    expect(viewSource).toContain(
-      "App ID, App secret and verification token are required for Lark.",
-    );
-    expect(viewSource).toContain('data-testid="bot-connector-lark-app-id-error"');
-    expect(viewSource).toContain('data-testid="bot-connector-lark-app-secret-error"');
-    // A failed connect keeps every field, secrets included, so a typo costs nothing to fix.
-    const connectSource = viewSource.slice(
-      viewSource.indexOf("const connect = async"),
-      viewSource.indexOf("const webhookOrigin"),
-    );
-    expect(connectSource.length).toBeGreaterThan(0);
-    expect(connectSource).not.toContain("clearSecretFields");
-    expect(connectSource).toContain("resetForm();");
-    expect(viewSource).toContain("App secret");
-    expect(viewSource).toContain("Verification token");
-    expect(viewSource).toContain("Signing secret");
-    expect(viewSource).toContain("bot-connector-webhook-hint");
-    expect(viewSource).toContain('platform === "lark" && larkWebhook.length > 0');
-    expect(viewSource).toMatch(
-      /data-testid="bot-connector-error">\s*<CircleAlertIcon \/>\s*<AlertDescription>/,
-    );
-    const detailsIndex = viewSource.indexOf('data-testid="bot-connector-advanced"');
-    const webhookIndex = viewSource.indexOf('data-testid="bot-connector-lark-webhook"');
-    const allowedIndex = viewSource.indexOf("Connector allowed sender IDs");
-    const pairingIndex = viewSource.indexOf("Connector pairing code");
-    expect(detailsIndex).toBeGreaterThan(-1);
-    expect(webhookIndex).toBeGreaterThan(-1);
-    expect(webhookIndex).toBeLessThan(detailsIndex);
-    expect(detailsIndex).toBeLessThan(allowedIndex);
-    expect(detailsIndex).toBeLessThan(pairingIndex);
+    expect(panelHtml).not.toContain("write-only-secret-token");
+    expect(panelHtml).not.toContain("bad-secret-token");
   });
 
   it("groups Bots by pin, folder and search, collapses folders, and persists folder CRUD", async () => {
@@ -6037,62 +5990,88 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(deleteInputs[0]).toEqual({ folderId: "folder-1" });
     expect(useBotsStore.getState().controller.folders).toEqual([]);
     expect(useBotsStore.getState().controller.selectedBot?.folderId).toBeNull();
-
-    const sidebarSource = NodeFS.readFileSync(new URL("../Sidebar.tsx", import.meta.url), "utf8");
-    expect(sidebarSource).toContain("folders={bots.controller.folders}");
-    expect(sidebarSource).toContain("onToggleFolderCollapsed");
-    expect(sidebarSource).toContain("collapsed: !folder.collapsed");
-
-    const viewSource = NodeFS.readFileSync(
-      new URL("./BotWorkspaceView.tsx", import.meta.url),
-      "utf8",
-    );
-    expect(viewSource).toContain('data-testid="bot-pin-toggle"');
-    expect(viewSource).toContain('data-testid="bot-bot-folder-select"');
-    expect(viewSource).toContain('data-testid="bot-folder-create"');
   });
 
-  it("keeps proactive schedules recurring-only, syncs drafts without remounting, and upgrades schedule controls", () => {
-    const viewSource = NodeFS.readFileSync(
-      new URL("./BotWorkspaceView.tsx", import.meta.url),
-      "utf8",
+  it("keeps proactive schedules recurring-only and renders upgraded schedule controls", () => {
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      proactive: proactiveSettingsFixture({
+        lookAround: { enabled: true, schedule: "0 18 * * 1", focus: "release risks" },
+        tidyUp: { enabled: true, schedule: "0 */2 * * *" },
+      }),
+    };
+    const html = renderToStaticMarkup(
+      createElement(AutomationsPanel, { controller, botId: BOT_ID }),
     );
-    expect(viewSource).toContain("const RECURRING_SCHEDULE_KINDS");
-    expect(viewSource).toMatch(
-      /RECURRING_SCHEDULE_KINDS[\s\S]*?"daily"[\s\S]*?"weekdays"[\s\S]*?"weekly"[\s\S]*?"hourly"[\s\S]*?"custom"/,
-    );
-    expect(viewSource).toContain("kinds={RECURRING_SCHEDULE_KINDS}");
-    expect(viewSource).toContain("key={botId}");
-    expect(viewSource).not.toContain('settings?.updatedAt ?? "none"');
-    expect(viewSource).toContain("setSyncedSettings(settings)");
-    expect(viewSource).toContain("Saved proactive settings.");
-    expect(viewSource).toContain("Saved and looking around...");
-    expect(viewSource).toContain("Saved and tidying memory...");
-    expect(viewSource).toContain("Looking around...");
-    expect(viewSource).toContain("Tidying memory...");
-    expect(viewSource).toContain(
-      "Restore MEMORY.md and demoted topic files from before the last tidy?",
-    );
-    expect(viewSource).toContain("Confirm undo");
-    expect(viewSource).toContain("setConfirmingUndo(true)");
-    expect(viewSource).not.toContain("window.confirm");
-    expect(viewSource).toContain("persistDraft");
-    expect(viewSource).toContain("hadDirtyDraft");
+    for (const prefix of ["bot-proactive-look-schedule", "bot-proactive-tidy-schedule"]) {
+      for (const kind of ["daily", "weekdays", "weekly", "hourly", "custom"]) {
+        expect(html).toContain(`data-testid="${prefix}-preset-${kind}"`);
+      }
+      for (const kind of ["event", "once"]) {
+        expect(html).not.toContain(`data-testid="${prefix}-preset-${kind}"`);
+      }
+      expect(html).toContain(`data-testid="${prefix}-advanced"`);
+      expect(html).toContain(`data-testid="${prefix}-custom"`);
+      expect(html).not.toContain(`data-testid="${prefix}-timezone"`);
+    }
+    expect(html).toContain('data-testid="bot-proactive-look-schedule-time"');
+    expect(html).toContain('value="18:00"');
+    expect(html).toContain("Mon at 6:00 PM");
+    expect(html).toContain('data-testid="bot-proactive-look-schedule-day-1"');
+    expect(html).toContain('title="At least one day is required"');
+    expect(html).toContain('data-testid="bot-proactive-tidy-schedule-every-hours"');
+    expect(html).toContain('value="2"');
+    expect(html).toContain("Every 2 hours");
+    expect(html).not.toContain("One-shot");
 
-    expect(viewSource).toContain('type="time"');
-    expect(viewSource).toContain("formatTimeInputValue");
-    expect(viewSource).not.toContain("aria-label={gt`Hour`}");
-    expect(viewSource).not.toContain("aria-label={gt`Minute`}");
-    expect(viewSource).toContain("At least one day is required");
-    expect(viewSource).toContain("onBlur={commitRawExpression}");
-    expect(viewSource).toContain("parseAllowedSchedulePreset");
-    expect(viewSource).toContain("parseScheduleToPreset");
-    expect(viewSource).not.toContain("One-shot");
-    expect(viewSource).toContain("pr.changed");
-    expect(viewSource).toContain("pr.approved");
-    expect(viewSource).toContain("ci.failed");
-    expect(viewSource).toContain('value: "custom"');
-    expect(viewSource).toContain("includeTimeZone: false");
-    expect(viewSource).toContain("friendlyTimeZoneLabel(automation.timeZone)");
+    // Regular automations still offer event and one-shot presets and an editable time zone.
+    for (const kind of ["daily", "weekdays", "weekly", "hourly", "event", "once", "custom"]) {
+      expect(html).toContain(`data-testid="bot-automation-schedule-preset-${kind}"`);
+    }
+    expect(html).toContain('data-testid="bot-automation-schedule-timezone"');
+    expect(html).toContain('data-testid="bot-automation-schedule-custom"');
+
+    // Recurring presets round-trip through the shared helpers the controls use.
+    const presets = [
+      { kind: "daily" as const, hour: 9, minute: 0 },
+      { kind: "weekdays" as const, hour: 9, minute: 30 },
+      { kind: "weekly" as const, days: [1, 3, 5], hour: 18, minute: 0 },
+      { kind: "hourly" as const, everyHours: 2 },
+    ];
+    for (const preset of presets) {
+      expect(parseScheduleToPreset(schedulePresetToCron(preset))).toEqual(preset);
+    }
+
+    const reloadedHtml = renderToStaticMarkup(
+      createElement(AutomationsPanel, {
+        controller: {
+          ...controller,
+          proactive: proactiveSettingsFixture({
+            lookAround: { enabled: false, schedule: "15 4 * * *", focus: "calm" },
+            tidyUp: { enabled: false, schedule: "0 9 * * 1-5" },
+          }),
+        },
+        botId: BOT_ID,
+      }),
+    );
+    expect(reloadedHtml).toContain('value="04:15"');
+    expect(reloadedHtml).toContain('value="09:00"');
+
+    const withTidyRevision: BotsControllerState = {
+      ...controller,
+      lastTidyRevisionId: 7,
+    };
+    const savedHtml = renderToStaticMarkup(
+      createElement(AutomationsPanel, { controller: withTidyRevision, botId: BOT_ID }),
+    );
+    expect(savedHtml).toContain('data-testid="bot-proactive-undo-tidy"');
+    expect(savedHtml).toContain("Undo last tidy");
+    expect(savedHtml).not.toContain('data-testid="bot-proactive-undo-confirm"');
+    expect(savedHtml).toContain('data-testid="bot-proactive-save"');
+    expect(savedHtml).toContain('data-testid="bot-proactive-look-now"');
+    expect(savedHtml).toContain('data-testid="bot-proactive-tidy-now"');
   });
 });
