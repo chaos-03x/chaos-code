@@ -1,7 +1,7 @@
 name: Chaos CI
 
-# Public-repository CI for four artifacts:
-#   node26-linux-server  Node 26 full test suite + desktop/server/web bundle
+# Public-repository CI for four unsigned artifacts:
+#   node26-linux-server  Node 26 sharded test suites + desktop/server/web bundle
 #   android-debug-apk    unsigned Debug Android APK
 #   desktop-mac-x64      unsigned macOS x64 DMG + ZIP
 #   desktop-win-x64      unsigned Windows x64 NSIS installer
@@ -13,6 +13,11 @@ name: Chaos CI
 # `.repos/` is a vendored tree of orphaned gitlinks with no .gitmodules entry,
 # so checkout fetches the commit and sparse-checkouts everything except it.
 # That is the same shape desktop-macos-preview.yml uses.
+#
+# `changes` uses .github/scripts/ci-changes.cjs to map changed paths to the
+# test-packages, test-web, test-server and auto artifact jobs. Pushes to `chaos`
+# and pull requests are filtered by diff; pushes to `main`, explicit
+# workflow_dispatch targets and any detection failure fail open to a full run.
 
 on:
   push:
@@ -21,19 +26,276 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_all_tests:
+        description: "Run all test suites regardless of changed paths"
+        type: boolean
+        default: false
+      build_targets:
+        description: "Select which unsigned artifacts to build"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - all
+          - linux
+          - macos
+          - windows
+          - android
+          - none
 
 permissions:
   contents: read
 
 concurrency:
   group: chaos-ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
-  node26-linux-server:
-    name: Node 26 Linux server
+  changes:
+    name: Changes
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 5
+    outputs:
+      test: ${{ steps.detect.outputs.test }}
+      test_packages: ${{ steps.detect.outputs.test_packages }}
+      test_web: ${{ steps.detect.outputs.test_web }}
+      test_server: ${{ steps.detect.outputs.test_server }}
+      mobile_native: ${{ steps.detect.outputs.mobile_native }}
+      build_server_bundle: ${{ steps.detect.outputs.build_server_bundle }}
+      build_desktop_mac: ${{ steps.detect.outputs.build_desktop_mac }}
+      build_desktop_win: ${{ steps.detect.outputs.build_desktop_win }}
+      build_android_apk: ${{ steps.detect.outputs.build_android_apk }}
+    steps:
+      - name: Checkout manifests and diff base
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMIT_SHA: ${{ github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          if [ -n "$PR_NUMBER" ]; then
+            checkout_ref="refs/pull/$PR_NUMBER/head"
+          else
+            checkout_ref="$COMMIT_SHA"
+          fi
+          # Depth 2 brings the first parent the pull request diff uses.
+          git fetch --no-tags --depth=2 origin "$checkout_ref"
+          git sparse-checkout set --no-cone \
+            '/pnpm-workspace.yaml' \
+            '/.github/scripts/ci-changes.cjs' \
+            '/*/package.json' \
+            '/*/*/package.json' \
+            '/apps/mobile-nitro/Modules/*/package.json' \
+            '!/.repos/'
+          git checkout --detach FETCH_HEAD
+
+      - name: Detect affected jobs
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          RUN_ALL_TESTS: ${{ inputs.run_all_tests }}
+          BUILD_TARGETS: ${{ inputs.build_targets }}
+        run: |
+          set -euo pipefail
+          full=false
+          fail_open=false
+          dispatch_skip_tests=false
+          build_targets="${BUILD_TARGETS:-auto}"
+          paths_file="$RUNNER_TEMP/changed-paths"
+          : > "$paths_file"
+
+          is_zero_sha() {
+            [[ "$1" =~ ^0+$ ]]
+          }
+
+          compute_paths() {
+            local base="$1"
+            git diff --name-only --no-renames -z "$base" HEAD > "$paths_file" 2>/dev/null
+          }
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$RUN_ALL_TESTS" = "true" ]; then
+              full=true
+            elif [ "$build_targets" = "all" ] || [ "$build_targets" = "linux" ]; then
+              full=true
+            elif [ "$build_targets" = "auto" ]; then
+              if git rev-parse --verify --quiet 'HEAD^1' >/dev/null && compute_paths 'HEAD^1'; then
+                :
+              else
+                fail_open=true
+                full=true
+              fi
+            else
+              # Explicit macos/windows/android/none targets skip tests unless
+              # run_all_tests was requested.
+              full=true
+              dispatch_skip_tests=true
+            fi
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
+            full=true
+          else
+            base=""
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              if [ -n "${BASE_SHA:-}" ] && ! is_zero_sha "$BASE_SHA"; then
+                base="$BASE_SHA"
+              else
+                base="HEAD^1"
+              fi
+            else
+              base="${BEFORE_SHA:-}"
+            fi
+
+            if [ -z "$base" ] || is_zero_sha "$base"; then
+              fail_open=true
+              full=true
+            elif [ "$base" = "HEAD^1" ]; then
+              if compute_paths "$base"; then
+                :
+              else
+                fail_open=true
+                full=true
+              fi
+            elif git cat-file -e "${base}^{commit}" 2>/dev/null || git fetch --quiet --no-tags --depth=1 --filter=blob:none origin "$base" 2>/dev/null; then
+              if compute_paths "$base"; then
+                :
+              else
+                fail_open=true
+                full=true
+              fi
+            else
+              fail_open=true
+              full=true
+            fi
+          fi
+
+          if [ "$full" = "true" ]; then
+            if ! output="$(node .github/scripts/ci-changes.cjs --full)"; then
+              echo "::error::ci-changes.cjs --full failed" >&2
+              exit 1
+            fi
+          else
+            if ! output="$(node .github/scripts/ci-changes.cjs --paths "$paths_file")"; then
+              echo "Changed-path detection failed; failing open to --full." >&2
+              fail_open=true
+              if ! output="$(node .github/scripts/ci-changes.cjs --full)"; then
+                echo "::error::ci-changes.cjs --full failed" >&2
+                exit 1
+              fi
+            fi
+          fi
+
+          test=false
+          test_packages=""
+          test_web=false
+          test_server=false
+          mobile_native=false
+          detect_build=""
+          while IFS='=' read -r key value; do
+            case "$key" in
+              build) detect_build="$value" ;;
+              test) test="$value" ;;
+              test_packages) test_packages="$value" ;;
+              test_web) test_web="$value" ;;
+              test_server) test_server="$value" ;;
+              mobile_native) mobile_native="$value" ;;
+              desktop_launch | rust | release_smoke | "") ;;
+              *) echo "Unknown ci-changes output key: $key" >&2 ;;
+            esac
+          done <<< "$output"
+
+          if [ "$dispatch_skip_tests" = "true" ]; then
+            test=false
+            test_packages=""
+            test_web=false
+            test_server=false
+          fi
+
+          case "$build_targets" in
+            none)
+              build_server_bundle=false
+              build_desktop_mac=false
+              build_desktop_win=false
+              build_android_apk=false
+              ;;
+            all)
+              build_server_bundle=true
+              build_desktop_mac=true
+              build_desktop_win=true
+              build_android_apk=true
+              ;;
+            linux)
+              build_server_bundle=true
+              build_desktop_mac=false
+              build_desktop_win=false
+              build_android_apk=false
+              ;;
+            macos)
+              build_server_bundle=false
+              build_desktop_mac=true
+              build_desktop_win=false
+              build_android_apk=false
+              ;;
+            windows)
+              build_server_bundle=false
+              build_desktop_mac=false
+              build_desktop_win=true
+              build_android_apk=false
+              ;;
+            android)
+              build_server_bundle=false
+              build_desktop_mac=false
+              build_desktop_win=false
+              build_android_apk=true
+              ;;
+            auto)
+              build_server_bundle="${detect_build:-true}"
+              build_desktop_mac="${detect_build:-true}"
+              build_desktop_win="${detect_build:-true}"
+              if [ "$full" = "true" ] || [ "$fail_open" = "true" ]; then
+                build_android_apk=true
+              elif tr '\0' '\n' < "$paths_file" | grep -E '^(apps/mobile/|packages/(contracts|client-runtime|shared)/|package\.json$|pnpm-lock\.yaml$|\.github/workflows/chaos-ci\.yml$)' > /dev/null; then
+                build_android_apk=true
+              else
+                build_android_apk=false
+              fi
+              ;;
+            *)
+              echo "::error::Unknown build_targets: $build_targets" >&2
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "test=$test"
+            echo "test_packages=$test_packages"
+            echo "test_web=$test_web"
+            echo "test_server=$test_server"
+            echo "mobile_native=$mobile_native"
+            echo "build_server_bundle=$build_server_bundle"
+            echo "build_desktop_mac=$build_desktop_mac"
+            echo "build_desktop_win=$build_desktop_win"
+            echo "build_android_apk=$build_android_apk"
+          } >> "$GITHUB_OUTPUT"
+
+          summary="$(printf '### Chaos CI change detection\n\n| Key | Value |\n| --- | --- |\n| event | %s |\n| build_targets | %s |\n| full | %s |\n| fail_open | %s |\n| test | %s |\n| test_packages | %s |\n| test_web | %s |\n| test_server | %s |\n| mobile_native | %s |\n| build_server_bundle | %s |\n| build_desktop_mac | %s |\n| build_desktop_win | %s |\n| build_android_apk | %s |\n' \
+            "$EVENT_NAME" "$build_targets" "$full" "$fail_open" "$test" "$test_packages" "$test_web" "$test_server" "$mobile_native" "$build_server_bundle" "$build_desktop_mac" "$build_desktop_win" "$build_android_apk")"
+          printf '%s\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$summary" >&2
+
+  test-packages:
+    name: Test Packages
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.test == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         shell: bash
@@ -45,15 +307,13 @@ jobs:
           set -euo pipefail
           git init .
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          # A fork PR's head commit is not addressable by SHA from this repository, but its
-          # pull ref is; everything else fetches the commit that triggered the run.
           if [ -n "$PR_NUMBER" ]; then
             checkout_ref="refs/pull/$PR_NUMBER/head"
           else
             checkout_ref="$COMMIT_SHA"
           fi
           git fetch --no-tags --depth=1 origin "$checkout_ref"
-          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git sparse-checkout set --no-cone '/*' '!/.repos/' '!/apps/mobile/modules/t3-terminal/Vendor/**/*.a'
           git checkout --detach FETCH_HEAD
 
       - name: Setup Vite+
@@ -63,15 +323,99 @@ jobs:
           cache: true
           run-install: false
 
-      - name: Report toolchain
-        run: node --version && vp --version
+      - name: Install dependencies
+        run: vp install --frozen-lockfile
+
+      # electron's install.js (run by ensure:electron) reads this cache before it
+      # downloads from GitHub. The key changes only with the Electron version.
+      - name: Cache Electron download
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/electron
+          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/.pnpm/electron@*/node_modules/electron/package.json') }}
+
+      - name: Install browser secret helper build libraries
+        run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config
+
+      - name: Ensure Electron runtime is installed
+        if: needs.changes.outputs.test_packages == '' || contains(needs.changes.outputs.test_packages, '@t3tools/desktop')
+        run: vp run --filter @t3tools/desktop ensure:electron
+
+      # `changes` lists the affected packages, or nothing when all of them are.
+      - name: Test
+        env:
+          TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
+          T3CODE_CLIENT_WIRE_BENCHMARK_REPORT_PATH: ${{ runner.temp }}/t3code-client-wire-benchmark.md
+          T3CODE_CLIENT_WIRE_BENCHMARK_RESULT_PATH: ${{ runner.temp }}/client-wire-benchmark.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web')
+          if [[ -n "$TEST_PACKAGES" ]]; then
+            filters=()
+            for package in $TEST_PACKAGES; do filters+=(--filter "$package"); done
+          fi
+          vp run --parallel --concurrency-limit 4 "${filters[@]}" test 2>&1 | python3 -u -c '
+          import sys
+          for line in sys.stdin:
+              sys.stdout.write(line.encode("ascii", "backslashreplace").decode("ascii"))
+          '
+
+  test-web:
+    name: Test Web ${{ matrix.shard }}
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.test_web == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - name: Checkout
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMIT_SHA: ${{ github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          if [ -n "$PR_NUMBER" ]; then
+            checkout_ref="refs/pull/$PR_NUMBER/head"
+          else
+            checkout_ref="$COMMIT_SHA"
+          fi
+          git fetch --no-tags --depth=1 origin "$checkout_ref"
+          git sparse-checkout set --no-cone '/*' '!/.repos/' '!/apps/mobile/modules/t3-terminal/Vendor/**/*.a'
+          git checkout --detach FETCH_HEAD
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version-file: package.json
+          cache: true
+          run-install: false
 
       - name: Install dependencies
         run: vp install --frozen-lockfile
 
-      # Web browser tests and server browser integration tests both drive
-      # Playwright's headless Chromium shell.
-      - name: Install Chromium for browser tests
+      # The browser project runs React tests in headless Chromium. Same cache key as
+      # test-server, so both jobs share one downloaded browser.
+      - name: Resolve Playwright version
+        id: playwright_version
+        run: echo "version=$(node -p "require('./apps/web/node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Chromium
+        id: chromium_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
+
+      - name: Install Chromium for web browser tests
+        if: steps.chromium_cache.outputs.cache-hit != 'true'
         run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
 
       - name: Install missing Chromium system dependencies
@@ -82,17 +426,154 @@ jobs:
             node apps/web/node_modules/playwright/cli.js install-deps chromium
           fi
 
+      # `vp run <task> <args>` forwards <args> straight to the script; a `--`
+      # separator is treated as a Vitest positional filter and drops --shard.
+      - name: Test Web shard ${{ matrix.shard }}
+        run: vp run --filter @t3tools/web test --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+
+  test-server:
+    name: Test Server ${{ matrix.shard }}
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.test_server == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - name: Checkout
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMIT_SHA: ${{ github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          if [ -n "$PR_NUMBER" ]; then
+            checkout_ref="refs/pull/$PR_NUMBER/head"
+          else
+            checkout_ref="$COMMIT_SHA"
+          fi
+          git fetch --no-tags --depth=1 origin "$checkout_ref"
+          git sparse-checkout set --no-cone '/*' '!/.repos/' '!/apps/mobile/modules/t3-terminal/Vendor/**/*.a'
+          git checkout --detach FETCH_HEAD
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version-file: package.json
+          cache: true
+          run-install: false
+
+      - name: Install dependencies
+        run: vp install --frozen-lockfile
+
+      # apps/server tests drive Playwright's headless Chromium shell too. Same
+      # cache key as test-web, so both jobs share one downloaded browser.
+      - name: Resolve Playwright version
+        id: playwright_version
+        run: echo "version=$(node -p "require('./apps/server/node_modules/playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Chromium
+        id: chromium_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
+
+      - name: Install Chromium for server browser integration tests
+        if: steps.chromium_cache.outputs.cache-hit != 'true'
+        run: node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
+
+      - name: Install missing Chromium system dependencies
+        run: |
+          browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
+          test -n "$browser"
+          if ldd "$browser" | grep '=> not found'; then
+            node apps/server/node_modules/playwright-core/cli.js install-deps chromium
+          fi
+
+      # Each server test file runs in its own Vitest process, and a fresh install starts
+      # Vitest's content-keyed module cache empty, so every file re-transformed its imports.
+      # Only pushes save it, so pull requests never evict each other's entries.
+      - name: Restore Vitest module cache
+        id: vitest_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-server-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: vitest-modules-server-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+
+      # files run strictly one at a time (`fileParallelism: false`), so shards
+      # spread them over separate runners instead of separate workers. The shard
+      # split uses recorded durations via WeightedShardSequencer. `vp run <task>`
+      # forwards `--shard` verbatim; a `--` separator becomes a Vitest filter.
+      - name: Test Server shard ${{ matrix.shard }}
+        env:
+          T3CODE_TRANSFER_BUDGET_REPORT_PATH: ${{ runner.temp }}/t3code-transfer-budget.md
+          T3CODE_TRANSFER_BUDGET_RESULT_PATH: ${{ runner.temp }}/thread-transfer-result.json
+          T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH: ${{ runner.temp }}/thread-transfer-scenarios.json
+          T3CODE_WIRE_BENCHMARK_REPORT_PATH: ${{ runner.temp }}/t3code-wire-benchmark.md
+          T3CODE_WIRE_BENCHMARK_RESULT_PATH: ${{ runner.temp }}/wire-transfer-benchmark.json
+        run: vp run --filter t3 test --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+
+      - name: Save Vitest module cache
+        if: github.event_name == 'push' && steps.vitest_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-modules-server-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+
+  build-linux-bundle:
+    name: Node 26 Linux server bundle
+    needs: [changes, test-packages, test-web, test-server]
+    if: >-
+      ${{ always() && !cancelled() && needs.changes.outputs.build_server_bundle == 'true' &&
+      (needs['test-packages'].result == 'success' || needs['test-packages'].result == 'skipped') &&
+      (needs['test-web'].result == 'success' || needs['test-web'].result == 'skipped') &&
+      (needs['test-server'].result == 'success' || needs['test-server'].result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMIT_SHA: ${{ github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          if [ -n "$PR_NUMBER" ]; then
+            checkout_ref="refs/pull/$PR_NUMBER/head"
+          else
+            checkout_ref="$COMMIT_SHA"
+          fi
+          git fetch --no-tags --depth=1 origin "$checkout_ref"
+          git sparse-checkout set --no-cone '/*' '!/.repos/' '!/apps/mobile/modules/t3-terminal/Vendor/**/*.a'
+          git checkout --detach FETCH_HEAD
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version-file: package.json
+          cache: true
+          run-install: false
+
+      - name: Install dependencies
+        run: vp install --frozen-lockfile
+
+      - name: Report toolchain
+        run: node --version && vp --version
+
       - name: Install browser secret helper build libraries
         run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config
 
-      # The desktop package's test globalSetup downloads the pinned Electron
-      # runtime, so browser/Electron tests need public network only.
-      - name: Test all workspace packages
-        run: vp run -r test
-
       # Node 26's `StatementSync.stat` is required by these orchestration tests.
-      # The full suite above already includes them; this keeps them explicit in
-      # the job log so a regression is never hidden behind a workspace filter.
       - name: Test orchestration control reads and projection store on Node 26
         run: >-
           vp test run
@@ -115,6 +596,8 @@ jobs:
 
   android-debug-apk:
     name: Android debug APK
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.build_android_apk == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -158,6 +641,16 @@ jobs:
       - name: Install dependencies
         run: vp install --frozen-lockfile
 
+      - name: Cache Gradle
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ runner.os }}-${{ hashFiles('apps/mobile/package.json', 'pnpm-lock.yaml', 'apps/mobile/app.config.*', 'apps/mobile/android/**') }}
+          restore-keys: |
+            gradle-android-${{ runner.os }}-
+
       - name: Prebuild the Android project
         working-directory: apps/mobile
         env:
@@ -181,6 +674,8 @@ jobs:
 
   desktop-mac-x64:
     name: Desktop macOS x64
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.build_desktop_mac == 'true' }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -214,9 +709,11 @@ jobs:
         run: vp install --frozen-lockfile
 
       - name: Install mobile native static analysis tools
+        if: needs.changes.outputs.mobile_native == 'true'
         run: brew bundle install --file apps/mobile/Brewfile
 
       - name: Lint mobile native sources
+        if: needs.changes.outputs.mobile_native == 'true'
         run: vp run lint:mobile
 
       - name: Add macOS x64 Rust target
@@ -258,6 +755,8 @@ jobs:
 
   desktop-win-x64:
     name: Desktop Windows x64
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.build_desktop_win == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -307,3 +806,33 @@ jobs:
           path: release/*.exe
           if-no-files-found: error
           retention-days: 7
+
+  chaos-ci-check:
+    name: Chaos CI Check
+    if: ${{ always() }}
+    needs:
+      - changes
+      - test-packages
+      - test-web
+      - test-server
+      - build-linux-bundle
+      - android-debug-apk
+      - desktop-mac-x64
+      - desktop-win-x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every needed job to pass
+        shell: bash
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"' >&2
+          summary="$(echo "$RESULTS" | jq -r '
+            "### Chaos CI results\n\n| Job | Result |\n| --- | --- |\n" +
+            (to_entries | map("| \(.key) | \(.value.result) |") | join("\n"))')"
+          printf '%s\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$summary" >&2
+          # A job may pass only by succeeding or by being skipped by a gate.
+          echo "$RESULTS" | jq -e 'all(to_entries[]; .value.result == "success" or .value.result == "skipped")' > /dev/null
