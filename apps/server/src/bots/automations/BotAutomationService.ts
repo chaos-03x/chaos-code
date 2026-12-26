@@ -477,6 +477,8 @@ export interface ListRunsFilter {
   readonly botId?: string | undefined;
   readonly automationId?: string | undefined;
   readonly limit?: number | undefined;
+  /** Excludes the built-in proactive and PR-watch channels before applying the SQL limit. */
+  readonly excludeInternal?: boolean | undefined;
 }
 
 export interface ExternalEventInput {
@@ -1318,11 +1320,20 @@ const listRunRows = Effect.fn("BotAutomationService.listRunRows")(function* (
 ) {
   const botId = filter.botId ?? null;
   const automationId = filter.automationId ?? null;
+  const excludeInternal = filter.excludeInternal === true ? 1 : 0;
   const limit = Math.max(1, Math.min(filter.limit ?? 1000, 5000));
   const rows = yield* sql<RunRow>`
     SELECT * FROM bot_automation_runs
     WHERE (${botId} IS NULL OR bot_id = ${botId})
       AND (${automationId} IS NULL OR automation_id = ${automationId})
+      AND (
+        ${excludeInternal} = 0
+        OR (
+          automation_id NOT LIKE 'auto-pr-watch:%'
+          AND automation_id NOT LIKE 'look-around:%'
+          AND automation_id NOT LIKE 'tidy-up:%'
+        )
+      )
     ORDER BY created_at ASC, run_id ASC
     LIMIT ${limit}
   `;

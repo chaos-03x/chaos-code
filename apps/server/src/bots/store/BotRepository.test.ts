@@ -1048,6 +1048,73 @@ it.effect("saves, lists, updates, and deletes custom templates", () =>
   ),
 );
 
+it.effect(
+  "upsertHomeSnapshotFile keeps higher-revision metadata when a stale manifest arrives",
+  () =>
+    withTempDir((stateDir) =>
+      withBotStore(
+        stateDir,
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const database = yield* BotPersistence.BotDatabase;
+          const readRow = () =>
+            database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{
+                    readonly revision: number;
+                    readonly sha256: string;
+                    readonly bytes: number;
+                    readonly updated_at: string;
+                  }>`SELECT revision, sha256, bytes, updated_at FROM bot_home_snapshot_files WHERE bot_id = 'snapshot-bot' AND path = 'MEMORY.md'`,
+              ),
+            );
+          yield* repository.upsertHomeSnapshotFile({
+            botId: "snapshot-bot",
+            path: "MEMORY.md",
+            revision: 3,
+            sha256: "b".repeat(64),
+            bytes: 30,
+            updatedAt: "2026-12-03T00:00:00.000Z",
+          });
+          yield* repository.upsertHomeSnapshotFile({
+            botId: "snapshot-bot",
+            path: "MEMORY.md",
+            revision: 1,
+            sha256: "a".repeat(64),
+            bytes: 10,
+            updatedAt: "2026-12-01T00:00:00.000Z",
+          });
+          assert.deepStrictEqual(yield* readRow(), [
+            {
+              revision: 3,
+              sha256: "b".repeat(64),
+              bytes: 30,
+              updated_at: "2026-12-03T00:00:00.000Z",
+            },
+          ]);
+          yield* repository.upsertHomeSnapshotFile({
+            botId: "snapshot-bot",
+            path: "MEMORY.md",
+            revision: 3,
+            sha256: "c".repeat(64),
+            bytes: 31,
+            updatedAt: "2026-12-04T00:00:00.000Z",
+          });
+          assert.deepStrictEqual(yield* readRow(), [
+            {
+              revision: 3,
+              sha256: "c".repeat(64),
+              bytes: 31,
+              updated_at: "2026-12-04T00:00:00.000Z",
+            },
+          ]);
+        }),
+      ),
+    ),
+);
+
 it.effect("persists Bot folders and folder/position/pinned placement", () =>
   withTempDir((stateDir) =>
     withBotStore(

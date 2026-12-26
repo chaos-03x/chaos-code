@@ -427,6 +427,74 @@ describe("BotAutomationService", () => {
       ),
   );
 
+  it.effect("listRuns excludes internal runs before applying the SQL limit", () =>
+    withTempDir((stateDir) =>
+      withServices(
+        stateDir,
+        {},
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const bot = yield* repository.createBot({ name: "Run Filter Bot" });
+          yield* createAutomation(service, {
+            automationId: "auto-filter",
+            botId: bot.botId,
+            name: "Filter",
+            schedule: "0 9 * * *",
+            timeZone: "UTC",
+            config: { dtstart: BASE - DAY },
+          });
+          yield* withSql(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                  INSERT INTO bot_automation_runs (
+                    run_id, automation_id, bot_id, trigger, dedupe_key, status, created_at, updated_at
+                  ) VALUES
+                    ('run-tidy-old', ${`tidy-up:${bot.botId}`}, ${bot.botId}, 'tidy-up',
+                     'd-tidy-old', 'completed', '2026-12-01T00:00:00.000Z',
+                     '2026-12-01T00:00:00.000Z'),
+                    ('run-pr-old', ${`auto-pr-watch:${bot.botId}`}, ${bot.botId}, 'event',
+                     'd-pr-old', 'completed', '2026-12-01T00:00:10.000Z',
+                     '2026-12-01T00:00:10.000Z'),
+                    ('run-user-one', 'auto-filter', ${bot.botId}, 'manual', 'd-user-one',
+                     'completed', '2026-12-01T00:01:00.000Z', '2026-12-01T00:01:00.000Z'),
+                    ('run-user-two', 'auto-filter', ${bot.botId}, 'manual', 'd-user-two',
+                     'completed', '2026-12-01T00:02:00.000Z', '2026-12-01T00:02:00.000Z'),
+                    ('run-look-new', ${`look-around:${bot.botId}`}, ${bot.botId}, 'look-around',
+                     'd-look-new', 'completed', '2026-12-01T00:03:00.000Z',
+                     '2026-12-01T00:03:00.000Z')
+                `,
+            ),
+          );
+          const oldest = yield* service.listRuns({
+            botId: bot.botId,
+            limit: 1,
+            excludeInternal: true,
+          });
+          assert.deepEqual(
+            oldest.map((run) => run.runId),
+            ["run-user-one"],
+          );
+          const both = yield* service.listRuns({
+            botId: bot.botId,
+            limit: 2,
+            excludeInternal: true,
+          });
+          assert.deepEqual(
+            both.map((run) => run.runId),
+            ["run-user-one", "run-user-two"],
+          );
+          const unfiltered = yield* service.listRuns({ botId: bot.botId, limit: 1 });
+          assert.deepEqual(
+            unfiltered.map((run) => run.runId),
+            ["run-tidy-old"],
+          );
+        }),
+      ),
+    ),
+  );
+
   it.effect(
     "A04: execution and delivery targets separate, and note-only delivery skips waking the model",
     () =>

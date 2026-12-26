@@ -153,6 +153,7 @@ export interface IngestRemoteEventsResult extends ChatHistoryScope {
 export interface ReadChatHistoryInput {
   readonly chatId: string;
   readonly generation?: number | undefined;
+  readonly limit?: number | undefined;
 }
 
 type MirrorStorageError =
@@ -854,59 +855,67 @@ export const layer = (
             Effect.gen(function* () {
               yield* validateNonEmpty("chatId", input.chatId);
               if (input.generation !== undefined) yield* validateGeneration(input.generation);
+              if (
+                input.limit !== undefined &&
+                (!Number.isInteger(input.limit) || input.limit < 1)
+              ) {
+                return yield* invalidInput("limit", "must be a positive integer");
+              }
+              const generation = input.generation ?? null;
+              const limit = input.limit ?? -1;
               const rows = yield* db.transaction(
                 Effect.gen(function* () {
                   const sql = yield* SqlClient.SqlClient;
-                  return input.generation === undefined
-                    ? yield* sql<SegmentRow>`
-                        SELECT
-                          chat_id,
-                          generation,
-                          environment_id,
-                          thread_id,
-                          origin_event_id,
-                          origin_seq,
-                          role,
-                          source,
-                          command_id,
-                          message_id,
-                          text,
-                          attachments_json,
-                          status,
-                          occurred_at,
-                          synced_at,
-                          home_seq,
-                          home_order_state,
-                          home_seq_origin
-                        FROM bot_chat_history_segments
-                        WHERE chat_id = ${input.chatId}
-                        ORDER BY home_seq IS NULL, home_seq ASC, generation ASC, origin_seq ASC,
-                          origin_event_id ASC
-                      `
-                    : yield* sql<SegmentRow>`
-                        SELECT
-                          chat_id,
-                          generation,
-                          environment_id,
-                          thread_id,
-                          origin_event_id,
-                          origin_seq,
-                          role,
-                          source,
-                          command_id,
-                          message_id,
-                          text,
-                          attachments_json,
-                          status,
-                          occurred_at,
-                          synced_at,
-                          home_seq,
-                          home_order_state,
-                          home_seq_origin
-                        FROM bot_chat_history_segments
-                        WHERE chat_id = ${input.chatId} AND generation = ${input.generation}
-                        ORDER BY home_seq IS NULL, home_seq ASC, origin_seq ASC, origin_event_id ASC
-                      `;
+                  return yield* sql<SegmentRow>`
+                    SELECT
+                      chat_id,
+                      generation,
+                      environment_id,
+                      thread_id,
+                      origin_event_id,
+                      origin_seq,
+                      role,
+                      source,
+                      command_id,
+                      message_id,
+                      text,
+                      attachments_json,
+                      status,
+                      occurred_at,
+                      synced_at,
+                      home_seq,
+                      home_order_state,
+                      home_seq_origin
+                    FROM (
+                      SELECT
+                        chat_id,
+                        generation,
+                        environment_id,
+                        thread_id,
+                        origin_event_id,
+                        origin_seq,
+                        role,
+                        source,
+                        command_id,
+                        message_id,
+                        text,
+                        attachments_json,
+                        status,
+                        occurred_at,
+                        synced_at,
+                        home_seq,
+                        home_order_state,
+                        home_seq_origin
+                      FROM bot_chat_history_segments
+                      WHERE chat_id = ${input.chatId}
+                        AND (${generation} IS NULL OR generation = ${generation})
+                      ORDER BY home_seq IS NULL DESC, home_seq DESC, generation DESC,
+                        origin_seq DESC, origin_event_id DESC
+                      LIMIT ${limit}
+                    )
+                    ORDER BY home_seq IS NULL, home_seq ASC, generation ASC, origin_seq ASC,
+                      origin_event_id ASC
+                  `;
                 }),
               );
               return rows.map(rowToSegment);

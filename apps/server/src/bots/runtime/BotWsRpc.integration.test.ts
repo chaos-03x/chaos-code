@@ -10449,6 +10449,36 @@ it.effect("A5-1: saves, lists and deletes custom templates over the bot RPCs", (
       decodeWire(WS_METHODS.botTemplatesListCustom, initial);
       assert.lengthOf(initial.templates, 0);
 
+      for (const template of [
+        "not-an-object",
+        null,
+        { skills: "not-an-array" },
+        { skills: [42] },
+        { skills: [{ name: "release-check" }] },
+        { schedules: "not-an-array" },
+        { schedules: ["not-an-object"] },
+        {
+          schedules: [
+            {
+              id: "schedule-1",
+              when: "Mondays",
+              what: "Weekly brief",
+              rrule: "0 9 * * 1",
+              prompt: "Write a brief.",
+              enabledByDefault: true,
+            },
+          ],
+        },
+      ] as const) {
+        const invalid = yield* Effect.exit(
+          client[WS_METHODS.botTemplatesSave]({
+            name: "Invalid A5-1 Template",
+            template,
+          }),
+        );
+        expectFailureTag(invalid, "BotValidationError", "template");
+      }
+
       const templateDefinition = {
         soul: "# A5-1 custom template soul\n",
         skills: [{ name: "release-check", content: "# Release check\n" }],
@@ -10551,6 +10581,12 @@ it.effect(
         assert.deepEqual(
           listed.runs.map((run) => run.runId),
           ["run-a5-user-pending", "run-a5-user-second"],
+        );
+        const limited = yield* client[WS_METHODS.botAutomationsListRuns]({ botId, limit: 1 });
+        decodeWire(WS_METHODS.botAutomationsListRuns, limited);
+        assert.deepEqual(
+          limited.runs.map((run) => run.runId),
+          ["run-a5-user-pending"],
         );
 
         for (const [internalAutomationId, expectedRunId] of internalAutomations) {
@@ -10666,6 +10702,39 @@ it.effect(
             })).content,
           );
 
+          const dryRun = yield* client[WS_METHODS.botImportApply]({
+            sourceDir: importDir,
+            botId,
+            selectedIds: [memory.id],
+            dryRun: true,
+          });
+          decodeWire(WS_METHODS.botImportApply, dryRun);
+          assert.deepEqual(
+            dryRun.applied.map((item) => item.id),
+            [memory.id],
+          );
+          assert.equal(dryRun.applied[0]?.targetPath, "MEMORY.md");
+          assert.equal(dryRun.applied[0]?.status, "imported");
+          assert.deepEqual(
+            dryRun.skipped
+              .filter((item) => item.reason === "not_selected")
+              .map((item) => item.id)
+              .toSorted(),
+            [soul.id, skill.id].toSorted(),
+          );
+          assert.isNull(
+            (yield* client[WS_METHODS.botHomeFileRead]({ botId, path: "MEMORY.md" })).content,
+          );
+
+          const dryRunWithoutBot = yield* Effect.exit(
+            client[WS_METHODS.botImportApply]({
+              sourceDir: importDir,
+              selectedIds: [memory.id],
+              dryRun: true,
+            }),
+          );
+          expectFailureTag(dryRunWithoutBot, "BotValidationError", "selectedIds");
+
           const unknown = yield* Effect.exit(
             client[WS_METHODS.botImportApply]({
               sourceDir: importDir,
@@ -10765,6 +10834,19 @@ it.effect(
         assert.isNotNull(removed.member);
         assert.isFalse(removed.member?.active);
         assert.isNotNull(removed.member?.leftAt);
+
+        const removedAgain = yield* client[WS_METHODS.botGroupsMembersRemove]({
+          groupId,
+          botId: remoteBotId,
+          machineId: "mac-mini",
+        });
+        decodeWire(WS_METHODS.botGroupsMembersRemove, removedAgain);
+        assert.equal(removedAgain.groupId, groupId);
+        assert.equal(removedAgain.botId, remoteBotId);
+        assert.isFalse(removedAgain.removed);
+        assert.isNotNull(removedAgain.member);
+        assert.isFalse(removedAgain.member?.active);
+        assert.equal(removedAgain.member?.leftAt, removed.member?.leftAt);
 
         const afterRemove = yield* client[WS_METHODS.botGroupsMembersList]({ groupId });
         decodeWire(WS_METHODS.botGroupsMembersList, afterRemove);
@@ -10885,6 +10967,71 @@ it.effect("A5-1: bots.chats.history fails cleanly when the history mirror is abs
         }),
       );
       expectFailureTag(exit, "BotRuntimeError");
+    }),
+  ),
+);
+
+it.effect("A5-1: bots.chats.history bounds omitted and oversized limits in SQL", () =>
+  withBotWsClient(stage2Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const created = yield* client[WS_METHODS.botCreate]({
+        name: "A5-1 History Cap Bot",
+        clientRequestId: "a5-history-cap-create",
+      });
+      const botId = created.bot.botId;
+      const chatId = created.homeChat.chatId;
+      const occurredAt = "2026-12-01T10:00:00.000Z";
+      const database = yield* BotDatabase.BotDatabase;
+      yield* database.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`
+            WITH RECURSIVE seq(x) AS (
+              SELECT 1
+              UNION ALL
+              SELECT x + 1 FROM seq WHERE x < 520
+            )
+            INSERT INTO bot_chat_history_segments (
+              chat_id, generation, environment_id, thread_id, origin_event_id, origin_seq,
+              role, source, command_id, message_id, text, attachments_json, status,
+              occurred_at, synced_at, home_seq, home_order_state, home_seq_origin
+            )
+            SELECT
+              ${chatId}, 1, ${String(environmentId)}, 'thread:a5-history-cap',
+              'evt-cap-' || x, x, 'user', NULL, NULL, NULL, 'message-' || x, '[]', 'complete',
+              ${occurredAt}, ${occurredAt}, x, 'assigned', 'arrival'
+            FROM seq
+          `,
+        ),
+      );
+
+      const defaultPage = yield* client[WS_METHODS.botChatsHistory]({ botId, chatId });
+      decodeWire(WS_METHODS.botChatsHistory, defaultPage);
+      assert.lengthOf(defaultPage.segments, 200);
+      assert.equal(defaultPage.segments[0]?.originSeq, 321);
+      assert.equal(defaultPage.segments.at(-1)?.originSeq, 520);
+
+      const cappedPage = yield* client[WS_METHODS.botChatsHistory]({
+        botId,
+        chatId,
+        limit: 600,
+      });
+      decodeWire(WS_METHODS.botChatsHistory, cappedPage);
+      assert.lengthOf(cappedPage.segments, 500);
+      assert.equal(cappedPage.segments[0]?.originSeq, 21);
+      assert.equal(cappedPage.segments.at(-1)?.originSeq, 520);
+
+      const generationPage = yield* client[WS_METHODS.botChatsHistory]({
+        botId,
+        chatId,
+        generation: 1,
+        limit: 2,
+      });
+      decodeWire(WS_METHODS.botChatsHistory, generationPage);
+      assert.deepEqual(
+        generationPage.segments.map((segment) => segment.originSeq),
+        [519, 520],
+      );
     }),
   ),
 );

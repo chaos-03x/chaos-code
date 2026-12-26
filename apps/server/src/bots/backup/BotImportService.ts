@@ -122,6 +122,8 @@ export interface ApplyBotImportOptions {
   readonly selectedIds: ReadonlyArray<string> | ReadonlySet<string>;
   readonly botRepo: BotRepositoryStore.BotRepository["Service"];
   readonly timeZone?: string | undefined;
+  /** Evaluates the selection and reports what would apply without committing any writes. */
+  readonly dryRun?: boolean | undefined;
   /** Standalone callers inject the snapshot store; otherwise the fiber context is used. */
   readonly homeSnapshot?: BotHomeSnapshot.BotHomeSnapshot["Service"] | undefined;
   /**
@@ -875,6 +877,27 @@ export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(fun
       }
 
       const committed: Array<BotImportAppliedItem> = [];
+      if (options.dryRun === true) {
+        for (const write of staged) {
+          committed.push(
+            write.kind === "schedule"
+              ? {
+                  id: write.item.id,
+                  kind: "schedule",
+                  status: "imported",
+                  automationId: write.automationId,
+                  timeZone: write.timeZone,
+                }
+              : {
+                  id: write.item.id,
+                  kind: write.item.kind,
+                  status: write.status,
+                  targetPath: write.item.targetPath,
+                },
+          );
+        }
+        return { applied: committed, staged: [] as Array<StagedImportWrite> };
+      }
       for (const write of staged) {
         if (write.kind === "schedule") {
           const automation = yield* options.botRepo.upsertAutomation({

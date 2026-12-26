@@ -361,6 +361,14 @@ function isIgnorableSameTranslation(value) {
     if (BRAND_TOKENS.has(bare.toLowerCase())) return true;
     // Acronyms / version-like identifiers: UTC, PR, OK, API, JSON, MCP, CLI, SQL, ID, URL, HTTP.
     if (/^[A-Z0-9][A-Z0-9._+-]*$/u.test(bare) && bare.length <= 12) return true;
+    // IANA time zone identifiers: Europe/Berlin, Asia/Shanghai, America/Los_Angeles.
+    if (
+      /^(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific|Etc)\/[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/u.test(
+        bare,
+      )
+    ) {
+      return true;
+    }
     return false;
   };
   if (tokens.length > 0 && tokens.every(tokenIgnorable)) return true;

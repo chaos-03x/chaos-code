@@ -2797,9 +2797,18 @@ export const makeBotSnapshotPlane = (sql: SqlClient.SqlClient): BotSnapshotPlane
       )
       ON CONFLICT(bot_id, path) DO UPDATE SET
         revision = MAX(bot_home_snapshot_files.revision, excluded.revision),
-        sha256 = excluded.sha256,
-        bytes = excluded.bytes,
-        updated_at = excluded.updated_at
+        sha256 = CASE
+          WHEN excluded.revision >= bot_home_snapshot_files.revision THEN excluded.sha256
+          ELSE bot_home_snapshot_files.sha256
+        END,
+        bytes = CASE
+          WHEN excluded.revision >= bot_home_snapshot_files.revision THEN excluded.bytes
+          ELSE bot_home_snapshot_files.bytes
+        END,
+        updated_at = CASE
+          WHEN excluded.revision >= bot_home_snapshot_files.revision THEN excluded.updated_at
+          ELSE bot_home_snapshot_files.updated_at
+        END
     `;
   });
 

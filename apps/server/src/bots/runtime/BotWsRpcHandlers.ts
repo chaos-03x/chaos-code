@@ -76,6 +76,9 @@ import * as BotChatHistoryMirror from "./BotChatHistoryMirror.ts";
 export const BotOnlyWsRpcGroup = BotWsRpcGroup;
 type BotOnlyWsRpc = RpcGroup.Rpcs<typeof BotOnlyWsRpcGroup>;
 
+const DEFAULT_CHAT_HISTORY_LIMIT = 200;
+const MAX_CHAT_HISTORY_LIMIT = 500;
+
 const authorizeBotScope = <A, E, R>(
   currentSession: EnvironmentAuth.AuthenticatedSession,
   requiredScopes: ReadonlyArray<AuthEnvironmentScope>,
@@ -97,6 +100,67 @@ const botErrorMessage = (cause: unknown): string => {
     if (message.length > 0) return message;
   }
   return String(cause);
+};
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * Validates the untyped `template: Schema.Unknown` payload against `BotCustomTemplateDefinition`
+ * before it is persisted, so malformed shapes never surface later when creating a bot from it.
+ */
+const validateCustomTemplateDefinition = (
+  value: unknown,
+): Effect.Effect<BotService.BotCustomTemplateDefinition, BotValidationError> => {
+  const fail = (message: string) =>
+    Effect.fail(new BotValidationError({ field: "template", message }));
+  if (!isPlainRecord(value)) return fail("Template must be a plain object.");
+  if (value.soul !== undefined && typeof value.soul !== "string") {
+    return fail("Template soul must be a string.");
+  }
+  if (value.memory !== undefined && typeof value.memory !== "string") {
+    return fail("Template memory must be a string.");
+  }
+  if (value.skills !== undefined) {
+    if (!Array.isArray(value.skills)) return fail("Template skills must be an array.");
+    for (const [index, entry] of value.skills.entries()) {
+      if (typeof entry === "string") {
+        if (entry.trim().length === 0) {
+          return fail(`Template skills[${index}] must not be empty.`);
+        }
+        continue;
+      }
+      if (!isPlainRecord(entry)) {
+        return fail(
+          `Template skills[${index}] must be a skill name or a { name, content } object.`,
+        );
+      }
+      if (typeof entry.name !== "string" || entry.name.trim().length === 0) {
+        return fail(`Template skills[${index}].name must be a non-empty string.`);
+      }
+      if (typeof entry.content !== "string" || entry.content.trim().length === 0) {
+        return fail(`Template skills[${index}].content must be a non-empty string.`);
+      }
+    }
+  }
+  if (value.schedules !== undefined) {
+    if (!Array.isArray(value.schedules)) return fail("Template schedules must be an array.");
+    for (const [index, entry] of value.schedules.entries()) {
+      if (!isPlainRecord(entry)) {
+        return fail(`Template schedules[${index}] must be an object.`);
+      }
+      for (const field of ["id", "when", "what", "rrule", "prompt"] as const) {
+        const fieldValue = entry[field];
+        if (typeof fieldValue !== "string" || fieldValue.trim().length === 0) {
+          return fail(`Template schedules[${index}].${field} must be a non-empty string.`);
+        }
+      }
+      if (entry.enabledByDefault !== false) {
+        return fail(`Template schedules[${index}].enabledByDefault must be false.`);
+      }
+    }
+  }
+  return Effect.succeed(value as unknown as BotService.BotCustomTemplateDefinition);
 };
 
 /** Comments per item kept in a workspace snapshot; enough for the first screen of every item. */
@@ -699,13 +763,6 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           members: activeMembers.map(toBotGroupMemberView),
         };
       };
-
-      const isInternalBotAutomationRun = (
-        run: BotAutomationService.BotAutomationRunRecord,
-      ): boolean =>
-        BotAutomationService.isInternalBotAutomation(run) ||
-        run.automationId === `look-around:${run.botId}` ||
-        run.automationId === `tidy-up:${run.botId}`;
 
       const listBotGroupViews = (groups: ReadonlyArray<BotGroupService.BotGroupRecord>) =>
         Effect.forEach(groups, (group) =>
@@ -1656,13 +1713,16 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           botRead(bots.listCustomTemplates()).pipe(Effect.map((templates) => ({ templates }))),
         [WS_METHODS.botTemplatesSave]: (input) =>
           botWrite(
-            bots.saveCustomTemplate({
-              ...(input.templateId === undefined ? {} : { templateId: input.templateId }),
-              name: input.name,
-              ...(input.description === undefined ? {} : { description: input.description }),
-              ...(input.category === undefined ? {} : { category: input.category }),
-              ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
-              template: input.template as BotService.BotCustomTemplateDefinition,
+            Effect.gen(function* () {
+              const template = yield* validateCustomTemplateDefinition(input.template);
+              return yield* bots.saveCustomTemplate({
+                ...(input.templateId === undefined ? {} : { templateId: input.templateId }),
+                name: input.name,
+                ...(input.description === undefined ? {} : { description: input.description }),
+                ...(input.category === undefined ? {} : { category: input.category }),
+                ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
+                template,
+              });
             }),
           ).pipe(Effect.map((template) => ({ template }))),
         [WS_METHODS.botTemplatesDelete]: (input) =>
@@ -1883,23 +1943,25 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   message: "Chat history mirror is unavailable on this server.",
                 });
               }
+              const requestedLimit = input.limit ?? DEFAULT_CHAT_HISTORY_LIMIT;
+              const limit = Math.min(
+                Math.max(Math.trunc(requestedLimit), 1),
+                MAX_CHAT_HISTORY_LIMIT,
+              );
               const segments = yield* mirror
                 .readChatHistory({
                   chatId: input.chatId,
                   ...(input.generation === undefined ? {} : { generation: input.generation }),
+                  limit,
                 })
                 .pipe(
                   Effect.mapError(
                     (cause) => new BotRuntimeError({ message: botErrorMessage(cause) }),
                   ),
                 );
-              const bounded =
-                input.limit === undefined || segments.length <= input.limit
-                  ? segments
-                  : segments.slice(segments.length - input.limit);
               return {
                 chatId: input.chatId,
-                segments: bounded.map((segment) => ({
+                segments: segments.map((segment) => ({
                   ...segment,
                   environmentId: EnvironmentId.make(segment.environmentId),
                   threadId: ThreadId.make(segment.threadId),
@@ -2356,15 +2418,9 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               ...(input.botId === undefined ? {} : { botId: String(input.botId) }),
               ...(input.automationId === undefined ? {} : { automationId: input.automationId }),
               ...(input.limit === undefined ? {} : { limit: input.limit }),
+              excludeInternal: input.automationId === undefined,
             }),
-          ).pipe(
-            Effect.map((runs) => ({
-              runs: (input.automationId === undefined
-                ? runs.filter((run) => !isInternalBotAutomationRun(run))
-                : runs
-              ).map(toBotAutomationRunView),
-            })),
-          ),
+          ).pipe(Effect.map((runs) => ({ runs: runs.map(toBotAutomationRunView) }))),
         [WS_METHODS.botConnectorsList]: (input) =>
           botRead(
             botConnectors.listAccounts({
@@ -2597,25 +2653,20 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         [WS_METHODS.botGroupsMembersRemove]: (input) =>
           botWrite(
             mapBotGroupValidation(
-              Effect.gen(function* () {
-                const machineId = input.machineId ?? BotGroupService.BOT_GROUP_LOCAL_MACHINE_ID;
-                const before = yield* botGroups.listMembers(input.groupId);
-                const wasActive = before.some(
-                  (member) =>
-                    member.active && member.botId === input.botId && member.machineId === machineId,
-                );
-                const member = yield* botGroups.removeMember({
+              botGroups
+                .removeMemberWithStatus({
                   groupId: input.groupId,
                   botId: input.botId,
                   ...(input.machineId === undefined ? {} : { machineId: input.machineId }),
-                });
-                return {
-                  groupId: input.groupId,
-                  botId: input.botId,
-                  removed: member !== null && wasActive,
-                  member: member === null ? null : toBotGroupMemberView(member),
-                };
-              }),
+                })
+                .pipe(
+                  Effect.map(({ member, wasActive }) => ({
+                    groupId: input.groupId,
+                    botId: input.botId,
+                    removed: wasActive,
+                    member: member === null ? null : toBotGroupMemberView(member),
+                  })),
+                ),
             ),
           ),
         [WS_METHODS.botGroupsThreadNew]: (input) =>
@@ -3055,6 +3106,12 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               const botId = input.botId ?? "";
               if (botId.length === 0) {
                 if (dryRun) {
+                  if (input.selectedIds !== undefined) {
+                    return yield* new BotValidationError({
+                      field: "selectedIds",
+                      message: "selectedIds requires a botId to evaluate a dry-run import.",
+                    });
+                  }
                   return {
                     botId: "",
                     applied: [],
@@ -3073,8 +3130,9 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               }
               const result = yield* botImport.applyImportPlan(plan, {
                 botId,
-                selectedIds: dryRun ? [] : selectedIds,
+                selectedIds,
                 botRepo: botRepository,
+                ...(dryRun ? { dryRun: true } : {}),
               });
               return {
                 botId: result.botId,

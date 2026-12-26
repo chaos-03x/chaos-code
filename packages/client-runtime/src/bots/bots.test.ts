@@ -8,6 +8,8 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   BOT_CHANGES_DEFAULT_LIMIT,
+  BOT_MUTATING_WS_METHODS,
+  BOT_READ_ONLY_WS_METHODS,
   BOT_WORKSPACE_WS_METHODS,
   BOT_WS_METHODS,
   botChangesPageHasMore,
@@ -133,6 +135,32 @@ describe("bot changes cursor helpers", () => {
     expect(BOT_WS_METHODS.summariesList).toBe("bots.summaries.list");
     expect(BOT_WS_METHODS.groupsThreadsList).toBe("bots.groups.threads.list");
     expect(BOT_WS_METHODS.groupsMessagesList).toBe("bots.groups.messages.list");
+  });
+
+  it("classifies switch preflight and the A5-1 RPCs as mutating or read-only", () => {
+    const mutating = [
+      BOT_WS_METHODS.switchPreflight,
+      BOT_WS_METHODS.templatesSave,
+      BOT_WS_METHODS.templatesDelete,
+      BOT_WS_METHODS.automationsDelete,
+      BOT_WS_METHODS.automationsCancelRun,
+      BOT_WS_METHODS.groupsMembersAdd,
+      BOT_WS_METHODS.groupsMembersRemove,
+    ];
+    const readOnly = [
+      BOT_WS_METHODS.templatesListCustom,
+      BOT_WS_METHODS.chatsHistory,
+      BOT_WS_METHODS.automationsListRuns,
+      BOT_WS_METHODS.groupsMembersList,
+    ];
+    for (const method of mutating) {
+      expect(BOT_MUTATING_WS_METHODS.has(method)).toBe(true);
+      expect(BOT_READ_ONLY_WS_METHODS.has(method)).toBe(false);
+    }
+    for (const method of readOnly) {
+      expect(BOT_READ_ONLY_WS_METHODS.has(method)).toBe(true);
+      expect(BOT_MUTATING_WS_METHODS.has(method)).toBe(false);
+    }
   });
 });
 

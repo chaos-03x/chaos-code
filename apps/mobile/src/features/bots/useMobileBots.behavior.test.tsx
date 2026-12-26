@@ -1,6 +1,4 @@
-/* oxlint-disable t3code/no-dom-test-environment -- the unit Vitest project is the only project that runs a new file without editing vite.config.ts, which is outside this task's file allowlist */
-// @vitest-environment jsdom
-/* oxlint-disable t3code/no-mock-soup-in-tests -- behavior tests reuse the lightweight React Native render harness from BotHomeScreen.render.test.tsx, whose allowlist is outside this task's file scope */
+/* oxlint-disable t3code/no-mock-soup-in-tests -- behavior tests reuse the lightweight React Native render harness from BotHomeScreen.render.test.tsx, whose allowlist entry is outside this task's file scope */
 import {
   BotFolderId,
   BotId,

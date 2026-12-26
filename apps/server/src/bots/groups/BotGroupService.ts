@@ -1298,6 +1298,13 @@ export interface BotGroupServiceShape {
   readonly removeMember: (
     input: RemoveBotGroupMemberInput,
   ) => Effect.Effect<BotGroupMemberRecord | null, BotGroupServiceError>;
+  /** Atomically deactivates an active member and reports whether this call was the one that did. */
+  readonly removeMemberWithStatus: (
+    input: RemoveBotGroupMemberInput,
+  ) => Effect.Effect<
+    { readonly member: BotGroupMemberRecord | null; readonly wasActive: boolean },
+    BotGroupServiceError
+  >;
   readonly listMembers: (
     groupId: string,
   ) => Effect.Effect<ReadonlyArray<BotGroupMemberRecord>, BotGroupServiceError>;
@@ -1592,7 +1599,7 @@ export const layerWithOptions = (
         );
       });
 
-      const removeMember = Effect.fn("BotGroupService.removeMember")(function* (
+      const removeMemberWithStatus = Effect.fn("BotGroupService.removeMemberWithStatus")(function* (
         input: RemoveBotGroupMemberInput,
       ) {
         const machineId = input.machineId ?? LOCAL_MACHINE_ID;
@@ -1611,6 +1618,7 @@ export const layerWithOptions = (
               RETURNING *
             `;
             let row = updated[0];
+            const wasActive = row !== undefined;
             if (row === undefined) {
               const existing = yield* sql<MemberRow>`
                 SELECT * FROM bot_group_members
@@ -1620,7 +1628,7 @@ export const layerWithOptions = (
                 LIMIT 1
               `;
               row = existing[0];
-              if (row === undefined) return null;
+              if (row === undefined) return { member: null, wasActive: false };
             }
             const removedKey = memberMentionKey({ machineId, botId: input.botId });
             const stateRows = yield* sql<TurnStateRow>`
@@ -1643,9 +1651,16 @@ export const layerWithOptions = (
                 `;
               }
             }
-            return rowToMember(row);
+            return { member: rowToMember(row), wasActive };
           }),
         );
+      });
+
+      const removeMember = Effect.fn("BotGroupService.removeMember")(function* (
+        input: RemoveBotGroupMemberInput,
+      ) {
+        const result = yield* removeMemberWithStatus(input);
+        return result.member;
       });
 
       const listMembers = Effect.fn("BotGroupService.listMembers")(function* (groupId: string) {
@@ -2821,6 +2836,7 @@ export const layerWithOptions = (
         getGroup,
         addMember,
         removeMember,
+        removeMemberWithStatus,
         listMembers,
         newThread,
         renameThread,

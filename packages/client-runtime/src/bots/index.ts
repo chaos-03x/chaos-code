@@ -176,6 +176,7 @@ export const BOT_MUTATING_WS_METHODS: ReadonlySet<BotWsMethod> = new Set([
   BOT_WS_METHODS.groupsMembersAdd,
   BOT_WS_METHODS.groupsMembersRemove,
   BOT_WS_METHODS.workersStop,
+  BOT_WS_METHODS.switchPreflight,
   BOT_WS_METHODS.switchInitiate,
   BOT_WS_METHODS.switchCommit,
   BOT_WS_METHODS.switchMove,
