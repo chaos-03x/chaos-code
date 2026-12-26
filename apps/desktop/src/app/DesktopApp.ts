@@ -452,8 +452,8 @@ const startup = Effect.gen(function* () {
   yield* updates.configure;
   yield* DesktopRemoteUpdates.listen;
   yield* DesktopStartupRecovery.listen;
-  // Import before any backend starts so the new profile has its database on first boot.
-  yield* DesktopT3Import.importT3UserDataOnFirstRun();
+  // Finish a staged T3 import before the backend opens the database; a no-op when none is pending.
+  yield* DesktopT3Import.applyPendingT3ImportIfPresent();
   // Resolve the saved frontend alongside the backend so the first window usually loads it.
   const frontendStarted = yield* Effect.forkScoped(
     (yield* DesktopCustomFrontend.DesktopCustomFrontend).start,

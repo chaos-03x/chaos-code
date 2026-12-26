@@ -109,6 +109,7 @@ import { useThreadRunningTerminalIds } from "../../state/terminalSessions";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { getProviderSummary } from "../settings/providerStatus";
 import { AddProviderInstanceDialog } from "../settings/AddProviderInstanceDialog";
+import { ChaosDataImportCard } from "../settings/ChaosDataImportCard";
 import { useDesktopCliCommand } from "../settings/CliCommandSettingsRow";
 import { TerminalViewport } from "../ThreadTerminalDrawer";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
@@ -120,6 +121,7 @@ import {
   useWelcomeSetup,
 } from "./WelcomeAgentSetup";
 import { ACPRegistryIcon } from "../Icons";
+import { ChaosBrandMascot } from "../bots/ChaosBrandMascot";
 import { Button, InlineButton } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
@@ -335,6 +337,12 @@ export function WelcomePage({
               setupInstanceId={setupInstanceId}
               onImportSourceEnabled={() => scans[0]?.refresh()}
             />
+            {typeof window !== "undefined" &&
+            typeof window.desktopBridge?.getT3ImportStatus === "function" ? (
+              <WelcomeSection title={gt`T3 Code data`}>
+                <ChaosDataImportCard mode="welcome" />
+              </WelcomeSection>
+            ) : null}
             {projectsOpen ? (
               <div id={`projects:${environmentId}`}>
                 {scanRequested ? (
@@ -434,9 +442,12 @@ function WelcomeHeadline({
         ];
   return (
     <div className="flex flex-wrap items-center justify-between gap-3">
-      <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-        {bright} <span className="text-muted-foreground">{muted}</span>
-      </h1>
+      <div className="flex min-w-0 items-center gap-2.5">
+        <ChaosBrandMascot size={36} className="shrink-0" />
+        <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+          {bright} <span className="text-muted-foreground">{muted}</span>
+        </h1>
+      </div>
       {action}
     </div>
   );

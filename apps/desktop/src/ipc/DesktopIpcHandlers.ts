@@ -101,6 +101,13 @@ import {
   uninstallCliCommand,
   addCliCommandToPath,
 } from "./methods/cliCommand.ts";
+import {
+  getT3ImportProgress,
+  getT3ImportStatus,
+  openChaosDataFolder,
+  relaunchForT3Import,
+  startT3Import,
+} from "./methods/t3Import.ts";
 
 export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers")(function* () {
   const ipc = yield* DesktopIpc.DesktopIpc;
@@ -200,6 +207,11 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(installCliCommand);
   yield* ipc.handle(uninstallCliCommand);
   yield* ipc.handle(addCliCommandToPath);
+  yield* ipc.handle(getT3ImportStatus);
+  yield* ipc.handle(startT3Import);
+  yield* ipc.handle(getT3ImportProgress);
+  yield* ipc.handle(openChaosDataFolder);
+  yield* ipc.handle(relaunchForT3Import);
   for (const previewMethod of PreviewIpc.methods) {
     // Explicit types preserve the error/service union of these heterogeneous preview methods.
     yield* ipc.handle<

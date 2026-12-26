@@ -1128,6 +1128,56 @@ export const DesktopAppleSpeechTranscribeInputSchema = Schema.Struct({
 export const SystemSettingsPaneSchema = Schema.Literals(["full-disk-access"]);
 export type SystemSettingsPane = typeof SystemSettingsPaneSchema.Type;
 
+export const DesktopT3ImportModeSchema = Schema.Literals(["config_only", "full_snapshot"]);
+export type DesktopT3ImportMode = typeof DesktopT3ImportModeSchema.Type;
+
+export const DesktopT3ImportPhaseSchema = Schema.Literals([
+  "idle",
+  "inspecting",
+  "copying_database",
+  "sanitizing_database",
+  "copying_attachments",
+  "copying_config",
+  "ready_to_relaunch",
+  "completed",
+  "failed",
+]);
+export type DesktopT3ImportPhase = typeof DesktopT3ImportPhaseSchema.Type;
+
+export const DesktopT3ImportProgressSchema = Schema.Struct({
+  phase: DesktopT3ImportPhaseSchema,
+  mode: Schema.NullOr(DesktopT3ImportModeSchema),
+  sourceDir: Schema.NullOr(Schema.String),
+  targetDir: Schema.NullOr(Schema.String),
+  error: Schema.NullOr(Schema.String),
+  updatedAt: Schema.String,
+});
+export type DesktopT3ImportProgress = typeof DesktopT3ImportProgressSchema.Type;
+
+export const DesktopT3ImportStatusSchema = Schema.Struct({
+  sourceDir: Schema.String,
+  targetDir: Schema.String,
+  sourceExists: Schema.Boolean,
+  databaseBytes: Schema.Number,
+  databaseModifiedAt: Schema.NullOr(Schema.Number),
+  attachmentBytes: Schema.Number,
+  hasSettings: Schema.Boolean,
+  hasKeybindings: Schema.Boolean,
+  hasThemes: Schema.Boolean,
+  targetDatabaseExists: Schema.Boolean,
+  targetDatabaseBytes: Schema.Number,
+  skippedFiles: Schema.Array(Schema.String),
+  pendingImportReady: Schema.Boolean,
+  progress: DesktopT3ImportProgressSchema,
+});
+export type DesktopT3ImportStatus = typeof DesktopT3ImportStatusSchema.Type;
+
+export const DesktopT3ImportStartInputSchema = Schema.Struct({
+  mode: DesktopT3ImportModeSchema,
+  sourceDir: Schema.optionalKey(Schema.String),
+});
+export type DesktopT3ImportStartInput = typeof DesktopT3ImportStartInputSchema.Type;
+
 export interface DesktopBridge {
   isCustomFrontend?: () => boolean;
   restoreBundledFrontend?: () => Promise<void>;
@@ -1139,6 +1189,11 @@ export interface DesktopBridge {
   } | null;
   getAppBranding: () => DesktopAppBranding | null;
   getDatabaseMigrationProgress?: () => Promise<DatabaseMigrationProgress | null>;
+  getT3ImportStatus?: (sourceDir?: string) => Promise<DesktopT3ImportStatus>;
+  startT3Import?: (input: DesktopT3ImportStartInput) => Promise<DesktopT3ImportStatus>;
+  getT3ImportProgress?: () => Promise<DesktopT3ImportProgress>;
+  openChaosDataFolder?: () => Promise<void>;
+  relaunchForT3Import?: () => Promise<void>;
   /** `null` until the desktop host has read the login shell's environment; ask again later. */
   getRelayTelemetryEnabled: () => boolean | null;
   getPathForFile: (file: File) => string;

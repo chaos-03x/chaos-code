@@ -1,168 +1,295 @@
-import * as Effect from "effect/Effect";
-import * as Result from "effect/Result";
-import * as FileSystem from "effect/FileSystem";
-import * as Path from "effect/Path";
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date -- Applies a staged T3 import before backend startup with fast sync existence checks, atomic renames, and timestamped backup names.
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 
+import type {
+  DesktopT3ImportMode,
+  DesktopT3ImportPhase,
+  DesktopT3ImportProgress,
+  DesktopT3ImportStartInput,
+  DesktopT3ImportStatus,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 import {
-  formatT3UserDataSize,
-  importT3UserDataSnapshot,
-  scanT3UserData,
-  type ImportT3UserDataSnapshotResult,
-  type T3UserDataSummary,
+  copyFileWithCloneFallback,
+  importT3UserDataConfigOnly,
+  inspectT3UserDataFast,
+  stageT3UserDataFullSnapshot,
+  T3_PENDING_IMPORT_DIR_NAME,
+  T3_PENDING_IMPORT_READY_FILE_NAME,
 } from "../../../server/src/persistence/ImportFromT3.ts";
-import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 
-export interface T3ImportPromptInput {
-  readonly sourceDir: string;
-  readonly targetDir: string;
-  readonly summary: T3UserDataSummary;
+export class DesktopT3ImportError extends Schema.TaggedError<DesktopT3ImportError>()(
+  "DesktopT3ImportError",
+  { detail: Schema.String },
+) {
+  override get message(): string {
+    return this.detail;
+  }
 }
 
-export function renderT3ImportPrompt(input: T3ImportPromptInput): {
-  readonly title: string;
-  readonly message: string;
-  readonly detail: string;
-  readonly buttons: ReadonlyArray<string>;
-  readonly defaultId: number;
-  readonly cancelId: number;
-} {
-  const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`;
-  const attachments = formatT3UserDataSize(input.summary.attachmentBytes);
-  const extras = [
-    input.summary.hasSettings ? "settings" : undefined,
-    input.summary.hasKeybindings ? "keybindings" : undefined,
-    input.summary.hasThemes ? "themes" : undefined,
-  ].filter((value): value is string => value !== undefined);
-  const found = [
-    plural(input.summary.projectsCount, "project"),
-    plural(input.summary.threadsCount, "thread"),
-    `${attachments} of attachments`,
-    ...(extras.length === 0 ? [] : [extras.join(", ")]),
-  ].join(", ");
+const toImportError = (cause: unknown): DesktopT3ImportError =>
+  new DesktopT3ImportError({
+    detail: cause instanceof Error ? cause.message : String(cause),
+  });
+
+const pathExists = async (path: string): Promise<boolean> => {
+  try {
+    await NodeFSP.lstat(path);
+    return true;
+  } catch (error) {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      (error as { readonly code?: unknown }).code === "ENOENT"
+    ) {
+      return false;
+    }
+    throw error;
+  }
+};
+
+interface ApplyPendingT3ImportResult {
+  readonly targetDir: string;
+  readonly backupPaths: ReadonlyArray<string>;
+  readonly appliedEntries: ReadonlyArray<string>;
+}
+
+const applyPendingStagedImport = async (input: {
+  readonly targetDir: string;
+  readonly pendingDir: string;
+  readonly readyPath: string;
+}): Promise<ApplyPendingT3ImportResult> => {
+  const { targetDir, pendingDir, readyPath } = input;
+  const readyContents = await NodeFSP.readFile(readyPath, "utf8");
+  JSON.parse(readyContents);
+  const timestamp = new Date().toISOString().replaceAll(/[:.]/g, "-");
+  const backupPaths: Array<string> = [];
+  const appliedEntries: Array<string> = [];
+
+  const backupIfExists = async (name: string) => {
+    const targetPath = NodePath.join(targetDir, name);
+    if (!(await pathExists(targetPath))) return;
+    const backupPath = NodePath.join(targetDir, `${name}.pre-import-${timestamp}.bak`);
+    await copyFileWithCloneFallback(targetPath, backupPath);
+    backupPaths.push(backupPath);
+  };
+
+  await backupIfExists("statev2.sqlite");
+  await backupIfExists("settings.json");
+  await Promise.all(
+    ["-wal", "-shm", "-journal"].map((suffix) =>
+      NodeFSP.rm(NodePath.join(targetDir, `statev2.sqlite${suffix}`), { force: true }),
+    ),
+  );
+
+  // Commit everything except the database first; the database rename is the completion point.
+  for (const name of ["attachments", "themes", "settings.json", "keybindings.json"] as const) {
+    const stagedPath = NodePath.join(pendingDir, name);
+    if (!(await pathExists(stagedPath))) continue;
+    const targetPath = NodePath.join(targetDir, name);
+    await NodeFSP.rm(targetPath, { recursive: true, force: true });
+    await NodeFSP.rename(stagedPath, targetPath);
+    appliedEntries.push(name);
+  }
+  const stagedDatabasePath = NodePath.join(pendingDir, "statev2.sqlite");
+  if (!(await pathExists(stagedDatabasePath))) {
+    throw new Error("The pending T3 Code import is missing its staged database.");
+  }
+  const targetDatabasePath = NodePath.join(targetDir, "statev2.sqlite");
+  await NodeFSP.rm(targetDatabasePath, { recursive: true, force: true });
+  await NodeFSP.rename(stagedDatabasePath, targetDatabasePath);
+  appliedEntries.push("statev2.sqlite");
+  await NodeFSP.rm(pendingDir, { recursive: true, force: true });
+  return { targetDir, backupPaths, appliedEntries };
+};
+
+// Fast path: one sync existsSync when no import is pending, so first boot pays no import cost.
+export const applyPendingT3ImportIfPresent = Effect.fn("desktop.t3Import.applyPendingIfPresent")(
+  function* () {
+    const environment = yield* DesktopEnvironment.DesktopEnvironment;
+    if (typeof environment.stateDir !== "string" || environment.stateDir.length === 0) {
+      return false;
+    }
+    const targetDir = environment.stateDir;
+    const pendingDir = NodePath.join(targetDir, T3_PENDING_IMPORT_DIR_NAME);
+    const readyPath = NodePath.join(pendingDir, T3_PENDING_IMPORT_READY_FILE_NAME);
+    if (!NodeFS.existsSync(readyPath)) return false;
+
+    const outcome = yield* Effect.tryPromise({
+      try: () => applyPendingStagedImport({ targetDir, pendingDir, readyPath }),
+      catch: toImportError,
+    }).pipe(
+      Effect.match({
+        onFailure: (error) => ({ ok: false as const, error }),
+        onSuccess: (value) => ({ ok: true as const, value }),
+      }),
+    );
+    if (!outcome.ok) {
+      yield* Effect.logWarning("Could not apply pending T3 Code data import", {
+        error: outcome.error.message,
+      });
+      return false;
+    }
+    yield* Effect.logInfo("Applied pending T3 Code data import", outcome.value);
+    return true;
+  },
+);
+
+let currentProgress: DesktopT3ImportProgress = {
+  phase: "idle",
+  mode: null,
+  sourceDir: null,
+  targetDir: null,
+  error: null,
+  updatedAt: new Date(0).toISOString(),
+};
+
+const updateProgress = (
+  phase: DesktopT3ImportPhase,
+  context: {
+    readonly mode: DesktopT3ImportMode | null;
+    readonly sourceDir: string | null;
+    readonly targetDir: string | null;
+    readonly error?: string | null;
+  },
+): DesktopT3ImportProgress => {
+  currentProgress = {
+    phase,
+    mode: context.mode,
+    sourceDir: context.sourceDir,
+    targetDir: context.targetDir,
+    error: context.error ?? null,
+    updatedAt: new Date().toISOString(),
+  };
+  return currentProgress;
+};
+
+export function getT3ImportProgress(): DesktopT3ImportProgress {
+  return currentProgress;
+}
+
+export function resolveT3ImportDirs(input: {
+  readonly environment: { readonly homeDirectory: string; readonly stateDir: string };
+  readonly env: { readonly CHAOS_CODE_T3_DATA_DIR?: string | undefined };
+  readonly sourceDir?: string | undefined;
+}): { readonly sourceDir: string; readonly targetDir: string } {
+  const override = input.sourceDir?.trim();
+  const configured = input.env.CHAOS_CODE_T3_DATA_DIR?.trim();
+  const sourceDir =
+    override && override.length > 0
+      ? override
+      : configured && configured.length > 0
+        ? configured
+        : NodePath.join(input.environment.homeDirectory, ".t3", "userdata");
   return {
-    title: "Import data from T3 Code?",
-    message: "Import a copy of your T3 Code data into Chaos Code?",
-    detail:
-      `Found ${found}. Chaos Code will copy the database and attachments into its own data folder (${input.targetDir}). ` +
-      `Your original T3 Code data at ${input.sourceDir} will not be modified. ` +
-      "Chaos Code will start with a fresh environment identity and without T3 Code's pairing tokens or live session state.",
-    buttons: ["Import copy from T3 Code (keeps original untouched)", "Start fresh"],
-    defaultId: 0,
-    cancelId: 1,
+    sourceDir: NodePath.resolve(sourceDir),
+    targetDir: NodePath.resolve(input.environment.stateDir),
   };
 }
 
-const fileExists = Effect.fnUntraced(function* (path: string) {
-  const fs = yield* FileSystem.FileSystem;
-  return yield* fs.exists(path).pipe(Effect.orElseSucceed(() => false));
+const inspectT3ImportStatus = async (
+  sourceDir: string,
+  targetDir: string,
+): Promise<DesktopT3ImportStatus> => {
+  const inspection = await inspectT3UserDataFast(sourceDir, targetDir);
+  return { ...inspection, progress: currentProgress };
+};
+
+export const getT3ImportStatus = Effect.fn("desktop.t3Import.getStatus")(function* (
+  sourceDirOverride?: string,
+) {
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const env = yield* HostProcess.Environment;
+  const { sourceDir, targetDir } = resolveT3ImportDirs({
+    environment,
+    env,
+    sourceDir: sourceDirOverride,
+  });
+  return yield* Effect.tryPromise({
+    try: () => inspectT3ImportStatus(sourceDir, targetDir),
+    catch: toImportError,
+  });
 });
 
-export function shouldOfferT3Import(input: {
-  readonly isDevelopment: boolean;
-  readonly explicitFlag: boolean;
-  readonly targetDatabaseExists: boolean;
-  readonly sourceDatabaseExists: boolean;
-}): boolean {
-  if (input.isDevelopment && !input.explicitFlag) return false;
-  return !input.targetDatabaseExists && input.sourceDatabaseExists;
-}
+let importInProgress = false;
 
-export const importT3UserDataOnFirstRun = Effect.fn("desktop.t3Import.importOnFirstRun")(
-  function* () {
-    const environment = yield* DesktopEnvironment.DesktopEnvironment;
-    const dialog = yield* ElectronDialog.ElectronDialog;
-    const env = yield* HostProcess.Environment;
-    const path = yield* Path.Path;
-    if (typeof environment.homeDirectory !== "string" || typeof environment.stateDir !== "string") {
-      return;
-    }
-    const explicitFlag = env.CHAOS_CODE_IMPORT_FROM_T3?.trim() === "1";
-    const sourceDir =
-      env.CHAOS_CODE_T3_DATA_DIR?.trim() || path.join(environment.homeDirectory, ".t3", "userdata");
-    const targetDir = environment.stateDir;
-    const targetDatabasePath = path.join(targetDir, "statev2.sqlite");
-    const sourceDatabasePath = path.join(sourceDir, "statev2.sqlite");
-    const [targetDatabaseExists, sourceDatabaseExists] = yield* Effect.all([
-      fileExists(targetDatabasePath),
-      fileExists(sourceDatabasePath),
-    ]);
-    if (
-      !shouldOfferT3Import({
-        isDevelopment: environment.isDevelopment,
-        explicitFlag,
-        targetDatabaseExists,
-        sourceDatabaseExists,
-      })
-    ) {
-      return;
-    }
-
-    const summaryResult = yield* Effect.result(
-      Effect.tryPromise({
-        try: () => scanT3UserData(sourceDir),
-        catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
-      }),
-    );
-    if (Result.isFailure(summaryResult)) {
-      yield* dialog
-        .showMessageBox({
-          type: "error",
-          title: "Could not inspect T3 Code data",
-          message: "Chaos Code could not read your T3 Code data. It will start fresh instead.",
-          detail: summaryResult.failure,
-          buttons: ["Start fresh"],
-          defaultId: 0,
-          cancelId: 0,
-        })
-        .pipe(Effect.ignore);
-      return;
-    }
-    const summary = summaryResult.success;
-    if (!summary.exists) return;
-
-    const prompt = renderT3ImportPrompt({ sourceDir, targetDir, summary });
-    const { response } = yield* dialog
-      .showMessageBox({
-        type: "question",
-        title: prompt.title,
-        message: prompt.message,
-        detail: prompt.detail,
-        buttons: [...prompt.buttons],
-        defaultId: prompt.defaultId,
-        cancelId: prompt.cancelId,
-      })
-      .pipe(Effect.orElseSucceed(() => ({ response: prompt.cancelId, checkboxChecked: false })));
-    if (response !== 0) return;
-
-    const imported = yield* Effect.result(
-      Effect.tryPromise({
-        try: () => importT3UserDataSnapshot({ sourceDir, targetDir }),
-        catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
-      }),
-    );
-    if (Result.isFailure(imported)) {
-      yield* dialog
-        .showMessageBox({
-          type: "error",
-          title: "Could not import T3 Code data",
-          message:
-            "Chaos Code could not import your T3 Code data. It will start fresh instead; your original T3 Code data was not changed.",
-          detail: imported.failure,
-          buttons: ["Start fresh"],
-          defaultId: 0,
-          cancelId: 0,
-        })
-        .pipe(Effect.ignore);
-      return;
-    }
-    const result: ImportT3UserDataSnapshotResult = imported.success;
-    yield* Effect.logInfo("Imported a read-only T3 Code data snapshot", {
-      databasePath: result.databasePath,
-      copiedFiles: result.copiedFiles,
-      skippedFiles: result.skippedFiles,
+export const startT3Import = Effect.fn("desktop.t3Import.start")(function* (
+  input: DesktopT3ImportStartInput,
+) {
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const env = yield* HostProcess.Environment;
+  const { sourceDir, targetDir } = resolveT3ImportDirs({
+    environment,
+    env,
+    sourceDir: input.sourceDir,
+  });
+  if (importInProgress) {
+    return yield* new DesktopT3ImportError({
+      detail: "A T3 Code import is already running.",
     });
-  },
-);
+  }
+  importInProgress = true;
+  const mode = input.mode;
+  const run = Effect.gen(function* () {
+    updateProgress("inspecting", { mode, sourceDir, targetDir });
+    if (mode === "config_only") {
+      const result = yield* Effect.tryPromise({
+        try: () => importT3UserDataConfigOnly({ sourceDir, targetDir }),
+        catch: (cause) => {
+          const error = toImportError(cause);
+          updateProgress("failed", { mode, sourceDir, targetDir, error: error.message });
+          return error;
+        },
+      });
+      updateProgress("completed", { mode, sourceDir, targetDir });
+      yield* Effect.logInfo("Imported T3 Code settings", {
+        sourceDir,
+        targetDir,
+        copiedFiles: result.copiedFiles,
+        backupPaths: result.backupPaths,
+      });
+    } else {
+      const result = yield* Effect.tryPromise({
+        try: () =>
+          stageT3UserDataFullSnapshot({
+            sourceDir,
+            targetDir,
+            onProgress: (phase) => {
+              updateProgress(phase, { mode, sourceDir, targetDir });
+            },
+          }),
+        catch: (cause) => {
+          const error = toImportError(cause);
+          updateProgress("failed", { mode, sourceDir, targetDir, error: error.message });
+          return error;
+        },
+      });
+      updateProgress("ready_to_relaunch", { mode, sourceDir, targetDir });
+      yield* Effect.logInfo("Staged T3 Code data snapshot", {
+        sourceDir,
+        targetDir,
+        pendingDir: result.pendingDir,
+        copiedFiles: result.copiedFiles,
+        strippedTokenTables: result.strippedTokenTables,
+      });
+    }
+    return yield* Effect.tryPromise({
+      try: () => inspectT3ImportStatus(sourceDir, targetDir),
+      catch: toImportError,
+    });
+  });
+  return yield* run.pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        importInProgress = false;
+      }),
+    ),
+  );
+});

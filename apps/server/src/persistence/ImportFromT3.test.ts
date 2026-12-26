@@ -4,6 +4,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeWorkerThreads from "node:worker_threads";
 
 import { assert, describe, it } from "@effect/vitest";
 
@@ -11,11 +12,35 @@ import {
   defaultChaosCodeUserDataDir,
   defaultT3UserDataDir,
   formatT3UserDataSize,
+  importT3UserDataConfigOnly,
   importT3UserDataSnapshot,
+  inspectT3UserDataFast,
   scanT3UserData,
+  stageT3UserDataFullSnapshot,
   T3ImportSourceMissingError,
   T3ImportTargetExistsError,
 } from "./ImportFromT3.ts";
+
+const LIVE_WAL_WRITER_SOURCE = `
+const { workerData } = require("node:worker_threads");
+const { DatabaseSync } = require("node:sqlite");
+const db = new DatabaseSync(workerData.databasePath);
+db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; PRAGMA busy_timeout = 5000;");
+const insert = db.prepare("INSERT INTO projection_threads VALUES (?, ?, ?)");
+let index = 0;
+try {
+  while (Atomics.load(workerData.stop, 0) === 0) {
+    insert.run("live-" + index, "project-1", "Live " + index);
+    index += 1;
+    Atomics.store(workerData.writes, 0, index);
+  }
+} catch (error) {
+  Atomics.store(workerData.writes, 0, -1);
+  throw error;
+} finally {
+  db.close();
+}
+`;
 
 interface FileFingerprint {
   readonly mtimeNs: string;
@@ -217,6 +242,197 @@ describe("ImportFromT3", () => {
       assert.deepEqual(await fingerprint(sourceWalPath), walBefore);
       assert.deepEqual(await fingerprint(sourceShmPath), shmBefore);
     } finally {
+      fixture.writer.close();
+      await NodeFSP.rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it("inspects live T3 data with metadata only and copies nothing", async () => {
+    const fixture = await makeLiveWalsource();
+    try {
+      const sourceDbPath = NodePath.join(fixture.sourceDir, "statev2.sqlite");
+      const dbBefore = await fingerprint(sourceDbPath);
+      const walBefore = await fingerprint(`${sourceDbPath}-wal`);
+      const shmBefore = await fingerprint(`${sourceDbPath}-shm`);
+      const namesBefore = await fixture.sourceNames();
+
+      const inspection = await inspectT3UserDataFast(fixture.sourceDir, fixture.targetDir);
+
+      assert.isTrue(inspection.sourceExists);
+      assert.equal(inspection.sourceDir, fixture.sourceDir);
+      assert.equal(inspection.targetDir, fixture.targetDir);
+      assert.isAbove(inspection.databaseBytes, 0);
+      assert.isNumber(inspection.databaseModifiedAt);
+      assert.equal(inspection.attachmentBytes, "attachment-bytes-123".length);
+      assert.isTrue(inspection.hasSettings);
+      assert.isTrue(inspection.hasKeybindings);
+      assert.isTrue(inspection.hasThemes);
+      assert.isFalse(inspection.targetDatabaseExists);
+      assert.equal(inspection.targetDatabaseBytes, 0);
+      assert.isFalse(inspection.pendingImportReady);
+      for (const skipped of [
+        "auth_*",
+        "peer_environment_links",
+        "environment-id",
+        "secrets",
+        "server-runtime.json",
+      ]) {
+        assert.include(inspection.skippedFiles, skipped);
+      }
+
+      assert.deepEqual(await fixture.sourceNames(), namesBefore);
+      assert.deepEqual(await fingerprint(sourceDbPath), dbBefore);
+      assert.deepEqual(await fingerprint(`${sourceDbPath}-wal`), walBefore);
+      assert.deepEqual(await fingerprint(`${sourceDbPath}-shm`), shmBefore);
+      assert.isFalse(await exists(fixture.targetDir));
+    } finally {
+      fixture.writer.close();
+      await NodeFSP.rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it("imports only settings, keybindings, and themes in config_only mode", async () => {
+    const fixture = await makeLiveWalsource();
+    try {
+      const sourceDbPath = NodePath.join(fixture.sourceDir, "statev2.sqlite");
+      const dbBefore = await fingerprint(sourceDbPath);
+      const walBefore = await fingerprint(`${sourceDbPath}-wal`);
+      const shmBefore = await fingerprint(`${sourceDbPath}-shm`);
+      const attachmentBefore = await fingerprint(
+        NodePath.join(fixture.sourceDir, "attachments", "nested", "image.bin"),
+      );
+      await NodeFSP.mkdir(NodePath.join(fixture.targetDir, "attachments"), { recursive: true });
+      await NodeFSP.writeFile(
+        NodePath.join(fixture.targetDir, "settings.json"),
+        JSON.stringify({ theme: "old" }),
+      );
+      await NodeFSP.writeFile(
+        NodePath.join(fixture.targetDir, "attachments", "keep.bin"),
+        "keep-me",
+      );
+
+      const result = await importT3UserDataConfigOnly({
+        sourceDir: fixture.sourceDir,
+        targetDir: fixture.targetDir,
+      });
+
+      assert.sameMembers([...result.copiedFiles], ["settings.json", "keybindings.json", "themes"]);
+      assert.equal(result.copiedFiles.includes("statev2.sqlite"), false);
+      assert.equal(result.copiedFiles.includes("attachments"), false);
+      assert.equal(result.backupPaths.length, 1);
+      assert.match(result.backupPaths[0] ?? "", /settings\.json\.pre-import-.+\.bak$/);
+      assert.deepEqual(JSON.parse(await NodeFSP.readFile(result.backupPaths[0] ?? "", "utf8")), {
+        theme: "old",
+      });
+      assert.deepEqual(
+        JSON.parse(
+          await NodeFSP.readFile(NodePath.join(fixture.targetDir, "settings.json"), "utf8"),
+        ),
+        { theme: "dark" },
+      );
+      assert.isTrue(await exists(NodePath.join(fixture.targetDir, "keybindings.json")));
+      assert.isTrue(await exists(NodePath.join(fixture.targetDir, "themes", "nightfall.json")));
+      assert.isFalse(await exists(NodePath.join(fixture.targetDir, "statev2.sqlite")));
+      assert.isFalse(await exists(NodePath.join(fixture.targetDir, "statev2.sqlite-wal")));
+      assert.equal(
+        await NodeFSP.readFile(NodePath.join(fixture.targetDir, "attachments", "keep.bin"), "utf8"),
+        "keep-me",
+      );
+      assert.deepEqual(await fingerprint(sourceDbPath), dbBefore);
+      assert.deepEqual(await fingerprint(`${sourceDbPath}-wal`), walBefore);
+      assert.deepEqual(await fingerprint(`${sourceDbPath}-shm`), shmBefore);
+      assert.deepEqual(
+        await fingerprint(NodePath.join(fixture.sourceDir, "attachments", "nested", "image.bin")),
+        attachmentBefore,
+      );
+    } finally {
+      fixture.writer.close();
+      await NodeFSP.rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it("stages a full snapshot while another SQLite handle actively writes the live WAL", async () => {
+    const fixture = await makeLiveWalsource();
+    const progressPhases: Array<string> = [];
+    const stop = new Int32Array(new SharedArrayBuffer(4));
+    const writes = new Int32Array(new SharedArrayBuffer(4));
+    const liveWriter = new NodeWorkerThreads.Worker(LIVE_WAL_WRITER_SOURCE, {
+      eval: true,
+      workerData: {
+        databasePath: NodePath.join(fixture.sourceDir, "statev2.sqlite"),
+        stop,
+        writes,
+      },
+    });
+    let writerStopped = false;
+    const stopWriter = async () => {
+      if (writerStopped) return;
+      writerStopped = true;
+      Atomics.store(stop, 0, 1);
+      await new Promise<void>((resolve) => {
+        liveWriter.once("exit", () => resolve());
+      });
+    };
+    try {
+      let observedWrites = 0;
+      while ((observedWrites = Atomics.load(writes, 0)) === 0) {
+        Atomics.wait(writes, 0, 0, 5);
+      }
+      assert.isAbove(observedWrites, 0);
+      const writesBefore = Atomics.load(writes, 0);
+      const result = await stageT3UserDataFullSnapshot({
+        sourceDir: fixture.sourceDir,
+        targetDir: fixture.targetDir,
+        onProgress: (phase) => progressPhases.push(phase),
+      });
+      const writesAfter = Atomics.load(writes, 0);
+      await stopWriter();
+
+      assert.isAbove(writesAfter, writesBefore);
+      assert.include(progressPhases, "inspecting");
+      assert.include(progressPhases, "copying_database");
+      assert.include(progressPhases, "sanitizing_database");
+      assert.include(progressPhases, "copying_attachments");
+      assert.include(progressPhases, "copying_config");
+      assert.equal(progressPhases.at(-1), "ready_to_relaunch");
+      assert.isFalse(progressPhases.includes("failed"));
+      assert.isTrue(await exists(result.readyPath));
+      assert.isTrue(await exists(NodePath.join(result.pendingDir, "ready.json")));
+      assert.isTrue(await exists(result.databasePath));
+      assert.isFalse(await exists(`${result.databasePath}-wal`));
+      assert.isFalse(await exists(`${result.databasePath}-shm`));
+      assert.deepEqual(result.strippedTokenTables, [
+        "auth_connect_devices",
+        "auth_pairing_links",
+        "auth_sessions",
+      ]);
+
+      const imported = new NodeSqlite.DatabaseSync(result.databasePath, { readOnly: true });
+      try {
+        const integrity = imported.prepare("PRAGMA integrity_check").get() as {
+          readonly integrity_check?: string;
+        };
+        assert.equal(integrity.integrity_check, "ok");
+        const threadCount = imported
+          .prepare("SELECT COUNT(*) AS count FROM projection_threads")
+          .get() as { readonly count: number };
+        assert.isTrue(Number(threadCount.count) >= 3);
+        for (const table of [
+          "auth_pairing_links",
+          "auth_sessions",
+          "auth_connect_devices",
+        ] as const) {
+          const row = imported.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as {
+            readonly count: number;
+          };
+          assert.equal(row.count, 0);
+        }
+      } finally {
+        imported.close();
+      }
+      assert.isFalse(await exists(`${result.pendingDir}-wal`));
+    } finally {
+      if (!writerStopped) await liveWriter.terminate();
       fixture.writer.close();
       await NodeFSP.rm(fixture.root, { recursive: true, force: true });
     }

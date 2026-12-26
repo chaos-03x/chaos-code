@@ -37,6 +37,7 @@ import {
 } from "../ui/number-field";
 import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayout";
 import { DatabaseStorageNotice } from "./DatabaseStorageNotice";
+import { ChaosDataImportCard } from "./ChaosDataImportCard";
 import { AdvancedSettings } from "./AdvancedSettings";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
 import { SettingsScopeNotice } from "./SettingsScopeNotice";
@@ -924,7 +925,9 @@ export function StorageCleanupSections() {
     targets.length > 1 && settledLogsStatus === `${targetIdsKey}:true`
       ? gt`Mixed across selected machines`
       : undefined;
-  if (scope.kind === "project" || scope.kind === "checkout") return null;
+  if (scope.kind === "project" || scope.kind === "checkout") {
+    return <ChaosDataImportCard mode="settings" />;
+  }
   const update = (patch: Partial<StorageCleanupSettings>, options: SaveOptions) =>
     updateSettings({ storageCleanup: patch }, options);
   const databaseStorageNotice = (
@@ -942,6 +945,7 @@ export function StorageCleanupSections() {
           <StorageCleanupScopeNotice />
         </SettingsSection>
         {databaseStorageNotice}
+        <ChaosDataImportCard mode="settings" />
       </>
     );
   }
@@ -987,6 +991,7 @@ export function StorageCleanupSections() {
       </SettingsSection>
       <CleanupSection />
       {databaseStorageNotice}
+      <ChaosDataImportCard mode="settings" />
     </>
   );
 }

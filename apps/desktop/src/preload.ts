@@ -115,6 +115,12 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   chooseCustomFrontend: () => ipcRenderer.invoke(IpcChannels.CHOOSE_CUSTOM_FRONTEND_CHANNEL),
   getDatabaseMigrationProgress: () =>
     ipcRenderer.invoke(IpcChannels.GET_DATABASE_MIGRATION_PROGRESS_CHANNEL),
+  getT3ImportStatus: (sourceDir) =>
+    ipcRenderer.invoke(IpcChannels.T3_IMPORT_GET_STATUS_CHANNEL, sourceDir),
+  startT3Import: (input) => ipcRenderer.invoke(IpcChannels.T3_IMPORT_START_CHANNEL, input),
+  getT3ImportProgress: () => ipcRenderer.invoke(IpcChannels.T3_IMPORT_GET_PROGRESS_CHANNEL),
+  openChaosDataFolder: () => ipcRenderer.invoke(IpcChannels.OPEN_CHAOS_DATA_FOLDER_CHANNEL),
+  relaunchForT3Import: () => ipcRenderer.invoke(IpcChannels.RELAUNCH_FOR_T3_IMPORT_CHANNEL),
   getAppBranding: () => {
     const result = ipcRenderer.sendSync(IpcChannels.GET_APP_BRANDING_CHANNEL);
     if (typeof result !== "object" || result === null) {

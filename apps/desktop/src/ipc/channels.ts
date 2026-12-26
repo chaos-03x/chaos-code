@@ -162,6 +162,12 @@ export const COMPLETE_LEGACY_LOCAL_STORAGE_CHANNEL = "desktop:complete-legacy-lo
 
 export const RESTART_AUDIO_SERVICE_CHANNEL = "desktop:restart-audio-service";
 
+export const T3_IMPORT_GET_STATUS_CHANNEL = "desktop:t3-import-get-status";
+export const T3_IMPORT_START_CHANNEL = "desktop:t3-import-start";
+export const T3_IMPORT_GET_PROGRESS_CHANNEL = "desktop:t3-import-get-progress";
+export const OPEN_CHAOS_DATA_FOLDER_CHANNEL = "desktop:open-chaos-data-folder";
+export const RELAUNCH_FOR_T3_IMPORT_CHANNEL = "desktop:relaunch-for-t3-import";
+
 export const START_FILE_DRAG_CHANNEL = "desktop:start-file-drag";
 export const IS_CUSTOM_FRONTEND_CHANNEL = "desktop:is-custom-frontend";
 export const RESTORE_BUNDLED_FRONTEND_CHANNEL = "desktop:restore-bundled-frontend";
