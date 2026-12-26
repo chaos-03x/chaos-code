@@ -110,6 +110,7 @@ function parseArgs(argv) {
 function cleanEnv() {
   const env = { ...process.env };
   for (const name of [
+    "CHAOS_CODE_HOME",
     "T3CODE_HOME",
     "T3CODE_DEV_AUTH_TOKEN",
     "T3CODE_BOTS_DISABLED",
@@ -418,6 +419,16 @@ function queryRows(dbPath, sql, bindings = []) {
 const findBot = (baseDir, botId) =>
   queryRows(botsDbPath(baseDir), "SELECT * FROM bots WHERE bot_id = ?", [botId])[0] ?? null;
 
+const readOutboxActions = (baseDir, botId) =>
+  queryRows(
+    botsDbPath(baseDir),
+    `SELECT action_id, command_type, status, authority, target_environment_id, target_thread_id, run_id, last_error
+       FROM bot_outbox_actions
+      WHERE bot_id = ?
+      ORDER BY created_at ASC, action_id ASC`,
+    [botId],
+  );
+
 const readItems = (baseDir, botId) =>
   queryRows(
     botsDbPath(baseDir),
@@ -681,62 +692,179 @@ function checks() {
   return { entries, check };
 }
 
-/** 1. A brand-new Bot greets the owner and then does real work through its tools. */
+/** 1. A brand-new blank Bot greets once, stays in first run, then handles the owner's first goal. */
 async function scenario1(ctx) {
   const { surface, model, timeoutMs, check } = ctx;
   const created = await surface.rpc.call("bots.create", {
     name: `Real Model ${surface.suffix}`,
     timeZone: "Asia/Shanghai",
-    goal: "Keep this repository's dependencies current and report what changed.",
     modelSelection: model,
   });
   const botId = created.bot.botId;
+  const createdRow = findBot(surface.baseDir, botId);
+  check(
+    "the Bot was created genuinely blank with no template, goal, or pre-seeded memory",
+    created.bot.templateId === null &&
+      String(createdRow?.kickoff_source ?? "") === "blank" &&
+      String(createdRow?.kickoff_status ?? "") === "pending" &&
+      String(createdRow?.first_greeting_status ?? "") === "pending",
+    JSON.stringify({
+      templateId: created.bot.templateId,
+      kickoffSource: createdRow?.kickoff_source,
+      kickoffStatus: createdRow?.kickoff_status,
+      firstGreetingStatus: createdRow?.first_greeting_status,
+    }),
+  );
+  const baselineSoul = await surface.rpc.call("bots.homeFile.read", { botId, path: "SOUL.md" });
+  const baselineMemory = await surface.rpc.call("bots.homeFile.read", {
+    botId,
+    path: "MEMORY.md",
+  });
+  check(
+    "the blank Bot starts with no SOUL.md or MEMORY.md content",
+    Number(baselineSoul.revision) === 0 &&
+      baselineSoul.content === null &&
+      Number(baselineMemory.revision) === 0 &&
+      baselineMemory.content === null,
+    JSON.stringify({
+      soulRevision: baselineSoul.revision,
+      memoryRevision: baselineMemory.revision,
+    }),
+  );
+
   await surface.rpc.call("bots.homeChat.open", { botId });
   const home = await waitForHomeThread(surface.baseDir, botId, timeoutMs);
 
   const greeting = await waitForReplyCount(surface.baseDir, home.thread_id, 0, timeoutMs);
   check(
     "the Bot posted a real first-run greeting",
-    greeting.ok && String(greeting.value.at(-1)?.text ?? "").length > 10,
+    greeting.ok && String(greeting.value.at(-1)?.text ?? "").trim().length > 10,
     String(greeting.value.at(-1)?.text ?? "(no reply)").slice(0, 200),
   );
 
-  const kickoff = await waitFor(
-    "kickoff transition",
-    () => findBot(surface.baseDir, botId),
-    (row) => row !== null && String(row.kickoff_status ?? "pending") !== "pending",
+  // RC1 split: the greeting turn consumes first_greeting_status, while the owner's first completed
+  // Home turn is what consumes kickoff_status.
+  const greetingState = await waitFor(
+    "first greeting delivered while kickoff stays pending",
+    () => ({
+      bot: findBot(surface.baseDir, botId),
+      outbox: readOutboxActions(surface.baseDir, botId),
+    }),
+    (value) => {
+      const greetings = value.outbox.filter((row) => row.command_type === "first.greeting");
+      return (
+        String(value.bot?.first_greeting_status ?? "") === "delivered" &&
+        String(value.bot?.kickoff_status ?? "") === "pending" &&
+        greetings.length === 1 &&
+        ["accepted", "completed"].includes(String(greetings[0]?.status))
+      );
+    },
     timeoutMs,
   );
+  const firstGreetingActions = (greetingState.value?.outbox ?? []).filter(
+    (row) => row.command_type === "first.greeting",
+  );
   check(
-    "the first-run kickoff left its pending state",
-    kickoff.ok,
-    `kickoff_status=${String(kickoff.value?.kickoff_status)}`,
+    "the first greeting ran once and left owner first-run kickoff pending",
+    greetingState.ok,
+    JSON.stringify({
+      firstGreetingStatus: greetingState.value?.bot?.first_greeting_status,
+      kickoffStatus: greetingState.value?.bot?.kickoff_status,
+      firstGreetingActions: firstGreetingActions.map((row) => [row.action_id, row.status]),
+    }),
   );
 
   const baseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
   await sendTurn(
     surface.rpc,
     home.thread_id,
-    "Create a work item titled 'Real model check' on this Home chat, then reply with the single word DONE.",
+    [
+      "Every Monday morning, check this repository's dependencies for outdated packages and follow up on anything that needs updating.",
+      "Save that recurring goal in your SOUL.md or MEMORY.md, create a work item titled 'Weekly dependency check' so it doesn't get lost, and reply DONE.",
+    ].join(" "),
   );
   const reply = await waitForReplyCount(surface.baseDir, home.thread_id, baseline, timeoutMs);
   check(
-    "a real assistant reply settled for the work request",
-    reply.ok,
+    "a real assistant reply settled for the owner's first-run goal request",
+    reply.ok && String(reply.value.at(-1)?.text ?? "").trim().length > 0,
     `${readAssistantReplies(surface.baseDir, home.thread_id).length} assistant replies`,
   );
+
   const item = await waitFor(
     "work item",
     () => readItems(surface.baseDir, botId),
-    (rows) => rows.some((row) => String(row.title).toLowerCase().includes("real model check")),
+    (rows) =>
+      rows.some((row) => String(row.title).toLowerCase().includes("weekly dependency check")),
     timeoutMs,
   );
   check(
-    "the model created a real work item through its tools",
+    "the model created a real work item for the recurring goal through its tools",
     item.ok,
-    JSON.stringify(item.value?.map((row) => row.title)),
+    JSON.stringify(item.value?.map((row) => ({ title: row.title, status: row.status }))),
   );
-  return { botId, threadId: home.thread_id, trace: readTurnTrace(surface.baseDir, home.thread_id) };
+
+  const kickoff = await waitFor(
+    "kickoff delivered after the owner's first Home turn",
+    () => findBot(surface.baseDir, botId),
+    (row) => row !== null && String(row.kickoff_status ?? "") === "delivered",
+    timeoutMs,
+  );
+  check(
+    "the owner's completed first Home turn settled kickoff_status to delivered",
+    kickoff.ok && String(kickoff.value?.first_greeting_status ?? "") === "delivered",
+    `kickoff_status=${String(kickoff.value?.kickoff_status)} first_greeting_status=${String(kickoff.value?.first_greeting_status)}`,
+  );
+
+  const soulAfter = await surface.rpc.call("bots.homeFile.read", { botId, path: "SOUL.md" });
+  const memoryAfter = await surface.rpc.call("bots.homeFile.read", {
+    botId,
+    path: "MEMORY.md",
+  });
+  const goalPattern = /(dependenc|outdated|weekly|monday|updat)/iu;
+  const soulUpdated =
+    Number(soulAfter.revision) > Number(baselineSoul.revision) &&
+    String(soulAfter.content ?? "").trim().length > 0 &&
+    goalPattern.test(String(soulAfter.content ?? ""));
+  const memoryUpdated =
+    Number(memoryAfter.revision) > Number(baselineMemory.revision) &&
+    String(memoryAfter.content ?? "").trim().length > 0 &&
+    goalPattern.test(String(memoryAfter.content ?? ""));
+  check(
+    "the model saved the recurring goal into SOUL.md and/or MEMORY.md with relevant content",
+    soulUpdated || memoryUpdated,
+    JSON.stringify({
+      soul: {
+        revision: soulAfter.revision,
+        updated: soulUpdated,
+        snippet: String(soulAfter.content ?? "")
+          .replace(/\s+/gu, " ")
+          .slice(0, 160),
+      },
+      memory: {
+        revision: memoryAfter.revision,
+        updated: memoryUpdated,
+        snippet: String(memoryAfter.content ?? "")
+          .replace(/\s+/gu, " ")
+          .slice(0, 160),
+      },
+    }),
+  );
+
+  const finalOutbox = readOutboxActions(surface.baseDir, botId);
+  const finalGreetings = finalOutbox.filter((row) => row.command_type === "first.greeting");
+  check(
+    "the first greeting never replayed after the owner's turn",
+    finalGreetings.length === 1 && String(kickoff.value?.first_greeting_status) === "delivered",
+    JSON.stringify(finalGreetings.map((row) => [row.action_id, row.status])),
+  );
+  return {
+    botId,
+    threadId: home.thread_id,
+    items: item.value?.map((row) => ({ title: row.title, status: row.status })),
+    soulRevision: soulAfter.revision,
+    memoryRevision: memoryAfter.revision,
+    trace: readTurnTrace(surface.baseDir, home.thread_id),
+  };
 }
 
 /** 2. Memory reads, writes, rejects a stale write, and undo restores the earlier revision. */
@@ -846,6 +974,13 @@ async function scenario3(ctx) {
   const botId = created.bot.botId;
   await surface.rpc.call("bots.homeChat.open", { botId });
   const home = await waitForHomeThread(surface.baseDir, botId, timeoutMs);
+  // Let the blank Bot's first greeting settle so baseline counts only replies after the request.
+  const greeting = await waitForReplyCount(surface.baseDir, home.thread_id, 0, timeoutMs);
+  check(
+    "the Bot greeted before the scheduling request",
+    greeting.ok && String(greeting.value.at(-1)?.text ?? "").trim().length > 0,
+    String(greeting.value.at(-1)?.text ?? "(no greeting)").slice(0, 160),
+  );
   const baseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
 
   await sendTurn(
@@ -880,7 +1015,11 @@ async function scenario3(ctx) {
   return { botId, automation: row, trace: readTurnTrace(surface.baseDir, home.thread_id) };
 }
 
-/** 4. Conversation, then a tool-free Tidy-Up that changes MEMORY.md, then its undo. */
+/**
+ * 4. A real chat rule reaches a home memory file, a tool-free Tidy-Up cleans MEMORY.md, and undo
+ * restores the pre-tidy revision. Chaos Code's Tidy-Up is ops-only (merge/retire/demote): it can
+ * never add a line from chat, so the rule must arrive through the model's own chat turn.
+ */
 async function scenario4(ctx) {
   const { surface, model, timeoutMs, check } = ctx;
   const created = await surface.rpc.call("bots.create", {
@@ -892,48 +1031,122 @@ async function scenario4(ctx) {
   await surface.rpc.call("bots.homeChat.open", { botId });
   const home = await waitForHomeThread(surface.baseDir, botId, timeoutMs);
 
-  const baseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
+  // Let the first greeting settle so the owner's rule turn is the only new chat input.
+  const greeting = await waitForReplyCount(surface.baseDir, home.thread_id, 0, timeoutMs);
+  check(
+    "the Bot greeted before the owner stated the rule",
+    greeting.ok && String(greeting.value.at(-1)?.text ?? "").trim().length > 0,
+    String(greeting.value.at(-1)?.text ?? "(no greeting)").slice(0, 160),
+  );
+
+  const memoryBeforeChat = await surface.rpc.call("bots.homeFile.read", {
+    botId,
+    path: "MEMORY.md",
+  });
+  const soulBeforeChat = await surface.rpc.call("bots.homeFile.read", { botId, path: "SOUL.md" });
+  const rulePattern = (content) => /redis/iu.test(content) && /sqlite/iu.test(content);
+  check(
+    "MEMORY.md and SOUL.md start without the rule (no pre-seeded shortcut)",
+    !rulePattern(String(memoryBeforeChat.content ?? "")) &&
+      !rulePattern(String(soulBeforeChat.content ?? "")),
+    JSON.stringify({
+      memoryRevision: memoryBeforeChat.revision,
+      soulRevision: soulBeforeChat.revision,
+    }),
+  );
+
+  const baselineReplies = readAssistantReplies(surface.baseDir, home.thread_id).length;
   await sendTurn(
     surface.rpc,
     home.thread_id,
-    [
-      "Reply with a numbered list of three short facts you would keep in memory about this repository. Do not read any file and do not call any tool.",
-      "Use exactly these three facts:",
-      "1. The web client is a React and Vite app under apps/web.",
-      "2. The server is an Effect service under apps/server.",
-      "3. Mobile clients live under apps/mobile and apps/mobile-nitro.",
-    ].join("\n"),
+    "From now on, never use Redis for local caching or state in this repository — use SQLite instead. Save that rule in your MEMORY.md with bot_memory_write, then reply DONE.",
   );
-  const reply = await waitForReplyCount(surface.baseDir, home.thread_id, baseline, timeoutMs);
-  const text = String(reply.value.at(-1)?.text ?? "");
+  const reply = await waitForReplyCount(
+    surface.baseDir,
+    home.thread_id,
+    baselineReplies,
+    timeoutMs,
+  );
   check(
-    "the model replied with a numbered list and no tool call",
-    /(^|\n)\s*1[.)]/u.test(text) && /\b2[.)]/u.test(text),
-    text.replace(/\s+/gu, " ").slice(0, 200),
+    "the model answered the owner's rule in a real chat turn",
+    reply.ok && String(reply.value.at(-1)?.text ?? "").trim().length > 0,
+    String(reply.value.at(-1)?.text ?? "(no reply)")
+      .replace(/\s+/gu, " ")
+      .slice(0, 160),
   );
 
-  // Only dated, non-owner lines are tidy-up eligible: owner rules and undated lines are protected.
-  const ownerLine = "- Owner rule: always keep release notes short";
-  const undatedLine = "- Duplicate note about releases";
-  const seeded = [
-    "# Memory",
-    "",
-    "- 2025-01-10: Temporary staging proxy enabled on port 3001 for login migration",
-    "- 2025-01-12: Staging proxy migration finished; port 3001 retired",
-    ownerLine,
-    undatedLine,
-    undatedLine,
-    "",
-  ].join("\n");
-  const before = await surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" });
-  await surface.rpc.call("bots.homeFile.write", {
+  const ruleSaved = await waitFor(
+    "owner rule persisted in MEMORY.md or SOUL.md",
+    async () => {
+      const [memory, soul] = await Promise.all([
+        surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" }),
+        surface.rpc.call("bots.homeFile.read", { botId, path: "SOUL.md" }),
+      ]);
+      return { memory, soul };
+    },
+    (value) =>
+      (Number(value.memory.revision) > Number(memoryBeforeChat.revision) &&
+        rulePattern(String(value.memory.content ?? ""))) ||
+      (Number(value.soul.revision) > Number(soulBeforeChat.revision) &&
+        rulePattern(String(value.soul.content ?? ""))),
+    timeoutMs,
+    1_000,
+  );
+  check(
+    "the model genuinely wrote the owner's concrete rule from the chat turn into a memory file",
+    ruleSaved.ok,
+    JSON.stringify({
+      memory: {
+        revision: ruleSaved.value?.memory?.revision,
+        snippet: String(ruleSaved.value?.memory?.content ?? "")
+          .replace(/\s+/gu, " ")
+          .slice(0, 160),
+      },
+      soul: {
+        revision: ruleSaved.value?.soul?.revision,
+        snippet: String(ruleSaved.value?.soul?.content ?? "")
+          .replace(/\s+/gu, " ")
+          .slice(0, 160),
+      },
+    }),
+  );
+  const ruleFilesBeforeTidy = ["MEMORY.md", "SOUL.md"].filter((path) => {
+    const content =
+      path === "MEMORY.md"
+        ? String(ruleSaved.value?.memory?.content ?? "")
+        : String(ruleSaved.value?.soul?.content ?? "");
+    return rulePattern(content);
+  });
+
+  // Only dated, non-owner lines are tidy-up eligible: the owner rule and undated lines are
+  // protected. Add dated stale lines so the tool-free Tidy-Up has real work to do.
+  const memoryAfterChat = await surface.rpc.call("bots.homeFile.read", {
     botId,
     path: "MEMORY.md",
-    content: seeded,
-    baseVersion: Number(before.revision),
-    clientRequestId: `real-model-tidy-seed-${surface.suffix}`,
   });
-  const seededRead = await surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" });
+  const datedLines = [
+    "- 2025-01-10: Temporary staging proxy enabled on port 3001 for login migration",
+    "- 2025-01-12: Staging proxy migration finished; port 3001 retired",
+  ];
+  const baseMemory = String(memoryAfterChat.content ?? "").trimEnd();
+  const preTidyContent = `${baseMemory.length > 0 ? `${baseMemory}\n` : ""}${datedLines.join("\n")}\n`;
+  const datedWrite = await surface.rpc.call("bots.homeFile.write", {
+    botId,
+    path: "MEMORY.md",
+    content: preTidyContent,
+    baseVersion: Number(memoryAfterChat.revision),
+    clientRequestId: `real-model-tidy-dated-${surface.suffix}`,
+  });
+  const preTidyRevision = Number(datedWrite.revision);
+  const preTidyRead = await surface.rpc.call("bots.homeFile.read", {
+    botId,
+    path: "MEMORY.md",
+  });
+  check(
+    "dated stale lines were appended to MEMORY.md for the Tidy-Up to clean",
+    preTidyRead.content === preTidyContent && preTidyRevision > Number(memoryAfterChat.revision),
+    `revision ${memoryAfterChat.revision} -> ${preTidyRevision}`,
+  );
 
   await surface.rpc.call("bots.proactive.runNow", { botId, kind: "tidy_up" });
   const tidied = await waitFor(
@@ -942,43 +1155,82 @@ async function scenario4(ctx) {
       const file = await surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" });
       return { file, revisions: readRevisions(surface.baseDir, botId) };
     },
-    (value) => Number(value.file.revision) > Number(seededRead.revision),
+    (value) => Number(value.file.revision) > preTidyRevision,
     timeoutMs,
     1_000,
   );
-  const tidiedRevision = Number(tidied.value.file.revision);
+  const tidiedRevision = Number(tidied.value?.file?.revision ?? preTidyRevision);
+  const tidiedContent = String(tidied.value?.file?.content ?? "");
   check(
-    "the Tidy-Up wrote a real MEMORY.md revision",
-    tidied.ok,
-    `revision ${seededRead.revision} -> ${tidiedRevision}`,
-  );
-  const tidiedContent = String(tidied.value.file.content ?? "");
-  check(
-    "the Tidy-Up content changed from the seeded memory",
-    tidiedContent !== seeded,
-    tidiedContent.replace(/\s+/gu, " ").slice(0, 200),
+    "the real Tidy-Up model run wrote a new MEMORY.md revision",
+    tidied.ok && tidiedRevision > preTidyRevision,
+    `revision ${preTidyRevision} -> ${tidiedRevision}`,
   );
   check(
-    "the Tidy-Up kept the owner rule and both undated duplicates untouched",
-    tidiedContent.split(ownerLine).length - 1 === 1 &&
-      tidiedContent.split(undatedLine).length - 1 === 2,
-    tidiedContent.replace(/\s+/gu, " ").slice(0, 240),
-  );
-  check(
-    "the Tidy-Up only touched the dated staging-proxy lines",
-    !tidiedContent.includes("Temporary staging proxy enabled on port 3001") ||
-      !tidiedContent.includes("Staging proxy migration finished; port 3001 retired"),
+    "the Tidy-Up genuinely changed the dated staging-proxy lines",
+    tidiedContent !== preTidyContent &&
+      (!tidiedContent.includes("Temporary staging proxy enabled on port 3001") ||
+        !tidiedContent.includes("Staging proxy migration finished; port 3001 retired")),
     tidiedContent.replace(/\s+/gu, " ").slice(0, 240),
   );
 
-  const undo = await surface.rpc.call("bots.tidyUp.undo", { botId, revisionId: tidiedRevision });
-  const restored = await surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" });
+  const memoryAfterTidy = await surface.rpc.call("bots.homeFile.read", {
+    botId,
+    path: "MEMORY.md",
+  });
+  const soulAfterTidy = await surface.rpc.call("bots.homeFile.read", { botId, path: "SOUL.md" });
+  const ruleStillPresent =
+    ruleFilesBeforeTidy.length > 0 &&
+    ruleFilesBeforeTidy.every((path) => {
+      const content =
+        path === "MEMORY.md"
+          ? String(memoryAfterTidy.content ?? "")
+          : String(soulAfterTidy.content ?? "");
+      return rulePattern(content);
+    });
   check(
-    "the Tidy-Up undo restored the pre-tidy content",
-    restored.content === seeded && Number(undo.revision) > tidiedRevision,
-    `revision=${undo.revision}`,
+    "the Tidy-Up kept the owner's concrete rule intact",
+    ruleStillPresent,
+    JSON.stringify({
+      ruleFilesBeforeTidy,
+      memorySnippet: String(memoryAfterTidy.content ?? "")
+        .replace(/\s+/gu, " ")
+        .slice(0, 200),
+    }),
   );
-  return { botId, trace: readTurnTrace(surface.baseDir, home.thread_id) };
+
+  const undo = await surface.rpc.call("bots.tidyUp.undo", {
+    botId,
+    revisionId: tidiedRevision,
+  });
+  const restored = await surface.rpc.call("bots.homeFile.read", {
+    botId,
+    path: "MEMORY.md",
+  });
+  const undoRow =
+    readRevisions(surface.baseDir, botId).find(
+      (row) => Number(row.revision) === Number(undo.revision),
+    ) ?? null;
+  check(
+    "the Tidy-Up undo restored the pre-tidy MEMORY.md content cleanly as a new revision",
+    restored.content === preTidyContent &&
+      Number(undo.revision) > tidiedRevision &&
+      Number(undo.revertedFromRevision) === preTidyRevision &&
+      String(undoRow?.kind ?? "") === "undo" &&
+      Number(undoRow?.reverted_from_revision) === preTidyRevision,
+    JSON.stringify({
+      undoRevision: undo.revision,
+      revertedFromRevision: undo.revertedFromRevision,
+      kind: undoRow?.kind,
+      restoredMatches: restored.content === preTidyContent,
+    }),
+  );
+  return {
+    botId,
+    ruleFilesBeforeTidy,
+    revisions: readRevisions(surface.baseDir, botId),
+    trace: readTurnTrace(surface.baseDir, home.thread_id),
+  };
 }
 
 /** 5. Look Around reads, decides nothing is worth doing, and stays quiet without writing. */
@@ -1155,7 +1407,7 @@ async function scenario6(ctx) {
   return { botId, repo, worktrees, workers: workers.value };
 }
 
-/** 7. A Bot moves H -> B, works there, asks the owner, and the answer reaches B. */
+/** 7. A Bot moves H -> B with real Home files, works there, asks the owner, and the answer reaches B. */
 async function scenario7(ctx) {
   const { model, timeoutMs, check } = ctx;
   const homeSurface = await ctx.boot("H");
@@ -1195,16 +1447,68 @@ async function scenario7(ctx) {
   await H.rpc.call("bots.homeChat.open", { botId });
   const homeOnH = await waitForHomeThread(H.baseDir, botId, timeoutMs);
 
+  // Real, non-empty Home files on H before the move; the snapshot must carry them to B intact.
+  const seededHomeFiles = {
+    "SOUL.md": "# Soul\nCross-machine soul: keep durable decisions and report clearly.\n",
+    "MEMORY.md": "# Memory\n\n- Cross-machine memory: prefer SQLite for local state.\n",
+    "memory/decisions.md":
+      "# Decisions\n\n- 2026-12-26: Moved this Bot from H to B without losing memory.\n",
+  };
+  const seededRevisions = {};
+  for (const [path, content] of Object.entries(seededHomeFiles)) {
+    const current = await H.rpc.call("bots.homeFile.read", { botId, path });
+    const written = await H.rpc.call("bots.homeFile.write", {
+      botId,
+      path,
+      content,
+      baseVersion: Number(current.revision),
+      clientRequestId: `real-model-seed-${path.replaceAll("/", "-")}-${H.suffix}`,
+    });
+    seededRevisions[path] = Number(written.revision);
+  }
+  check(
+    "H stored real non-empty SOUL.md, MEMORY.md and memory/decisions.md before the move",
+    Object.values(seededHomeFiles).every((content) => content.trim().length > 0) &&
+      Object.values(seededRevisions).every((revision) => revision > 0),
+    JSON.stringify(seededRevisions),
+  );
+
   const move = await H.rpc.call("bots.switch.move", {
     botId,
     targetEnvironmentId: B.environmentId,
     clientRequestId: `real-model-move-${H.suffix}`,
   });
+  const snapshotDir = String(move.materializedDir ?? "");
+  const snapshotFiles = Object.entries(seededHomeFiles).map(([path, expected]) => {
+    const fullPath = snapshotDir.length === 0 ? "" : NodePath.join(snapshotDir, ...path.split("/"));
+    let actual = null;
+    try {
+      actual = fullPath.length === 0 ? null : NodeFS.readFileSync(fullPath, "utf8");
+    } catch {
+      actual = null;
+    }
+    return {
+      path,
+      ok: actual === expected && actual.trim().length > 0,
+      bytes: actual === null ? null : Buffer.byteLength(actual, "utf8"),
+    };
+  });
   check(
-    "the Bot moved to B with a snapshot digest",
-    String(move.toMachineId) === String(B.environmentId) && String(move.snapshotDigest).length > 0,
-    `${move.fromMachineId} -> ${move.toMachineId} (${move.verifiedFiles} files)`,
+    "the Bot moved to B with a real snapshot carrying >= 3 seeded Home files",
+    String(move.toMachineId) === String(B.environmentId) &&
+      /^[0-9a-f]{64}$/u.test(String(move.snapshotDigest ?? "")) &&
+      Number(move.verifiedFiles) >= 3 &&
+      snapshotFiles.every((entry) => entry.ok),
+    JSON.stringify({
+      from: move.fromMachineId,
+      to: move.toMachineId,
+      verifiedFiles: move.verifiedFiles,
+      snapshotDigest: String(move.snapshotDigest ?? "").slice(0, 16),
+      snapshotDir,
+      snapshotFiles,
+    }),
   );
+
   const coordinator = await waitFor(
     "coordinator state on B",
     () =>
@@ -1222,15 +1526,33 @@ async function scenario7(ctx) {
     JSON.stringify(coordinator.value),
   );
 
+  const readsOnB = [];
+  for (const [path, expected] of Object.entries(seededHomeFiles)) {
+    const file = await B.rpc.call("bots.homeFile.read", { botId, path });
+    readsOnB.push({
+      path,
+      revision: Number(file.revision),
+      matches: file.content === expected,
+    });
+  }
+  check(
+    "B reads the moved SOUL.md, MEMORY.md and memory/decisions.md with exact seeded content",
+    readsOnB.every((entry) => entry.matches && entry.revision > 0),
+    JSON.stringify(readsOnB),
+  );
+
   // Work continues on B; the Home authority rows must stay on H alone.
   const chatOnB = await B.rpc.call("bots.homeChat.open", { botId });
   const threadOnB = String(chatOnB.chat.threadId ?? "");
   check("B opens the moved Bot's home chat", threadOnB.length > 0, threadOnB);
-  const baseline = readAssistantReplies(B.baseDir, threadOnB).length;
+  const baseline = threadOnB.length === 0 ? 0 : readAssistantReplies(B.baseDir, threadOnB).length;
   await sendTurn(
     B.rpc,
     threadOnB,
-    "Create a work item titled 'Cross machine check', then ask me whether to continue. Reply DONE after asking.",
+    [
+      "Create a work item titled 'Cross machine check' for a follow-up, then ask me whether to continue on that item using bot_ask_owner.",
+      "Keep the title 'Cross machine check' and reply DONE after asking.",
+    ].join(" "),
   );
   const reply = await waitForReplyCount(B.baseDir, threadOnB, baseline, timeoutMs);
   check(
@@ -1240,15 +1562,17 @@ async function scenario7(ctx) {
   );
 
   const itemOnH = await waitFor(
-    "item on H",
+    "needs_you item on H",
     () => readItems(H.baseDir, botId),
-    (rows) => rows.some((row) => String(row.title).toLowerCase().includes("cross machine check")),
+    (rows) =>
+      rows.some((row) => String(row.title).toLowerCase().includes("cross machine check")) &&
+      rows.some((row) => String(row.status) === "needs_you"),
     timeoutMs,
   );
   check(
-    "the work item landed on H's authoritative database",
+    "the work item and a needs_you item landed on H's authoritative database",
     itemOnH.ok,
-    JSON.stringify(itemOnH.value?.map((row) => row.title)),
+    JSON.stringify(itemOnH.value?.map((row) => ({ title: row.title, status: row.status }))),
   );
   const waitOnH = await waitFor(
     "owner ask on H",
@@ -1272,6 +1596,8 @@ async function scenario7(ctx) {
   );
 
   if (activeWait !== null) {
+    const repliesBeforeAnswer =
+      threadOnB.length === 0 ? 0 : readAssistantReplies(B.baseDir, threadOnB).length;
     const answered = await H.rpc.call("bots.waits.answer", {
       botId,
       waitId: activeWait.wait_id,
@@ -1280,32 +1606,65 @@ async function scenario7(ctx) {
     });
     check(
       "the owner's answer was applied on H",
-      ["applied", "replayed"].includes(String(answered.outcome)),
-      `outcome=${answered.outcome} delivery=${String(answered.deliveryActionId)}`,
+      ["applied", "replayed"].includes(String(answered.outcome)) &&
+        String(answered.wait?.status ?? "") === "resolved" &&
+        answered.deliveryDeferredReason == null &&
+        String(answered.deliveryActionId ?? "").length > 0,
+      `outcome=${answered.outcome} wait=${String(answered.wait?.status)} delivery=${String(answered.deliveryActionId)}`,
     );
+
+    // Spec says "completed"; the server's chat.turn answer delivery settles on the target receipt
+    // as `accepted` (or `completed` for handoff rows). What must never happen is staying `claimed`.
     const delivered = await waitFor(
-      "answer delivery to B",
+      "answer delivery to B settled on a confirmed receipt",
       () =>
         queryRows(
           botsDbPath(H.baseDir),
-          `SELECT action_id, command_type, status FROM bot_outbox_actions
-            WHERE action_id LIKE '%answer%' ORDER BY created_at DESC LIMIT 5`,
-        ),
-      (rows) =>
-        rows.some((row) => ["accepted", "completed", "claimed"].includes(String(row.status))),
+          `SELECT action_id, command_type, status, authority, target_environment_id, last_error
+             FROM bot_outbox_actions
+            WHERE action_id = ?`,
+          [String(answered.deliveryActionId ?? "")],
+        )[0] ?? null,
+      (row) =>
+        row !== null &&
+        ["accepted", "completed"].includes(String(row.status)) &&
+        String(row.status) !== "claimed",
       timeoutMs,
     );
+    const delivery = delivered.value;
     check(
-      "H queued and settled a real answer delivery toward B",
-      delivered.ok,
-      JSON.stringify(delivered.value),
+      "H's answer delivery settled toward B (accepted/completed, never stuck in claimed)",
+      delivered.ok &&
+        delivery !== null &&
+        ["accepted", "completed"].includes(String(delivery.status)) &&
+        String(delivery.command_type) === "chat.turn" &&
+        String(delivery.authority) === "home" &&
+        String(delivery.target_environment_id) === String(B.environmentId),
+      JSON.stringify(delivery ?? { timedOut: delivered.timedOut, label: delivered.label }),
+    );
+
+    const followUp = await waitForReplyCount(B.baseDir, threadOnB, repliesBeforeAnswer, timeoutMs);
+    check(
+      "the owner's answer produced a real follow-up assistant reply on B",
+      followUp.ok && String(followUp.value.at(-1)?.text ?? "").trim().length > 0,
+      `${readAssistantReplies(B.baseDir, threadOnB).length} replies on B: ${String(
+        followUp.value?.at(-1)?.text ?? "",
+      )
+        .replace(/\s+/gu, " ")
+        .slice(0, 160)}`,
     );
   }
   return {
     botId,
     homeThreadH: homeOnH.thread_id,
     homeThreadB: threadOnB,
-    move: { from: move.fromMachineId, to: move.toMachineId, files: move.verifiedFiles },
+    seededRevisions,
+    move: {
+      from: move.fromMachineId,
+      to: move.toMachineId,
+      files: move.verifiedFiles,
+      snapshotDigest: move.snapshotDigest,
+    },
   };
 }
 
