@@ -1223,9 +1223,11 @@ function RightPanelTab(
               className="cursor-pointer flex min-w-0 items-center before:absolute before:inset-0 before:-z-10 before:rounded-md"
               aria-pressed={props.active || props.selected}
               aria-label={
-                tabActivityState === null
-                  ? undefined
-                  : gt`${{ title }}, ${{ state: messages(SIDE_CHAT_STATE_LABELS[tabActivityState]) }}`
+                surface.kind === "bot_home"
+                  ? title
+                  : tabActivityState === null
+                    ? undefined
+                    : gt`${{ title }}, ${{ state: messages(SIDE_CHAT_STATE_LABELS[tabActivityState]) }}`
               }
               onPointerEnter={
                 props.active ? undefined : () => preloadRightPanelSurface(surface.kind)
@@ -1233,16 +1235,18 @@ function RightPanelTab(
               onFocus={props.active ? undefined : () => preloadRightPanelSurface(surface.kind)}
               onClick={(event) => onActivate(surface, event.shiftKey)}
             >
-              <span
-                className={cn("truncate", isPreviewFileSurface(surface) && "italic")}
-                dir={
-                  sideChatTitle === null && surface.kind !== "device"
-                    ? undefined
-                    : textDirection(title)
-                }
-              >
-                {title}
-              </span>
+              {surface.kind !== "bot_home" ? (
+                <span
+                  className={cn("truncate", isPreviewFileSurface(surface) && "italic")}
+                  dir={
+                    sideChatTitle === null && surface.kind !== "device"
+                      ? undefined
+                      : textDirection(title)
+                  }
+                >
+                  {title}
+                </span>
+              ) : null}
             </button>
           }
           label={

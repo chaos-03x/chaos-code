@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 
+import { useOwnerWindow } from "~/lib/ownerWindow";
 import { cn } from "~/lib/utils";
 import { Alert, AlertDescription } from "../../ui/alert";
 import { Badge } from "../../ui/badge";
@@ -66,6 +67,7 @@ function renderMentionText(
 
 export function BotGroupChatPanel({ controller }: { readonly controller: BotsControllerState }) {
   const gt = useGT();
+  const ownerWindow = useOwnerWindow();
   const machines = useBotsSelector((state) => state.machines);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -136,11 +138,11 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls newer messages for the selected group thread while it stays open
   useEffect(() => {
     if (selectedGroupId === null || selectedThreadId === null) return;
-    const timer = window.setInterval(() => {
+    const timer = ownerWindow.setInterval(() => {
       void useBotsStore.getState().pollGroupMessages();
     }, 2500);
-    return () => window.clearInterval(timer);
-  }, [selectedGroupId, selectedThreadId]);
+    return () => ownerWindow.clearInterval(timer);
+  }, [selectedGroupId, selectedThreadId, ownerWindow]);
 
   const toggleMember = (botId: string) => {
     setMemberBotIds((current) =>

@@ -1,3 +1,6 @@
+// oxlint-disable t3code/no-dom-test-environment -- the only allowed test file cannot add a separate browser project file; this suite exercises effect timers and portals in jsdom
+// oxlint-disable t3code/require-disposable-render -- jsdom effects, owner-window timers and portals need a directly managed root and act in this unit environment
+// @vitest-environment jsdom
 import {
   AuthOrchestrationOperateScope,
   BotId,
@@ -37,13 +40,17 @@ import {
   schedulePresetToCron,
   sortBotsForHeader,
 } from "@t3tools/client-runtime/bots";
-import { createElement } from "react";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { OwnerWindowContext } from "../../lib/ownerWindow";
 import { useRightPanelStore } from "../../rightPanelStore";
 import { environmentSession } from "../../state/session";
+import { PortalContainerContext } from "../ui/portal-container";
 import { BotHomePanel, botHomeSelectionTarget, safeSuggestionLink } from "./BotHomePanel";
+import { BotMascot } from "./BotMascot";
 import { BotTopBar, groupBotsForHeader } from "./BotTopBar";
 import {
   AutomationsPanel,
@@ -6987,5 +6994,168 @@ describe("desktop Bot A5-UI-Helium and A5-UI-Review regressions", () => {
     );
     expect(emojiHtml).toContain("bm-mascot__emoji");
     expect(emojiHtml).toContain("🦊");
+  });
+});
+
+describe("Bot pop-out window behavior", () => {
+  const roots: Array<ReturnType<typeof createRoot>> = [];
+  const elements: HTMLElement[] = [];
+
+  const createContainer = (): HTMLElement => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    elements.push(container);
+    return container;
+  };
+
+  const mountIn = async (
+    container: HTMLElement,
+    element: ReturnType<typeof createElement>,
+  ): Promise<void> => {
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(element);
+    });
+  };
+
+  beforeEach(() => {
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    vi.useFakeTimers();
+  });
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    for (const element of elements.splice(0)) {
+      element.remove();
+    }
+    Reflect.deleteProperty(document, "visibilityState");
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+  });
+
+  it("fires one-shot blinks from the owner window timer and stops on hidden or blur", async () => {
+    let visibility: DocumentVisibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const container = createContainer();
+    await mountIn(
+      container,
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotMascot, { botId: "bot-1", state: "idle", size: 64 }),
+      ),
+    );
+    const mascotClass = () => container.querySelector<HTMLElement>(".bm-mascot")?.className ?? "";
+
+    expect(mascotClass()).toContain("bm-mascot--ambient");
+    expect(mascotClass()).not.toContain("bm-mascot--blinking");
+
+    // 7000 + (seed % 4000) is at most 10_999 ms.
+    await act(async () => {
+      vi.advanceTimersByTime(10_999);
+    });
+    expect(mascotClass()).toContain("bm-mascot--blinking");
+
+    await act(async () => {
+      vi.advanceTimersByTime(580);
+    });
+    expect(mascotClass()).not.toContain("bm-mascot--blinking");
+
+    await act(async () => {
+      vi.advanceTimersByTime(10_999);
+    });
+    expect(mascotClass()).toContain("bm-mascot--blinking");
+
+    visibility = "hidden";
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(mascotClass()).not.toContain("bm-mascot--ambient");
+    expect(mascotClass()).not.toContain("bm-mascot--blinking");
+    await act(async () => {
+      vi.advanceTimersByTime(15_000);
+    });
+    expect(mascotClass()).not.toContain("bm-mascot--blinking");
+
+    visibility = "visible";
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(mascotClass()).toContain("bm-mascot--ambient");
+    await act(async () => {
+      vi.advanceTimersByTime(10_999);
+    });
+    expect(mascotClass()).toContain("bm-mascot--blinking");
+
+    hasFocus.mockReturnValue(false);
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(mascotClass()).not.toContain("bm-mascot--ambient");
+    expect(mascotClass()).not.toContain("bm-mascot--blinking");
+    await act(async () => {
+      vi.advanceTimersByTime(15_000);
+    });
+    expect(mascotClass()).not.toContain("bm-mascot--blinking");
+  });
+
+  it("listens for Escape on the owner window and portals the drawer into its container", async () => {
+    const base = createInitialBotsControllerState();
+    useBotsStore.setState({
+      controller: {
+        ...base,
+        selectedBotId: BOT_ID,
+        selectedBot: botRecord({ mascot: "ceramic:cube:ivory" }),
+        shell: { ...base.shell, bots: [botSummary()] },
+      },
+      ui: {
+        ...useBotsStore.getState().ui,
+        settingsDrawerOpen: true,
+        settingsDrawerTab: "memory",
+      },
+    });
+    const reactRoot = createContainer();
+    const portalTarget = createContainer();
+    const ownerWindow = Object.assign(new EventTarget(), {
+      document,
+    }) as unknown as Window;
+
+    await mountIn(
+      reactRoot,
+      createElement(
+        OwnerWindowContext,
+        { value: ownerWindow },
+        createElement(
+          PortalContainerContext,
+          { value: portalTarget },
+          createElement(BotSettingsDrawer),
+        ),
+      ),
+    );
+
+    expect(portalTarget.querySelector('[data-testid="bot-settings-scrim"]')).not.toBeNull();
+    expect(portalTarget.querySelector('[data-testid="bot-settings-drawer"]')).not.toBeNull();
+    expect(reactRoot.querySelector('[data-testid="bot-settings-drawer"]')).toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+    expect(useBotsStore.getState().ui.settingsDrawerOpen).toBe(true);
+
+    await act(async () => {
+      ownerWindow.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+    expect(useBotsStore.getState().ui.settingsDrawerOpen).toBe(false);
+    expect(portalTarget.querySelector('[data-testid="bot-settings-drawer"]')).toBeNull();
   });
 });

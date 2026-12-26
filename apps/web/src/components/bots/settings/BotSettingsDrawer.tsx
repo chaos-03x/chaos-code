@@ -1,10 +1,13 @@
 import { useGT } from "gt-react";
 import { SettingsIcon, XIcon } from "lucide-react";
 import { useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 
+import { isElementOfAnyWindow, useOwnerWindow } from "~/lib/ownerWindow";
 import { cn } from "~/lib/utils";
 import { BotMascot } from "../BotMascot";
 import { useBotsSelector, useBotsStore, type BotSettingsDrawerTab } from "../useBotsController";
+import { usePortalContainer } from "../../ui/portal-container";
 import { BotAutomationsPanel } from "./BotAutomationsPanel";
 import { BotBackupImportPanel } from "./BotBackupImportPanel";
 import { BotConnectorsPanel } from "./BotConnectorsPanel";
@@ -43,30 +46,36 @@ export function BotSettingsDrawer() {
   const machines = useBotsSelector((state) => state.machines);
   const selectedBot = controller.selectedBot;
   const dialogRef = useRef<HTMLElement | null>(null);
+  const ownerWindow = useOwnerWindow();
+  const portalContainer = usePortalContainer();
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores focus, moves initial focus and listens for Escape while the external settings drawer is open
   useEffect(() => {
     if (!open) return;
+    const activeElement = ownerWindow.document.activeElement;
+    const focusedElement = isElementOfAnyWindow(activeElement)
+      ? (activeElement as HTMLElement)
+      : null;
     const previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      focusedElement !== null && typeof focusedElement.focus === "function" ? focusedElement : null;
     const onKeyDown = (event: KeyboardEvent) => {
       if (
         event.key !== "Escape" ||
         event.defaultPrevented ||
         event.isComposing ||
-        (event.target instanceof Element && event.target.closest('[data-slot="dialog-popup"]'))
+        (isElementOfAnyWindow(event.target) && event.target.closest('[data-slot="dialog-popup"]'))
       ) {
         return;
       }
       useBotsStore.getState().closeSettingsDrawer();
     };
-    window.addEventListener("keydown", onKeyDown);
+    ownerWindow.addEventListener("keydown", onKeyDown);
     const initial =
       dialogRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ??
       dialogRef.current;
     initial?.focus();
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
+      ownerWindow.removeEventListener("keydown", onKeyDown);
       if (
         previouslyFocused !== null &&
         previouslyFocused.isConnected &&
@@ -75,7 +84,7 @@ export function BotSettingsDrawer() {
         previouslyFocused.focus();
       }
     };
-  }, [open]);
+  }, [open, ownerWindow]);
 
   if (!open || selectedBot === null) return null;
   const close = () => useBotsStore.getState().closeSettingsDrawer();
@@ -85,7 +94,7 @@ export function BotSettingsDrawer() {
     if (selected !== null) await useBotsStore.getState().refreshSelectedBot();
   };
 
-  return (
+  const drawer = (
     <div
       className="fixed inset-0 z-50 flex justify-end bg-black/30"
       role="presentation"
@@ -201,6 +210,7 @@ export function BotSettingsDrawer() {
       </aside>
     </div>
   );
+  return portalContainer != null ? createPortal(drawer, portalContainer) : drawer;
 }
 
 export function BotSettingsGroupChat() {

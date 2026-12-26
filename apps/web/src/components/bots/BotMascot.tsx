@@ -26,6 +26,8 @@ import {
   type ReactElement,
 } from "react";
 
+import { useOwnerWindow } from "~/lib/ownerWindow";
+
 import "./BotMascot.css";
 
 export const DEFAULT_BOT_MASCOT_SIZE = 32;
@@ -144,28 +146,43 @@ function clampUnit(value: number): number {
   return Math.min(1, Math.max(-1, value));
 }
 
-const reducedMotionListeners = new Set<() => void>();
-let reducedMotionQuery: MediaQueryList | null = null;
-
-function subscribeReducedMotion(onChange: () => void): () => void {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-    return () => undefined;
-  }
-  if (reducedMotionQuery === null) {
-    reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
-    reducedMotionQuery.addEventListener("change", () => {
-      for (const listener of reducedMotionListeners) listener();
-    });
-  }
-  reducedMotionListeners.add(onChange);
-  return () => {
-    reducedMotionListeners.delete(onChange);
-  };
+interface ReducedMotionStore {
+  readonly subscribe: (onChange: () => void) => () => void;
+  readonly getSnapshot: () => boolean;
 }
 
-function getReducedMotionSnapshot(): boolean {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
-  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const reducedMotionStores = new WeakMap<Window, ReducedMotionStore>();
+
+function reducedMotionStoreFor(view: Window): ReducedMotionStore {
+  const existing = reducedMotionStores.get(view);
+  if (existing !== undefined) return existing;
+  const listeners = new Set<() => void>();
+  let query: MediaQueryList | null = null;
+  const openQuery = () => {
+    if (query === null && typeof view.matchMedia === "function") {
+      query = view.matchMedia("(prefers-reduced-motion: reduce)");
+      query.addEventListener("change", () => {
+        for (const listener of listeners) listener();
+      });
+    }
+    return query;
+  };
+  const store: ReducedMotionStore = {
+    subscribe(onChange) {
+      if (typeof view.matchMedia !== "function") return () => undefined;
+      openQuery();
+      listeners.add(onChange);
+      return () => {
+        listeners.delete(onChange);
+      };
+    },
+    getSnapshot() {
+      if (typeof view.matchMedia !== "function") return false;
+      return openQuery()?.matches ?? false;
+    },
+  };
+  reducedMotionStores.set(view, store);
+  return store;
 }
 
 function getServerReducedMotionSnapshot(): boolean {
@@ -335,10 +352,12 @@ export function BotMascot({
   label,
 }: BotMascotProps): ReactElement {
   const generatedId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const ownerWindow = useOwnerWindow();
   const rootRef = useRef<HTMLSpanElement | null>(null);
+  const reducedMotionStore = reducedMotionStoreFor(ownerWindow);
   const systemReducedMotion = useSyncExternalStore(
-    subscribeReducedMotion,
-    getReducedMotionSnapshot,
+    reducedMotionStore.subscribe,
+    reducedMotionStore.getSnapshot,
     getServerReducedMotionSnapshot,
   );
   const [gaze, setGaze] = useState<{ readonly yaw: number; readonly pitch: number }>(() => ({
@@ -346,6 +365,7 @@ export function BotMascot({
     pitch: DEFAULT_BOT_MASCOT_PITCH,
   }));
   const [ambientActive, setAmbientActive] = useState(false);
+  const [blinking, setBlinking] = useState(false);
   const seedText = botId ?? name ?? (mascot?.trim() || "bot");
   const resolvedAppearance = appearance ?? parseBotMascot(mascot, seedText);
   const resolvedState: BotMascotState =
@@ -374,15 +394,13 @@ export function BotMascot({
   const shape = frame.shape;
   const glaze = frame.glaze;
   const seed = hashBotMascotSeed(`${seedText}:${frame.appearance.shape}:${frame.appearance.glaze}`);
-  const blinkDuration = 7 + (seed % 4000) / 1000;
-  const blinkDelay = -((seed % 53) / 10);
   const bodyGradientId = `bm-body-${generatedId}`;
   const clipId = `bm-clip-${generatedId}`;
   const pointerGazeActive = allowPointerGaze && frame.allowPointerGaze;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps pointer gaze in step with window pointermove while mounted
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps pointer gaze in step with the owner window's pointermove while mounted
   useEffect(() => {
-    if (!pointerGazeActive || typeof window === "undefined") return;
+    if (!pointerGazeActive || typeof ownerWindow.requestAnimationFrame !== "function") return;
     let raf = 0;
     let pending = false;
     let nextYaw = DEFAULT_BOT_MASCOT_YAW;
@@ -398,30 +416,38 @@ export function BotMascot({
       nextPitch = clampUnit((event.clientY - centerY) / (rect.height * 2.4 + 110));
       if (pending) return;
       pending = true;
-      raf = requestAnimationFrame(() => {
+      raf = ownerWindow.requestAnimationFrame(() => {
         pending = false;
         setGaze({ yaw: nextYaw, pitch: nextPitch });
       });
     };
-    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    ownerWindow.addEventListener("pointermove", onPointerMove, { passive: true });
     return () => {
-      window.removeEventListener("pointermove", onPointerMove);
-      if (raf !== 0) cancelAnimationFrame(raf);
+      ownerWindow.removeEventListener("pointermove", onPointerMove);
+      if (raf !== 0) ownerWindow.cancelAnimationFrame(raf);
     };
-  }, [pointerGazeActive]);
+  }, [pointerGazeActive, ownerWindow]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pauses ambient loops while the mascot is offscreen or the window is unfocused
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pauses ambient motion while the mascot is offscreen or the owner window is unfocused
   useEffect(() => {
-    if (!frame.allowMotion || typeof window === "undefined") return;
+    if (!frame.allowMotion) return;
     const node = rootRef.current;
-    if (node === null) return;
+    const doc = ownerWindow.document;
+    if (node === null || doc === undefined || typeof ownerWindow.addEventListener !== "function") {
+      return;
+    }
     let visible = true;
     let focused = true;
     const update = () => setAmbientActive(visible && focused);
+    const IntersectionObserverCtor = (
+      ownerWindow as unknown as {
+        readonly IntersectionObserver?: typeof IntersectionObserver;
+      }
+    ).IntersectionObserver;
     const observer =
-      typeof IntersectionObserver === "function"
-        ? new IntersectionObserver(
-            (entries) => {
+      typeof IntersectionObserverCtor === "function"
+        ? new IntersectionObserverCtor(
+            (entries: IntersectionObserverEntry[]) => {
               visible = entries.some((entry) => entry.isIntersecting);
               update();
             },
@@ -430,20 +456,49 @@ export function BotMascot({
         : null;
     observer?.observe(node);
     const syncFocus = () => {
-      focused = document.visibilityState !== "hidden" && document.hasFocus();
+      focused =
+        doc.visibilityState !== "hidden" && (typeof doc.hasFocus !== "function" || doc.hasFocus());
       update();
     };
     syncFocus();
-    window.addEventListener("focus", syncFocus);
-    window.addEventListener("blur", syncFocus);
-    document.addEventListener("visibilitychange", syncFocus);
+    ownerWindow.addEventListener("focus", syncFocus);
+    ownerWindow.addEventListener("blur", syncFocus);
+    doc.addEventListener("visibilitychange", syncFocus);
     return () => {
       observer?.disconnect();
-      window.removeEventListener("focus", syncFocus);
-      window.removeEventListener("blur", syncFocus);
-      document.removeEventListener("visibilitychange", syncFocus);
+      ownerWindow.removeEventListener("focus", syncFocus);
+      ownerWindow.removeEventListener("blur", syncFocus);
+      doc.removeEventListener("visibilitychange", syncFocus);
     };
-  }, [frame.allowMotion]);
+  }, [frame.allowMotion, ownerWindow]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- drives one-shot idle blinks from an owner-window timer while visible and focused
+  useEffect(() => {
+    if (!ambientActive || !frame.allowBlink || !frame.allowMotion) return;
+    if (typeof ownerWindow.setTimeout !== "function") return;
+    let blinkTimer: number | null = null;
+    let clearTimer: number | null = null;
+    const scheduleNext = () => {
+      blinkTimer = ownerWindow.setTimeout(
+        () => {
+          blinkTimer = null;
+          setBlinking(true);
+          clearTimer = ownerWindow.setTimeout(() => {
+            clearTimer = null;
+            setBlinking(false);
+            scheduleNext();
+          }, 580);
+        },
+        7000 + (seed % 4000),
+      );
+    };
+    scheduleNext();
+    return () => {
+      if (blinkTimer !== null) ownerWindow.clearTimeout(blinkTimer);
+      if (clearTimer !== null) ownerWindow.clearTimeout(clearTimer);
+      setBlinking(false);
+    };
+  }, [ambientActive, frame.allowBlink, frame.allowMotion, ownerWindow, seed]);
 
   const tone: BotMascotBadgeTone = badgeTone ?? frame.badgeTone;
   const showBadge = badge && tone !== "none";
@@ -467,8 +522,6 @@ export function BotMascot({
     "--bm-eye-dark": glaze.eye,
     "--bm-ground-light": glaze.ground,
     "--bm-ground-dark": glaze.dark.ground,
-    "--bm-blink-duration": `${blinkDuration}s`,
-    "--bm-blink-delay": `${blinkDelay}s`,
   } as CSSProperties;
   const classes = [
     "bm-mascot",
@@ -478,6 +531,7 @@ export function BotMascot({
     frame.allowMotion ? "" : "bm-mascot--still",
     frame.allowBlink ? "bm-mascot--blink" : "",
     ambientActive && frame.allowMotion ? "bm-mascot--ambient" : "",
+    blinking && ambientActive && frame.allowBlink && frame.allowMotion ? "bm-mascot--blinking" : "",
     pointerGazeActive ? "bm-mascot--live" : "",
     className ?? "",
   ]

@@ -48,6 +48,7 @@ export function ChatRightPanel(props: ChatRightPanelProps) {
   const previewState = useThreadPreviewState(threadRef);
   const resolvePreviewRuntimeTabId = (tabId: string) =>
     previewRuntimeTabId(threadRef, previewState.serverEpoch, tabId);
+  const activeSurface = tabs.surfaces.find((surface) => surface.id === tabs.activeSurfaceId);
   if (!sheet) {
     return (
       <RightPanelTabs
@@ -64,6 +65,7 @@ export function ChatRightPanel(props: ChatRightPanelProps) {
   return (
     <RightPanelSheet
       animationDurationMs={sheetAnimationDurationMs}
+      fullWidthOnMobile={activeSurface?.kind === "bot_home"}
       open={tabs.open === true}
       onClose={onCloseSheet}
     >

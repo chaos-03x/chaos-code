@@ -92,29 +92,24 @@
   transform-origin: center;
 }
 
-/* Natural blink: 7-11s, only for visible, focused idle mascots above the compact threshold. */
-.bm-mascot--blink.bm-mascot--ambient .bm-mascot__eyes {
-  animation: bmMascotBlink var(--bm-blink-duration, 8.4s) ease-in-out var(--bm-blink-delay, -2s)
-    infinite;
+/* One-shot blink driven by BotMascot's owner-window timer while visible, focused and idle. */
+.bm-mascot--blinking .bm-mascot__eyes {
+  animation: bmMascotBlinkOnce 0.56s ease-in-out 1;
 }
 
-@keyframes bmMascotBlink {
+@keyframes bmMascotBlinkOnce {
   0%,
-  92%,
   100% {
     transform: translate(0, 0) scale(1, 1);
   }
-  94% {
+  27% {
     transform: translate(1.4px, -0.3px) scale(1, 1);
   }
-  95.4% {
+  50% {
     transform: translate(1.8px, -0.2px) scale(1, 0.09);
   }
-  96.8% {
+  73% {
     transform: translate(1.8px, -0.2px) scale(1, 1);
-  }
-  98.4% {
-    transform: translate(0, 0) scale(1, 1);
   }
 }
 
@@ -124,7 +119,7 @@
 }
 
 .bm-mascot--state-working.bm-mascot--ambient .bm-mascot__pose {
-  animation: bmMascotCalmBreath 3.8s ease-in-out 50ms infinite;
+  animation: bmMascotWorkingSettle 0.9s ease-in-out 50ms 1;
 }
 
 .bm-mascot--state-waiting .bm-mascot__pose {
@@ -184,14 +179,13 @@
   }
 }
 
-@keyframes bmMascotCalmBreath {
-  0%,
-  100% {
-    transform: translate(var(--bm-pose-x), var(--bm-pose-y)) rotate(var(--bm-pose-r)) scale(1, 1);
-  }
-  50% {
+@keyframes bmMascotWorkingSettle {
+  0% {
     transform: translate(var(--bm-pose-x), calc(var(--bm-pose-y) - 0.8px)) rotate(var(--bm-pose-r))
       scale(1.014, 1.024);
+  }
+  100% {
+    transform: translate(var(--bm-pose-x), var(--bm-pose-y)) rotate(var(--bm-pose-r)) scale(1, 1);
   }
 }
 
@@ -331,21 +325,4 @@
     animation: none !important;
     transition: none !important;
   }
-}
-
-/* Bot home panels open full-width on phones instead of leaving a clipped chat sliver. */
-@media (max-width: 639px) {
-  [data-slot="sheet-popup"]:has([data-testid="bot-home-panel"]) {
-    width: 100vw !important;
-    max-width: none !important;
-    min-width: 0 !important;
-  }
-}
-
-/* Bot home tab: keep the Bot glyph and close affordance, not the redundant word label. */
-[data-right-panel-tabbar]
-  [data-active-tab]:has(button[aria-label*="Bot"])
-  > button
-  > span.truncate {
-  display: none;
 }

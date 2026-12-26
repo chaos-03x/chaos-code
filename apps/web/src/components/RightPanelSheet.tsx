@@ -1,11 +1,13 @@
 import { T } from "gt-react";
 import { type ReactNode } from "react";
 
+import { cn } from "~/lib/utils";
 import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "./ui/sheet";
 
 export function RightPanelSheet(props: {
   animationDurationMs: number;
   children: ReactNode;
+  fullWidthOnMobile?: boolean;
   open: boolean;
   onClose: () => void;
 }) {
@@ -26,7 +28,10 @@ export function RightPanelSheet(props: {
         side="right"
         showCloseButton={false}
         keepMounted
-        className="w-[min(42vw,28rem)] min-w-80 max-w-[28rem] max-[760px]:w-[min(88vw,24rem)] max-[760px]:min-w-0 wco:mt-(--workspace-topbar-height) wco:h-[calc(100%-var(--workspace-topbar-height))] wco:max-h-[calc(100%-var(--workspace-topbar-height))]"
+        className={cn(
+          "w-[min(42vw,28rem)] min-w-80 max-w-[28rem] max-[760px]:w-[min(88vw,24rem)] max-[760px]:min-w-0 wco:mt-(--workspace-topbar-height) wco:h-[calc(100%-var(--workspace-topbar-height))] wco:max-h-[calc(100%-var(--workspace-topbar-height))]",
+          props.fullWidthOnMobile === true && "max-sm:w-screen max-sm:max-w-none max-sm:min-w-0",
+        )}
       >
         <SheetHeader className="sr-only">
           <SheetTitle>
