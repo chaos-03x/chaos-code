@@ -4,9 +4,17 @@ import type {
   ModelSelection,
   ProjectId,
 } from "@t3tools/contracts";
+import {
+  BOT_MASCOT_GLAZES,
+  BOT_MASCOT_SHAPES,
+  parseBotMascot,
+  serializeBotMascot,
+  type BotMascotGlazeId,
+  type BotMascotShapeId,
+} from "@t3tools/client-runtime/bots";
 import { T, useGT } from "gt-react";
-import { BotIcon, CheckIcon, ChevronDownIcon } from "lucide-react";
-import { useState } from "react";
+import { BotIcon, CheckIcon, ChevronDownIcon, FolderIcon } from "lucide-react";
+import { useEffect, useEffectEvent, useState } from "react";
 
 import { cn, randomUUID } from "~/lib/utils";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
@@ -26,7 +34,8 @@ import { Label } from "../ui/label";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Spinner } from "../ui/spinner";
 import { Textarea } from "../ui/textarea";
-import type { BotMachineOption } from "./useBotsController";
+import { BotMascot, botMascotGlazeLabel, botMascotShapeLabel } from "./BotMascot";
+import type { BotCustomTemplateView, BotMachineOption } from "./useBotsController";
 
 export interface BotCreateProjectOption {
   readonly projectId: ProjectId;
@@ -59,6 +68,8 @@ export interface BotCreateSubmitResult {
 export interface BotCreateDialogProps {
   readonly open: boolean;
   readonly templates: ReadonlyArray<BotTemplateSummary>;
+  readonly customTemplates?: ReadonlyArray<BotCustomTemplateView> | undefined;
+  readonly onLoadCustomTemplates?: (() => void | Promise<void>) | undefined;
   readonly machines: ReadonlyArray<BotMachineOption>;
   readonly projects?: ReadonlyArray<BotCreateProjectOption>;
   readonly modelOptions?: ReadonlyArray<BotCreateModelOption>;
@@ -95,11 +106,13 @@ function categoryLabel(gt: ReturnType<typeof useGT>, category: BotTemplateCatego
 }
 
 /** Enough template chips to show the range without pushing Mascot, Name, and Purpose off screen. */
-const TEMPLATE_CHIP_LIMIT = 10;
+const TEMPLATE_CHIP_LIMIT = 6;
 
 export function BotCreateDialog({
   open,
   templates,
+  customTemplates = [],
+  onLoadCustomTemplates,
   machines,
   projects = [],
   modelOptions = [],
@@ -113,15 +126,19 @@ export function BotCreateDialog({
   const [wasOpen, setWasOpen] = useState(open);
   const [requestId, setRequestId] = useState(() => randomUUID());
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
+  const [selectedTemplateKind, setSelectedTemplateKind] = useState<"builtin" | "custom" | null>(
+    null,
+  );
   const [showAllTemplates, setShowAllTemplates] = useState(false);
   const [mascot, setMascot] = useState("");
+  const [mascotPickerOpen, setMascotPickerOpen] = useState(false);
   const [name, setName] = useState("");
   const [nameTouched, setNameTouched] = useState(false);
   const [purpose, setPurpose] = useState("");
   const [timeZone, setTimeZone] = useState(detectTimeZone);
   const [defaultMachine, setDefaultMachine] = useState("");
   const [modelValue, setModelValue] = useState("");
-  const [selectedProjectIds, setSelectedProjectIds] = useState<ReadonlyArray<ProjectId>>([]);
+  const [projectId, setProjectId] = useState("");
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   if (open !== wasOpen) {
@@ -129,32 +146,53 @@ export function BotCreateDialog({
     if (open) {
       setRequestId(randomUUID());
       setSelectedTemplateId(null);
+      setSelectedTemplateKind(null);
       setShowAllTemplates(false);
       setMascot("");
+      setMascotPickerOpen(false);
       setName("");
       setNameTouched(false);
       setPurpose("");
       setDefaultMachine("");
       setModelValue("");
-      setSelectedProjectIds([]);
+      setProjectId("");
       setSubmitError(null);
       setTimeZone(detectTimeZone());
     }
   }
 
-  const selectedTemplate =
-    selectedTemplateId === null
-      ? null
-      : (templates.find((template) => template.id === selectedTemplateId) ?? null);
+  const loadCustomTemplatesEvent = useEffectEvent(() => {
+    if (onLoadCustomTemplates === undefined) return;
+    void onLoadCustomTemplates();
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads personal templates through bots.templates.listCustom when the dialog opens
+  useEffect(() => {
+    if (!open) return;
+    loadCustomTemplatesEvent();
+  }, [open]);
+
+  const selectedBuiltinTemplate =
+    selectedTemplateKind === "builtin" && selectedTemplateId !== null
+      ? (templates.find((template) => template.id === selectedTemplateId) ?? null)
+      : null;
+  const selectedCustomTemplate =
+    selectedTemplateKind === "custom" && selectedTemplateId !== null
+      ? (customTemplates.find((template) => template.templateId === selectedTemplateId) ?? null)
+      : null;
+  const selectedTemplateName =
+    selectedBuiltinTemplate?.name ?? selectedCustomTemplate?.name ?? null;
+  const selectedTemplateLine =
+    selectedBuiltinTemplate?.line ?? selectedCustomTemplate?.description ?? null;
   const visibleTemplates = showAllTemplates ? templates : templates.slice(0, TEMPLATE_CHIP_LIMIT);
   // A template picked from the expanded list stays on screen when the list collapses again.
   const templateChips =
-    selectedTemplate !== null && !visibleTemplates.includes(selectedTemplate)
-      ? [...visibleTemplates, selectedTemplate]
+    selectedBuiltinTemplate !== null && !visibleTemplates.includes(selectedBuiltinTemplate)
+      ? [...visibleTemplates, selectedBuiltinTemplate]
       : visibleTemplates;
   const canCollapseTemplates = templates.length > TEMPLATE_CHIP_LIMIT;
   const busy = submitting || disabled;
-  const canSubmit = !busy && (selectedTemplate !== null || name.trim().length > 0);
+  const canSubmit = !busy && (selectedTemplateId !== null || name.trim().length > 0);
+  const derivedAppearance = parseBotMascot(mascot, selectedTemplateId ?? "new-bot");
   const machineItems = machines.map((machine) => ({
     value: machine.environmentId,
     label: machine.connected ? machine.label : `${machine.label} (${gt`offline`})`,
@@ -168,28 +206,69 @@ export function BotCreateDialog({
     modelValue.length === 0
       ? null
       : (modelOptions.find((option) => option.value === modelValue) ?? null);
+  const projectItems = [
+    { value: "", label: gt`No project` },
+    ...projects.map((project) => ({ value: String(project.projectId), label: project.name })),
+  ];
   const shownError = submitError ?? error;
 
-  const toggleProject = (projectId: ProjectId) => {
-    setSelectedProjectIds((current) =>
-      current.includes(projectId)
-        ? current.filter((id) => id !== projectId)
-        : [...current, projectId],
+  const selectBlankTemplate = () => {
+    setSelectedTemplateId(null);
+    setSelectedTemplateKind(null);
+  };
+
+  const selectBuiltinTemplate = (template: BotTemplateSummary) => {
+    setSelectedTemplateId(template.id);
+    setSelectedTemplateKind("builtin");
+    if (!nameTouched) setName(template.name);
+    if (mascot.trim().length === 0 && template.mascot.startsWith("ceramic:")) {
+      setMascot(template.mascot);
+    }
+  };
+
+  const selectCustomTemplate = (template: BotCustomTemplateView) => {
+    setSelectedTemplateId(template.templateId);
+    setSelectedTemplateKind("custom");
+    if (!nameTouched) setName(template.name);
+    const templateMascot = template.mascot?.trim() ?? "";
+    if (mascot.trim().length === 0 && templateMascot.startsWith("ceramic:")) {
+      setMascot(templateMascot);
+    }
+  };
+
+  const chooseShape = (shape: BotMascotShapeId) => {
+    setMascot(
+      serializeBotMascot({
+        kind: "ceramic",
+        shape,
+        glaze: derivedAppearance.glaze,
+      }),
+    );
+  };
+
+  const chooseGlaze = (glaze: BotMascotGlazeId) => {
+    setMascot(
+      serializeBotMascot({
+        kind: "ceramic",
+        shape: derivedAppearance.shape,
+        glaze,
+      }),
     );
   };
 
   const submit = async () => {
     if (!canSubmit) return;
     setSubmitError(null);
+    const trimmedMascot = mascot.trim();
     const result = await onSubmit({
       name: name.trim().length === 0 ? null : name.trim(),
-      templateId: selectedTemplate?.id ?? null,
+      templateId: selectedTemplateId,
       purpose: purpose.trim(),
-      mascot: mascot.trim().length === 0 ? null : mascot.trim(),
+      mascot: trimmedMascot.length === 0 ? serializeBotMascot(derivedAppearance) : trimmedMascot,
       timeZone: timeZone.trim().length === 0 ? null : timeZone.trim(),
       defaultMachine: defaultMachine.trim().length === 0 ? null : defaultMachine.trim(),
       modelSelection: selectedModelOption?.selection ?? null,
-      projectIds: selectedProjectIds,
+      projectIds: projectId.length === 0 ? [] : [projectId as ProjectId],
       clientRequestId: requestId,
     });
     if (result.ok) {
@@ -230,124 +309,257 @@ export function BotCreateDialog({
               </Alert>
             ) : null}
 
-            {templates.length > 0 ? (
+            {templates.length > 0 || customTemplates.length > 0 ? (
               <div className="flex flex-col gap-2">
                 <Label>
                   <T>Start from</T>
                 </Label>
-                <div
-                  role="radiogroup"
-                  aria-label={gt`Bot templates`}
-                  className="flex flex-wrap gap-1.5"
-                >
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={selectedTemplateId === null}
-                    data-testid="bot-create-template-blank"
-                    onClick={() => setSelectedTemplateId(null)}
-                    className={cn(
-                      "flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors",
-                      selectedTemplateId === null
-                        ? "border-foreground/30 bg-foreground/[0.08] font-medium text-foreground"
-                        : "border-border text-muted-foreground hover:bg-accent hover:text-foreground",
-                    )}
+                {templates.length > 0 ? (
+                  <div
+                    role="radiogroup"
+                    aria-label={gt`Bot templates`}
+                    className="flex flex-wrap gap-1.5"
                   >
-                    <BotIcon aria-hidden className="size-3 shrink-0" />
-                    <T>Blank</T>
-                  </button>
-                  {templateChips.map((template) => {
-                    const selected = selectedTemplateId === template.id;
-                    return (
-                      <button
-                        key={template.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={selected}
-                        data-testid={`bot-create-template-${template.id}`}
-                        aria-label={gt`${{ name: template.name }} · ${{ category: categoryLabel(gt, template.category) }}`}
-                        onClick={() => {
-                          setSelectedTemplateId(template.id);
-                          if (!nameTouched) setName(template.name);
-                          if (mascot.trim().length === 0) setMascot(template.mascot);
-                        }}
-                        className={cn(
-                          "flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors",
-                          selected
-                            ? "border-foreground/30 bg-foreground/[0.08] font-medium text-foreground"
-                            : "border-border text-muted-foreground hover:bg-accent hover:text-foreground",
-                        )}
-                      >
-                        <span aria-hidden>{template.mascot.slice(0, 2)}</span>
-                        <span className="max-w-40 truncate">{template.name}</span>
-                        {selected ? (
-                          <CheckIcon aria-hidden className="size-3 shrink-0 text-success" />
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                  {canCollapseTemplates ? (
                     <button
                       type="button"
-                      aria-expanded={showAllTemplates}
-                      data-testid="bot-create-template-more"
-                      onClick={() => setShowAllTemplates((value) => !value)}
-                      className="flex items-center gap-1.5 rounded-full border border-dashed border-border px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                      role="radio"
+                      aria-checked={selectedTemplateId === null}
+                      data-testid="bot-create-template-blank"
+                      onClick={selectBlankTemplate}
+                      className={cn(
+                        "flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors",
+                        selectedTemplateId === null
+                          ? "border-foreground/30 bg-foreground/[0.08] font-medium text-foreground"
+                          : "border-border text-muted-foreground hover:bg-accent hover:text-foreground",
+                      )}
                     >
-                      {showAllTemplates ? <T>Show fewer</T> : <T>More templates</T>}
-                      <ChevronDownIcon
-                        aria-hidden
-                        className={cn(
-                          "size-3 shrink-0 transition-transform",
-                          showAllTemplates && "rotate-180",
-                        )}
-                      />
+                      <BotIcon aria-hidden className="size-3 shrink-0" />
+                      <T>Blank</T>
                     </button>
-                  ) : null}
-                </div>
-                {selectedTemplate ? (
-                  <p className="text-muted-foreground text-xs">{selectedTemplate.line}</p>
+                    {templateChips.map((template) => {
+                      const selected =
+                        selectedTemplateKind === "builtin" && selectedTemplateId === template.id;
+                      return (
+                        <button
+                          key={template.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          data-testid={`bot-create-template-${template.id}`}
+                          aria-label={gt`${{ name: template.name }} · ${{ category: categoryLabel(gt, template.category) }}`}
+                          onClick={() => selectBuiltinTemplate(template)}
+                          className={cn(
+                            "flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors",
+                            selected
+                              ? "border-foreground/30 bg-foreground/[0.08] font-medium text-foreground"
+                              : "border-border text-muted-foreground hover:bg-accent hover:text-foreground",
+                          )}
+                        >
+                          <BotMascot
+                            botId={template.id}
+                            mascot={template.mascot}
+                            state={selected ? "greeting" : "idle"}
+                            size={20}
+                            className="pointer-events-none shrink-0"
+                          />
+                          <span className="max-w-40 truncate">{template.name}</span>
+                          {selected ? (
+                            <CheckIcon aria-hidden className="size-3 shrink-0 text-success" />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                    {canCollapseTemplates ? (
+                      <button
+                        type="button"
+                        aria-expanded={showAllTemplates}
+                        data-testid="bot-create-template-more"
+                        onClick={() => setShowAllTemplates((value) => !value)}
+                        className="flex items-center gap-1.5 rounded-full border border-dashed border-border px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                      >
+                        {showAllTemplates ? <T>Show fewer</T> : <T>More templates</T>}
+                        <ChevronDownIcon
+                          aria-hidden
+                          className={cn(
+                            "size-3 shrink-0 transition-transform",
+                            showAllTemplates && "rotate-180",
+                          )}
+                        />
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+                {customTemplates.length > 0 ? (
+                  <div className="flex flex-col gap-1" data-testid="bot-create-custom-templates">
+                    <span className="font-medium text-2xs text-muted-foreground">
+                      <T>Personal templates</T>
+                    </span>
+                    <div
+                      role="radiogroup"
+                      aria-label={gt`Personal templates`}
+                      className="flex flex-wrap gap-1.5"
+                    >
+                      {customTemplates.map((template) => {
+                        const selected =
+                          selectedTemplateKind === "custom" &&
+                          selectedTemplateId === template.templateId;
+                        return (
+                          <button
+                            key={template.templateId}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            data-testid={`bot-create-custom-template-${template.templateId}`}
+                            onClick={() => selectCustomTemplate(template)}
+                            className={cn(
+                              "flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors",
+                              selected
+                                ? "border-foreground/30 bg-foreground/[0.08] font-medium text-foreground"
+                                : "border-border text-muted-foreground hover:bg-accent hover:text-foreground",
+                            )}
+                          >
+                            <BotMascot
+                              botId={template.templateId}
+                              mascot={template.mascot}
+                              state={selected ? "greeting" : "idle"}
+                              size={20}
+                              className="pointer-events-none shrink-0"
+                            />
+                            <span className="max-w-40 truncate">{template.name}</span>
+                            {selected ? (
+                              <CheckIcon aria-hidden className="size-3 shrink-0 text-success" />
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+                {selectedTemplateLine !== null ? (
+                  <p className="text-muted-foreground text-xs">{selectedTemplateLine}</p>
                 ) : null}
               </div>
             ) : null}
 
-            <div className="grid grid-cols-[5rem_minmax(0,1fr)] items-start gap-3">
-              <div className="flex min-w-0 flex-col gap-1.5">
-                <Label htmlFor="bot-create-mascot">
-                  <T>Mascot</T>
-                </Label>
-                <Input
-                  id="bot-create-mascot"
-                  value={mascot}
-                  disabled={busy}
-                  onChange={(event) => setMascot(event.currentTarget.value)}
-                  placeholder="🦊"
-                  maxLength={4}
-                  aria-label={gt`Bot mascot`}
+            <div className="flex items-start gap-3">
+              <button
+                type="button"
+                aria-label={gt`Change mascot`}
+                aria-expanded={mascotPickerOpen}
+                data-testid="bot-create-mascot-toggle"
+                onClick={() => setMascotPickerOpen((value) => !value)}
+                className="flex size-20 shrink-0 cursor-pointer items-center justify-center rounded-2xl border border-border/70 bg-muted/25 transition-colors hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+              >
+                <BotMascot
+                  appearance={derivedAppearance}
+                  state={name.trim().length > 0 ? "greeting" : "idle"}
+                  size={68}
+                  allowPointerGaze
+                  label={gt`New Bot mascot preview`}
                 />
-              </div>
-              <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                <Label htmlFor="bot-create-name">
+              </button>
+              <div className="flex min-w-0 flex-1 flex-col gap-1.5 pt-1">
+                <label
+                  htmlFor="bot-create-name"
+                  className="text-muted-foreground text-xs font-medium"
+                >
                   <T>Name</T>
-                </Label>
+                </label>
                 <Input
                   id="bot-create-name"
+                  size="lg"
                   value={name}
                   disabled={busy}
                   onChange={(event) => {
                     setNameTouched(true);
                     setName(event.currentTarget.value);
                   }}
-                  placeholder={selectedTemplate ? selectedTemplate.name : gt`e.g. Release helper`}
+                  placeholder={selectedTemplateName ?? gt`e.g. Release helper`}
                   maxLength={64}
                 />
+                <span className="text-muted-foreground text-2xs">
+                  <T>Click the mascot to pick a ceramic shape and glaze.</T>
+                </span>
               </div>
             </div>
 
+            {mascotPickerOpen ? (
+              <div
+                data-testid="bot-create-mascot-picker"
+                className="flex flex-col gap-2 rounded-lg border border-border/70 bg-muted/20 p-2"
+              >
+                <div role="group" aria-label={gt`Mascot shape`} className="flex flex-wrap gap-1">
+                  {BOT_MASCOT_SHAPES.map((shape) => {
+                    const selected = derivedAppearance.shape === shape.id;
+                    return (
+                      <button
+                        key={shape.id}
+                        type="button"
+                        aria-pressed={selected}
+                        aria-label={botMascotShapeLabel(gt, shape.id)}
+                        data-testid={`bot-create-mascot-shape-${shape.id}`}
+                        onClick={() => chooseShape(shape.id)}
+                        className={cn(
+                          "flex size-9 cursor-pointer items-center justify-center rounded-lg border transition-colors",
+                          selected
+                            ? "border-foreground/40 bg-foreground/[0.08]"
+                            : "border-transparent hover:bg-accent",
+                        )}
+                      >
+                        <BotMascot
+                          appearance={{
+                            kind: "ceramic",
+                            shape: shape.id,
+                            glaze: derivedAppearance.glaze,
+                          }}
+                          size={28}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+                <div
+                  role="group"
+                  aria-label={gt`Mascot glaze`}
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  {BOT_MASCOT_GLAZES.map((glaze) => {
+                    const selected = derivedAppearance.glaze === glaze.id;
+                    return (
+                      <button
+                        key={glaze.id}
+                        type="button"
+                        aria-pressed={selected}
+                        aria-label={botMascotGlazeLabel(gt, glaze.id)}
+                        data-testid={`bot-create-mascot-glaze-${glaze.id}`}
+                        onClick={() => chooseGlaze(glaze.id)}
+                        className={cn(
+                          "flex size-6 cursor-pointer items-center justify-center rounded-full border-2 transition-transform hover:scale-110",
+                          selected ? "border-foreground" : "border-transparent",
+                        )}
+                        style={{ backgroundColor: glaze.hex }}
+                      >
+                        <span
+                          aria-hidden
+                          className="block size-1.5 rounded-full"
+                          style={{
+                            backgroundColor: glaze.id === "obsidian" ? "#fbf9f5" : glaze.eye,
+                          }}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="bot-create-purpose">
+              <label
+                htmlFor="bot-create-purpose"
+                className="text-muted-foreground text-xs font-medium"
+              >
                 <T>Purpose</T>
-              </Label>
+              </label>
               <Textarea
                 id="bot-create-purpose"
                 rows={3}
@@ -357,114 +569,107 @@ export function BotCreateDialog({
                 onChange={(event) => setPurpose(event.currentTarget.value)}
                 placeholder={gt`Describe what this Bot owns, watches, and reports.`}
               />
-              <p id="bot-create-purpose-help" className="text-muted-foreground text-xs">
+              <p id="bot-create-purpose-help" className="text-muted-foreground text-2xs">
                 <T>What is this bot responsible for? You can change it later.</T>
               </p>
             </div>
 
-            <div className="flex flex-col gap-2">
-              <span className="font-medium text-sm">
-                <T>Runs on</T>
+            <div className="flex flex-col gap-1.5">
+              <span className="font-medium text-muted-foreground text-xs">
+                <T>Execution</T>
               </span>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="bot-create-machine">
-                    <T>Machine</T>
-                  </Label>
+              <div
+                data-testid="bot-create-execution-bar"
+                className="flex min-w-0 flex-wrap items-center gap-1 rounded-lg border border-border/70 bg-muted/20 px-1.5 py-1 sm:flex-nowrap"
+              >
+                <Select
+                  items={machineItems}
+                  value={defaultMachine.length === 0 ? null : defaultMachine}
+                  onValueChange={(value) => {
+                    setDefaultMachine(typeof value === "string" ? value : "");
+                  }}
+                >
+                  <SelectTrigger
+                    id="bot-create-machine"
+                    size="xs"
+                    variant="ghost"
+                    className="min-w-0 flex-1"
+                    disabled={busy}
+                    data-testid="bot-create-machine"
+                    aria-label={gt`Machine`}
+                  >
+                    <EnvironmentMachineIcon
+                      kind={selectedMachine?.machine ?? "server"}
+                      className="size-3.5 shrink-0"
+                    />
+                    <SelectValue placeholder={gt`Server default`} />
+                  </SelectTrigger>
+                  <SelectPopup>
+                    {machines.map((machine) => (
+                      <SelectItem key={machine.environmentId} value={machine.environmentId}>
+                        <EnvironmentMachineIcon kind={machine.machine} className="size-3.5" />
+                        {machine.label}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+                <Select
+                  items={modelItems}
+                  value={modelValue}
+                  onValueChange={(value) => {
+                    setModelValue(typeof value === "string" ? value : "");
+                  }}
+                >
+                  <SelectTrigger
+                    id="bot-create-model"
+                    size="xs"
+                    variant="ghost"
+                    className="min-w-0 flex-1"
+                    disabled={busy}
+                    data-testid="bot-create-model"
+                    aria-label={gt`Agent & model`}
+                  >
+                    <SelectValue placeholder={gt`Default model`} />
+                  </SelectTrigger>
+                  <SelectPopup>
+                    {modelItems.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+                {projects.length > 0 ? (
                   <Select
-                    items={machineItems}
-                    value={defaultMachine.length === 0 ? null : defaultMachine}
+                    items={projectItems}
+                    value={projectId}
                     onValueChange={(value) => {
-                      setDefaultMachine(typeof value === "string" ? value : "");
+                      setProjectId(typeof value === "string" ? value : "");
                     }}
                   >
                     <SelectTrigger
-                      id="bot-create-machine"
-                      className="w-full"
+                      id="bot-create-project"
+                      size="xs"
+                      variant="ghost"
+                      className="min-w-0 flex-1"
                       disabled={busy}
-                      data-testid="bot-create-machine"
+                      data-testid="bot-create-project"
+                      aria-label={gt`Project`}
                     >
-                      <EnvironmentMachineIcon
-                        kind={selectedMachine?.machine ?? "server"}
-                        className="size-3.5 shrink-0"
-                      />
-                      <SelectValue placeholder={gt`Server default`} />
+                      <FolderIcon aria-hidden className="size-3.5 shrink-0" />
+                      <SelectValue placeholder={gt`No project`} />
                     </SelectTrigger>
                     <SelectPopup>
-                      {machines.map((machine) => (
-                        <SelectItem key={machine.environmentId} value={machine.environmentId}>
-                          <EnvironmentMachineIcon kind={machine.machine} className="size-3.5" />
-                          {machine.label}
-                        </SelectItem>
-                      ))}
-                    </SelectPopup>
-                  </Select>
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="bot-create-model">
-                    <T>Agent & model</T>
-                  </Label>
-                  <Select
-                    items={modelItems}
-                    value={modelValue}
-                    onValueChange={(value) => {
-                      setModelValue(typeof value === "string" ? value : "");
-                    }}
-                  >
-                    <SelectTrigger
-                      id="bot-create-model"
-                      className="w-full"
-                      disabled={busy}
-                      data-testid="bot-create-model"
-                    >
-                      <SelectValue placeholder={gt`Default model`} />
-                    </SelectTrigger>
-                    <SelectPopup>
-                      {modelItems.map((item) => (
+                      {projectItems.map((item) => (
                         <SelectItem key={item.value} value={item.value}>
                           {item.label}
                         </SelectItem>
                       ))}
                     </SelectPopup>
                   </Select>
-                </div>
+                ) : null}
               </div>
             </div>
-
-            {projects.length > 0 ? (
-              <div className="flex flex-col gap-1.5">
-                <Label>
-                  <T>Projects</T>
-                  <span className="ml-1 font-normal text-muted-foreground text-xs">
-                    ({gt`optional`})
-                  </span>
-                </Label>
-                <div className="flex flex-wrap gap-1.5">
-                  {projects.map((project) => {
-                    const selected = selectedProjectIds.includes(project.projectId);
-                    return (
-                      <button
-                        key={project.projectId}
-                        type="button"
-                        aria-pressed={selected}
-                        data-testid={`bot-create-project-${project.projectId}`}
-                        disabled={busy}
-                        onClick={() => toggleProject(project.projectId)}
-                        className={cn(
-                          "flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors",
-                          selected
-                            ? "border-foreground/30 bg-foreground/[0.08] font-medium text-foreground"
-                            : "border-border text-muted-foreground hover:bg-accent hover:text-foreground",
-                        )}
-                      >
-                        {selected ? <CheckIcon aria-hidden className="size-3 shrink-0" /> : null}
-                        <span className="max-w-48 truncate">{project.name}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : null}
 
             <details
               className="group rounded-lg border border-border/70 px-3 py-2"

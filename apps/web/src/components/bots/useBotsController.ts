@@ -12,6 +12,7 @@ import {
   closedBotHomeWriteIntents,
   botQueryKeys,
   buildBotCreateDraft,
+  filterBotCapableEnvironments,
   buildBotHomeAuthorityRebindDraft,
   computeGlobalNeedsYouBadge,
   createBotChangesSync,
@@ -91,7 +92,7 @@ import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
-import { useEffect, useEffectEvent } from "react";
+import { useEffect, useEffectEvent, useSyncExternalStore } from "react";
 import { create } from "zustand";
 
 import { provideAtomRuntime } from "@t3tools/client-runtime/state/runtime";
@@ -423,6 +424,50 @@ export type BotHomeAuthorityRebindView = BotRpcSuccess<typeof BOT_WS_METHODS.hom
 export type BotBackupRestoreView = BotRpcSuccess<typeof BOT_WS_METHODS.backupRestore>;
 export type BotImportPlanView = BotRpcSuccess<typeof BOT_WS_METHODS.importPlan>;
 export type BotImportApplyResultView = BotRpcSuccess<typeof BOT_WS_METHODS.importApply>;
+export type BotCustomTemplateView = BotRpcSuccess<
+  typeof BOT_WS_METHODS.templatesListCustom
+>["templates"][number];
+export type BotGroupMemberView = BotRpcSuccess<
+  typeof BOT_WS_METHODS.groupsMembersList
+>["members"][number];
+export type BotChatHistorySegmentView = BotRpcSuccess<
+  typeof BOT_WS_METHODS.chatsHistory
+>["segments"][number];
+
+export interface BotCustomTemplateSaveInput {
+  readonly templateId?: string;
+  readonly name: string;
+  readonly description?: string | null;
+  readonly category?: string | null;
+  readonly mascot?: string | null;
+  readonly template: unknown;
+}
+
+export type BotAutomationRunsInput = {
+  readonly botId?: BotId;
+  readonly automationId?: string;
+  readonly limit?: number;
+};
+
+export interface BotGroupMemberRemoveInput {
+  readonly groupId: string;
+  readonly botId: string;
+  readonly machineId?: string;
+}
+
+export interface BotChatHistoryInput {
+  readonly botId: BotId;
+  readonly chatId: string;
+  readonly generation?: number;
+  readonly limit?: number;
+}
+
+export interface BotImportApplyRpcInput {
+  readonly sourceDir: string;
+  readonly botId?: BotId;
+  readonly dryRun?: boolean;
+  readonly selectedIds?: ReadonlyArray<string>;
+}
 
 export type BotAutomationStatus = BotAutomationView["status"];
 
@@ -477,11 +522,23 @@ export interface BotConnectorConnectRpcInput {
   readonly credentials?: BotConnectorCredentials;
 }
 
+export interface BotGroupMemberInput {
+  readonly botId: string;
+  readonly machineId?: string;
+  readonly handle?: string;
+  readonly sessionId?: string;
+}
+
 export interface BotGroupsCreateRpcInput {
   readonly name: string;
-  readonly memberBotIds: ReadonlyArray<string>;
+  readonly memberBotIds?: ReadonlyArray<string>;
+  readonly members?: ReadonlyArray<BotGroupMemberInput>;
   readonly description?: string | null;
   readonly maxBotHopDepth?: number;
+}
+
+export interface BotGroupMemberAddInput extends BotGroupMemberInput {
+  readonly groupId: string;
 }
 
 export interface BotGroupsMessageSendRpcInput {
@@ -538,6 +595,15 @@ export interface BotRpcInvoker {
   readonly templatesList: () => Promise<
     BotRpcResult<{ readonly templates: ReadonlyArray<BotTemplateSummary> }>
   >;
+  readonly templatesListCustom: () => Promise<
+    BotRpcResult<{ readonly templates: ReadonlyArray<BotCustomTemplateView> }>
+  >;
+  readonly templatesSave: (
+    input: BotCustomTemplateSaveInput,
+  ) => Promise<BotRpcResult<{ readonly template: BotCustomTemplateView }>>;
+  readonly templatesDelete: (input: {
+    readonly templateId: string;
+  }) => Promise<BotRpcResult<{ readonly templateId: string; readonly deleted: boolean }>>;
   readonly homeChatOpen: (botId: BotId) => Promise<BotRpcResult<{ readonly chat: BotChatView }>>;
   readonly homeChatReset: (
     botId: BotId,
@@ -697,6 +763,12 @@ export interface BotRpcInvoker {
     readonly kind?: BotChatKind;
     readonly status?: BotChatStatus;
   }) => Promise<BotRpcResult<{ readonly chats: ReadonlyArray<BotChatView> }>>;
+  readonly chatsHistory: (input: BotChatHistoryInput) => Promise<
+    BotRpcResult<{
+      readonly chatId: string;
+      readonly segments: ReadonlyArray<BotChatHistorySegmentView>;
+    }>
+  >;
   readonly itemCommentsList: (
     itemId: string,
   ) => Promise<BotRpcResult<{ readonly comments: ReadonlyArray<BotCommentView> }>>;
@@ -731,6 +803,17 @@ export interface BotRpcInvoker {
   readonly automationsRunNow: (
     automationId: string,
   ) => Promise<BotRpcResult<{ readonly run: BotAutomationRunView }>>;
+  readonly automationsDelete: (input: {
+    readonly automationId: string;
+    readonly expectedEpoch?: number;
+  }) => Promise<BotRpcResult<{ readonly automationId: string; readonly deleted: boolean }>>;
+  readonly automationsCancelRun: (input: {
+    readonly runId: string;
+    readonly expectedEpoch?: number;
+  }) => Promise<BotRpcResult<{ readonly run: BotAutomationRunView }>>;
+  readonly automationsListRuns: (
+    input?: BotAutomationRunsInput,
+  ) => Promise<BotRpcResult<{ readonly runs: ReadonlyArray<BotAutomationRunView> }>>;
   readonly connectorsList: (input?: {
     readonly botId?: BotId;
     readonly platform?: BotConnectorPlatform;
@@ -805,6 +888,20 @@ export interface BotRpcInvoker {
     readonly groupId: string;
     readonly threadId: string;
   }) => Promise<BotRpcResult<BotGroupRunStopView>>;
+  readonly groupsMembersList: (input: {
+    readonly groupId: string;
+  }) => Promise<BotRpcResult<{ readonly members: ReadonlyArray<BotGroupMemberView> }>>;
+  readonly groupsMembersAdd: (
+    input: BotGroupMemberAddInput,
+  ) => Promise<BotRpcResult<{ readonly member: BotGroupMemberView }>>;
+  readonly groupsMembersRemove: (input: BotGroupMemberRemoveInput) => Promise<
+    BotRpcResult<{
+      readonly groupId: string;
+      readonly botId: string;
+      readonly removed: boolean;
+      readonly member: BotGroupMemberView | null;
+    }>
+  >;
   readonly switchStatus: (botId: BotId) => Promise<BotRpcResult<BotCoordinatorStateView | null>>;
   readonly switchPreflight: (input: {
     readonly botId: BotId;
@@ -845,11 +942,9 @@ export interface BotRpcInvoker {
   readonly importPlan: (input: {
     readonly sourceDir: string;
   }) => Promise<BotRpcResult<BotImportPlanView>>;
-  readonly importApply: (input: {
-    readonly sourceDir: string;
-    readonly botId?: BotId;
-    readonly dryRun?: boolean;
-  }) => Promise<BotRpcResult<BotImportApplyResultView>>;
+  readonly importApply: (
+    input: BotImportApplyRpcInput,
+  ) => Promise<BotRpcResult<BotImportApplyResultView>>;
 }
 
 /** A preflight only unlocks the Bot and target machine it actually verified. */
@@ -1176,12 +1271,51 @@ export function workerRunFromView(view: BotWorkerView): BotWorkerRunView {
   };
 }
 
+export type BotWorkerSummaryWithMeta = BotWorkerSummary & {
+  readonly model?: string;
+  readonly branch?: string;
+};
+
+/** Best-effort read of dispatch metadata the worker record stores; never required for a row. */
+function workerMetaFromPayload(payload: unknown): {
+  readonly model?: string;
+  readonly branch?: string;
+} {
+  const record = asRecord(payload);
+  if (record === null) return {};
+  const modelSelection = asRecord(record.modelSelection);
+  const workspaceStrategy = asRecord(record.workspaceStrategy);
+  const model =
+    stringField(record, "model") ??
+    (modelSelection === null
+      ? undefined
+      : (stringField(modelSelection, "model") ?? stringField(modelSelection, "instanceId")));
+  const rawBranch =
+    stringField(record, "branch") ??
+    (workspaceStrategy === null
+      ? undefined
+      : (stringField(workspaceStrategy, "branch") ??
+        stringField(workspaceStrategy, "worktreePath")));
+  const branch =
+    rawBranch === undefined
+      ? undefined
+      : (rawBranch
+          .split("/")
+          .filter((part) => part.length > 0)
+          .at(-1) ?? rawBranch);
+  return {
+    ...(model === undefined ? {} : { model }),
+    ...(branch === undefined ? {} : { branch }),
+  };
+}
+
 export function workerFromView(
   view: BotWorkerView,
   thread: BotThreadContext | null = null,
-): BotWorkerSummary | null {
+): BotWorkerSummaryWithMeta | null {
   if (!hasBotThreadId(view.workerThreadId)) return null;
   const threadId = view.workerThreadId;
+  const meta = workerMetaFromPayload(view.payload);
   const control: BotThreadControlView = {
     environmentId: view.workerEnvironmentId,
     threadId,
@@ -1196,6 +1330,7 @@ export function workerFromView(
   if (fromThread !== null) {
     return {
       ...fromThread,
+      ...meta,
       botId: view.botId,
       ...(title ? { title } : {}),
     };
@@ -1205,6 +1340,7 @@ export function workerFromView(
     environmentId: view.workerEnvironmentId,
     threadId,
     ...(title ? { title } : {}),
+    ...meta,
     controlState: control.state,
     controlVersion: control.controlVersion,
     status: "running",
@@ -1217,7 +1353,7 @@ export function mergeWorkersWithThreadScan(
   scannedControls: ReadonlyArray<BotThreadControlView>,
   scanThreads: ReadonlyArray<BotThreadScanThread>,
 ): {
-  readonly workers: BotWorkerSummary[];
+  readonly workers: BotWorkerSummaryWithMeta[];
   readonly controls: BotThreadControlView[];
   readonly runs: Readonly<Record<string, BotWorkerRunView>>;
 } {
@@ -1225,7 +1361,7 @@ export function mergeWorkersWithThreadScan(
     scanThreads.map((thread) => [`${thread.environmentId}:${thread.id}`, thread] as const),
   );
   const controlsByKey = new Map<string, BotThreadControlView>();
-  const workersByKey = new Map<string, BotWorkerSummary>();
+  const workersByKey = new Map<string, BotWorkerSummaryWithMeta>();
   const runsByKey: Record<string, BotWorkerRunView> = {};
   for (const view of workerViews) {
     if (!hasBotThreadId(view.workerThreadId)) continue;
@@ -1286,6 +1422,8 @@ export interface BotsControllerState {
   readonly environmentId: EnvironmentId | null;
   readonly botRecords: ReadonlyArray<BotRecord>;
   readonly templates: ReadonlyArray<BotTemplateSummary>;
+  /** Personal templates saved through `bots.templates.*`, listed by `bots.templates.listCustom`. */
+  readonly customTemplates: ReadonlyArray<BotCustomTemplateView>;
   readonly shell: BotShellState;
   readonly selectedBotId: BotId | null;
   readonly selectedBot: BotRecord | null;
@@ -1320,6 +1458,8 @@ export interface BotsControllerState {
   /** The memory revision the last tidy-up wrote, so `Undo last tidy` can target it. */
   readonly lastTidyRevisionId: number | null;
   readonly groups: ReadonlyArray<BotGroupView>;
+  readonly groupMembers: ReadonlyArray<BotGroupMemberView>;
+  readonly groupMembersGroupId: string | null;
   readonly groupThreads: ReadonlyArray<BotGroupThreadView>;
   readonly groupThreadsGroupId: string | null;
   readonly groupThreadsNextCursor: string | null;
@@ -1343,6 +1483,9 @@ export interface BotsControllerState {
   readonly backupRestoreResult: BotBackupRestoreView | null;
   readonly importPlan: BotImportPlanView | null;
   readonly importApplyResult: BotImportApplyResultView | null;
+  /** History segments read through `bots.chats.history` for the selected Bot's chat. */
+  readonly chatHistory: ReadonlyArray<BotChatHistorySegmentView>;
+  readonly chatHistoryChatId: string | null;
   readonly threadControls: ReadonlyArray<BotThreadControlView>;
   readonly globalNeedsYou: number;
   readonly status: BotRpcStatus;
@@ -1360,6 +1503,7 @@ export function createInitialBotsControllerState(): BotsControllerState {
     environmentId: null,
     botRecords: [],
     templates: [],
+    customTemplates: [],
     shell: {
       bots: [],
       chats: [],
@@ -1390,6 +1534,8 @@ export function createInitialBotsControllerState(): BotsControllerState {
     suggestions: [],
     lastTidyRevisionId: null,
     groups: [],
+    groupMembers: [],
+    groupMembersGroupId: null,
     groupThreads: [],
     groupThreadsGroupId: null,
     groupThreadsNextCursor: null,
@@ -1412,6 +1558,8 @@ export function createInitialBotsControllerState(): BotsControllerState {
     backupRestoreResult: null,
     importPlan: null,
     importApplyResult: null,
+    chatHistory: [],
+    chatHistoryChatId: null,
     threadControls: [],
     globalNeedsYou: 0,
     status: "idle",
@@ -1631,7 +1779,42 @@ export type BotsControllerAction =
   | { readonly type: "backup-verified"; readonly verification: BotBackupVerificationView }
   | { readonly type: "backup-restored"; readonly result: BotBackupRestoreView }
   | { readonly type: "import-plan-loaded"; readonly plan: BotImportPlanView }
-  | { readonly type: "import-applied"; readonly result: BotImportApplyResultView };
+  | { readonly type: "import-applied"; readonly result: BotImportApplyResultView }
+  | {
+      readonly type: "custom-templates-loaded";
+      readonly templates: ReadonlyArray<BotCustomTemplateView>;
+    }
+  | { readonly type: "custom-template-saved"; readonly template: BotCustomTemplateView }
+  | { readonly type: "custom-template-deleted"; readonly templateId: string }
+  | { readonly type: "automation-deleted"; readonly automationId: string; readonly botId?: BotId }
+  | {
+      readonly type: "automation-runs-loaded";
+      readonly botId?: BotId;
+      readonly runs: ReadonlyArray<BotAutomationRunView>;
+    }
+  | { readonly type: "automation-run-upserted"; readonly run: BotAutomationRunView }
+  | {
+      readonly type: "group-members-loaded";
+      readonly groupId: string;
+      readonly members: ReadonlyArray<BotGroupMemberView>;
+    }
+  | {
+      readonly type: "group-member-upserted";
+      readonly groupId: string;
+      readonly member: BotGroupMemberView;
+    }
+  | {
+      readonly type: "group-member-removed";
+      readonly groupId: string;
+      readonly botId: string;
+      readonly machineId?: string;
+    }
+  | {
+      readonly type: "chat-history-loaded";
+      readonly botId: BotId;
+      readonly chatId: string;
+      readonly segments: ReadonlyArray<BotChatHistorySegmentView>;
+    };
 
 function recomputeGlobalNeeds(state: BotsControllerState, shell = state.shell): number {
   return computeGlobalNeedsYouBadge(shell.needs);
@@ -1912,6 +2095,8 @@ export function reduceBotsControllerState(
         homeAuthorityRebind: null,
         switchPreflight: null,
         importApplyResult: null,
+        chatHistory: [],
+        chatHistoryChatId: null,
         notice: null,
       };
     }
@@ -2405,6 +2590,8 @@ export function reduceBotsControllerState(
         groupThreads: [],
         groupThreadsGroupId: action.groupId,
         groupThreadsNextCursor: null,
+        groupMembers: [],
+        groupMembersGroupId: action.groupId,
         groupMessages: [],
         groupMessagesScope: null,
         groupMessagesHasMoreOlder: false,
@@ -2560,6 +2747,96 @@ export function reduceBotsControllerState(
       return { ...state, importPlan: action.plan, importApplyResult: null };
     case "import-applied":
       return { ...state, importApplyResult: action.result };
+    case "custom-templates-loaded":
+      return { ...state, customTemplates: [...action.templates] };
+    case "custom-template-saved":
+      return {
+        ...state,
+        customTemplates: upsertByKey(
+          state.customTemplates,
+          (template) => template.templateId,
+          action.template,
+        ),
+      };
+    case "custom-template-deleted":
+      return {
+        ...state,
+        customTemplates: state.customTemplates.filter(
+          (template) => template.templateId !== action.templateId,
+        ),
+      };
+    case "automation-deleted":
+      if (action.botId !== undefined && state.selectedBotId !== action.botId) return state;
+      return {
+        ...state,
+        automations: state.automations.filter(
+          (automation) => automation.automationId !== action.automationId,
+        ),
+      };
+    case "automation-runs-loaded":
+      if (action.botId !== undefined && state.selectedBotId !== action.botId) return state;
+      return { ...state, automationRuns: [...action.runs] };
+    case "automation-run-upserted":
+      if (
+        state.selectedBotId !== null &&
+        String(action.run.botId) !== String(state.selectedBotId)
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        automationRuns: upsertByKey(state.automationRuns, (run) => run.runId, action.run),
+      };
+    case "group-members-loaded":
+      if (state.selectedGroupId !== action.groupId) return state;
+      return {
+        ...state,
+        groupMembers: [...action.members],
+        groupMembersGroupId: action.groupId,
+      };
+    case "group-member-upserted": {
+      if (state.selectedGroupId !== action.groupId) return state;
+      const sameGroup = state.groupMembersGroupId === action.groupId;
+      const base = sameGroup ? state.groupMembers : [];
+      return {
+        ...state,
+        groupMembersGroupId: action.groupId,
+        groupMembers: upsertByKey(
+          base,
+          (member) => `${member.botId}:${member.machineId}`,
+          action.member,
+        ),
+      };
+    }
+    case "group-member-removed":
+      if (
+        state.selectedGroupId !== action.groupId ||
+        state.groupMembersGroupId !== action.groupId
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        groupMembers: state.groupMembers.filter(
+          (member) =>
+            !(
+              String(member.botId) === String(action.botId) &&
+              (action.machineId === undefined || member.machineId === action.machineId)
+            ),
+        ),
+      };
+    case "chat-history-loaded":
+      if (
+        state.selectedBotId !== action.botId ||
+        state.selectedHomeChat?.chatId !== action.chatId
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        chatHistory: [...action.segments],
+        chatHistoryChatId: action.chatId,
+      };
   }
 }
 
@@ -2977,6 +3254,23 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
               }
             : result,
       ),
+    templatesListCustom: () =>
+      wrapBotRpc(environmentId, (client) => client[BOT_WS_METHODS.templatesListCustom]({})),
+    templatesSave: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.templatesSave]({
+          ...(input.templateId === undefined ? {} : { templateId: input.templateId }),
+          name: input.name,
+          ...(input.description === undefined ? {} : { description: input.description }),
+          ...(input.category === undefined ? {} : { category: input.category }),
+          ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
+          template: input.template,
+        }),
+      ),
+    templatesDelete: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.templatesDelete]({ templateId: input.templateId }),
+      ),
     homeChatOpen: (botId) =>
       wrapBotRpc(environmentId, (client) => client[BOT_WS_METHODS.homeChatOpen]({ botId })),
     homeChatReset: (botId, chatId) =>
@@ -3163,6 +3457,15 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           ...(input.status === undefined ? {} : { status: input.status }),
         }),
       ),
+    chatsHistory: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.chatsHistory]({
+          botId: input.botId,
+          chatId: input.chatId,
+          ...(input.generation === undefined ? {} : { generation: input.generation }),
+          ...(input.limit === undefined ? {} : { limit: input.limit }),
+        }),
+      ),
     itemCommentsList: (itemId) =>
       wrapBotRpc(environmentId, (client) => client[BOT_WS_METHODS.itemCommentsList]({ itemId })),
     waitsList: (input) =>
@@ -3254,6 +3557,28 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
       wrapBotRpc(environmentId, (client) =>
         client[BOT_WS_METHODS.automationsRunNow]({ automationId }),
       ),
+    automationsDelete: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.automationsDelete]({
+          automationId: input.automationId,
+          ...(input.expectedEpoch === undefined ? {} : { expectedEpoch: input.expectedEpoch }),
+        }),
+      ),
+    automationsCancelRun: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.automationsCancelRun]({
+          runId: input.runId,
+          ...(input.expectedEpoch === undefined ? {} : { expectedEpoch: input.expectedEpoch }),
+        }),
+      ),
+    automationsListRuns: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.automationsListRuns]({
+          ...(input?.botId === undefined ? {} : { botId: input.botId }),
+          ...(input?.automationId === undefined ? {} : { automationId: input.automationId }),
+          ...(input?.limit === undefined ? {} : { limit: input.limit }),
+        }),
+      ),
     connectorsList: (input) =>
       wrapBotRpc(environmentId, (client) =>
         client[BOT_WS_METHODS.connectorsList]({
@@ -3338,7 +3663,17 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
       wrapBotRpc(environmentId, (client) =>
         client[BOT_WS_METHODS.groupsCreate]({
           name: input.name,
-          memberBotIds: [...input.memberBotIds],
+          ...(input.memberBotIds === undefined ? {} : { memberBotIds: [...input.memberBotIds] }),
+          ...(input.members === undefined
+            ? {}
+            : {
+                members: input.members.map((member) => ({
+                  botId: member.botId,
+                  ...(member.machineId === undefined ? {} : { machineId: member.machineId }),
+                  ...(member.handle === undefined ? {} : { handle: member.handle }),
+                  ...(member.sessionId === undefined ? {} : { sessionId: member.sessionId }),
+                })),
+              }),
           ...(input.description === undefined ? {} : { description: input.description }),
           ...(input.maxBotHopDepth === undefined ? {} : { maxBotHopDepth: input.maxBotHopDepth }),
         }),
@@ -3377,6 +3712,28 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
         client[BOT_WS_METHODS.groupsRunStop]({
           groupId: input.groupId,
           threadId: input.threadId,
+        }),
+      ),
+    groupsMembersList: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.groupsMembersList]({ groupId: input.groupId }),
+      ),
+    groupsMembersAdd: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.groupsMembersAdd]({
+          groupId: input.groupId,
+          botId: input.botId,
+          ...(input.machineId === undefined ? {} : { machineId: input.machineId }),
+          ...(input.handle === undefined ? {} : { handle: input.handle }),
+          ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+        }),
+      ),
+    groupsMembersRemove: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.groupsMembersRemove]({
+          groupId: input.groupId,
+          botId: input.botId,
+          ...(input.machineId === undefined ? {} : { machineId: input.machineId }),
         }),
       ),
     switchStatus: (botId) =>
@@ -3448,6 +3805,7 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           sourceDir: input.sourceDir,
           ...(input.botId === undefined ? {} : { botId: input.botId }),
           ...(input.dryRun === undefined ? {} : { dryRun: input.dryRun }),
+          ...(input.selectedIds === undefined ? {} : { selectedIds: [...input.selectedIds] }),
         }),
       ),
   };
@@ -3514,6 +3872,8 @@ export interface HandoffFormInput {
   readonly targetChatId?: string | null;
 }
 
+export type BotSettingsDrawerTab = "memory" | "automations" | "connectors" | "machine" | "backup";
+
 export interface BotsUiState {
   readonly view: "projects" | "workers";
   readonly workerQuery: string;
@@ -3524,6 +3884,8 @@ export interface BotsUiState {
   readonly workspaceOpen: boolean;
   readonly workspaceSection: BotWorkspaceSection;
   readonly preparingBotId: BotId | null;
+  readonly settingsDrawerOpen: boolean;
+  readonly settingsDrawerTab: BotSettingsDrawerTab;
 }
 
 const DEFAULT_BOTS_UI: BotsUiState = {
@@ -3536,6 +3898,8 @@ const DEFAULT_BOTS_UI: BotsUiState = {
   workspaceOpen: false,
   workspaceSection: "general",
   preparingBotId: null,
+  settingsDrawerOpen: false,
+  settingsDrawerTab: "memory",
 };
 
 export const createInitialBotsUiState = (): BotsUiState => ({ ...DEFAULT_BOTS_UI });
@@ -3544,8 +3908,12 @@ export interface BotsStore {
   readonly controller: BotsControllerState;
   readonly ui: BotsUiState;
   readonly environmentId: EnvironmentId | null;
+  /** `null` means capabilities are not known yet; an array gates every Bot query. */
+  readonly botCapableEnvironmentIds: ReadonlyArray<EnvironmentId> | null;
   readonly machines: ReadonlyArray<BotMachineOption>;
   readonly setMachines: (machines: ReadonlyArray<BotMachineOption>) => void;
+  /** Mirrors `capabilities.bots === true` environments from the connection layer. */
+  readonly setBotCapableEnvironments: (environmentIds: ReadonlyArray<EnvironmentId>) => void;
   readonly setEnvironment: (environmentId: EnvironmentId) => void;
   readonly reload: () => Promise<void>;
   readonly selectBot: (botId: BotId | null) => Promise<void>;
@@ -3639,6 +4007,11 @@ export interface BotsStore {
   ) => Promise<void>;
   readonly stopWorker: (input: BotWorkerStopInput) => Promise<BotRpcResult<BotWorkerStopResult>>;
   readonly submitHandoff: (input: HandoffFormInput) => Promise<BotRpcResult<BotHandoffResultView>>;
+  readonly loadCustomTemplates: () => Promise<void>;
+  readonly saveCustomTemplate: (
+    input: BotCustomTemplateSaveInput,
+  ) => Promise<BotRpcResult<BotCustomTemplateView>>;
+  readonly deleteCustomTemplate: (templateId: string) => Promise<BotRpcResult<boolean>>;
   readonly loadAutomations: (botId?: BotId) => Promise<void>;
   readonly upsertAutomation: (
     botId: BotId,
@@ -3647,6 +4020,15 @@ export interface BotsStore {
   readonly pauseAutomation: (automationId: string) => Promise<BotRpcResult<BotAutomationView>>;
   readonly resumeAutomation: (automationId: string) => Promise<BotRpcResult<BotAutomationView>>;
   readonly runAutomationNow: (automationId: string) => Promise<BotRpcResult<BotAutomationRunView>>;
+  readonly deleteAutomation: (
+    automationId: string,
+    expectedEpoch?: number,
+  ) => Promise<BotRpcResult<boolean>>;
+  readonly cancelAutomationRun: (
+    runId: string,
+    expectedEpoch?: number,
+  ) => Promise<BotRpcResult<BotAutomationRunView>>;
+  readonly loadAutomationRuns: (input?: BotAutomationRunsInput) => Promise<void>;
   readonly loadConnectors: (botId?: BotId) => Promise<void>;
   readonly connectConnector: (
     botId: BotId,
@@ -3699,6 +4081,12 @@ export interface BotsStore {
   ) => Promise<BotRpcResult<BotTidyUpUndoResult>>;
   readonly loadGroups: () => Promise<void>;
   readonly createGroup: (input: BotGroupsCreateRpcInput) => Promise<BotRpcResult<BotGroupView>>;
+  readonly loadGroupMembers: (groupId: string) => Promise<void>;
+  readonly addGroupMember: (
+    input: BotGroupMemberAddInput,
+  ) => Promise<BotRpcResult<BotGroupMemberView>>;
+  readonly removeGroupMember: (input: BotGroupMemberRemoveInput) => Promise<BotRpcResult<boolean>>;
+  readonly loadChatHistory: (input: BotChatHistoryInput) => Promise<void>;
   readonly createGroupThread: (input: {
     readonly groupId: string;
     readonly title?: string;
@@ -3764,17 +4152,17 @@ export interface BotsStore {
     confirmMaintenanceRestore: boolean,
   ) => Promise<BotRpcResult<BotBackupRestoreView>>;
   readonly planImport: (sourceDir: string) => Promise<BotRpcResult<BotImportPlanView>>;
-  readonly applyImport: (input: {
-    readonly sourceDir: string;
-    readonly botId?: BotId;
-    readonly dryRun?: boolean;
-  }) => Promise<BotRpcResult<BotImportApplyResultView>>;
+  readonly applyImport: (
+    input: BotImportApplyRpcInput,
+  ) => Promise<BotRpcResult<BotImportApplyResultView>>;
   readonly setView: (view: "projects" | "workers") => void;
   readonly setWorkerQuery: (query: string) => void;
   readonly openCreateDialog: () => void;
   readonly closeCreateDialog: () => void;
   readonly openHandToBot: (thread: ScopedThreadRef, title: string | null) => void;
   readonly closeHandToBot: () => void;
+  readonly openSettingsDrawer: (tab?: BotSettingsDrawerTab) => void;
+  readonly closeSettingsDrawer: () => void;
   readonly setNotice: (notice: string | null) => void;
   readonly reportFailure: (failure: BotFailureInfo) => void;
 }
@@ -3864,6 +4252,19 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
   /** Group sends already in flight, so a retried click joins the first one instead of duplicating. */
   const groupSends = new Map<string, Promise<BotRpcResult<BotGroupRouteView>>>();
 
+  const supportsBotsEnvironment = (environmentId: EnvironmentId): boolean => {
+    const capable = get().botCapableEnvironmentIds;
+    return capable !== null && capable.some((id) => String(id) === String(environmentId));
+  };
+
+  const unsupportedBotsFailure = (): { readonly ok: false; readonly error: BotFailureInfo } => ({
+    ok: false,
+    error: {
+      kind: "disabled",
+      message: mSource(msg("Bots are unavailable on this environment.")),
+    },
+  });
+
   const beginRequest = (
     environmentId: EnvironmentId,
     resourceKey: string,
@@ -3940,7 +4341,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
 
   const loadCurrent = async (): Promise<void> => {
     const environmentId = get().controller.environmentId;
-    if (environmentId === null) return;
+    if (environmentId === null || !supportsBotsEnvironment(environmentId)) return;
     const invoker = defaultInvokerFor(environmentId);
     const token = beginRequest(environmentId, "bots.list");
     set((state) => ({
@@ -4014,7 +4415,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     options: { readonly fresh?: boolean; readonly retried?: boolean } = {},
   ): Promise<boolean> => {
     const environmentId = get().controller.environmentId;
-    if (environmentId === null) return false;
+    if (environmentId === null || !supportsBotsEnvironment(environmentId)) return false;
     const invoker = defaultInvokerFor(environmentId);
     const token = beginRequest(environmentId, `bots.workspace:${botId}`, botId);
     const run = () => invoker.workspaceGet({ botId });
@@ -4047,7 +4448,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
 
   const loadGroupsData = async (): Promise<void> => {
     const environmentId = get().controller.environmentId;
-    if (environmentId === null) return;
+    if (environmentId === null || !supportsBotsEnvironment(environmentId)) return;
     const token = beginRequest(environmentId, "bots.groups");
     const result = await dedupeRead(environmentId, botQueryKeys.groups(), () =>
       defaultInvokerFor(environmentId).groupsList(),
@@ -4067,7 +4468,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
 
   const loadFoldersData = async (): Promise<void> => {
     const environmentId = get().controller.environmentId;
-    if (environmentId === null) return;
+    if (environmentId === null || !supportsBotsEnvironment(environmentId)) return;
     const token = beginRequest(environmentId, "bots.folders");
     const result = await dedupeRead(environmentId, ["folders"], () =>
       defaultInvokerFor(environmentId).foldersList(),
@@ -4202,7 +4603,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
   const scanWorkersWithTransport = async (scanKey: string): Promise<void> => {
     const current = get();
     const environmentId = current.controller.environmentId;
-    if (environmentId === null) return;
+    if (environmentId === null || !supportsBotsEnvironment(environmentId)) return;
     const token = beginRequest(environmentId, "bots.workers");
     set((state) => ({
       controller: reduceBotsControllerState(state.controller, {
@@ -4526,7 +4927,9 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         throw new Error(`Unsupported bot changes method: ${method}`);
       }
       const environmentId = get().controller.environmentId;
-      if (environmentId === null) throw new Error(mSource(msg("No environment is selected.")));
+      if (environmentId === null || !supportsBotsEnvironment(environmentId)) {
+        throw new Error(mSource(msg("No environment is selected.")));
+      }
       const result = await defaultInvokerFor(environmentId).changesList(
         payload as BotChangesListInput,
       );
@@ -4581,9 +4984,58 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     },
     ui: createInitialBotsUiState(),
     environmentId: null,
+    botCapableEnvironmentIds: null,
     machines: [],
     setMachines: (machines) => set({ machines }),
+    setBotCapableEnvironments: (environmentIds) => {
+      const nextIds = [...environmentIds];
+      const currentId = get().controller.environmentId;
+      const stillCapable =
+        currentId === null || nextIds.some((id) => String(id) === String(currentId));
+      if (!stillCapable) {
+        environmentGuard.selectEnvironment(null);
+        readRequests.clear();
+        resolvedBotThreadKeys.clear();
+        pendingBotThreadResolutions.clear();
+        changesSync?.resetCursor();
+      }
+      set((state) => {
+        const stateStillCapable =
+          state.controller.environmentId === null ||
+          nextIds.some((id) => String(id) === String(state.controller.environmentId));
+        const unchanged =
+          state.botCapableEnvironmentIds !== null &&
+          state.botCapableEnvironmentIds.length === nextIds.length &&
+          state.botCapableEnvironmentIds.every(
+            (id, index) => String(id) === String(nextIds[index]),
+          );
+        if (stateStillCapable) {
+          return unchanged ? state : { botCapableEnvironmentIds: nextIds };
+        }
+        return {
+          botCapableEnvironmentIds: nextIds,
+          environmentId: null,
+          ui: {
+            ...state.ui,
+            view: "projects",
+            createDialogOpen: false,
+            handToBotOpen: false,
+            handToBotThread: null,
+            handToBotThreadTitle: null,
+            workspaceOpen: false,
+            preparingBotId: null,
+            workspaceSection: "general",
+            settingsDrawerOpen: false,
+          },
+          controller: reduceBotsControllerState(state.controller, {
+            type: "environment-selected",
+            environmentId: null,
+          }),
+        };
+      });
+    },
     setEnvironment: (environmentId) => {
+      if (!supportsBotsEnvironment(environmentId)) return;
       readRequests.clear();
       resolvedBotThreadKeys.clear();
       pendingBotThreadResolutions.clear();
@@ -4605,6 +5057,8 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       void loadCurrent();
     },
     reload: async () => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null || !supportsBotsEnvironment(environmentId)) return;
       await loadCurrent();
     },
     selectBot: async (botId) => {
@@ -5091,6 +5545,67 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       return result;
     },
     submitHandoff: async (input) => submitHandoffWithTransport(get(), input),
+    loadCustomTemplates: async () => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null || !supportsBotsEnvironment(environmentId)) return;
+      const token = beginRequest(environmentId, "bots.templatesCustom");
+      const result = await dedupeRead(environmentId, ["templatesCustom"], () =>
+        defaultInvokerFor(environmentId).templatesListCustom(),
+      );
+      if (!canApply(token) || get().controller.environmentId !== environmentId) return;
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "custom-templates-loaded",
+          templates: result.value.templates,
+        }),
+      }));
+    },
+    saveCustomTemplate: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
+      const token = beginRequest(environmentId, "bots.templatesCustom");
+      const result = await defaultInvokerFor(environmentId).templatesSave(input);
+      const current = canApply(token) && get().controller.environmentId === environmentId;
+      if (!result.ok) {
+        if (current) reportActionFailure(result.error);
+        return result;
+      }
+      if (current) {
+        set((state) => ({
+          controller: reduceBotsControllerState(state.controller, {
+            type: "custom-template-saved",
+            template: result.value.template,
+          }),
+        }));
+      }
+      return { ok: true, value: result.value.template } as const;
+    },
+    deleteCustomTemplate: async (templateId) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
+      const token = beginRequest(environmentId, "bots.templatesCustom");
+      const result = await defaultInvokerFor(environmentId).templatesDelete({ templateId });
+      const current = canApply(token) && get().controller.environmentId === environmentId;
+      if (!result.ok) {
+        if (current) reportActionFailure(result.error);
+        return result;
+      }
+      if (current && result.value.deleted) {
+        set((state) => ({
+          controller: reduceBotsControllerState(state.controller, {
+            type: "custom-template-deleted",
+            templateId: result.value.templateId,
+          }),
+        }));
+      }
+      return { ok: true, value: result.value.deleted } as const;
+    },
     loadAutomations: async (botId) => {
       const target = botId ?? get().controller.selectedBotId;
       if (target !== null) await loadWorkspaceFor(target);
@@ -5172,6 +5687,103 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         }),
       }));
       return { ok: true, value: result.value.run } as const;
+    },
+    deleteAutomation: async (automationId, expectedEpoch) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
+      const selectedBotId = get().controller.selectedBotId;
+      const token = beginRequest(environmentId, "bots.automations", selectedBotId ?? undefined);
+      const result = await defaultInvokerFor(environmentId).automationsDelete({
+        automationId,
+        ...(expectedEpoch === undefined ? {} : { expectedEpoch }),
+      });
+      const current =
+        canApply(token) &&
+        get().controller.environmentId === environmentId &&
+        get().controller.selectedBotId === selectedBotId;
+      if (!result.ok) {
+        if (current) reportActionFailure(result.error);
+        return result;
+      }
+      if (current && result.value.deleted) {
+        set((state) => ({
+          controller: reduceBotsControllerState(state.controller, {
+            type: "automation-deleted",
+            automationId: result.value.automationId,
+            ...(selectedBotId === null ? {} : { botId: selectedBotId }),
+          }),
+        }));
+      }
+      return { ok: true, value: result.value.deleted } as const;
+    },
+    cancelAutomationRun: async (runId, expectedEpoch) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
+      const selectedBotId = get().controller.selectedBotId;
+      const token = beginRequest(environmentId, "bots.automations", selectedBotId ?? undefined);
+      const result = await defaultInvokerFor(environmentId).automationsCancelRun({
+        runId,
+        ...(expectedEpoch === undefined ? {} : { expectedEpoch }),
+      });
+      const current =
+        canApply(token) &&
+        get().controller.environmentId === environmentId &&
+        get().controller.selectedBotId === selectedBotId;
+      if (!result.ok) {
+        if (current) reportActionFailure(result.error);
+        return result;
+      }
+      if (current) {
+        set((state) => ({
+          controller: reduceBotsControllerState(state.controller, {
+            type: "automation-run-upserted",
+            run: result.value.run,
+          }),
+        }));
+      }
+      return { ok: true, value: result.value.run } as const;
+    },
+    loadAutomationRuns: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null || !supportsBotsEnvironment(environmentId)) return;
+      const selectedBotId = get().controller.selectedBotId;
+      const targetBotId = input?.botId ?? selectedBotId ?? undefined;
+      const guardBotId = targetBotId ?? selectedBotId;
+      const token = beginRequest(
+        environmentId,
+        `bots.automationRuns:${String(targetBotId ?? "")}`,
+        guardBotId ?? undefined,
+      );
+      const result = await dedupeRead(
+        environmentId,
+        ["automationRuns", targetBotId ?? null, input?.automationId ?? null, input?.limit ?? null],
+        () =>
+          defaultInvokerFor(environmentId).automationsListRuns({
+            ...(targetBotId === undefined ? {} : { botId: targetBotId }),
+            ...(input?.automationId === undefined ? {} : { automationId: input.automationId }),
+            ...(input?.limit === undefined ? {} : { limit: input.limit }),
+          }),
+      );
+      if (
+        !canApply(token) ||
+        get().controller.environmentId !== environmentId ||
+        get().controller.selectedBotId !== guardBotId
+      ) {
+        return;
+      }
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "automation-runs-loaded",
+          ...(targetBotId === undefined ? {} : { botId: targetBotId }),
+          runs: result.value.runs,
+        }),
+      }));
     },
     loadConnectors: async (botId) => {
       const target = botId ?? get().controller.selectedBotId;
@@ -5268,7 +5880,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       const target = botId ?? get().controller.selectedBotId;
       if (target === null) return;
       const environmentId = get().controller.environmentId;
-      if (environmentId === null) return;
+      if (environmentId === null || !supportsBotsEnvironment(environmentId)) return;
       const token = beginRequest(environmentId, `bots.proactive:${target}`, target);
       const result = await dedupeRead(environmentId, ["proactive", target], () =>
         defaultInvokerFor(environmentId).proactiveGet(target),
@@ -5336,7 +5948,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       const target = botId ?? get().controller.selectedBotId;
       if (target === null) return;
       const environmentId = get().controller.environmentId;
-      if (environmentId === null) return;
+      if (environmentId === null || !supportsBotsEnvironment(environmentId)) return;
       const token = beginRequest(environmentId, `bots.suggestions:${target}`, target);
       const result = await dedupeRead(environmentId, ["suggestions", target], () =>
         defaultInvokerFor(environmentId).suggestionsList({ botId: target }),
@@ -5435,6 +6047,117 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         }),
       }));
       return { ok: true, value: result.value.group } as const;
+    },
+    loadGroupMembers: async (groupId) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null || !supportsBotsEnvironment(environmentId)) return;
+      const token = beginRequest(environmentId, `bots.groupMembers:${groupId}`);
+      const result = await dedupeRead(environmentId, ["groupMembers", groupId], () =>
+        defaultInvokerFor(environmentId).groupsMembersList({ groupId }),
+      );
+      if (
+        !canApply(token) ||
+        get().controller.environmentId !== environmentId ||
+        get().controller.selectedGroupId !== groupId
+      ) {
+        return;
+      }
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "group-members-loaded",
+          groupId,
+          members: result.value.members,
+        }),
+      }));
+    },
+    addGroupMember: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
+      const token = beginRequest(environmentId, `bots.groupMembers:${input.groupId}`);
+      const result = await defaultInvokerFor(environmentId).groupsMembersAdd(input);
+      const current =
+        canApply(token) &&
+        get().controller.environmentId === environmentId &&
+        get().controller.selectedGroupId === input.groupId;
+      if (!result.ok) {
+        if (current) reportActionFailure(result.error);
+        return result;
+      }
+      if (current) {
+        set((state) => ({
+          controller: reduceBotsControllerState(state.controller, {
+            type: "group-member-upserted",
+            groupId: input.groupId,
+            member: result.value.member,
+          }),
+        }));
+      }
+      return { ok: true, value: result.value.member } as const;
+    },
+    removeGroupMember: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
+      const token = beginRequest(environmentId, `bots.groupMembers:${input.groupId}`);
+      const result = await defaultInvokerFor(environmentId).groupsMembersRemove(input);
+      const current =
+        canApply(token) &&
+        get().controller.environmentId === environmentId &&
+        get().controller.selectedGroupId === input.groupId;
+      if (!result.ok) {
+        if (current) reportActionFailure(result.error);
+        return result;
+      }
+      if (current && result.value.removed) {
+        set((state) => ({
+          controller: reduceBotsControllerState(state.controller, {
+            type: "group-member-removed",
+            groupId: result.value.groupId,
+            botId: result.value.botId,
+            ...(input.machineId === undefined ? {} : { machineId: input.machineId }),
+          }),
+        }));
+      }
+      return { ok: true, value: result.value.removed } as const;
+    },
+    loadChatHistory: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null || !supportsBotsEnvironment(environmentId)) return;
+      const token = beginRequest(
+        environmentId,
+        `bots.chatHistory:${String(input.botId)}:${input.chatId}`,
+        input.botId,
+      );
+      const result = await dedupeRead(
+        environmentId,
+        ["chatHistory", String(input.botId), input.chatId, input.generation ?? null],
+        () => defaultInvokerFor(environmentId).chatsHistory(input),
+      );
+      if (
+        !canApply(token) ||
+        get().controller.environmentId !== environmentId ||
+        get().controller.selectedBotId !== input.botId ||
+        get().controller.selectedHomeChat?.chatId !== input.chatId
+      ) {
+        return;
+      }
+      if (!result.ok) {
+        reportActionFailure(result.error);
+        return;
+      }
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "chat-history-loaded",
+          botId: input.botId,
+          chatId: result.value.chatId,
+          segments: result.value.segments,
+        }),
+      }));
     },
     createGroupThread: async (input) => {
       const environmentId = get().controller.environmentId;
@@ -5994,7 +6717,17 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     applyImport: async (input) => {
       const environmentId = get().controller.environmentId;
       if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
+      const selectedBotId = get().controller.selectedBotId;
+      const token = beginRequest(environmentId, "bots.import");
       const result = await defaultInvokerFor(environmentId).importApply(input);
+      if (
+        !canApply(token) ||
+        get().controller.environmentId !== environmentId ||
+        get().controller.selectedBotId !== selectedBotId
+      ) {
+        return result;
+      }
       if (!result.ok) {
         reportActionFailure(result.error);
         return result;
@@ -6029,6 +6762,18 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           handToBotThreadTitle: null,
         },
       })),
+    openSettingsDrawer: (tab) =>
+      set((state) => ({
+        ui: {
+          ...state.ui,
+          settingsDrawerOpen: true,
+          ...(tab === undefined ? {} : { settingsDrawerTab: tab }),
+        },
+      })),
+    closeSettingsDrawer: () =>
+      set((state) =>
+        state.ui.settingsDrawerOpen ? { ui: { ...state.ui, settingsDrawerOpen: false } } : state,
+      ),
     setNotice: (notice) => set((state) => ({ controller: { ...state.controller, notice } })),
     reportFailure: (failure) => markFailure(failure),
   };
@@ -6066,8 +6811,46 @@ export function resetBotsStoreForTest(): void {
     controller: createInitialBotsControllerState(),
     ui: createInitialBotsUiState(),
     environmentId: null,
+    botCapableEnvironmentIds: null,
     machines: [],
   });
+}
+
+/** Narrow store subscription that also reads the live store during static renders. */
+export function useBotsSelector<T>(selector: (state: BotsStore) => T): T {
+  return useSyncExternalStore(
+    useBotsStore.subscribe,
+    () => selector(useBotsStore.getState()),
+    () => selector(useBotsStore.getState()),
+  );
+}
+
+/** Mirrors `capabilities.bots` from the app shell so Bot surfaces never fire RPCs before it is known. */
+export function useBotCapabilityMirror(): void {
+  const { environments } = useEnvironments();
+  const botEnvironments = filterBotCapableEnvironments(
+    environments.map((environment) => ({
+      environment,
+      capabilities: environment.serverConfig?.environment.capabilities,
+    })),
+  ).map((entry) => entry.environment);
+  const botCapableIds = botEnvironments.map((environment) => environment.environmentId);
+  const setCapableEnvironmentIdsEvent = useEffectEvent(
+    (nextCapableIds: ReadonlyArray<EnvironmentId>) => {
+      useBotsStore.getState().setBotCapableEnvironments(nextCapableIds);
+    },
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors `capabilities.bots` into the external bots store from the app shell
+  useEffect(() => {
+    const current = useBotsStore.getState().botCapableEnvironmentIds;
+    const unchanged =
+      current !== null &&
+      current.length === botCapableIds.length &&
+      current.every((id, index) => String(id) === String(botCapableIds[index]));
+    if (!unchanged) {
+      setCapableEnvironmentIdsEvent(botEnvironments.map((env) => env.environmentId));
+    }
+  }, [botCapableIds, botEnvironments]);
 }
 
 export function useBotsController() {
@@ -6085,24 +6868,62 @@ export function useBotsController() {
   const visibleThreads = useVisibleThreadShells();
 
   const connected = new Set(connectedEnvironmentIds);
-  const machines: BotMachineOption[] = environments.map((environment) => ({
+  const botEnvironments = filterBotCapableEnvironments(
+    environments.map((environment) => ({
+      environment,
+      capabilities: environment.serverConfig?.environment.capabilities,
+    })),
+  ).map((entry) => entry.environment);
+  const botCapableIds = botEnvironments.map((environment) => environment.environmentId);
+  const botsSupported = botEnvironments.length > 0;
+  const machines: BotMachineOption[] = botEnvironments.map((environment) => ({
     environmentId: environment.environmentId,
     label: environment.label,
     connected: connected.has(environment.environmentId),
     machine: machineById.get(environment.environmentId) ?? "server",
   }));
-  const fallbackEnvironmentId =
-    primaryEnvironmentId ?? connectedEnvironmentIds[0] ?? environments[0]?.environmentId ?? null;
+  const primaryBotCapable =
+    primaryEnvironmentId !== null &&
+    botCapableIds.some((id) => String(id) === String(primaryEnvironmentId));
+  const fallbackEnvironmentId = primaryBotCapable
+    ? primaryEnvironmentId
+    : (machines.find((machine) => machine.connected)?.environmentId ??
+      machines[0]?.environmentId ??
+      null);
 
   const setEnvironmentEvent = useEffectEvent((nextEnvironmentId: EnvironmentId) => {
     useBotsStore.getState().setEnvironment(nextEnvironmentId);
   });
+  const setCapableEnvironmentIdsEvent = useEffectEvent(
+    (nextCapableIds: ReadonlyArray<EnvironmentId>) => {
+      useBotsStore.getState().setBotCapableEnvironments(nextCapableIds);
+    },
+  );
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- selects the default environment in the external bots store once the catalog is ready
+  // Capability gating: official T3 servers omit `capabilities.bots`, so every Bot query and
+  // surface stays off instead of firing failing Bot RPCs.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors `capabilities.bots` into the external bots store
   useEffect(() => {
-    if (!isReady || environmentId !== null || fallbackEnvironmentId === null) return;
+    const current = useBotsStore.getState().botCapableEnvironmentIds;
+    const unchanged =
+      current !== null &&
+      current.length === botCapableIds.length &&
+      current.every((id, index) => String(id) === String(botCapableIds[index]));
+    if (!unchanged) setCapableEnvironmentIdsEvent(botEnvironments.map((env) => env.environmentId));
+  }, [botCapableIds, botEnvironments]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- selects the default Bot-capable environment in the external bots store once the catalog is ready
+  useEffect(() => {
+    if (!isReady) return;
+    if (
+      environmentId !== null &&
+      botCapableIds.some((id) => String(id) === String(environmentId))
+    ) {
+      return;
+    }
+    if (fallbackEnvironmentId === null) return;
     setEnvironmentEvent(fallbackEnvironmentId);
-  }, [environmentId, fallbackEnvironmentId, isReady]);
+  }, [botCapableIds, environmentId, fallbackEnvironmentId, isReady]);
 
   // Keeps the machine switcher options available to the shared right-panel Bot home.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors connected environment machine options into the external bots store
@@ -6120,7 +6941,11 @@ export function useBotsController() {
     if (!unchanged) useBotsStore.getState().setMachines(machines);
   }, [machines]);
 
-  const syncConnected = environmentId !== null && connectedEnvironmentIds.includes(environmentId);
+  const syncConnected =
+    botsSupported &&
+    environmentId !== null &&
+    botCapableIds.some((id) => String(id) === String(environmentId)) &&
+    connectedEnvironmentIds.includes(environmentId);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- runs incremental bot changes polling while the selected environment is connected
   useEffect(() => {
     if (!syncConnected) return;
@@ -6156,6 +6981,7 @@ export function useBotsController() {
     .map((bot) => `${bot.id}:${bot.status}:${bot.updatedAt}`)
     .join(",");
   const workerScanKey =
+    !botsSupported ||
     view !== "workers" ||
     environmentId === null ||
     status !== "ready" ||
@@ -6201,11 +7027,19 @@ export function useBotsController() {
     ui,
     machines,
     view,
+    botsSupported,
     selectedBotId,
     environmentId,
-    setEnvironment: (nextEnvironmentId: EnvironmentId) =>
-      useBotsStore.getState().setEnvironment(nextEnvironmentId),
-    reload: () => useBotsStore.getState().reload(),
+    settingsDrawerOpen: ui.settingsDrawerOpen,
+    settingsDrawerTab: ui.settingsDrawerTab,
+    setEnvironment: (nextEnvironmentId: EnvironmentId) => {
+      if (!botCapableIds.some((id) => String(id) === String(nextEnvironmentId))) return;
+      useBotsStore.getState().setEnvironment(nextEnvironmentId);
+    },
+    reload: () => {
+      if (!botsSupported) return Promise.resolve();
+      return useBotsStore.getState().reload();
+    },
     rescanWorkers,
     selectBot: (botId: BotId | null) => useBotsStore.getState().selectBot(botId),
     openCreateDialog: () => useBotsStore.getState().openCreateDialog(),
@@ -6213,6 +7047,9 @@ export function useBotsController() {
     openHandToBot: (thread: ScopedThreadRef, title: string | null) =>
       useBotsStore.getState().openHandToBot(thread, title),
     closeHandToBot: () => useBotsStore.getState().closeHandToBot(),
+    openSettingsDrawer: (tab?: BotSettingsDrawerTab) =>
+      useBotsStore.getState().openSettingsDrawer(tab),
+    closeSettingsDrawer: () => useBotsStore.getState().closeSettingsDrawer(),
     setView: (nextView: "projects" | "workers") => useBotsStore.getState().setView(nextView),
     setWorkerQuery: (query: string) => useBotsStore.getState().setWorkerQuery(query),
     setNotice: (notice: string | null) => useBotsStore.getState().setNotice(notice),

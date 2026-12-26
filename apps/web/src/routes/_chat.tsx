@@ -2,6 +2,7 @@ import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 
 import { BotWorkspaceView } from "../components/bots/BotWorkspaceView";
+import { BotSettingsDrawer } from "../components/bots/settings/BotSettingsDrawer";
 import { ThreadRouteView } from "../components/ThreadRouteView";
 import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
@@ -10,14 +11,20 @@ import { resolveThreadRouteTarget } from "../threadRoutes";
 import { retainThreadFindForRoute } from "../components/chat/threadFindStore";
 import { ThreadLinkPrompt } from "../components/promptLinks/ThreadLinkPrompt";
 import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
-import { useBotsStore } from "../components/bots/useBotsController";
+import { useBotCapabilityMirror, useBotsStore } from "../components/bots/useBotsController";
 
 function ChatRouteLayout() {
   // Render both routes here so draft promotion keeps the same ChatView mounted.
   const { shownTarget, modalOpen } = useShownThreadRouteTarget();
+  useBotCapabilityMirror();
   const workspaceOpen = useBotsStore((state) => state.ui.workspaceOpen);
   const preparingBotId = useBotsStore((state) => state.ui.preparingBotId);
-  const showBotWorkspace = !modalOpen && (workspaceOpen || preparingBotId !== null);
+  const settingsDrawerOpen = useBotsStore((state) => state.ui.settingsDrawerOpen);
+  const botsSupported = useBotsStore(
+    (state) => state.botCapableEnvironmentIds !== null && state.botCapableEnvironmentIds.length > 0,
+  );
+  const showBotWorkspace =
+    botsSupported && !modalOpen && (workspaceOpen || preparingBotId !== null);
   const routeKey =
     shownTarget === null
       ? "none"
@@ -32,6 +39,7 @@ function ChatRouteLayout() {
     const state = useBotsStore.getState();
     if (state.ui.workspaceOpen) state.closeWorkspace();
     if (state.ui.preparingBotId !== null) state.clearPreparingBot();
+    if (state.ui.settingsDrawerOpen) state.closeSettingsDrawer();
   }, [routeKey]);
   return (
     <>
@@ -49,6 +57,7 @@ function ChatRouteLayout() {
         {modalOpen ? <Outlet /> : null}
       </div>
       {showBotWorkspace ? <BotWorkspaceView /> : null}
+      {settingsDrawerOpen && botsSupported ? <BotSettingsDrawer /> : null}
       <GlobalVoiceInputIndicator hidden={modalOpen} />
     </>
   );

@@ -22,7 +22,7 @@ import { Label } from "../ui/label";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Spinner } from "../ui/spinner";
 import { Textarea } from "../ui/textarea";
-import { BotAvatar } from "./BotTopBar";
+import { BotMascot } from "./BotMascot";
 import type { BotMachineOption, HandoffFormInput } from "./useBotsController";
 
 export interface HandToBotDialogProps {
@@ -132,8 +132,8 @@ export function HandToBotDialog({
             </DialogTitle>
             <DialogDescription>
               <T>
-                Transfer this thread to a Bot with Thread Control handoff. Add a goal to create an
-                inbox item for the Bot to pick up.
+                Hand this thread to a Bot. Add a goal to create an inbox item for the Bot to pick
+                up.
               </T>
             </DialogDescription>
           </DialogHeader>
@@ -148,8 +148,8 @@ export function HandToBotDialog({
               <InboxIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
               <span className="text-muted-foreground">
                 <T>
-                  Handoff transfers Thread Control to the Bot idempotently. Add a goal to create an
-                  inbox item.
+                  The Bot takes over this thread and you can take it back later. Add a goal to
+                  create an inbox item.
                 </T>
               </span>
             </div>
@@ -246,7 +246,16 @@ export function HandToBotDialog({
                             : "border-transparent hover:bg-accent/50",
                         )}
                       >
-                        <BotAvatar bot={bot} />
+                        <BotMascot
+                          botId={bot.id}
+                          mascot={bot.mascot ?? null}
+                          name={bot.name}
+                          status={bot.status}
+                          needsYou={bot.needsYou}
+                          working={bot.working}
+                          size={28}
+                          className="shrink-0"
+                        />
                         <span className="min-w-0 flex-1 truncate text-sm font-medium">
                           {bot.name}
                         </span>

@@ -39,7 +39,7 @@ import {
 } from "@t3tools/client-runtime/bots";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { useRightPanelStore } from "../../rightPanelStore";
 import { environmentSession } from "../../state/session";
@@ -47,6 +47,9 @@ import { BotHomePanel, botHomeSelectionTarget, safeSuggestionLink } from "./BotH
 import { BotTopBar, groupBotsForHeader } from "./BotTopBar";
 import {
   AutomationsPanel,
+  BotBackupImportPanel,
+  BotGroupChatPanel,
+  BotMachineAuthorityPanel,
   BotWorkspacePanels,
   ConnectorsPanel,
   EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS,
@@ -62,6 +65,8 @@ import {
   preferredRecordedHomeMachineId,
   resolveReconfirmTargetMachineId,
 } from "./BotWorkspaceView";
+import { BotSettingsDrawer } from "./settings/BotSettingsDrawer";
+import { buildBotCustomTemplateDefinition } from "./settings/BotBackupImportPanel";
 import { BotWorkerList } from "./BotWorkerList";
 import {
   type BotActionTraceView,
@@ -593,8 +598,10 @@ const SOURCE_THREAD_ID = ThreadId.make("thread-source");
 
 function seedBotsTestEnvironment() {
   resetBotsStoreForTest();
+  useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID] });
   useBotsStore.setState({
     environmentId: ENVIRONMENT_ID,
+    botCapableEnvironmentIds: [ENVIRONMENT_ID],
     controller: reduceBotsControllerState(createInitialBotsControllerState(), {
       type: "environment-selected",
       environmentId: ENVIRONMENT_ID,
@@ -618,6 +625,10 @@ function mockInvoker(overrides: Partial<BotRpcInvoker>): BotRpcInvoker {
   delete base.botThreadResolve;
   return { ...base, ...overrides };
 }
+
+beforeEach(() => {
+  useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID] });
+});
 
 afterEach(() => {
   setBotRpcInvokerFactoryForTest(null);
@@ -908,6 +919,8 @@ describe("bots controller state transitions", () => {
       workspaceOpen: false,
       workspaceSection: "memory",
       preparingBotId: null,
+      settingsDrawerOpen: false,
+      settingsDrawerTab: "memory",
     };
     const switched = switchSidebarView(ui, "workers");
     expect(switched).toEqual({ ...ui, view: "workers" });
@@ -1189,9 +1202,12 @@ describe("desktop Bot UI render invariants", () => {
       }),
     );
     expect(html).toContain('data-testid="bot-worker-list"');
-    expect(html).toContain('data-testid="worker-section-running"');
-    expect(html).toContain('data-testid="worker-section-takenOver"');
-    expect(html).toContain('data-testid="worker-section-completed"');
+    expect(html).toContain('data-testid="worker-group-bot-1"');
+    expect(html).toContain('data-testid="worker-row-t-running"');
+    expect(html).toContain('data-testid="worker-row-t-taken"');
+    expect(html).toContain('data-testid="worker-row-t-complete"');
+    expect(html).toContain("Running");
+    expect(html).toContain("Completed");
     expect(html).toContain("Take over");
     expect(html).toContain("Hand back");
     expect(html).toContain("Open thread");
@@ -2117,7 +2133,11 @@ describe("bots live Stage 2-5 controller actions", () => {
     expect(isDisabled(buttonTag(pendingRow, "bot-home-write-intent-abandon-intent-pending"))).toBe(
       false,
     );
-    expect(pendingRow.match(/<button/g) ?? []).toHaveLength(2);
+    expect(pendingRow.match(/<button/g) ?? []).toHaveLength(3);
+    expect(isDisabled(buttonTag(pendingRow, "bot-home-write-intent-refresh-intent-pending"))).toBe(
+      false,
+    );
+    expect(pendingRow).toContain("Refresh from Home");
     expect(pendingRow).not.toMatch(/\b(overwrite|force|replace)\b/i);
     const pendingCopy = pendingRow.match(/<p[^>]*>([^<]*Abandoning[^<]*)<\/p>/)?.[1];
     expect(pendingCopy).toBe(botHomeWriteIntentAbandonCopy());
@@ -2139,7 +2159,10 @@ describe("bots live Stage 2-5 controller actions", () => {
     );
     expect(conflictRow).not.toContain("Overwrite Home");
     expect(conflictRow).not.toMatch(/\b(overwrite|force|replace)\b/i);
-    expect(conflictRow.match(/<button/g) ?? []).toHaveLength(2);
+    expect(conflictRow.match(/<button/g) ?? []).toHaveLength(3);
+    expect(
+      isDisabled(buttonTag(conflictRow, "bot-home-write-intent-refresh-intent-conflict")),
+    ).toBe(false);
 
     const closedStart = html.indexOf('data-testid="bot-home-write-intents-closed"');
     expect(closedStart).toBeGreaterThan(-1);
@@ -2939,6 +2962,7 @@ describe("bots Stage 1 Wave 1-B shared client runtime", () => {
       }),
     );
     resetBotsStoreForTest();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID, otherEnvironmentId] });
     const store = useBotsStore.getState();
     store.setEnvironment(ENVIRONMENT_ID);
     await drain();
@@ -3271,7 +3295,7 @@ describe("desktop Bot UI Stage 2 Wave 2-C2 recovery actions", () => {
       }),
     );
     expect(html).toContain('data-testid="worker-run-status-thread-1"');
-    expect(html).toContain("Idle");
+    expect(html).toContain("Completed");
     expect(html).toContain('data-testid="worker-control-state-thread-1"');
     expect(html).toContain("Taken over");
     expect(html).not.toContain("Latest run:");
@@ -3435,6 +3459,7 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
       }),
     );
     resetBotsStoreForTest();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID] });
     useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
     await useBotsStore.getState().reload();
 
@@ -3486,6 +3511,7 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
       }),
     );
     resetBotsStoreForTest();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID] });
     useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
     await useBotsStore.getState().reload();
     expect(useBotsStore.getState().controller.botRecords).toHaveLength(1);
@@ -3625,6 +3651,7 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
       }),
     );
     resetBotsStoreForTest();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID] });
     useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
     await useBotsStore.getState().reload();
 
@@ -3875,6 +3902,7 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
       }),
     );
     resetBotsStoreForTest();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID] });
     useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
     await useBotsStore.getState().reload();
     await useBotsStore.getState().selectBot(BOT_ID);
@@ -4086,6 +4114,7 @@ describe("desktop Bot R3 race and calmness regressions", () => {
       }),
     );
     resetBotsStoreForTest();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID] });
     useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
     await useBotsStore.getState().reload();
 
@@ -4125,6 +4154,7 @@ describe("desktop Bot R3 race and calmness regressions", () => {
       }),
     );
     resetBotsStoreForTest();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID] });
     const binding = {
       environmentId: ENVIRONMENT_ID,
       threadId: THREAD_ID,
@@ -4387,6 +4417,7 @@ describe("desktop Bot R3 race and calmness regressions", () => {
       }),
     );
     resetBotsStoreForTest();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID] });
     const binding = {
       environmentId: ENVIRONMENT_ID,
       threadId: THREAD_ID,
@@ -4582,6 +4613,7 @@ describe("cross-machine Bot navigation bindings", () => {
       }),
     );
     resetBotsStoreForTest();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID] });
     useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
     await useBotsStore.getState().reload();
 
@@ -4679,6 +4711,7 @@ describe("cross-machine Bot navigation bindings", () => {
       }),
     );
     resetBotsStoreForTest();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID] });
     useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
     await useBotsStore.getState().reload();
     await useBotsStore.getState().selectBot(BOT_ID);
@@ -4869,6 +4902,7 @@ describe("cross-machine Bot navigation bindings", () => {
       }),
     );
     resetBotsStoreForTest();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID] });
     useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
     await useBotsStore.getState().reload();
     await useBotsStore.getState().selectBot(BOT_ID);
@@ -4921,6 +4955,9 @@ describe("cross-machine Bot navigation bindings", () => {
       }),
     );
     resetBotsStoreForTest();
+    useBotsStore.setState({
+      botCapableEnvironmentIds: [ENVIRONMENT_ID, TARGET_ENVIRONMENT_ID],
+    });
     useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
     await useBotsStore.getState().reload();
     await useBotsStore.getState().selectBot(BOT_ID);
@@ -5875,13 +5912,15 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     const groupedHtml = renderToStaticMarkup(
       createElement(BotTopBar, { ...baseTopBarProps, bots, folders }),
     );
-    expect(groupedHtml).toContain('data-testid="bots-pinned-chips"');
+    expect(groupedHtml).toContain('data-testid="bots-chips"');
+    expect(groupedHtml).toContain('data-testid="bot-folder-pill-all"');
+    expect(groupedHtml).toContain('data-testid="bot-folder-pill-folder-1"');
+    expect(groupedHtml).toContain('data-testid="bot-folder-pill-folder-2"');
+    expect(groupedHtml).toContain('data-testid="bots-dock-create"');
     expect(groupedHtml).toContain('data-testid="bot-chip-bot-2"');
-    expect(groupedHtml).toContain('data-testid="bot-folder-toggle-folder-1"');
-    expect(groupedHtml).toContain('data-testid="bot-folder-chips-folder-1"');
     expect(groupedHtml).toContain('data-testid="bot-chip-bot-1"');
     expect(groupedHtml).toContain('data-testid="bot-chip-bot-3"');
-    expect(groupedHtml.match(/data-testid="bot-chip-bot-2"/g)?.length).toBe(2);
+    expect(groupedHtml.match(/data-testid="bot-chip-bot-2"/g)?.length).toBe(1);
     expect(groupedHtml).toContain('role="img"');
     expect(groupedHtml).toContain('aria-label="1 working"');
 
@@ -5892,14 +5931,16 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
         folders: [folderFixture({ collapsed: true })],
       }),
     );
+    expect(collapsedHtml).toContain('data-testid="bot-folder-pill-folder-1"');
     expect(collapsedHtml).toContain('data-testid="bot-folder-toggle-folder-1"');
     expect(collapsedHtml).not.toContain('data-testid="bot-chip-bot-1"');
+    expect(collapsedHtml).toContain('data-testid="bot-chip-bot-2"');
 
     const compactHtml = renderToStaticMarkup(
       createElement(BotTopBar, { ...baseTopBarProps, bots, folders: [] }),
     );
     expect(compactHtml).toContain('data-testid="bots-chips"');
-    expect(compactHtml).not.toContain('data-testid="bot-folder-toggle-folder-1"');
+    expect(compactHtml).not.toContain('data-testid="bot-folder-pill-folder-1"');
 
     const folderInputs: unknown[] = [];
     const deleteInputs: unknown[] = [];
@@ -6073,5 +6114,878 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(savedHtml).toContain('data-testid="bot-proactive-save"');
     expect(savedHtml).toContain('data-testid="bot-proactive-look-now"');
     expect(savedHtml).toContain('data-testid="bot-proactive-tidy-now"');
+  });
+});
+
+describe("desktop Bot A5-1 RPC wiring and capability gating", () => {
+  it("wires templates, automation runs, group members, import selection, chat history and the settings drawer", async () => {
+    const calls = {
+      templatesSave: [] as unknown[],
+      templatesDelete: [] as unknown[],
+      automationsDelete: [] as unknown[],
+      automationsCancelRun: [] as unknown[],
+      automationsListRuns: [] as unknown[],
+      groupsCreate: [] as unknown[],
+      groupsMembersList: [] as unknown[],
+      groupsMembersAdd: [] as unknown[],
+      groupsMembersRemove: [] as unknown[],
+      chatsHistory: [] as unknown[],
+      importApply: [] as unknown[],
+    };
+    const customTemplate = {
+      templateId: "tpl-1",
+      name: "Release checklist",
+      description: "Release checks",
+      category: "releases",
+      mascot: "ceramic:cube:ivory",
+      template: { prompt: "check release" },
+      createdAt: T0,
+      updatedAt: T0,
+    };
+    const member = {
+      groupId: "group-1",
+      botId: String(BOT_ID),
+      machineId: "mac-mini",
+      handle: "Alpha",
+      sessionId: null,
+      mentionKey: "@alpha",
+      active: true,
+      joinedAt: T0,
+      leftAt: null,
+    };
+    const historySegment = {
+      chatId: "chat-home",
+      generation: 1,
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+      originEventId: "event-1",
+      originSeq: 0,
+      role: "assistant" as const,
+      source: "owner" as const,
+      commandId: null,
+      messageId: null,
+      text: "Hello from history",
+      attachments: [],
+      status: "complete" as const,
+      occurredAt: T0,
+      syncedAt: T0,
+      homeSeq: 1,
+      homeOrderState: "assigned" as const,
+      homeSeqOrigin: "arrival" as const,
+    };
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        templatesListCustom: async () => ({ ok: true, value: { templates: [customTemplate] } }),
+        templatesSave: async (input) => {
+          calls.templatesSave.push(input);
+          return { ok: true, value: { template: customTemplate } };
+        },
+        templatesDelete: async (input) => {
+          calls.templatesDelete.push(input);
+          return { ok: true, value: { templateId: input.templateId, deleted: true } };
+        },
+        automationsDelete: async (input) => {
+          calls.automationsDelete.push(input);
+          return { ok: true, value: { automationId: input.automationId, deleted: true } };
+        },
+        automationsCancelRun: async (input) => {
+          calls.automationsCancelRun.push(input);
+          return {
+            ok: true,
+            value: { run: automationRunFixture({ runId: input.runId, status: "cancelled" }) },
+          };
+        },
+        automationsListRuns: async (input) => {
+          calls.automationsListRuns.push(input);
+          return { ok: true, value: { runs: [automationRunFixture()] } };
+        },
+        groupsCreate: async (input) => {
+          calls.groupsCreate.push(input);
+          return { ok: true, value: { group: groupFixture() } };
+        },
+        groupsMembersList: async (input) => {
+          calls.groupsMembersList.push(input);
+          return { ok: true, value: { members: [member] } };
+        },
+        groupsMembersAdd: async (input) => {
+          calls.groupsMembersAdd.push(input);
+          return { ok: true, value: { member } };
+        },
+        groupsMembersRemove: async (input) => {
+          calls.groupsMembersRemove.push(input);
+          return {
+            ok: true,
+            value: { groupId: input.groupId, botId: input.botId, removed: true, member },
+          };
+        },
+        chatsHistory: async (input) => {
+          calls.chatsHistory.push(input);
+          return { ok: true, value: { chatId: input.chatId, segments: [historySegment] } };
+        },
+        importApply: async (input) => {
+          calls.importApply.push(input);
+          return {
+            ok: true,
+            value: { botId: String(BOT_ID), applied: [], skipped: [], warnings: [] },
+          };
+        },
+        workspaceGet: async () => ({ ok: true, value: workspaceSnapshotFixture() }),
+      }),
+    );
+    seedSelectedBot();
+    const store = useBotsStore.getState();
+    await store.loadCustomTemplates();
+    expect(useBotsStore.getState().controller.customTemplates).toHaveLength(1);
+    const saved = await useBotsStore.getState().saveCustomTemplate({
+      name: "Release checklist",
+      description: "Release checks",
+      category: "releases",
+      mascot: "ceramic:cube:ivory",
+      template: { prompt: "check release" },
+    });
+    expect(saved.ok).toBe(true);
+    expect(calls.templatesSave[0]).toMatchObject({
+      name: "Release checklist",
+      mascot: "ceramic:cube:ivory",
+    });
+    const deletedTemplate = await useBotsStore.getState().deleteCustomTemplate("tpl-1");
+    expect(deletedTemplate).toEqual({ ok: true, value: true });
+    expect(calls.templatesDelete[0]).toEqual({ templateId: "tpl-1" });
+    expect(useBotsStore.getState().controller.customTemplates).toEqual([]);
+
+    const deletedAutomation = await useBotsStore.getState().deleteAutomation("auto-1", 2);
+    expect(deletedAutomation).toEqual({ ok: true, value: true });
+    expect(calls.automationsDelete[0]).toEqual({ automationId: "auto-1", expectedEpoch: 2 });
+    const cancelled = await useBotsStore.getState().cancelAutomationRun("run-1");
+    expect(cancelled.ok).toBe(true);
+    expect(calls.automationsCancelRun[0]).toEqual({ runId: "run-1" });
+    await useBotsStore.getState().loadAutomationRuns({ automationId: "auto-1", limit: 10 });
+    expect(useBotsStore.getState().controller.automationRuns).toHaveLength(1);
+    expect(calls.automationsListRuns[0]).toMatchObject({
+      botId: BOT_ID,
+      automationId: "auto-1",
+      limit: 10,
+    });
+
+    await useBotsStore.getState().createGroup({
+      name: "Release Room",
+      members: [{ botId: String(BOT_ID), machineId: "mac-mini", handle: "Alpha" }],
+    });
+    expect(calls.groupsCreate[0]).toMatchObject({
+      name: "Release Room",
+      members: [{ botId: String(BOT_ID), machineId: "mac-mini", handle: "Alpha" }],
+    });
+    useBotsStore.setState((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "group-selected",
+        groupId: "group-1",
+      }),
+    }));
+    await useBotsStore.getState().loadGroupMembers("group-1");
+    expect(useBotsStore.getState().controller.groupMembers).toHaveLength(1);
+    expect(calls.groupsMembersList[0]).toEqual({ groupId: "group-1" });
+    const added = await useBotsStore.getState().addGroupMember({
+      groupId: "group-1",
+      botId: String(BOT_ID),
+      machineId: "mac-mini",
+      handle: "Alpha",
+    });
+    expect(added.ok).toBe(true);
+    expect(calls.groupsMembersAdd[0]).toMatchObject({ groupId: "group-1", botId: BOT_ID });
+    const removed = await useBotsStore.getState().removeGroupMember({
+      groupId: "group-1",
+      botId: String(BOT_ID),
+      machineId: "mac-mini",
+    });
+    expect(removed).toEqual({ ok: true, value: true });
+    expect(calls.groupsMembersRemove[0]).toEqual({
+      groupId: "group-1",
+      botId: String(BOT_ID),
+      machineId: "mac-mini",
+    });
+
+    useBotsStore.setState((state) => ({
+      controller: { ...state.controller, selectedHomeChat: chatFixture({ chatId: "chat-home" }) },
+    }));
+    await useBotsStore.getState().loadChatHistory({ botId: BOT_ID, chatId: "chat-home" });
+    expect(useBotsStore.getState().controller.chatHistory).toHaveLength(1);
+    expect(calls.chatsHistory[0]).toEqual({ botId: BOT_ID, chatId: "chat-home" });
+    const applied = await useBotsStore.getState().applyImport({
+      sourceDir: "/tmp/export",
+      selectedIds: ["item-1", "item-2"],
+    });
+    expect(applied.ok).toBe(true);
+    expect(calls.importApply[0]).toEqual({
+      sourceDir: "/tmp/export",
+      selectedIds: ["item-1", "item-2"],
+    });
+
+    useBotsStore.getState().openSettingsDrawer("machine");
+    expect(useBotsStore.getState().ui.settingsDrawerOpen).toBe(true);
+    expect(useBotsStore.getState().ui.settingsDrawerTab).toBe("machine");
+    useBotsStore.getState().closeSettingsDrawer();
+    expect(useBotsStore.getState().ui.settingsDrawerOpen).toBe(false);
+  });
+
+  it("does not select or query an environment whose capabilities omit bots", async () => {
+    const officialEnvironmentId = EnvironmentId.make("environment:official");
+    let loads = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        summariesList: async () => {
+          loads += 1;
+          return { ok: true, value: { summaries: [] } };
+        },
+      }),
+    );
+    resetBotsStoreForTest();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID] });
+    useBotsStore.getState().setEnvironment(officialEnvironmentId);
+    await drain();
+    expect(loads).toBe(0);
+    expect(useBotsStore.getState().controller.environmentId).toBeNull();
+
+    useBotsStore.getState().setBotCapableEnvironments([ENVIRONMENT_ID]);
+    useBotsStore.getState().setEnvironment(officialEnvironmentId);
+    await drain();
+    expect(loads).toBe(0);
+    expect(useBotsStore.getState().controller.environmentId).toBeNull();
+
+    useBotsStore.getState().setBotCapableEnvironments([]);
+    useBotsStore.setState((state) => ({
+      controller: { ...state.controller, environmentId: ENVIRONMENT_ID },
+      environmentId: ENVIRONMENT_ID,
+    }));
+    useBotsStore.getState().setBotCapableEnvironments([]);
+    expect(useBotsStore.getState().controller.environmentId).toBeNull();
+  });
+});
+
+describe("desktop Bot settings drawer and modular panels", () => {
+  const renderWithSession = (element: ReturnType<typeof createElement>): string => {
+    const session = {
+      authenticated: true,
+      permissions: [AuthOrchestrationOperateScope],
+      scopes: [AuthOrchestrationOperateScope],
+      auth: {},
+    } as unknown as AuthSessionState;
+    const registry = AtomRegistry.make({
+      initialValues: [
+        [
+          environmentSession.sessionStateAtom(ENVIRONMENT_ID),
+          AsyncResult.success(session),
+          { skipInitialRun: true },
+        ],
+      ],
+    });
+    try {
+      return renderToStaticMarkup(
+        createElement(RegistryContext.Provider, { value: registry }, element),
+      );
+    } finally {
+      registry.dispose();
+    }
+  };
+
+  it("renders the 580px drawer with five underline tabs and every settings panel", () => {
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord({ mascot: "ceramic:cube:ivory" }),
+      shell: { ...createInitialBotsControllerState().shell, bots: [botSummary()] },
+      automations: [],
+      automationRuns: [],
+      connectors: [],
+      groups: [],
+      customTemplates: [],
+      homeWriteIntents: [
+        {
+          intentId: "intent-pending",
+          botId: BOT_ID,
+          path: "MEMORY.md",
+          baseVersion: 2,
+          content: "pending memory",
+          clientRequestId: "req-pending",
+          status: "pending",
+          source: "mcp",
+          attemptCount: 1,
+          conflictReason: null,
+          lastError: null,
+          committedRevision: null,
+          executionEnvironmentId: ENVIRONMENT_ID,
+          executionEpoch: 1,
+          createdAt: T0,
+          updatedAt: T0,
+          committedAt: null,
+        },
+      ],
+    };
+    useBotsStore.setState({
+      controller,
+      ui: {
+        ...useBotsStore.getState().ui,
+        settingsDrawerOpen: true,
+        settingsDrawerTab: "memory",
+      },
+    });
+    const memoryHtml = renderWithSession(createElement(BotSettingsDrawer));
+    expect(memoryHtml).toContain("w-[min(580px,100vw)]");
+    expect(memoryHtml).toContain('data-width="580"');
+    expect(memoryHtml).toContain("bm-mascot");
+    expect(memoryHtml).toContain('data-testid="bot-settings-drawer-close"');
+    expect(memoryHtml).toContain('data-testid="bot-settings-tab-memory"');
+    expect(memoryHtml).toContain('data-testid="bot-settings-tab-automations"');
+    expect(memoryHtml).toContain('data-testid="bot-settings-tab-connectors"');
+    expect(memoryHtml).toContain('data-testid="bot-settings-tab-machine"');
+    expect(memoryHtml).toContain('data-testid="bot-settings-tab-backup"');
+    expect(memoryHtml).toContain("Memory &amp; SOUL");
+    expect(memoryHtml).toContain('data-testid="bot-settings-tab-machine"');
+    expect(memoryHtml).toContain(">Machine</button>");
+    expect(memoryHtml).toContain("Backup &amp; Templates");
+    expect(memoryHtml).toContain('data-testid="bot-settings-body-memory"');
+    expect(memoryHtml).toContain('data-testid="bot-memory-panel"');
+    expect(memoryHtml).toContain("memory/archive.md");
+    expect(memoryHtml).toContain('data-testid="bot-home-write-intents"');
+    expect(memoryHtml).toContain("Refresh from Home");
+
+    const tabs = ["automations", "connectors", "machine", "backup"] as const;
+    for (const tab of tabs) {
+      useBotsStore.setState((state) => ({
+        ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: tab },
+      }));
+      const html = renderWithSession(createElement(BotSettingsDrawer));
+      expect(html).toContain(`data-testid="bot-settings-body-${tab}"`);
+    }
+    useBotsStore.setState((state) => ({
+      ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "machine" },
+    }));
+    const machineHtml = renderWithSession(createElement(BotSettingsDrawer));
+    expect(machineHtml).toContain('data-testid="bot-general-panel"');
+    expect(machineHtml).toContain('data-testid="bot-machine-panel"');
+    expect(machineHtml).toContain('data-testid="bot-home-authority-panel"');
+    expect(machineHtml).toContain('data-testid="bot-diagnostics"');
+    expect(machineHtml.match(/data-testid="bot-general-mascot-shape-/g) ?? []).toHaveLength(6);
+    expect(machineHtml.match(/data-testid="bot-general-mascot-glaze-/g) ?? []).toHaveLength(8);
+
+    useBotsStore.setState((state) => ({
+      ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "backup" },
+    }));
+    expect(renderWithSession(createElement(BotSettingsDrawer))).toContain(
+      'data-testid="bot-backup-panel"',
+    );
+    useBotsStore.setState((state) => ({
+      ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "connectors" },
+    }));
+    expect(renderWithSession(createElement(BotSettingsDrawer))).toContain(
+      'data-testid="bot-pr-watches"',
+    );
+    useBotsStore.setState((state) => ({
+      ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "automations" },
+    }));
+    expect(renderWithSession(createElement(BotSettingsDrawer))).toContain(
+      'data-testid="bot-automation-runs"',
+    );
+  });
+
+  it("renders cross-machine members, overlapping ceramic avatars, mentions and a user-only composer", () => {
+    useBotsStore.setState({
+      machines: [
+        { environmentId: ENVIRONMENT_ID, label: "Mac Mini", connected: true, machine: "mac-mini" },
+        {
+          environmentId: TARGET_ENVIRONMENT_ID,
+          label: "Remote Box",
+          connected: true,
+          machine: "server",
+        },
+      ],
+    });
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      shell: {
+        ...createInitialBotsControllerState().shell,
+        bots: [botSummary({ name: "Alpha", mascot: "ceramic:cube:ivory" })],
+      },
+      groups: [groupFixture()],
+      groupThreads: [groupThreadFixture()],
+      selectedGroupId: "group-1",
+      selectedGroupThreadId: "group-thread-1",
+      groupMembers: [
+        {
+          groupId: "group-1",
+          botId: String(BOT_ID),
+          machineId: "mac-mini",
+          handle: "Alpha",
+          sessionId: null,
+          mentionKey: "@alpha",
+          active: true,
+          joinedAt: T0,
+          leftAt: null,
+        },
+        {
+          groupId: "group-1",
+          botId: String(OTHER_BOT_ID),
+          machineId: String(TARGET_ENVIRONMENT_ID),
+          handle: "Beta",
+          sessionId: null,
+          mentionKey: "@beta",
+          active: true,
+          joinedAt: T0,
+          leftAt: null,
+        },
+      ],
+      groupMembersGroupId: "group-1",
+      groupMessages: [
+        groupMessageFixture({
+          id: "msg-user",
+          senderKind: "user",
+          senderBotId: null,
+          text: "Hello @alpha",
+        }),
+        groupMessageFixture({
+          id: "msg-bot",
+          senderKind: "bot",
+          senderBotId: BOT_ID,
+          text: "On it",
+        }),
+      ],
+      groupMessagesHasMoreOlder: true,
+    };
+    const html = renderToStaticMarkup(createElement(BotGroupChatPanel, { controller }));
+    expect(html).toContain('data-testid="bot-group-members"');
+    expect(html).toContain('data-testid="bot-group-member-bot-1-mac-mini"');
+    expect(html).toContain('data-testid="bot-group-add-member"');
+    expect(html).toContain('data-testid="bot-group-add-machine"');
+    expect(html).toContain('data-testid="bot-group-member-remove-bot-1"');
+    expect(html).toContain('data-testid="bot-group-load-older-messages"');
+    expect(html).toContain("Load earlier");
+    expect(html).toContain("Mac Mini");
+    expect(html).toContain("Remote Box");
+    expect(html).toContain("@alpha");
+    expect(html).toContain("bm-mascot");
+    expect(html).toContain("-ml-2");
+    expect(html).toContain("You speak as yourself");
+    expect(html).not.toContain("senderKind");
+    expect(html).not.toContain("replyMode");
+    expect(html).not.toContain("As bot");
+  });
+
+  it("wires automation runs with cancel and delete plus monthly and cron controls", () => {
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      automations: [automationFixture({ timeZone: "UTC" })],
+      automationRuns: [
+        automationRunFixture({ runId: "run-active", status: "dispatched" }),
+        automationRunFixture({ runId: "run-done", status: "completed" }),
+      ],
+    };
+    const html = renderToStaticMarkup(
+      createElement(AutomationsPanel, { controller, botId: BOT_ID }),
+    );
+    expect(html).toContain('data-testid="bot-automation-runs"');
+    expect(html).toContain('data-testid="bot-automation-run-run-active"');
+    expect(html).toContain('data-testid="bot-automation-run-cancel-run-active"');
+    expect(html).not.toContain('data-testid="bot-automation-run-cancel-run-done"');
+    expect(html).toContain('data-testid="bot-automation-delete-auto-1"');
+    expect(html).toContain("Monthly");
+    expect(html).toContain("Cron");
+    expect(html).toContain('data-testid="bot-automation-schedule-timezone-friendly"');
+  });
+
+  it("renders selective import items and personal templates in the backup panel", () => {
+    const plan: BotImportPlanView = {
+      sourceDir: "/tmp/import",
+      scannedAt: T0,
+      items: [
+        {
+          id: "soul-1",
+          kind: "soul",
+          group: "comes_over",
+          sourcePath: "SOUL.md",
+          targetPath: "SOUL.md",
+          sha256: "sha-1",
+          bytes: 6,
+          content: "# Soul",
+        },
+        {
+          id: "mem-1",
+          kind: "memory",
+          group: "comes_over",
+          sourcePath: "MEMORY.md",
+          targetPath: "MEMORY.md",
+          sha256: "sha-2",
+          bytes: 8,
+          content: "# Memory",
+        },
+      ],
+      excluded: [],
+      warnings: [],
+    };
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      importPlan: plan,
+      customTemplates: [
+        {
+          templateId: "tpl-1",
+          name: "Release checklist",
+          description: "Release checks",
+          category: "releases",
+          mascot: "ceramic:cube:ivory",
+          template: { prompt: "check release" },
+          createdAt: T0,
+          updatedAt: T0,
+        },
+      ],
+    };
+    const html = renderToStaticMarkup(
+      createElement(BotBackupImportPanel, { controller, botId: BOT_ID }),
+    );
+    expect(html).toContain('data-testid="bot-import-item-soul-1"');
+    expect(html).toContain('data-testid="bot-import-item-mem-1"');
+    expect(html).toContain("Apply import (2/2)");
+    expect(html).toContain('data-testid="bot-template-save"');
+    expect(html).toContain("Save current Bot as personal template");
+    expect(html).toContain('data-testid="bot-custom-template-tpl-1"');
+    expect(html).toContain('data-testid="bot-custom-template-delete-tpl-1"');
+  });
+
+  it("renders the ceremony picker and calm recovering card with confirm, cancel and rebind", () => {
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord({ mascot: "ceramic:cube:ivory" }),
+      coordinatorState: coordinatorStateFixture({
+        status: "recovering",
+        activeMachineId: "machine-a",
+        pendingSwitchId: "switch-1",
+      }),
+    };
+    const html = renderToStaticMarkup(
+      createElement(BotMachineAuthorityPanel, {
+        controller,
+        bot: botRecord(),
+        environmentId: ENVIRONMENT_ID,
+        machines: [
+          {
+            environmentId: ENVIRONMENT_ID,
+            label: "Mac Mini",
+            connected: true,
+            machine: "mac-mini",
+          },
+        ],
+      }),
+    );
+    expect(html).toContain('data-testid="bot-recovering-card"');
+    expect(html).toContain('data-testid="bot-recovering-confirm"');
+    expect(html).toContain('data-testid="bot-recovering-cancel"');
+    expect(html).toContain('data-testid="bot-recovering-rebind"');
+    expect(html).toContain("Recovering: confirm before this Bot continues");
+    expect(html.match(/data-testid="bot-general-mascot-shape-/g) ?? []).toHaveLength(6);
+    expect(html.match(/data-testid="bot-general-mascot-glaze-/g) ?? []).toHaveLength(8);
+    expect(html).toContain('data-testid="bot-diagnostics"');
+  });
+});
+
+describe("desktop Bot A5-UI-Helium and A5-UI-Review regressions", () => {
+  const noop = () => {};
+
+  it("UX-P0-1: does not render a blank Home authority mismatch alert", () => {
+    const base: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+    };
+    const render = (controller: BotsControllerState): string =>
+      renderToStaticMarkup(
+        createElement(BotMachineAuthorityPanel, {
+          controller,
+          bot: botRecord(),
+          environmentId: ENVIRONMENT_ID,
+          machines: [],
+        }),
+      );
+    const clean = render({ ...base, notice: "Saved", error: null });
+    expect(clean).not.toContain('data-testid="bot-home-authority-mismatch"');
+    const mismatchText =
+      "Bot bot-1 is homed on machine-old; bot.homeFile.write may only rewrite its Home on machine-old.";
+    const mismatched = render({ ...base, notice: mismatchText });
+    expect(mismatched).toContain('data-testid="bot-home-authority-mismatch"');
+    expect(mismatched).toContain(mismatchText);
+  });
+
+  it("R1-P1-1: fails closed when Bot capabilities are unknown", async () => {
+    let loads = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        summariesList: async () => {
+          loads += 1;
+          return { ok: true, value: { summaries: [] } };
+        },
+      }),
+    );
+    resetBotsStoreForTest();
+    useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
+    await drain();
+    expect(loads).toBe(0);
+    expect(useBotsStore.getState().controller.environmentId).toBeNull();
+    expect(useBotsStore.getState().botCapableEnvironmentIds).toBeNull();
+    const html = renderToStaticMarkup(
+      createElement(BotHomePanel, {
+        threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+        controller: {
+          ...createInitialBotsControllerState(),
+          environmentId: ENVIRONMENT_ID,
+        },
+        machines: [],
+        onOpenThread: noop,
+      }),
+    );
+    expect(html).toBe("");
+  });
+
+  it("R1-P1-2: resets workspace overlays and rejects an in-flight load when capability is lost", async () => {
+    const loadResolvers: Array<
+      (value: BotRpcResult<{ readonly bots: ReadonlyArray<BotRecord> }>) => void
+    > = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        list: () =>
+          new Promise((resolve) => {
+            loadResolvers.push(resolve);
+          }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        nowGet: async () => ({
+          ok: true,
+          value: { needsYou: 0, working: 0, needs: [], passiveWaits: [] },
+        }),
+      }),
+    );
+    resetBotsStoreForTest();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID] });
+    useBotsStore.getState().setEnvironment(ENVIRONMENT_ID);
+    await drain();
+    useBotsStore.setState((state) => ({
+      ui: {
+        ...state.ui,
+        workspaceOpen: true,
+        preparingBotId: BOT_ID,
+        workspaceSection: "memory",
+        settingsDrawerOpen: true,
+      },
+    }));
+    useBotsStore.getState().setBotCapableEnvironments([]);
+    const afterLoss = useBotsStore.getState();
+    expect(afterLoss.environmentId).toBeNull();
+    expect(afterLoss.controller.environmentId).toBeNull();
+    expect(afterLoss.ui.workspaceOpen).toBe(false);
+    expect(afterLoss.ui.preparingBotId).toBeNull();
+    expect(afterLoss.ui.workspaceSection).toBe("general");
+    expect(afterLoss.ui.settingsDrawerOpen).toBe(false);
+
+    loadResolvers[0]!({ ok: true, value: { bots: [botRecord({ name: "Stale" })] } });
+    await drain();
+    expect(useBotsStore.getState().controller.botRecords).toEqual([]);
+  });
+
+  it("R1-P1-3 and R1-P1-4: drops stale group, chat, template, automation and import answers", async () => {
+    const memberResolvers: Array<
+      (value: BotRpcResult<{ members: ReadonlyArray<unknown> }>) => void
+    > = [];
+    const historyResolvers: Array<
+      (value: BotRpcResult<{ chatId: string; segments: ReadonlyArray<never> }>) => void
+    > = [];
+    const templateResolvers: Array<
+      (value: BotRpcResult<{ templates: ReadonlyArray<never> }>) => void
+    > = [];
+    const runResolvers: Array<(value: BotRpcResult<{ runs: ReadonlyArray<never> }>) => void> = [];
+    const importResolvers: Array<(value: BotRpcResult<BotImportApplyResultView>) => void> = [];
+    const deleteResolvers: Array<
+      (value: BotRpcResult<{ automationId: string; deleted: boolean }>) => void
+    > = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsMembersList: () =>
+          new Promise((resolve) => {
+            memberResolvers.push(resolve as (typeof memberResolvers)[number]);
+          }),
+        chatsHistory: () =>
+          new Promise((resolve) => {
+            historyResolvers.push(resolve as (typeof historyResolvers)[number]);
+          }),
+        templatesListCustom: () =>
+          new Promise((resolve) => {
+            templateResolvers.push(resolve as (typeof templateResolvers)[number]);
+          }),
+        automationsListRuns: () =>
+          new Promise((resolve) => {
+            runResolvers.push(resolve as (typeof runResolvers)[number]);
+          }),
+        importApply: () =>
+          new Promise((resolve) => {
+            importResolvers.push(resolve);
+          }),
+        automationsDelete: () =>
+          new Promise((resolve) => {
+            deleteResolvers.push(resolve);
+          }),
+      }),
+    );
+    seedSelectedBot();
+    useBotsStore.setState((state) => ({
+      controller: {
+        ...state.controller,
+        selectedGroupId: "group-1",
+        groupMembersGroupId: "group-1",
+        selectedHomeChat: chatFixture({ chatId: "chat-home" }),
+      },
+    }));
+    const store = useBotsStore.getState();
+    const membersLoad = store.loadGroupMembers("group-1");
+    const historyLoad = store.loadChatHistory({ botId: BOT_ID, chatId: "chat-home" });
+    const templatesLoad = store.loadCustomTemplates();
+    const runsLoad = store.loadAutomationRuns({ botId: BOT_ID, limit: 5 });
+    const importLoad = store.applyImport({ sourceDir: "/tmp/import", selectedIds: ["item-1"] });
+    const deleteLoad = store.deleteAutomation("auto-1", 1);
+    await drain();
+    useBotsStore.setState((state) => ({
+      controller: {
+        ...state.controller,
+        selectedGroupId: "group-2",
+        groupMembersGroupId: "group-2",
+        selectedHomeChat: chatFixture({ chatId: "chat-other" }),
+        selectedBotId: OTHER_BOT_ID,
+        selectedBot: botRecord({ botId: OTHER_BOT_ID, name: "Beta" }),
+      },
+    }));
+    memberResolvers[0]!({ ok: true, value: { members: [] } });
+    historyResolvers[0]!({ ok: true, value: { chatId: "chat-home", segments: [] } });
+    templateResolvers[0]!({ ok: true, value: { templates: [] } });
+    runResolvers[0]!({ ok: true, value: { runs: [] } });
+    importResolvers[0]!({
+      ok: true,
+      value: { botId: String(BOT_ID), applied: [], skipped: [], warnings: [] },
+    });
+    deleteResolvers[0]!({ ok: true, value: { automationId: "auto-1", deleted: true } });
+    await Promise.all([membersLoad, historyLoad, templatesLoad, runsLoad, importLoad, deleteLoad]);
+    await drain();
+    const controller = useBotsStore.getState().controller;
+    expect(controller.groupMembers).toEqual([]);
+    expect(controller.chatHistory).toEqual([]);
+    expect(controller.automationRuns).toEqual([]);
+    expect(controller.importApplyResult).toBeNull();
+    expect(controller.automations).toEqual([]);
+
+    const mismatchedGroup = reduceBotsControllerState(
+      { ...controller, selectedGroupId: "group-2" },
+      { type: "group-members-loaded", groupId: "group-1", members: [] },
+    );
+    expect(mismatchedGroup.groupMembers).toEqual([]);
+    const mismatchedChat = reduceBotsControllerState(
+      {
+        ...controller,
+        selectedBotId: BOT_ID,
+        selectedHomeChat: chatFixture({ chatId: "chat-other" }),
+      },
+      { type: "chat-history-loaded", botId: BOT_ID, chatId: "chat-home", segments: [] },
+    );
+    expect(mismatchedChat.chatHistory).toEqual([]);
+  });
+
+  it("R1-P1-5: builds personal templates from real SOUL, memory, skills and schedules", async () => {
+    const reads: string[] = [];
+    const invoker = mockInvoker({
+      homeFileRead: async (botId, path) => {
+        reads.push(String(path));
+        return {
+          ok: true,
+          value: {
+            botId,
+            path,
+            revision: 1,
+            content: path === "SOUL.md" ? "# Soul" : "# Memory",
+            updatedAt: T0,
+          },
+        };
+      },
+    });
+    const built = await buildBotCustomTemplateDefinition({
+      invoker,
+      botId: BOT_ID,
+      bot: botRecord({ templateId: "dependency-updates" }),
+      templates: [template()],
+      automations: [
+        automationFixture({
+          schedule: "0 9 * * *",
+          timeZone: "UTC",
+          kind: "scheduled",
+          config: { prompt: "Triage new issues" },
+        }),
+      ],
+    });
+    expect(reads).toEqual(["SOUL.md", "MEMORY.md"]);
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.template).toEqual({
+      soul: "# Soul",
+      memory: "# Memory",
+      skills: ["dependency-upgrade"],
+      schedules: [
+        {
+          id: "auto-1",
+          when: humanizeBotSchedule("0 9 * * *", "UTC"),
+          what: "Daily triage",
+          rrule: "0 9 * * *",
+          prompt: "Triage new issues",
+          enabledByDefault: false,
+        },
+      ],
+    });
+    expect(built.template).not.toHaveProperty("version");
+    expect(built.template).not.toHaveProperty("name");
+    expect(built.template).not.toHaveProperty("timeZone");
+    expect(built.template).not.toHaveProperty("defaultMachine");
+    expect(built.template).not.toHaveProperty("projectIds");
+  });
+
+  it("renders an explicit emoji mascot and takes over badges from run status", () => {
+    const emojiHtml = renderToStaticMarkup(
+      createElement(BotHomePanel, {
+        threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+        controller: {
+          ...createInitialBotsControllerState(),
+          environmentId: ENVIRONMENT_ID,
+          selectedBotId: BOT_ID,
+          selectedBot: botRecord({ mascot: "🦊" }),
+          threadBindings: {
+            [`${ENVIRONMENT_ID}:${THREAD_ID}`]: {
+              environmentId: ENVIRONMENT_ID,
+              threadId: THREAD_ID,
+              botId: BOT_ID,
+              chatId: "chat-home",
+              chatKind: "home",
+              title: "Home",
+            },
+          },
+          shell: {
+            ...createInitialBotsControllerState().shell,
+            bots: [botSummary({ mascot: "🦊" })],
+          },
+        },
+        machines: [],
+        onOpenThread: noop,
+      }),
+    );
+    expect(emojiHtml).toContain("bm-mascot__emoji");
+    expect(emojiHtml).toContain("🦊");
   });
 });

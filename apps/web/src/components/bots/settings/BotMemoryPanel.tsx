@@ -1,0 +1,798 @@
+import type {
+  BotHomeWriteIntentView,
+  BotId,
+  BotMemoryPath,
+  EnvironmentId,
+} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import {
+  botHomeWriteIntentAbandonCopy,
+  botHomeWriteIntentAbandonLabel,
+  botHomeWriteIntentAbandonNotice,
+  botHomeWriteIntentAbandonReasonNotice,
+  botHomeWriteIntentCommittedRevisionLabel,
+  botHomeWriteIntentConflictReasonBody,
+  botHomeWriteIntentLastErrorBody,
+  botHomeWriteIntentRetryLabel,
+  botHomeWriteIntentRetryNotice,
+  botHomeWriteIntentSourceLabel,
+  botHomeWriteIntentStatusLabel,
+  botHomeWriteIntentUnverifiedCommitNotice,
+} from "@t3tools/client-runtime/bots";
+import { useGT, useMessages } from "gt-react";
+import {
+  BrainIcon,
+  ChevronDownIcon,
+  CircleAlertIcon,
+  ClockIcon,
+  HistoryIcon,
+  RefreshCwIcon,
+  Undo2Icon,
+} from "lucide-react";
+import { useEffect, useReducer, useState, type ReactNode } from "react";
+
+import { requestConfirmDialog } from "~/confirmDialog";
+import { cn, randomUUID } from "~/lib/utils";
+import { useEnvironmentScope } from "~/state/session";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "../../ui/alert";
+import { Badge } from "../../ui/badge";
+import { Button } from "../../ui/button";
+import { Spinner } from "../../ui/spinner";
+import { Textarea } from "../../ui/textarea";
+import {
+  createMemoryEditorState,
+  makeDefaultBotRpcInvoker,
+  reduceMemoryEditorState,
+  useBotsStore,
+  type BotsControllerState,
+} from "../useBotsController";
+
+function confirmAction(message: string): Promise<boolean> {
+  return Promise.resolve(requestConfirmDialog(message, { variant: "destructive" })).then(
+    (answer) => answer === true,
+  );
+}
+
+function PanelAlert({
+  variant = "error",
+  testId,
+  children,
+}: {
+  readonly variant?: "error" | "warning" | "info";
+  readonly testId?: string;
+  readonly children: ReactNode;
+}) {
+  return (
+    <Alert variant={variant} size="compact" data-testid={testId}>
+      <CircleAlertIcon />
+      <AlertDescription>{children}</AlertDescription>
+    </Alert>
+  );
+}
+
+const CARD_CLASS = "flex flex-col gap-3 rounded-xl border border-border bg-card p-4";
+
+export function BotMemoryPanel({
+  controller,
+  botId,
+  environmentId,
+}: {
+  readonly controller: BotsControllerState;
+  readonly botId: BotId;
+  readonly environmentId: EnvironmentId | null;
+}) {
+  const gt = useGT();
+  const [memory, dispatch] = useReducer(
+    reduceMemoryEditorState,
+    "MEMORY.md" as BotMemoryPath,
+    createMemoryEditorState,
+  );
+  const [reloadToken, setReloadToken] = useState(0);
+  const [revisionError, setRevisionError] = useState<string | null>(null);
+  const [topicPaths, setTopicPaths] = useState<ReadonlyArray<BotMemoryPath>>([]);
+  const memoryPath = memory.path;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the selected memory file and revision history from the environment RPC
+  useEffect(() => {
+    if (environmentId === null) return;
+    let cancelled = false;
+    const attempt = reloadToken;
+    const invoker = makeDefaultBotRpcInvoker(environmentId);
+    dispatch({ type: "load-started" });
+    void Promise.all([
+      invoker.homeFileRead(botId, memoryPath),
+      invoker.memoryRevisionsList(botId, memoryPath),
+    ]).then(([fileResult, revisionsResult]) => {
+      if (cancelled || attempt !== reloadToken) return;
+      if (!fileResult.ok) {
+        if (fileResult.error.kind === "disabled") {
+          useBotsStore.getState().reportFailure(fileResult.error);
+        }
+        dispatch({ type: "load-failed", failure: fileResult.error });
+        return;
+      }
+      dispatch({
+        type: "load-succeeded",
+        content: fileResult.value.content,
+        revision: fileResult.value.revision,
+        ...(revisionsResult.ok ? { revisions: revisionsResult.value.revisions } : {}),
+      });
+      if (revisionsResult.ok) {
+        setRevisionError(null);
+      } else {
+        if (revisionsResult.error.kind === "disabled") {
+          useBotsStore.getState().reportFailure(revisionsResult.error);
+        }
+        setRevisionError(revisionsResult.error.message);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [botId, environmentId, memoryPath, reloadToken]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- discovers existing memory/*.md topic files for the file tabs
+  useEffect(() => {
+    if (environmentId === null) return;
+    let cancelled = false;
+    void makeDefaultBotRpcInvoker(environmentId)
+      .memoryRevisionsList(botId)
+      .then((result) => {
+        if (cancelled || !result.ok) return;
+        const paths = new Set<BotMemoryPath>();
+        for (const revision of result.value.revisions) {
+          if (revision.path.startsWith("memory/")) paths.add(revision.path);
+        }
+        setTopicPaths([...paths].sort());
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [botId, environmentId]);
+
+  const reloadRevisions = async () => {
+    if (environmentId === null) return;
+    const result = await makeDefaultBotRpcInvoker(environmentId).memoryRevisionsList(
+      botId,
+      memoryPath,
+    );
+    if (result.ok) {
+      dispatch({ type: "revisions-loaded", revisions: result.value.revisions });
+      setRevisionError(null);
+      return;
+    }
+    if (result.error.kind === "disabled") useBotsStore.getState().reportFailure(result.error);
+    setRevisionError(result.error.message);
+  };
+
+  const saveMemory = async () => {
+    if (environmentId === null || memory.baseRevision === null || memory.saving) return;
+    const clientRequestId = memory.pendingClientRequestId ?? randomUUID();
+    dispatch({ type: "save-started", clientRequestId });
+    const result = await makeDefaultBotRpcInvoker(environmentId).homeFileWrite(botId, {
+      path: memory.path,
+      content: memory.content,
+      baseVersion: memory.baseRevision,
+      clientRequestId,
+    });
+    if (!result.ok) {
+      if (result.error.kind === "disabled") useBotsStore.getState().reportFailure(result.error);
+      dispatch({ type: "save-failed", failure: result.error });
+      return;
+    }
+    dispatch({
+      type: "save-succeeded",
+      revision: result.value.revision,
+      content: result.value.content,
+    });
+    await reloadRevisions();
+  };
+
+  const undoRevision = async (revision: number) => {
+    if (environmentId === null || memory.saving) return;
+    dispatch({ type: "undo-started" });
+    const result = await makeDefaultBotRpcInvoker(environmentId).memoryRevisionUndo(botId, {
+      revision,
+      clientRequestId: randomUUID(),
+    });
+    if (!result.ok) {
+      if (result.error.kind === "disabled") useBotsStore.getState().reportFailure(result.error);
+      dispatch({ type: "save-failed", failure: result.error });
+      return;
+    }
+    dispatch({
+      type: "undo-succeeded",
+      revision: result.value.revision,
+      content: result.value.content,
+    });
+    await reloadRevisions();
+  };
+
+  const reloadFile = async () => {
+    if (memory.loading || memory.saving) return;
+    if (memory.dirty) {
+      const confirmed = await confirmAction(gt`Discard unsaved changes to ${memory.path}?`);
+      if (!confirmed) return;
+    }
+    setRevisionError(null);
+    dispatch({ type: "load-started" });
+    setReloadToken((value) => value + 1);
+  };
+
+  const selectPath = async (item: BotMemoryPath) => {
+    if (memory.path === item || memory.saving) return;
+    if (memory.dirty) {
+      const confirmed = await confirmAction(
+        gt`Discard unsaved changes to ${memory.path} before switching to ${item}?`,
+      );
+      if (!confirmed) return;
+    }
+    dispatch({ type: "path-selected", path: item });
+  };
+
+  const restoreRevision = async (revision: number) => {
+    if (memory.loading || memory.saving) return;
+    const confirmed = await confirmAction(
+      gt`Restore revision #${{ revision }} of ${memory.path}? This replaces the saved file content.`,
+    );
+    if (!confirmed) return;
+    await undoRevision(revision);
+  };
+
+  const paths: Array<{ readonly path: BotMemoryPath; readonly label: string }> = [
+    { path: "SOUL.md" as BotMemoryPath, label: gt`SOUL.md` },
+    { path: "MEMORY.md" as BotMemoryPath, label: gt`MEMORY.md` },
+    { path: "memory/archive.md" as BotMemoryPath, label: gt`memory/archive.md` },
+    ...topicPaths.map((path) => ({ path, label: path })),
+  ];
+
+  return (
+    <div className="flex flex-col gap-4" data-testid="bot-memory-panel">
+      <section className={CARD_CLASS}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <BrainIcon aria-hidden className="size-4 text-muted-foreground" />
+            <h2 className="font-medium text-sm">{gt`Memory & SOUL`}</h2>
+            {memory.dirty ? (
+              <Badge size="sm" variant="warning">
+                {gt`Unsaved`}
+              </Badge>
+            ) : null}
+          </div>
+          <div
+            className="flex flex-wrap gap-0.5 border-border border-b"
+            role="tablist"
+            aria-label={gt`Memory files`}
+          >
+            {paths.map((item) => {
+              const active = memory.path === item.path;
+              return (
+                <button
+                  key={item.path}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  disabled={memory.saving}
+                  data-testid={`bot-memory-file-${item.label}`}
+                  className={cn(
+                    "-mb-px inline-flex h-8 cursor-pointer items-center border-b-2 px-2 font-medium text-xs transition-colors disabled:pointer-events-none disabled:opacity-64",
+                    active
+                      ? "border-foreground text-foreground"
+                      : "border-transparent text-muted-foreground hover:text-foreground",
+                  )}
+                  onClick={() => void selectPath(item.path)}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {memory.conflict !== null ? (
+          <Alert variant="error" size="compact" data-testid="bot-memory-conflict">
+            <CircleAlertIcon />
+            <AlertTitle>{gt`This file changed elsewhere`}</AlertTitle>
+            <AlertDescription>
+              {gt`Your draft was kept and was not overwritten. Reload the latest version before saving.`}
+              <span className="block text-2xs">{memory.conflict.message}</span>
+            </AlertDescription>
+            <AlertAction>
+              <Button
+                size="micro"
+                variant="outline"
+                disabled={memory.loading || memory.saving}
+                onClick={() => void reloadFile()}
+              >
+                <RefreshCwIcon />
+                {gt`Reload latest`}
+              </Button>
+            </AlertAction>
+          </Alert>
+        ) : null}
+
+        {memory.error !== null ? <PanelAlert>{memory.error}</PanelAlert> : null}
+
+        <Textarea
+          value={memory.content}
+          rows={14}
+          disabled={memory.loading || memory.saving}
+          onChange={(event) => dispatch({ type: "edited", content: event.currentTarget.value })}
+          placeholder={
+            memory.loading ? gt`Loading ${memory.path}…` : gt`Write ${memory.path} content here`
+          }
+          aria-label={memory.path}
+        />
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-muted-foreground text-xs">
+            {memory.loading
+              ? gt`Loading ${memory.path}…`
+              : memory.baseRevision === null
+                ? gt`Load the file before saving.`
+                : memory.dirty
+                  ? gt`Unsaved edits`
+                  : gt`Saved`}
+          </span>
+          <div className="flex gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={memory.loading || memory.saving}
+              onClick={() => void reloadFile()}
+            >
+              <RefreshCwIcon />
+              {gt`Reload`}
+            </Button>
+            <Button
+              size="sm"
+              disabled={
+                memory.loading || memory.saving || !memory.dirty || memory.baseRevision === null
+              }
+              onClick={() => void saveMemory()}
+            >
+              {memory.saving ? <Spinner size="xs" /> : null}
+              {gt`Save changes`}
+            </Button>
+          </div>
+        </div>
+      </section>
+
+      <BotHomeWriteIntentsPanel
+        controller={controller}
+        botId={botId}
+        environmentId={environmentId}
+      />
+
+      <section className={CARD_CLASS}>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <HistoryIcon aria-hidden className="size-4 text-muted-foreground" />
+            <h2 className="font-medium text-sm">{gt`Revision history`}</h2>
+            <Badge size="sm" variant="secondary">
+              {memory.revisions.length}
+            </Badge>
+          </div>
+          <Button
+            size="micro"
+            variant="ghost-muted"
+            disabled={memory.loading || memory.saving}
+            onClick={() => void reloadRevisions()}
+          >
+            <RefreshCwIcon />
+            {gt`Refresh`}
+          </Button>
+        </div>
+        {revisionError !== null ? (
+          <p className="text-destructive text-xs">{revisionError}</p>
+        ) : null}
+        {memory.revisions.length === 0 ? (
+          <p className="text-muted-foreground text-sm">
+            {memory.loading ? gt`Loading revisions…` : gt`No revisions for ${memory.path} yet.`}
+          </p>
+        ) : (
+          <ul className="flex flex-col gap-1.5">
+            {memory.revisions.toReversed().map((revision) => (
+              <li
+                key={`${revision.path}:${revision.revision}`}
+                className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs"
+              >
+                <Badge size="sm" variant={revision.kind === "undo" ? "warning" : "secondary"}>
+                  {revision.kind === "undo" ? gt`Restored` : gt`Saved`}
+                </Badge>
+                <span className="font-medium tabular-nums">
+                  {gt`Revision ${{ revision: revision.revision }}`}
+                </span>
+                <span className="min-w-0 flex-1 text-muted-foreground text-2xs">
+                  {new Date(revision.createdAt).toLocaleString()}
+                </span>
+                <Button
+                  size="micro"
+                  variant="outline"
+                  disabled={memory.loading || memory.saving}
+                  data-testid={`bot-memory-revert-${revision.revision}`}
+                  onClick={() => void restoreRevision(revision.revision)}
+                >
+                  <Undo2Icon />
+                  {gt`Revert`}
+                </Button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      {controller.disabled ? (
+        <Alert variant="warning" size="compact">
+          <AlertDescription>
+            {gt`Bots are disabled on this environment; memory edits are unavailable.`}
+          </AlertDescription>
+        </Alert>
+      ) : null}
+    </div>
+  );
+}
+
+export function BotHomeWriteIntentsPanel({
+  controller,
+  botId,
+  environmentId,
+}: {
+  readonly controller: BotsControllerState;
+  readonly botId: BotId;
+  readonly environmentId: EnvironmentId | null;
+}) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const intents = controller.homeWriteIntents;
+  const closedIntents = controller.closedHomeWriteIntents;
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [busyIntentId, setBusyIntentId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [closedLoading, setClosedLoading] = useState(false);
+  const [closedError, setClosedError] = useState<string | null>(null);
+
+  const load = async () => {
+    if (environmentId === null) return;
+    setLoading(true);
+    setLoadError(null);
+    const result = await useBotsStore.getState().loadHomeWriteIntents(botId);
+    setLoading(false);
+    if (result !== null) setLoadError(result.ok ? null : result.error.message);
+  };
+
+  const loadClosed = async () => {
+    if (environmentId === null) return;
+    setClosedLoading(true);
+    setClosedError(null);
+    const result = await useBotsStore.getState().loadClosedHomeWriteIntents(botId);
+    setClosedLoading(false);
+    if (result !== null) setClosedError(result.ok ? null : result.error.message);
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads pending Home write intents for the selected Bot
+  useEffect(() => {
+    if (environmentId === null) return;
+    let cancelled = false;
+    void useBotsStore
+      .getState()
+      .loadHomeWriteIntents(botId)
+      .then((result) => {
+        if (cancelled) return;
+        setLoading(false);
+        if (result !== null) setLoadError(result.ok ? null : result.error.message);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [botId, environmentId]);
+
+  const retryIntent = async (intent: BotHomeWriteIntentView) => {
+    if (busyIntentId !== null) return;
+    setBusyIntentId(intent.intentId);
+    setActionError(null);
+    setActionNotice(null);
+    const result = await useBotsStore.getState().retryHomeWriteIntent({
+      botId,
+      intentId: intent.intentId,
+    });
+    setBusyIntentId(null);
+    if (!result.ok) {
+      setActionError(result.error.message);
+      return;
+    }
+    setActionNotice(botHomeWriteIntentRetryNotice(result.value.intent, resolve));
+  };
+
+  const refreshFromHome = async (intent: BotHomeWriteIntentView) => {
+    if (busyIntentId !== null || environmentId === null) return;
+    setBusyIntentId(intent.intentId);
+    setActionError(null);
+    setActionNotice(null);
+    const result = await makeDefaultBotRpcInvoker(environmentId).homeFileRead(botId, intent.path);
+    setBusyIntentId(null);
+    if (!result.ok) {
+      setActionError(result.error.message);
+      return;
+    }
+    setActionNotice(
+      gt`Home is at revision ${{ revision: result.value.revision }}. Review the draft and write a new change from the editor instead of resending this stale intent.`,
+    );
+  };
+
+  const abandonIntent = async (intent: BotHomeWriteIntentView) => {
+    if (busyIntentId !== null) return;
+    const confirmed = await confirmAction(
+      `${botHomeWriteIntentAbandonLabel(resolve)}\n\n${botHomeWriteIntentAbandonCopy(resolve)}`,
+    );
+    if (!confirmed) return;
+    setBusyIntentId(intent.intentId);
+    setActionError(null);
+    setActionNotice(null);
+    const result = await useBotsStore.getState().abandonHomeWriteIntent({
+      botId,
+      intentId: intent.intentId,
+    });
+    setBusyIntentId(null);
+    if (!result.ok) {
+      setActionError(result.error.message);
+      return;
+    }
+    setActionNotice(botHomeWriteIntentAbandonNotice(result.value.intent, resolve));
+  };
+
+  return (
+    <section data-testid="bot-home-write-intents" className={CARD_CLASS}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <ClockIcon aria-hidden className="size-4 text-muted-foreground" />
+          <h2 className="font-medium text-sm">{gt`Pending Home writes`}</h2>
+          <Badge size="sm" variant="secondary">
+            {intents.length}
+          </Badge>
+        </div>
+        <Button
+          size="micro"
+          variant="ghost-muted"
+          disabled={loading || busyIntentId !== null}
+          onClick={() => void load()}
+        >
+          <RefreshCwIcon />
+          {gt`Refresh`}
+        </Button>
+      </div>
+
+      {loadError !== null ? (
+        <PanelAlert testId="bot-home-write-intents-load-error">{loadError}</PanelAlert>
+      ) : null}
+      {actionError !== null ? (
+        <PanelAlert testId="bot-home-write-intent-action-error">{actionError}</PanelAlert>
+      ) : null}
+      {actionNotice !== null ? (
+        <PanelAlert variant="info" testId="bot-home-write-intent-action-notice">
+          {actionNotice}
+        </PanelAlert>
+      ) : null}
+      {intents.length === 0 ? (
+        <p className="text-muted-foreground text-xs" data-testid="bot-home-write-intents-empty">
+          {loading ? gt`Loading pending Home writes…` : gt`No pending Home writes.`}
+        </p>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {intents.map((intent) => {
+            const lastError = botHomeWriteIntentLastErrorBody(intent.lastError);
+            const unverified = botHomeWriteIntentUnverifiedCommitNotice(intent.lastError, resolve);
+            const busy = busyIntentId === intent.intentId;
+            return (
+              <li
+                key={intent.intentId}
+                data-testid={`bot-home-write-intent-${intent.intentId}`}
+                className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge size="sm" variant="outline">
+                    {intent.path}
+                  </Badge>
+                  <Badge size="sm" variant={intent.status === "conflict" ? "error" : "warning"}>
+                    {botHomeWriteIntentStatusLabel(intent.status, resolve)}
+                  </Badge>
+                  <Badge size="sm" variant="secondary">
+                    {botHomeWriteIntentSourceLabel(intent.source, resolve)}
+                  </Badge>
+                  <span className="text-muted-foreground text-2xs">
+                    {gt`Attempts: ${{ count: String(intent.attemptCount) }}`}
+                  </span>
+                </div>
+                <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/40 p-2 font-mono text-2xs">
+                  {intent.content}
+                </pre>
+                {intent.status === "conflict" ? (
+                  <PanelAlert
+                    variant="warning"
+                    testId={`bot-home-write-intent-conflict-${intent.intentId}`}
+                  >
+                    {botHomeWriteIntentConflictReasonBody(intent.conflictReason, resolve)}
+                  </PanelAlert>
+                ) : null}
+                {lastError !== null ? (
+                  <p
+                    className="whitespace-pre-wrap break-words text-destructive text-2xs"
+                    data-testid={`bot-home-write-intent-last-error-${intent.intentId}`}
+                  >
+                    {lastError}
+                  </p>
+                ) : null}
+                {unverified !== null ? (
+                  <PanelAlert
+                    variant="warning"
+                    testId={`bot-home-write-intent-unverified-${intent.intentId}`}
+                  >
+                    {unverified}
+                  </PanelAlert>
+                ) : null}
+                {canOperate ? (
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        data-testid={`bot-home-write-intent-retry-${intent.intentId}`}
+                        disabled={busyIntentId !== null || intent.status !== "pending"}
+                        onClick={() => void retryIntent(intent)}
+                      >
+                        {busy ? <Spinner size="xs" /> : <RefreshCwIcon />}
+                        {botHomeWriteIntentRetryLabel(resolve)}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        data-testid={`bot-home-write-intent-refresh-${intent.intentId}`}
+                        disabled={busyIntentId !== null}
+                        onClick={() => void refreshFromHome(intent)}
+                      >
+                        {busy ? <Spinner size="xs" /> : <RefreshCwIcon />}
+                        {gt`Refresh from Home`}
+                      </Button>
+                      <Button
+                        size="sm"
+                        data-testid={`bot-home-write-intent-abandon-${intent.intentId}`}
+                        disabled={busyIntentId !== null}
+                        variant="destructive-outline"
+                        onClick={() => void abandonIntent(intent)}
+                      >
+                        {busy ? <Spinner size="xs" /> : null}
+                        {botHomeWriteIntentAbandonLabel(resolve)}
+                      </Button>
+                    </div>
+                    <p className="text-muted-foreground text-2xs">
+                      {botHomeWriteIntentAbandonCopy(resolve)}
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-muted-foreground text-2xs">
+                    {gt`Retrying or abandoning a write needs permission to operate this environment.`}
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <details
+        data-testid="bot-home-write-intents-closed"
+        className="group rounded-lg border border-border/70 px-3 py-2 text-xs"
+        onToggle={(event) => {
+          if (event.currentTarget.open) void loadClosed();
+        }}
+      >
+        <summary className="flex cursor-pointer list-none items-center gap-1.5 text-muted-foreground [&::-webkit-details-marker]:hidden">
+          <HistoryIcon aria-hidden className="size-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 font-medium">{gt`Recently closed`}</span>
+          {closedLoading ? <Spinner size="xs" /> : null}
+          <ChevronDownIcon
+            aria-hidden
+            className="size-3.5 shrink-0 transition-transform group-open:rotate-180"
+          />
+        </summary>
+        <div className="mt-2 flex flex-col gap-2">
+          <p className="text-muted-foreground text-2xs">
+            {gt`Read-only history of Home writes that were committed or stopped. Nothing here can be retried or abandoned.`}
+          </p>
+          {closedError !== null ? (
+            <PanelAlert testId="bot-home-write-intents-closed-error">{closedError}</PanelAlert>
+          ) : null}
+          {closedLoading ? (
+            <p className="text-muted-foreground text-2xs">{gt`Loading closed Home writes…`}</p>
+          ) : closedIntents.length === 0 ? (
+            <p
+              className="text-muted-foreground text-2xs"
+              data-testid="bot-home-write-intents-closed-empty"
+            >
+              {gt`No closed Home writes.`}
+            </p>
+          ) : (
+            <ul className="flex flex-col gap-2">
+              {closedIntents.map((intent) => {
+                const lastError = botHomeWriteIntentLastErrorBody(intent.lastError);
+                const abandoned = botHomeWriteIntentAbandonReasonNotice(intent.lastError, resolve);
+                const unverified = botHomeWriteIntentUnverifiedCommitNotice(
+                  intent.lastError,
+                  resolve,
+                );
+                const committedRevision = botHomeWriteIntentCommittedRevisionLabel(
+                  intent.committedRevision,
+                  resolve,
+                );
+                return (
+                  <li
+                    key={intent.intentId}
+                    data-testid={`bot-home-write-intent-closed-${intent.intentId}`}
+                    className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge size="sm" variant="outline">
+                        {intent.path}
+                      </Badge>
+                      <Badge
+                        size="sm"
+                        variant={intent.status === "committed" ? "success" : "warning"}
+                      >
+                        {botHomeWriteIntentStatusLabel(intent.status, resolve)}
+                      </Badge>
+                      <Badge size="sm" variant="secondary">
+                        {botHomeWriteIntentSourceLabel(intent.source, resolve)}
+                      </Badge>
+                    </div>
+                    {committedRevision !== null ? (
+                      <p
+                        className="text-2xs"
+                        data-testid={`bot-home-write-intent-committed-revision-${intent.intentId}`}
+                      >
+                        {committedRevision}
+                      </p>
+                    ) : null}
+                    <pre className="max-h-28 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/40 p-2 font-mono text-2xs">
+                      {intent.content}
+                    </pre>
+                    {abandoned !== null ? (
+                      <p
+                        className="text-muted-foreground text-2xs"
+                        data-testid={`bot-home-write-intent-abandoned-${intent.intentId}`}
+                      >
+                        {abandoned}
+                      </p>
+                    ) : null}
+                    {lastError !== null ? (
+                      <p
+                        className="whitespace-pre-wrap break-words text-destructive text-2xs"
+                        data-testid={`bot-home-write-intent-closed-last-error-${intent.intentId}`}
+                      >
+                        {lastError}
+                      </p>
+                    ) : null}
+                    {unverified !== null ? (
+                      <PanelAlert
+                        variant="warning"
+                        testId={`bot-home-write-intent-closed-unverified-${intent.intentId}`}
+                      >
+                        {unverified}
+                      </PanelAlert>
+                    ) : null}
+                    <p className="text-muted-foreground text-2xs">
+                      {gt`Updated: ${{ time: new Date(intent.updatedAt).toLocaleString() }}`}
+                    </p>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </details>
+    </section>
+  );
+}
+
+export const MemoryPanel = BotMemoryPanel;
