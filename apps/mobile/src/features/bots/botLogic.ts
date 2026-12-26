@@ -8,10 +8,13 @@ import {
   type BotAutomationSummary,
   type BotConnectorPlatform,
   type BotCreateInput,
+  type BotCustomTemplateView,
   type BotFolderView,
   type BotItemSummary,
   type BotStatus,
   type BotSummary,
+  type BotTemplateCategory,
+  type BotTemplateSummary,
   type BotWorkerSummary,
   type ModelSelection,
   type RunId,
@@ -45,10 +48,15 @@ const BOT_WAIT_ANSWER_REQUIRED = msg("Enter an answer for the bot.");
 const BOT_WAIT_ALREADY_ANSWERED = msg("Already answered on another device");
 const BOT_ACTION_REQUIRED = msg("Choose an action to recheck.");
 const BOT_CHAT_REQUIRED = msg("Choose a chat to prepare.");
+const BOT_CHAT_HISTORY_REQUIRED = msg("Choose a chat to load history for.");
 const BOT_NOT_SELECTED = msg("No bot is selected.");
+const BOT_TEMPLATE_NAME_REQUIRED = msg("Enter a template name.");
+const BOT_AUTOMATION_REQUIRED = msg("Choose an automation.");
+const BOT_AUTOMATION_RUN_REQUIRED = msg("Choose an automation run.");
 const BOT_GROUP_NAME_REQUIRED = msg("Enter a group room name.");
 const BOT_GROUP_MEMBERS_REQUIRED = msg("Add at least one bot to the group.");
 const BOT_GROUP_REQUIRED = msg("Choose a group room.");
+const BOT_GROUP_MEMBER_REQUIRED = msg("Choose a bot to add to the group.");
 const BOT_GROUP_THREAD_REQUIRED = msg("Choose a group thread.");
 const BOT_GROUP_MESSAGE_REQUIRED = msg("Enter a group message.");
 const BOT_SWITCH_TARGET_REQUIRED = msg("Enter the machine to switch to.");
@@ -1070,6 +1078,138 @@ export interface BotAutomationDraftInput {
   readonly status?: BotAutomationStatus | undefined;
 }
 
+export interface BotAutomationRunSummary {
+  readonly runId: string;
+  readonly automationId: string;
+  readonly status: string;
+}
+
+export function botAutomationRunCanCancel(status: string): boolean {
+  return (
+    status === "pending" ||
+    status === "dispatching" ||
+    status === "dispatched" ||
+    status === "frozen_unknown"
+  );
+}
+
+export interface BotAutomationDeletePayload {
+  readonly automationId: string;
+  readonly expectedEpoch?: number;
+}
+
+export function buildBotAutomationDeletePayload(input: {
+  readonly automationId: string;
+  readonly expectedEpoch?: number | null | undefined;
+}): BotFormValidation<BotAutomationDeletePayload> {
+  const automationId = input.automationId.trim();
+  if (automationId.length === 0) return { ok: false, message: mSource(BOT_AUTOMATION_REQUIRED) };
+  const expectedEpoch =
+    typeof input.expectedEpoch === "number" &&
+    Number.isInteger(input.expectedEpoch) &&
+    input.expectedEpoch > 0
+      ? input.expectedEpoch
+      : null;
+  return {
+    ok: true,
+    value: {
+      automationId,
+      ...(expectedEpoch === null ? {} : { expectedEpoch }),
+    },
+  };
+}
+
+export interface BotAutomationCancelRunPayload {
+  readonly runId: string;
+  readonly expectedEpoch?: number;
+}
+
+export function buildBotAutomationCancelRunPayload(input: {
+  readonly runId: string;
+  readonly expectedEpoch?: number | null | undefined;
+}): BotFormValidation<BotAutomationCancelRunPayload> {
+  const runId = input.runId.trim();
+  if (runId.length === 0) return { ok: false, message: mSource(BOT_AUTOMATION_RUN_REQUIRED) };
+  const expectedEpoch =
+    typeof input.expectedEpoch === "number" &&
+    Number.isInteger(input.expectedEpoch) &&
+    input.expectedEpoch > 0
+      ? input.expectedEpoch
+      : null;
+  return {
+    ok: true,
+    value: {
+      runId,
+      ...(expectedEpoch === null ? {} : { expectedEpoch }),
+    },
+  };
+}
+
+export interface BotAutomationListRunsPayload {
+  readonly botId?: string;
+  readonly automationId?: string;
+  readonly limit?: number;
+}
+
+export function buildBotAutomationListRunsPayload(input: {
+  readonly botId?: string | null | undefined;
+  readonly automationId?: string | null | undefined;
+  readonly limit?: number | null | undefined;
+}): BotFormValidation<BotAutomationListRunsPayload> {
+  const botId = trimmedOrNull(input.botId);
+  const automationId = trimmedOrNull(input.automationId);
+  const limit =
+    typeof input.limit === "number" && Number.isInteger(input.limit) && input.limit > 0
+      ? input.limit
+      : null;
+  return {
+    ok: true,
+    value: {
+      ...(botId === null ? {} : { botId }),
+      ...(automationId === null ? {} : { automationId }),
+      ...(limit === null ? {} : { limit }),
+    },
+  };
+}
+
+export interface BotChatHistoryPayload {
+  readonly botId: BotId;
+  readonly chatId: string;
+  readonly generation?: number;
+  readonly limit?: number;
+}
+
+export function buildBotChatHistoryPayload(input: {
+  readonly botId: string;
+  readonly chatId: string;
+  readonly generation?: number | null | undefined;
+  readonly limit?: number | null | undefined;
+}): BotFormValidation<BotChatHistoryPayload> {
+  const botId = input.botId.trim();
+  if (botId.length === 0) return { ok: false, message: mSource(BOT_NOT_SELECTED) };
+  const chatId = input.chatId.trim();
+  if (chatId.length === 0) return { ok: false, message: mSource(BOT_CHAT_HISTORY_REQUIRED) };
+  const generation =
+    typeof input.generation === "number" &&
+    Number.isInteger(input.generation) &&
+    input.generation > 0
+      ? input.generation
+      : null;
+  const limit =
+    typeof input.limit === "number" && Number.isInteger(input.limit) && input.limit > 0
+      ? input.limit
+      : null;
+  return {
+    ok: true,
+    value: {
+      botId: BotId.make(botId),
+      chatId,
+      ...(generation === null ? {} : { generation }),
+      ...(limit === null ? {} : { limit }),
+    },
+  };
+}
+
 export interface BotAutomationUpsertPayload {
   readonly botId: BotId;
   readonly automationId?: string | undefined;
@@ -1432,16 +1572,32 @@ export function upsertBotConnectorAccount<
 /** Group rooms: the owner sends as `user`; a bot sender is never offered from a client. */
 export const BOT_GROUP_MESSAGE_OPERATION = "bots.groups.message.send";
 
+export interface BotGroupMemberDraftInput {
+  readonly botId: string;
+  readonly machineId?: string | null | undefined;
+  readonly handle?: string | null | undefined;
+  readonly sessionId?: string | null | undefined;
+}
+
+export interface BotGroupMemberPayload {
+  readonly botId: string;
+  readonly machineId?: string;
+  readonly handle?: string;
+  readonly sessionId?: string;
+}
+
 export interface BotGroupCreateDraftInput {
   readonly name: string;
-  readonly memberBotIds: ReadonlyArray<string>;
+  readonly memberBotIds?: ReadonlyArray<string> | undefined;
+  readonly members?: ReadonlyArray<BotGroupMemberDraftInput> | undefined;
   readonly description?: string | null | undefined;
   readonly maxBotHopDepth?: number | null | undefined;
 }
 
 export interface BotGroupCreatePayload {
   readonly name: string;
-  readonly memberBotIds: string[];
+  readonly memberBotIds?: string[] | undefined;
+  readonly members?: BotGroupMemberPayload[] | undefined;
   readonly description?: string;
   readonly maxBotHopDepth?: number;
 }
@@ -1452,10 +1608,34 @@ export function buildBotGroupCreatePayload(
   const name = input.name.trim();
   if (name.length === 0) return { ok: false, message: mSource(BOT_GROUP_NAME_REQUIRED) };
   const memberBotIds = Array.from(
-    new Set(input.memberBotIds.map((botId) => botId.trim()).filter((botId) => botId.length > 0)),
+    new Set(
+      (input.memberBotIds ?? []).map((botId) => botId.trim()).filter((botId) => botId.length > 0),
+    ),
   );
+  const members = (input.members ?? [])
+    .map((member) => {
+      const botId = member.botId.trim();
+      if (botId.length === 0) return null;
+      const machineId = trimmedOrNull(member.machineId);
+      const handle = trimmedOrNull(member.handle);
+      const sessionId = trimmedOrNull(member.sessionId);
+      return {
+        botId,
+        ...(machineId === null ? {} : { machineId }),
+        ...(handle === null ? {} : { handle }),
+        ...(sessionId === null ? {} : { sessionId }),
+      } satisfies BotGroupMemberPayload;
+    })
+    .filter((member): member is BotGroupMemberPayload => member !== null)
+    .filter((member, index, rows) => {
+      const key = `${member.botId}:${member.machineId ?? ""}`;
+      return (
+        rows.findIndex((candidate) => `${candidate.botId}:${candidate.machineId ?? ""}` === key) ===
+        index
+      );
+    });
   // A room with no bot can never answer, so ask for a member instead of creating a dead room.
-  if (memberBotIds.length === 0) {
+  if (memberBotIds.length === 0 && members.length === 0) {
     return { ok: false, message: mSource(BOT_GROUP_MEMBERS_REQUIRED) };
   }
   const description = trimmedOrNull(input.description);
@@ -1469,9 +1649,78 @@ export function buildBotGroupCreatePayload(
     ok: true,
     value: {
       name,
-      memberBotIds,
+      ...(input.memberBotIds === undefined ? {} : { memberBotIds }),
+      ...(members.length === 0 ? {} : { members }),
       ...(description === null ? {} : { description }),
       ...(maxBotHopDepth === null ? {} : { maxBotHopDepth }),
+    },
+  };
+}
+
+export interface BotGroupMembersListPayload {
+  readonly groupId: string;
+}
+
+export function buildBotGroupMembersListPayload(input: {
+  readonly groupId: string;
+}): BotFormValidation<BotGroupMembersListPayload> {
+  const groupId = input.groupId.trim();
+  if (groupId.length === 0) return { ok: false, message: mSource(BOT_GROUP_REQUIRED) };
+  return { ok: true, value: { groupId } };
+}
+
+export interface BotGroupMemberAddPayload extends BotGroupMemberPayload {
+  readonly groupId: string;
+}
+
+export function buildBotGroupMemberAddPayload(input: {
+  readonly groupId: string;
+  readonly botId: string;
+  readonly machineId?: string | null | undefined;
+  readonly handle?: string | null | undefined;
+  readonly sessionId?: string | null | undefined;
+}): BotFormValidation<BotGroupMemberAddPayload> {
+  const groupId = input.groupId.trim();
+  if (groupId.length === 0) return { ok: false, message: mSource(BOT_GROUP_REQUIRED) };
+  const botId = input.botId.trim();
+  if (botId.length === 0) return { ok: false, message: mSource(BOT_GROUP_MEMBER_REQUIRED) };
+  const machineId = trimmedOrNull(input.machineId);
+  const handle = trimmedOrNull(input.handle);
+  const sessionId = trimmedOrNull(input.sessionId);
+  return {
+    ok: true,
+    value: {
+      groupId,
+      botId,
+      ...(machineId === null ? {} : { machineId }),
+      ...(handle === null ? {} : { handle }),
+      ...(sessionId === null ? {} : { sessionId }),
+    },
+  };
+}
+
+export interface BotGroupMemberRemovePayload {
+  readonly groupId: string;
+  readonly botId: string;
+  readonly machineId?: string;
+}
+
+export function buildBotGroupMemberRemovePayload(input: {
+  readonly groupId: string;
+  readonly botId: string;
+  readonly machineId?: string | null | undefined;
+}): BotFormValidation<BotGroupMemberRemovePayload> {
+  const groupId = input.groupId.trim();
+  if (groupId.length === 0) return { ok: false, message: mSource(BOT_GROUP_REQUIRED) };
+  const botId = input.botId.trim();
+  if (botId.length === 0) return { ok: false, message: mSource(BOT_GROUP_MEMBER_REQUIRED) };
+  const machineId = trimmedOrNull(input.machineId);
+  return {
+    ok: true,
+    value: {
+      groupId,
+      botId,
+      ...(machineId === null ? {} : { machineId }),
     },
   };
 }
@@ -1622,6 +1871,120 @@ export interface BotTemplatePrefill {
   readonly name?: string;
   readonly mascot?: string | null;
   readonly purpose?: string;
+}
+
+const BOT_TEMPLATE_CATEGORY_SET: ReadonlySet<string> = new Set(
+  BOT_TEMPLATE_CATEGORIES.filter((category) => category !== "all"),
+);
+
+function customTemplateSkillNames(template: unknown): string[] {
+  if (!isRecord(template) || !Array.isArray(template.skills)) return [];
+  const names: string[] = [];
+  for (const entry of template.skills) {
+    if (typeof entry === "string") {
+      const name = entry.trim();
+      if (name.length > 0) names.push(name);
+      continue;
+    }
+    if (isRecord(entry) && typeof entry.name === "string") {
+      const name = entry.name.trim();
+      if (name.length > 0) names.push(name);
+    }
+  }
+  return names;
+}
+
+function customTemplateScheduleCount(template: unknown): number {
+  if (!isRecord(template) || !Array.isArray(template.schedules)) return 0;
+  return template.schedules.length;
+}
+
+/** Projects a persisted personal template onto the create screen's template list shape. */
+export function botCustomTemplateSummary(view: BotCustomTemplateView): BotTemplateSummary {
+  const category = view.category?.trim() ?? "";
+  const categoryValue: BotTemplateCategory = BOT_TEMPLATE_CATEGORY_SET.has(category)
+    ? (category as BotTemplateCategory)
+    : "personal";
+  return {
+    id: view.templateId,
+    category: categoryValue,
+    name: view.name,
+    line: view.description?.trim() ?? "",
+    mascot: view.mascot?.trim() || "ceramic:cube:ivory",
+    skills: customTemplateSkillNames(view.template),
+    connectors: [],
+    scheduleCount: customTemplateScheduleCount(view.template),
+  };
+}
+
+export interface BotCustomTemplateSaveDraftInput {
+  readonly templateId?: string | null | undefined;
+  readonly name: string;
+  readonly description?: string | null | undefined;
+  readonly category?: string | null | undefined;
+  readonly mascot?: string | null | undefined;
+  readonly template?: unknown;
+}
+
+export interface BotCustomTemplateSavePayload {
+  readonly templateId?: string;
+  readonly name: string;
+  readonly description?: string | null;
+  readonly category?: string | null;
+  readonly mascot?: string | null;
+  readonly template: unknown;
+}
+
+export function buildBotCustomTemplateSavePayload(
+  input: BotCustomTemplateSaveDraftInput,
+): BotFormValidation<BotCustomTemplateSavePayload> {
+  const name = input.name.trim();
+  if (name.length === 0) return { ok: false, message: mSource(BOT_TEMPLATE_NAME_REQUIRED) };
+  const templateId = trimmedOrNull(input.templateId);
+  const description =
+    input.description === undefined ? undefined : trimmedOrNull(input.description);
+  const category = input.category === undefined ? undefined : trimmedOrNull(input.category);
+  const mascot = input.mascot === undefined ? undefined : trimmedOrNull(input.mascot);
+  return {
+    ok: true,
+    value: {
+      ...(templateId === null ? {} : { templateId }),
+      name,
+      ...(description === undefined ? {} : { description }),
+      ...(category === undefined ? {} : { category }),
+      ...(mascot === undefined ? {} : { mascot }),
+      template: input.template ?? {},
+    },
+  };
+}
+
+export interface BotPersonalTemplateDraftInput {
+  readonly name: string;
+  readonly description?: string | null | undefined;
+  readonly category?: string | null | undefined;
+  readonly mascot?: string | null | undefined;
+  readonly soul?: string | null | undefined;
+  readonly memory?: string | null | undefined;
+}
+
+/** A personal template carries portable text only; chats, credentials and machine config stay out. */
+export function buildBotPersonalTemplateSavePayload(
+  input: BotPersonalTemplateDraftInput,
+): BotFormValidation<BotCustomTemplateSavePayload> {
+  const soul = trimmedOrNull(input.soul);
+  const memory = trimmedOrNull(input.memory);
+  return buildBotCustomTemplateSavePayload({
+    name: input.name,
+    description: input.description,
+    category: input.category ?? "personal",
+    mascot: input.mascot,
+    template: {
+      ...(soul === null ? {} : { soul }),
+      ...(memory === null ? {} : { memory }),
+      skills: [],
+      schedules: [],
+    },
+  });
 }
 
 /** Template defaults only fill fields the owner has not edited by hand. */
@@ -2110,22 +2473,29 @@ export interface BotImportApplyPayload {
   readonly sourceDir: string;
   readonly botId?: BotId;
   readonly dryRun?: boolean;
+  readonly selectedIds?: string[];
 }
 
 export function buildBotImportApplyPayload(input: {
   readonly sourceDir: string;
   readonly botId?: string | null | undefined;
   readonly dryRun?: boolean | undefined;
+  readonly selectedIds?: ReadonlyArray<string> | null | undefined;
 }): BotFormValidation<BotImportApplyPayload> {
   const plan = buildBotImportPlanPayload(input);
   if (!plan.ok) return plan;
   const botId = trimmedOrNull(input.botId);
+  const selectedIds =
+    input.selectedIds === undefined || input.selectedIds === null
+      ? undefined
+      : Array.from(new Set(input.selectedIds.map((id) => id.trim()).filter((id) => id.length > 0)));
   return {
     ok: true,
     value: {
       ...plan.value,
       ...(botId === null ? {} : { botId: BotId.make(botId) }),
       ...(input.dryRun === undefined ? {} : { dryRun: input.dryRun }),
+      ...(selectedIds === undefined ? {} : { selectedIds }),
     },
   };
 }

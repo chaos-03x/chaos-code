@@ -8,6 +8,10 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+vi.hoisted(() => {
+  (globalThis as { __DEV__?: boolean }).__DEV__ ??= false;
+});
+
 const ENVIRONMENT_ID = EnvironmentId.make("environment:test");
 const OTHER_ENVIRONMENT_ID = EnvironmentId.make("environment:other");
 const BOT_ID = BotId.make("bot-1");
@@ -83,11 +87,36 @@ vi.mock("react-native", async () => {
   };
 });
 
+vi.mock("react-native-svg", async () => {
+  const React = await import("react");
+  const Slot = ({ children }: { readonly children?: ReactNode }) =>
+    React.createElement(React.Fragment, null, children);
+  const Leaf = () => null;
+  return {
+    default: Slot,
+    Svg: Slot,
+    Circle: Leaf,
+    ClipPath: Slot,
+    Defs: Slot,
+    Ellipse: Leaf,
+    G: Slot,
+    LinearGradient: Slot,
+    Mask: Slot,
+    Path: Leaf,
+    Rect: Leaf,
+    Stop: Leaf,
+  };
+});
+
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ bottom: 0, top: 0, left: 0, right: 0 }),
 }));
 
 vi.mock("expo-clipboard", () => ({ setStringAsync: async () => true }));
+
+vi.mock("../../components/ui/useControlTheme", () => ({
+  useControlTheme: () => ({ colorScheme: "light", colors: {} }),
+}));
 
 vi.mock("@react-navigation/native", () => ({
   useIsFocused: () => true,
@@ -268,6 +297,14 @@ vi.mock("../../state/session", () => ({
   useEnvironmentScopeDenied: () => false,
   readEnvironmentScope: () => mocks.canOperate,
   usePreparedConnection: () => ({ _tag: "None" }),
+}));
+
+vi.mock("../../state/entities", () => ({
+  useProjects: () => [],
+  useEnvironmentServerConfig: () => ({
+    providers: [],
+    environment: { capabilities: { bots: true } },
+  }),
 }));
 
 vi.mock("../../state/workspace", () => ({

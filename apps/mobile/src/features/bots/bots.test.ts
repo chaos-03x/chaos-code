@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-mock-soup-in-tests -- unit test imports useMobileBots, which reads mobile server config atoms; keep Expo/native modules stubbed here */
 import {
   BotConflictError,
   BotFolderId,
@@ -37,7 +38,31 @@ import {
   suggestionLinkLabel,
   type BotShellState,
 } from "@t3tools/client-runtime/bots";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
+
+vi.hoisted(() => {
+  (globalThis as { __DEV__?: boolean }).__DEV__ ??= false;
+});
+
+vi.mock("react-native", () => ({
+  Platform: { OS: "ios" },
+  AppState: {
+    currentState: "active",
+    addEventListener: () => ({ remove() {} }),
+  },
+  AccessibilityInfo: {
+    addEventListener: () => ({ remove() {} }),
+    isReduceMotionEnabled: async () => false,
+  },
+}));
+
+vi.mock("../../state/entities", () => ({
+  useProjects: () => [],
+  useEnvironmentServerConfig: () => ({
+    providers: [],
+    environment: { capabilities: { bots: true } },
+  }),
+}));
 
 import {
   BOT_PROACTIVE_TIME_ZONE,

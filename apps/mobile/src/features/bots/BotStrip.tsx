@@ -2,6 +2,7 @@ import { useIsFocused, useNavigation } from "@react-navigation/native";
 import { useGT } from "gt-react-native";
 import { useEffect, useState } from "react";
 import { AppState, Pressable, ScrollView, View } from "react-native";
+import { resolveBotMascotState } from "@t3tools/client-runtime/bots";
 import type { BotSummary, EnvironmentId } from "@t3tools/contracts";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -10,7 +11,12 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { cn } from "../../lib/cn";
 import { useOpenThread } from "../threads/thread-inspector-navigation";
 import { botHomeRouteTarget, mobileBotsForFolderView, resolveBotEnvironmentId } from "./botLogic";
-import { resolveBotHomeThreadTarget, useMobileBots } from "./useMobileBots";
+import { BotMascot } from "./BotMascot";
+import {
+  resolveBotHomeThreadTarget,
+  useEnvironmentSupportsBots,
+  useMobileBots,
+} from "./useMobileBots";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 
 function useFocusAndForeground(): boolean {
@@ -74,7 +80,12 @@ function BotChip(props: {
   readonly onOpenInfo: () => void;
 }) {
   const gt = useGT();
-  const glyph = props.bot.mascot?.trim().slice(0, 2) ?? "";
+  const mutedState = props.bot.status !== "active";
+  const state = resolveBotMascotState({
+    paused: mutedState,
+    needsYou: props.bot.needsYou > 0,
+    working: props.bot.working > 0,
+  });
   const label =
     props.bot.needsYou > 0
       ? gt`${{ name: props.bot.name }}, ${{ count: String(props.bot.needsYou) }} need you`
@@ -95,15 +106,19 @@ function BotChip(props: {
         accessibilityState={{ busy: props.opening }}
         disabled={props.opening}
         onPress={props.onPress}
-        className="min-h-11 max-w-[200px] flex-row items-center gap-2 py-2 pl-3 pr-2 active:opacity-70"
+        className="min-h-11 max-w-[200px] flex-row items-center gap-2 py-1 pl-2 pr-2 active:opacity-70"
       >
-        <View className="size-8 items-center justify-center rounded-full bg-subtle">
+        <View className="size-11 items-center justify-center">
           {props.opening ? (
             <AppActivityIndicator colorClassName="accent-icon" />
-          ) : glyph.length > 0 ? (
-            <Text className="text-sm font-t3-bold text-foreground">{glyph}</Text>
           ) : (
-            <SymbolView name="robot" size={18} tintColorClassName="accent-icon" />
+            <BotMascot
+              botId={String(props.bot.id)}
+              mascot={props.bot.mascot ?? null}
+              state={state}
+              size={36}
+              badge
+            />
           )}
         </View>
         <View className="min-w-0 flex-1">
@@ -121,7 +136,7 @@ function BotChip(props: {
         accessibilityLabel={gt`Bot info and settings for ${{ name: props.bot.name }}`}
         hitSlop={8}
         onPress={props.onOpenInfo}
-        className="min-h-11 min-w-9 items-center justify-center rounded-xl active:opacity-70"
+        className="min-h-11 min-w-11 items-center justify-center rounded-xl active:opacity-70"
       >
         <SymbolView name="info.circle" size={16} tintColorClassName="accent-icon-muted" />
       </Pressable>
@@ -139,9 +154,11 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
     environments,
   });
   const active = useFocusAndForeground();
+  const supported = useEnvironmentSupportsBots(environmentId);
   const { bots, folders, loading, error, disabled, refresh } = useMobileBots(environmentId, active);
   const [openingBotId, setOpeningBotId] = useState<string | null>(null);
   const [folderFilter, setFolderFilter] = useState<string | null>(null);
+  if (environmentId === null || !supported) return null;
   const activeFolderFilter =
     folderFilter !== null && folders.some((folder) => folder.folderId === folderFilter)
       ? folderFilter
@@ -191,7 +208,7 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
           accessibilityLabel={gt`New bot`}
           hitSlop={8}
           onPress={openCreate}
-          className="min-h-8 min-w-8 flex-row items-center justify-center rounded-full bg-subtle px-2 active:opacity-70"
+          className="min-h-11 min-w-11 flex-row items-center justify-center rounded-full bg-subtle px-2 active:opacity-70"
         >
           <SymbolView name="plus" size={15} tintColorClassName="accent-icon" />
         </Pressable>

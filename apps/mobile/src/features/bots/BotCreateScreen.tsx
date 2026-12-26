@@ -5,7 +5,17 @@ import {
   useNavigation,
   type StaticScreenProps,
 } from "@react-navigation/native";
-import { filterTemplatesByCategoryAndQuery } from "@t3tools/client-runtime/bots";
+import {
+  BOT_MASCOT_GLAZES,
+  BOT_MASCOT_SHAPES,
+  defaultBotMascotAppearance,
+  filterTemplatesByCategoryAndQuery,
+  parseBotMascot,
+  serializeBotMascot,
+  type BotMascotAppearance,
+  type BotMascotGlazeId,
+  type BotMascotShapeId,
+} from "@t3tools/client-runtime/bots";
 import type { BotTemplateSummary, ModelSelection, ProjectId } from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
 import { useEffect, useState } from "react";
@@ -20,6 +30,7 @@ import { Chip } from "../../components/ui/Chip";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { Menu } from "../../components/ui/Menu";
 import { Notice } from "../../components/ui/Notice";
+import { cn } from "../../lib/cn";
 import { buildModelOptions, groupByProvider } from "../../lib/modelOptions";
 import { useProjects, useEnvironmentServerConfig } from "../../state/entities";
 import { useWorkspaceEnvironments } from "../../state/workspace";
@@ -28,6 +39,7 @@ import {
   BOT_TEMPLATE_CATEGORIES,
   botChatThreadState,
   botCreateDisabled,
+  botCustomTemplateSummary,
   botMachineLabel,
   botTemplatePrefill,
   deviceTimeZone,
@@ -35,9 +47,9 @@ import {
   resolveBotEnvironmentId,
   type BotTemplateCategoryFilter,
 } from "./botLogic";
+import { BotMascot } from "./BotMascot";
 import { useBotTemplates, useMobileBots } from "./useMobileBots";
 
-const BOT_MASCOT_CHOICES = ["🦊", "🐙", "🦉", "🤖", "🐝", "🦦"] as const;
 const MODEL_DEFAULT_ACTION = "model:default";
 const PROJECT_NONE_ACTION = "project:none";
 
@@ -70,6 +82,44 @@ function categoryLabel(category: BotTemplateCategoryFilter, gt: ReturnType<typeo
       return gt`Ops`;
     case "personal":
       return gt`Personal`;
+  }
+}
+
+function mascotShapeLabel(shape: BotMascotShapeId, gt: ReturnType<typeof useGT>): string {
+  switch (shape) {
+    case "cube":
+      return gt`Mochi Cube`;
+    case "dumpling":
+      return gt`Dumpling Dome`;
+    case "cloud":
+      return gt`Cloud Pebble`;
+    case "drop":
+      return gt`Pudgy Drop`;
+    case "onigiri":
+      return gt`Chubby Onigiri`;
+    case "bear":
+      return gt`Bear-Ear Pebble`;
+  }
+}
+
+function mascotGlazeLabel(glaze: BotMascotGlazeId, gt: ReturnType<typeof useGT>): string {
+  switch (glaze) {
+    case "ivory":
+      return gt`Warm Ivory`;
+    case "celadon":
+      return gt`Mint Celadon`;
+    case "apricot":
+      return gt`Butter Apricot`;
+    case "sky":
+      return gt`Sky Celadon`;
+    case "lavender":
+      return gt`Soft Lavender`;
+    case "peach":
+      return gt`Peach Blush`;
+    case "tangerine":
+      return gt`Tangerine Glaze`;
+    case "obsidian":
+      return gt`Matte Obsidian`;
   }
 }
 
@@ -207,6 +257,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
   const { createBot } = useMobileBots(environmentId, active);
   const {
     templates,
+    customTemplates,
     loading: templatesLoading,
     error: templatesError,
     disabled: templatesDisabled,
@@ -215,6 +266,9 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
 
   const [mascot, setMascot] = useState<string | null>(null);
   const [mascotTouched, setMascotTouched] = useState(false);
+  const [appearance, setAppearance] = useState<BotMascotAppearance>(() =>
+    defaultBotMascotAppearance("new-bot"),
+  );
   const [name, setName] = useState("");
   const [nameTouched, setNameTouched] = useState(false);
   const [purpose, setPurpose] = useState("");
@@ -230,8 +284,21 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const visibleTemplates = filterTemplatesByCategoryAndQuery(templates, category, query);
-  const modelOptions = buildModelOptions(serverConfig, null, undefined, projectId);
+  const customSummaries = (customTemplates ?? []).map(botCustomTemplateSummary);
+  const allTemplates: ReadonlyArray<BotTemplateSummary> = [
+    ...(templates ?? []),
+    ...customSummaries,
+  ];
+  const visibleTemplates =
+    category === "personal"
+      ? [
+          ...filterTemplatesByCategoryAndQuery(templates ?? [], "personal", query),
+          ...filterTemplatesByCategoryAndQuery(customSummaries, "all", query),
+        ]
+      : filterTemplatesByCategoryAndQuery(allTemplates, category, query);
+  const modelConfig =
+    serverConfig !== null && Array.isArray(serverConfig.providers) ? serverConfig : null;
+  const modelOptions = buildModelOptions(modelConfig, null, undefined, projectId);
   const modelActions: MenuAction[] = [
     {
       id: MODEL_DEFAULT_ACTION,
@@ -287,22 +354,43 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     })),
   ];
   const selectedProject = projects.find((project) => project.id === projectId) ?? null;
-  const avatarGlyph = mascot ?? name.trim().slice(0, 1).toUpperCase();
   const createBlocked = botCreateDisabled({ name, templateId, creating, templatesDisabled });
+  const previewState = name.trim().length > 0 ? "greeting" : "idle";
+
+  const chooseShape = (shape: BotMascotShapeId) => {
+    const next = { ...appearance, shape };
+    setAppearance(next);
+    setMascot(serializeBotMascot(next));
+    setMascotTouched(true);
+  };
+
+  const chooseGlaze = (glaze: BotMascotGlazeId) => {
+    const next = { ...appearance, glaze };
+    setAppearance(next);
+    setMascot(serializeBotMascot(next));
+    setMascotTouched(true);
+  };
 
   const selectTemplate = (nextTemplateId: string | null) => {
     setTemplateId(nextTemplateId);
     const nextTemplate =
       nextTemplateId === null
         ? null
-        : (templates.find((candidate) => candidate.id === nextTemplateId) ?? null);
+        : (allTemplates.find((candidate) => candidate.id === nextTemplateId) ?? null);
     const prefill = botTemplatePrefill(nextTemplate, {
       name: nameTouched,
       mascot: mascotTouched,
       purpose: purposeTouched,
     });
     if (prefill.name !== undefined) setName(prefill.name);
-    if (prefill.mascot !== undefined) setMascot(prefill.mascot);
+    if (prefill.mascot !== undefined) {
+      setMascot(prefill.mascot);
+      setAppearance(
+        prefill.mascot === null
+          ? defaultBotMascotAppearance("new-bot")
+          : parseBotMascot(prefill.mascot, prefill.name ?? name ?? "new-bot"),
+      );
+    }
     if (prefill.purpose !== undefined) setPurpose(prefill.purpose);
   };
 
@@ -335,7 +423,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     const result = await createBot({
       name: name.trim().length === 0 ? null : name,
       templateId,
-      mascot,
+      mascot: mascotTouched || mascot === null ? serializeBotMascot(appearance) : mascot,
       purpose,
       modelSelection,
       defaultMachine: effectiveMachine,
@@ -450,12 +538,15 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
 
         <View className="gap-3 rounded-[18px] border border-border bg-card p-4">
           <View className="flex-row items-center gap-3">
-            <View className="size-12 items-center justify-center rounded-full bg-subtle">
-              {avatarGlyph.length > 0 ? (
-                <Text className="text-xl font-t3-bold text-foreground">{avatarGlyph}</Text>
-              ) : (
-                <SymbolView name="robot" size={22} tintColorClassName="accent-icon" />
-              )}
+            <View className="size-[76px] items-center justify-center rounded-2xl bg-subtle">
+              <BotMascot
+                appearance={appearance}
+                state={previewState}
+                size={68}
+                badge
+                accessibilityLabel={gt`Bot mascot preview`}
+                testID="bot-create-mascot"
+              />
             </View>
             <View className="min-w-0 flex-1 gap-1">
               <Text className="text-xs text-foreground-muted">{gt`Name`}</Text>
@@ -471,34 +562,82 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
               />
             </View>
           </View>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={{ gap: 8 }}
-          >
-            <Chip
-              size="small"
-              label={gt`Default`}
-              selected={mascot === null}
-              onPress={() => {
-                setMascot(null);
-                setMascotTouched(true);
-              }}
-            />
-            {BOT_MASCOT_CHOICES.map((choice) => (
-              <Chip
-                key={choice}
-                size="small"
-                label={choice}
-                accessibilityLabel={gt`Choose avatar ${{ mascot: choice }}`}
-                selected={mascot === choice}
-                onPress={() => {
-                  setMascot(choice);
-                  setMascotTouched(true);
-                }}
-              />
-            ))}
-          </ScrollView>
+          <View className="gap-2">
+            <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+              {gt`Ceramic mascot`}
+            </Text>
+            <Text className="text-xs text-foreground-muted">
+              {gt`Pick a silhouette and a glaze.`}
+            </Text>
+            <View className="flex-row flex-wrap gap-2">
+              {BOT_MASCOT_SHAPES.map((shape) => {
+                const selected = appearance.shape === shape.id;
+                const label = mascotShapeLabel(shape.id, gt);
+                return (
+                  <Pressable
+                    key={shape.id}
+                    accessibilityRole="radio"
+                    accessibilityLabel={label}
+                    accessibilityState={{ selected }}
+                    onPress={() => chooseShape(shape.id)}
+                    className={cn(
+                      "min-h-11 min-w-11 flex-1 basis-[30%] items-center justify-center gap-0.5 rounded-xl border px-1 py-1.5 active:opacity-75",
+                      selected ? "border-primary bg-subtle" : "border-border-subtle bg-card",
+                    )}
+                  >
+                    <BotMascot
+                      appearance={{ ...appearance, shape: shape.id }}
+                      state="idle"
+                      size={30}
+                      badge={false}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      className={cn(
+                        "text-[10px] font-t3-medium",
+                        selected ? "text-foreground" : "text-foreground-muted",
+                      )}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <View className="flex-row flex-wrap gap-2">
+              {BOT_MASCOT_GLAZES.map((glaze) => {
+                const selected = appearance.glaze === glaze.id;
+                const label = mascotGlazeLabel(glaze.id, gt);
+                return (
+                  <Pressable
+                    key={glaze.id}
+                    accessibilityRole="radio"
+                    accessibilityLabel={label}
+                    accessibilityState={{ selected }}
+                    onPress={() => chooseGlaze(glaze.id)}
+                    className={cn(
+                      "min-h-11 min-w-11 flex-1 basis-[22%] flex-row items-center justify-center gap-1.5 rounded-xl border px-1.5 py-1.5 active:opacity-75",
+                      selected ? "border-primary bg-subtle" : "border-border-subtle bg-card",
+                    )}
+                  >
+                    <View
+                      className="size-3.5 rounded-full border border-border-subtle"
+                      style={{ backgroundColor: glaze.hex }}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      className={cn(
+                        "min-w-0 flex-1 text-[10px] font-t3-medium",
+                        selected ? "text-foreground" : "text-foreground-muted",
+                      )}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
           <View className="gap-1">
             <Text className="text-xs text-foreground-muted">{gt`Purpose`}</Text>
             <AppTextInput

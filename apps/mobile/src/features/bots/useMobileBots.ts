@@ -52,6 +52,7 @@ import {
   createBotEnvironmentController,
   createBotIdempotencyRegistry,
   createBotRpcClientPool,
+  environmentSupportsBots,
   filterTemplatesByCategoryAndQuery,
   isBotRpcTransportFailure,
   loadBotWorkspaceSnapshot,
@@ -81,6 +82,7 @@ import * as Socket from "effect/socket/Socket";
 import { useEffect, useRef, useState } from "react";
 
 import { appAtomRegistry } from "../../state/atom-registry";
+import { useEnvironmentServerConfig } from "../../state/entities";
 import {
   botChangeTouchesBot,
   botChatThreadState,
@@ -108,16 +110,24 @@ import {
   botSwitchGateAfterSwitch,
   botSwitchInitiateBlockedReason,
   buildBotActionRecheckRequest,
+  buildBotAutomationCancelRunPayload,
+  buildBotAutomationDeletePayload,
+  buildBotAutomationListRunsPayload,
   buildBotAutomationUpsertPayload,
   buildBotBackupCreatePayload,
   buildBotBackupVerifyPayload,
   buildBotChatEnsureReadyRequest,
+  buildBotChatHistoryPayload,
   buildBotConnectorConnectPayload,
   buildBotConnectorDisconnectPayload,
   buildBotCreateRequest,
+  buildBotCustomTemplateSavePayload,
   buildBotFolderDeletePayload,
   buildBotFolderUpsertPayload,
   buildBotGroupCreatePayload,
+  buildBotGroupMemberAddPayload,
+  buildBotGroupMemberRemovePayload,
+  buildBotGroupMembersListPayload,
   buildBotGroupMessagePayload,
   buildBotGroupRunStopPayload,
   buildBotGroupThreadPayload,
@@ -152,6 +162,7 @@ import {
   type BotChatThreadTarget,
   type BotConnectorAccountSummary,
   type BotConnectorConnectDraftInput,
+  type BotCustomTemplateSaveDraftInput,
   type BotFolderUpsertDraftInput,
   type BotGroupActiveScope,
   type BotGroupCreateDraftInput,
@@ -401,6 +412,36 @@ type BotImportPlanResult = Effect.Success<
 type BotImportApplyResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.importApply]>
 >;
+type BotCustomTemplatesResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.templatesListCustom]>
+>;
+type BotTemplateSaveResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.templatesSave]>
+>;
+type BotTemplateDeleteResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.templatesDelete]>
+>;
+type BotAutomationDeleteResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.automationsDelete]>
+>;
+type BotAutomationCancelRunResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.automationsCancelRun]>
+>;
+type BotAutomationListRunsResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.automationsListRuns]>
+>;
+type BotGroupMembersListResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.groupsMembersList]>
+>;
+type BotGroupMembersAddResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.groupsMembersAdd]>
+>;
+type BotGroupMembersRemoveResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.groupsMembersRemove]>
+>;
+type BotChatHistoryResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.chatsHistory]>
+>;
 
 export type BotRecordView = BotGetResult["bot"];
 export type BotChatView = BotGetResult["homeChat"];
@@ -416,6 +457,20 @@ export type BotThreadControlView = BotThreadControlResult;
 export type BotHandoffResultView = BotHandoffThreadResult;
 export type BotWorkerStopResultView = BotWorkerStopResult;
 export type BotAutomationView = BotAutomationsListResult["automations"][number];
+export type BotAutomationRunView = BotAutomationListRunsResult["runs"][number];
+export type BotAutomationRunsPageResult = BotAutomationListRunsResult;
+export type BotCustomTemplateView = BotCustomTemplatesResult["templates"][number];
+export type BotCustomTemplatesPageResult = BotCustomTemplatesResult;
+export type BotTemplateSaveResultView = BotTemplateSaveResult;
+export type BotTemplateDeleteResultView = BotTemplateDeleteResult;
+export type BotAutomationDeleteResultView = BotAutomationDeleteResult;
+export type BotAutomationCancelRunResultView = BotAutomationCancelRunResult;
+export type BotGroupMemberView = BotGroupMembersListResult["members"][number];
+export type BotGroupMembersPageResult = BotGroupMembersListResult;
+export type BotGroupMemberAddResultView = BotGroupMembersAddResult;
+export type BotGroupMemberRemoveResultView = BotGroupMembersRemoveResult;
+export type BotChatHistorySegmentView = BotChatHistoryResult["segments"][number];
+export type BotChatHistoryPageResult = BotChatHistoryResult;
 export type BotConnectorAccountView = BotConnectorsListResult["accounts"][number];
 export type BotFolderView = BotFoldersListResult["folders"][number];
 export type BotProactiveSettingsView = BotProactiveGetResult;
@@ -633,6 +688,7 @@ const mobileBotRpcPool = createBotRpcClientPool<
 // delayed answer from another environment or bot can never overwrite the one now selected.
 const botListGuard = createBotEnvironmentController();
 const botHomeGuard = createBotEnvironmentController();
+const botTemplateGuard = createBotEnvironmentController();
 const botCreateRequests = createBotIdempotencyRegistry();
 // One answer per wait intent: a retried tap replays the first decision instead of answering twice.
 const botWaitAnswers = createBotIdempotencyRegistry();
@@ -732,7 +788,11 @@ export function acceptBotListResult(token: BotRequestToken): boolean {
 }
 
 /** Starts a bot-home read, dropping answers for a bot or environment that is no longer selected. */
-export function beginBotHomeRequest(environmentId: EnvironmentId, botId: BotId): BotRequestToken {
+export function beginBotHomeRequest(
+  environmentId: EnvironmentId,
+  botId: BotId,
+  resourceKey: string | null = `bot-home:${botId}`,
+): BotRequestToken {
   if (botHomeGuard.state().environmentId !== environmentId) {
     botHomeGuard.selectEnvironment(environmentId);
     sharedBotChangesSync?.resetCursor();
@@ -743,8 +803,25 @@ export function beginBotHomeRequest(environmentId: EnvironmentId, botId: BotId):
   return botHomeGuard.beginRequest({
     environmentId,
     botId,
-    resourceKey: `bot-home:${botId}`,
+    ...(resourceKey === null ? {} : { resourceKey }),
   });
+}
+
+function beginBotTemplateRequest(
+  environmentId: EnvironmentId,
+  resourceKey?: string,
+): BotRequestToken {
+  if (botTemplateGuard.state().environmentId !== environmentId) {
+    botTemplateGuard.selectEnvironment(environmentId);
+  }
+  return botTemplateGuard.beginRequest({
+    environmentId,
+    ...(resourceKey === undefined ? {} : { resourceKey }),
+  });
+}
+
+function acceptBotTemplateResult(token: BotRequestToken): boolean {
+  return botTemplateGuard.markApplied(token);
 }
 
 export function acceptBotHomeResult(token: BotRequestToken): boolean {
@@ -958,6 +1035,12 @@ export async function resolveBotThreadHomeTarget(
   });
 }
 
+/** True only when the environment advertises `capabilities.bots: true`; official T3 servers lack it. */
+export function useEnvironmentSupportsBots(environmentId: EnvironmentId | null): boolean {
+  const config = useEnvironmentServerConfig(environmentId);
+  return environmentSupportsBots(config?.environment.capabilities);
+}
+
 /**
  * Resolves the active thread's owning bot for the chat header entry. State is keyed by the
  * request, so a delayed answer for an earlier thread never shows another thread's bot entry.
@@ -968,8 +1051,9 @@ export function useThreadBotHomeTarget(
   canOperate: boolean,
   active = true,
 ): BotHomeRouteTarget | null {
+  const supported = useEnvironmentSupportsBots(environmentId);
   const requestKey =
-    environmentId === null || threadId === null || !canOperate || !active
+    environmentId === null || threadId === null || !canOperate || !active || !supported
       ? null
       : `${String(environmentId)}:${String(threadId)}`;
   const [resolved, setResolved] = useState<{
@@ -1092,7 +1176,8 @@ function cacheActiveBots(environmentId: EnvironmentId, bots: ReadonlyArray<BotSu
  * disabled or older servers quietly yield an empty list and never show the entry.
  */
 export function useThreadBotHandoff(environmentId: EnvironmentId | null, active: boolean) {
-  const key = environmentId === null || !active ? null : String(environmentId);
+  const supported = useEnvironmentSupportsBots(environmentId);
+  const key = environmentId === null || !active || !supported ? null : String(environmentId);
   const [resolved, setResolved] = useState<{
     readonly key: string;
     readonly bots: ReadonlyArray<BotSummary>;
@@ -1143,6 +1228,7 @@ export function botCreateWireInput(input: MobileBotCreateInput): BotCreateInput 
 }
 
 export function useMobileBots(environmentId: EnvironmentId | null, active = true) {
+  const supported = useEnvironmentSupportsBots(environmentId);
   const [bots, setBots] = useState<ReadonlyArray<BotSummary>>([]);
   const [folders, setFolders] = useState<ReadonlyArray<BotFolderView>>([]);
   const [loading, setLoading] = useState(false);
@@ -1152,7 +1238,7 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reloads summaries when another device changes a bot, item or wait
   useEffect(() => {
-    if (environmentId === null || !active) return;
+    if (environmentId === null || !supported || !active) return;
     if (botHomeGuard.state().environmentId !== environmentId) {
       botHomeGuard.selectEnvironment(environmentId);
       getSharedBotChangesSync().resetCursor();
@@ -1172,11 +1258,11 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
       botChangesErrorListeners.delete(errorListener);
       release();
     };
-  }, [environmentId, active]);
+  }, [environmentId, active, supported]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the selected environment's bots and folders from its bot RPC
   useEffect(() => {
-    if (environmentId === null) return;
+    if (environmentId === null || !supported) return;
     let cancelled = false;
     const token = beginBotListRequest(environmentId);
     // oxlint-disable-next-line react/set-state-in-effect -- a new environment starts its bot query immediately
@@ -1214,7 +1300,7 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
       cancelled = true;
     };
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- refreshKey forces a fresh read
-  }, [environmentId, refreshKey]);
+  }, [environmentId, refreshKey, supported]);
 
   const refresh = () => setRefreshKey((key) => key + 1);
 
@@ -1274,11 +1360,12 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
   };
 
   return {
-    bots: environmentId === null ? [] : bots,
-    folders: environmentId === null ? [] : folders,
-    loading: environmentId === null ? false : loading,
-    error: environmentId === null ? null : error,
-    disabled: environmentId === null ? false : disabled,
+    supported,
+    bots: environmentId === null || !supported ? [] : bots,
+    folders: environmentId === null || !supported ? [] : folders,
+    loading: environmentId === null || !supported ? false : loading,
+    error: environmentId === null || !supported ? null : error,
+    disabled: environmentId === null ? false : !supported ? true : disabled,
     refresh,
     createBot,
     upsertFolder,
@@ -1290,49 +1377,123 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
 export type MobileBotsReturn = ReturnType<typeof useMobileBots>;
 
 export function useBotTemplates(environmentId: EnvironmentId | null) {
+  const supported = useEnvironmentSupportsBots(environmentId);
   const [templates, setTemplates] = useState<ReadonlyArray<BotTemplateSummary>>([]);
+  const [customTemplates, setCustomTemplates] = useState<ReadonlyArray<BotCustomTemplateView>>([]);
+  const [loadedEnvironmentId, setLoadedEnvironmentId] = useState<EnvironmentId | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [disabled, setDisabled] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
+  const gated = environmentId !== null && supported && loadedEnvironmentId === environmentId;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the environment's bot templates from its bot RPC
   useEffect(() => {
-    if (environmentId === null) return;
+    if (environmentId === null || !supported) {
+      // oxlint-disable-next-line react/set-state-in-effect -- leaving an environment or losing the bots capability drops its cached templates
+      setTemplates([]);
+      setCustomTemplates([]);
+      setLoadedEnvironmentId(environmentId);
+      setLoading(false);
+      setError(null);
+      setDisabled(false);
+      return;
+    }
     let cancelled = false;
-    // oxlint-disable-next-line react/set-state-in-effect -- a new environment starts its template query immediately
+    const token = beginBotTemplateRequest(environmentId, "bots.templates");
+    setTemplates([]);
+    setCustomTemplates([]);
+    setLoadedEnvironmentId(environmentId);
     setLoading(true);
-    void runBotAction(environmentId, (client) => client[BOT_WS_METHODS.templatesList]({})).then(
-      (result: BotCallResult<BotTemplatesResult>) => {
-        if (cancelled) return;
-        setLoading(false);
-        if (!result.ok) {
-          setDisabled(result.error.disabled);
-          setError(result.error.message);
-          if (result.error.disabled) setTemplates([]);
-          return;
-        }
-        setDisabled(false);
-        setError(null);
-        setTemplates(result.value.templates as ReadonlyArray<BotTemplateSummary>);
-      },
-    );
+    setError(null);
+    void Promise.all([
+      runBotAction(environmentId, (client) => client[BOT_WS_METHODS.templatesList]({})),
+      runBotAction(environmentId, (client) => client[BOT_WS_METHODS.templatesListCustom]({})),
+    ]).then(([result, customResult]) => {
+      if (cancelled || !acceptBotTemplateResult(token)) return;
+      setLoading(false);
+      const templatesOutcome = result as BotCallResult<BotTemplatesResult>;
+      const customOutcome = customResult as BotCallResult<BotCustomTemplatesResult>;
+      if (!templatesOutcome.ok) {
+        setDisabled(templatesOutcome.error.disabled);
+        setError(templatesOutcome.error.message);
+        setTemplates([]);
+        setCustomTemplates([]);
+        return;
+      }
+      if (!customOutcome.ok) {
+        setDisabled(customOutcome.error.disabled);
+        setError(customOutcome.error.message);
+        setTemplates([]);
+        setCustomTemplates([]);
+        return;
+      }
+      setDisabled(false);
+      setError(null);
+      setTemplates(templatesOutcome.value.templates as ReadonlyArray<BotTemplateSummary>);
+      setCustomTemplates(customOutcome.value.templates);
+    });
     return () => {
       cancelled = true;
     };
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- refreshKey forces a fresh read
-  }, [environmentId, refreshKey]);
+  }, [environmentId, refreshKey, supported]);
 
   const refresh = () => setRefreshKey((key) => key + 1);
 
+  const saveTemplate = async (
+    input: BotCustomTemplateSaveDraftInput,
+  ): Promise<BotCallResult<BotTemplateSaveResultView> | null> => {
+    if (environmentId === null) return null;
+    const payload = buildBotCustomTemplateSavePayload(input);
+    if (!payload.ok) return validationFailure(payload.message);
+    const token = beginBotTemplateRequest(environmentId);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.templatesSave](payload.value),
+    );
+    if (result.ok && acceptBotTemplateResult(token)) {
+      const saved = result.value.template;
+      setCustomTemplates((current) => {
+        const index = current.findIndex((row) => row.templateId === saved.templateId);
+        if (index === -1) return [...current, saved];
+        return current.map((row, rowIndex) => (rowIndex === index ? saved : row));
+      });
+    }
+    return result;
+  };
+
+  const deleteTemplate = async (
+    templateId: string,
+  ): Promise<BotCallResult<BotTemplateDeleteResultView> | null> => {
+    if (environmentId === null) return null;
+    const trimmed = templateId.trim();
+    if (trimmed.length === 0) return validationFailure(mSource(msg("Choose a template.")));
+    const token = beginBotTemplateRequest(environmentId);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.templatesDelete]({ templateId: trimmed }),
+    );
+    if (result.ok && acceptBotTemplateResult(token)) {
+      setCustomTemplates((current) =>
+        current.filter((row) => row.templateId !== result.value.templateId),
+      );
+    }
+    return result;
+  };
+
   return {
-    templates: templates as ReadonlyArray<BotTemplateSummary>,
+    supported,
+    templates: gated ? (templates as ReadonlyArray<BotTemplateSummary>) : [],
+    customTemplates: gated ? customTemplates : [],
     visibleTemplates: (category: BotTemplateCategory | "all", query: string) =>
-      filterTemplatesByCategoryAndQuery(templates, category, query),
-    loading: environmentId === null ? false : loading,
-    error: environmentId === null ? null : error,
-    disabled: environmentId === null ? false : disabled,
+      gated ? filterTemplatesByCategoryAndQuery(templates, category, query) : [],
+    loading: environmentId === null || !supported ? false : loading,
+    error: environmentId === null || !supported ? null : error,
+    disabled: environmentId === null ? false : !supported ? true : disabled,
     refresh,
+    saveTemplate,
+    deleteTemplate,
+    saveCustomTemplate: saveTemplate,
+    deleteCustomTemplate: deleteTemplate,
   };
 }
 
@@ -1350,6 +1511,7 @@ export function useBotHome(
   botId: BotId | null,
   active = true,
 ) {
+  const supported = useEnvironmentSupportsBots(environmentId);
   const [bot, setBot] = useState<BotRecordView | null>(null);
   const [homeChat, setHomeChat] = useState<BotChatView | null>(null);
   const [items, setItems] = useState<ReadonlyArray<BotItemView>>([]);
@@ -1374,6 +1536,9 @@ export function useBotHome(
     ReadonlyArray<BotHomeWriteIntentView>
   >([]);
   const [automations, setAutomations] = useState<ReadonlyArray<BotAutomationView>>([]);
+  const [automationRuns, setAutomationRuns] = useState<ReadonlyArray<BotAutomationRunView>>([]);
+  const [automationRunsLoading, setAutomationRunsLoading] = useState(false);
+  const [automationRunsError, setAutomationRunsError] = useState<string | null>(null);
   const [connectorAccounts, setConnectorAccounts] = useState<
     ReadonlyArray<BotConnectorAccountSummary>
   >([]);
@@ -1387,6 +1552,9 @@ export function useBotHome(
   const [groupThreadsCursor, setGroupThreadsCursor] = useState<string | null>(null);
   const [groupThreadsLoading, setGroupThreadsLoading] = useState(false);
   const [groupThreadsError, setGroupThreadsError] = useState<string | null>(null);
+  const [groupMembers, setGroupMembers] = useState<ReadonlyArray<BotGroupMemberView>>([]);
+  const [groupMembersLoading, setGroupMembersLoading] = useState(false);
+  const [groupMembersError, setGroupMembersError] = useState<string | null>(null);
   const [groupMessages, setGroupMessages] = useState<ReadonlyArray<BotGroupMessageView>>([]);
   const [groupMessagesHasMoreOlder, setGroupMessagesHasMoreOlder] = useState(false);
   const [groupMessagesLoading, setGroupMessagesLoading] = useState(false);
@@ -1394,6 +1562,13 @@ export function useBotHome(
   const [groupMessagesError, setGroupMessagesError] = useState<string | null>(null);
   const [groupMessagesAfterSequence, setGroupMessagesAfterSequence] = useState(0);
   const [groupRunStop, setGroupRunStop] = useState<BotGroupRunStopView | null>(null);
+  const [chatHistory, setChatHistory] = useState<ReadonlyArray<BotChatHistorySegmentView>>([]);
+  const [chatHistories, setChatHistories] = useState<
+    Readonly<Record<string, ReadonlyArray<BotChatHistorySegmentView>>>
+  >({});
+  const [chatHistoryChatId, setChatHistoryChatId] = useState<string | null>(null);
+  const [chatHistoryLoading, setChatHistoryLoading] = useState(false);
+  const [chatHistoryError, setChatHistoryError] = useState<string | null>(null);
   const [switchGate, setSwitchGate] = useState<BotSwitchGateState>({
     preflight: null,
     switch: null,
@@ -1422,6 +1597,10 @@ export function useBotHome(
     groupMessagesAfterSequenceRef.current = next;
     setGroupMessagesAfterSequence(next);
   };
+
+  const groupScopeIsCurrent = (groupId: string): boolean =>
+    activeGroupScopeRef.current.environmentId === String(environmentId) &&
+    activeGroupScopeRef.current.groupId === groupId;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the async scope token aligned with the selected bot, group and thread
   useEffect(() => {
@@ -1458,11 +1637,22 @@ export function useBotHome(
     setHomeWriteIntents([]);
     setClosedHomeWriteIntents([]);
     setAutomations([]);
+    setAutomationRuns([]);
+    setAutomationRunsLoading(false);
+    setAutomationRunsError(null);
     setConnectorAccounts([]);
     setSuggestions([]);
     setProactive(null);
     setLastTidyRevisionId(null);
     setGroups([]);
+    setGroupMembers([]);
+    setGroupMembersLoading(false);
+    setGroupMembersError(null);
+    setChatHistory([]);
+    setChatHistories({});
+    setChatHistoryChatId(null);
+    setChatHistoryLoading(false);
+    setChatHistoryError(null);
     setCoordinatorStatus(null);
     setError(null);
     setDisabled(false);
@@ -1490,7 +1680,7 @@ export function useBotHome(
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the bot's workspace snapshot from its bot RPC
   useEffect(() => {
-    if (environmentId === null || botId === null) return;
+    if (environmentId === null || botId === null || !supported) return;
     let cancelled = false;
     const token = beginBotHomeRequest(environmentId, botId);
     // oxlint-disable-next-line react/set-state-in-effect -- a new bot starts its workspace read immediately
@@ -1502,7 +1692,10 @@ export function useBotHome(
       ),
       runBotAction(environmentId, (client) => client[BOT_WS_METHODS.proactiveGet]({ botId })),
       runBotAction(environmentId, (client) => botHomeWriteIntentsList(client, { botId })),
-    ]).then(([result, suggestionsResult, proactiveResult, intentsResult]) => {
+      runBotAction(environmentId, (client) =>
+        client[BOT_WS_METHODS.automationsListRuns]({ botId }),
+      ),
+    ]).then(([result, suggestionsResult, proactiveResult, intentsResult, automationRunsResult]) => {
       if (cancelled) return;
       if (!acceptBotHomeResult(token)) return;
       setLoading(false);
@@ -1538,6 +1731,12 @@ export function useBotHome(
       setHomeWriteIntents(
         intentsResult.ok ? openBotHomeWriteIntents(intentsResult.value.intents) : [],
       );
+      if (automationRunsResult.ok) {
+        setAutomationRuns(automationRunsResult.value.runs);
+        setAutomationRunsError(null);
+      } else {
+        setAutomationRunsError(automationRunsResult.error.message);
+      }
       setGroups(snapshot.groups);
       setCoordinatorStatus(snapshot.coordinator);
       setSelectedGroupId((current) =>
@@ -1551,11 +1750,11 @@ export function useBotHome(
       cancelled = true;
     };
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- refreshKey forces a fresh read
-  }, [environmentId, botId, refreshKey]);
+  }, [environmentId, botId, refreshKey, supported]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls bot changes while this screen is focused so other devices clear waits and summaries
   useEffect(() => {
-    if (environmentId === null || botId === null || !active) return;
+    if (environmentId === null || botId === null || !active || !supported) return;
     if (botHomeGuard.state().environmentId !== environmentId) {
       botHomeGuard.selectEnvironment(environmentId);
       getSharedBotChangesSync().resetCursor();
@@ -1578,11 +1777,11 @@ export function useBotHome(
       botChangesErrorListeners.delete(errorListener);
       release();
     };
-  }, [environmentId, botId, active]);
+  }, [environmentId, botId, active, supported]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the selected group's persisted thread page
   useEffect(() => {
-    if (environmentId === null || selectedGroupId === null) {
+    if (environmentId === null || selectedGroupId === null || !supported) {
       // oxlint-disable-next-line react/set-state-in-effect -- clearing the thread page when no group is selected
       setGroupThreads([]);
       setGroupThreadsCursor(null);
@@ -1628,11 +1827,57 @@ export function useBotHome(
     return () => {
       cancelled = true;
     };
-  }, [environmentId, selectedGroupId]);
+  }, [environmentId, selectedGroupId, supported]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the selected group's cross-machine membership page
+  useEffect(() => {
+    if (environmentId === null || botId === null || selectedGroupId === null || !supported) {
+      // oxlint-disable-next-line react/set-state-in-effect -- clearing the member list when no group is selected
+      setGroupMembers([]);
+      setGroupMembersLoading(false);
+      setGroupMembersError(null);
+      return;
+    }
+    let cancelled = false;
+    const groupId = selectedGroupId;
+    const token = beginBotHomeRequest(
+      environmentId,
+      botId,
+      `bot-home:group-members:${String(botId)}`,
+    );
+    setGroupMembers([]);
+    setGroupMembersLoading(true);
+    setGroupMembersError(null);
+    void runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.groupsMembersList]({ groupId }),
+    ).then((result: BotCallResult<BotGroupMembersListResult>) => {
+      if (cancelled || !acceptBotHomeResult(token)) return;
+      if (
+        activeGroupScopeRef.current.environmentId !== String(environmentId) ||
+        activeGroupScopeRef.current.groupId !== groupId
+      ) {
+        return;
+      }
+      setGroupMembersLoading(false);
+      if (!result.ok) {
+        setGroupMembersError(result.error.message);
+        return;
+      }
+      setGroupMembers(result.value.members);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [environmentId, botId, selectedGroupId, supported]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the selected group thread's persisted messages
   useEffect(() => {
-    if (environmentId === null || selectedGroupId === null || selectedGroupThreadId === null) {
+    if (
+      environmentId === null ||
+      selectedGroupId === null ||
+      selectedGroupThreadId === null ||
+      !supported
+    ) {
       // oxlint-disable-next-line react/set-state-in-effect -- clearing messages when no thread is selected
       setGroupMessages([]);
       setGroupMessagesHasMoreOlder(false);
@@ -1673,7 +1918,7 @@ export function useBotHome(
     return () => {
       cancelled = true;
     };
-  }, [environmentId, selectedGroupId, selectedGroupThreadId]);
+  }, [environmentId, selectedGroupId, selectedGroupThreadId, supported]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls new group messages after the last seen sequence while a thread is active
   useEffect(() => {
@@ -1682,7 +1927,8 @@ export function useBotHome(
       selectedGroupId === null ||
       selectedGroupThreadId === null ||
       !groupMessagesLoaded ||
-      !active
+      !active ||
+      !supported
     ) {
       return;
     }
@@ -1732,7 +1978,14 @@ export function useBotHome(
       cancelled = true;
       clearInterval(timer);
     };
-  }, [environmentId, selectedGroupId, selectedGroupThreadId, groupMessagesLoaded, active]);
+  }, [
+    environmentId,
+    selectedGroupId,
+    selectedGroupThreadId,
+    groupMessagesLoaded,
+    active,
+    supported,
+  ]);
 
   const refresh = () => setRefreshKey((key) => key + 1);
 
@@ -1823,6 +2076,43 @@ export function useBotHome(
         current !== null && current.chatId === chat.chatId ? chat : current,
       );
     }
+    return result;
+  };
+
+  const loadChatHistory = async (input: {
+    readonly chatId: string;
+    readonly generation?: number | null | undefined;
+    readonly limit?: number | null | undefined;
+  }): Promise<BotCallResult<BotChatHistoryPageResult> | null> => {
+    if (environmentId === null || botId === null) return null;
+    const payload = buildBotChatHistoryPayload({
+      botId: String(botId),
+      chatId: input.chatId,
+      generation: input.generation,
+      limit: input.limit,
+    });
+    if (!payload.ok) return validationFailure(payload.message);
+    const token = beginBotHomeRequest(
+      environmentId,
+      botId,
+      `bot-home:chats-history:${String(botId)}`,
+    );
+    setChatHistoryLoading(true);
+    setChatHistoryError(null);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.chatsHistory](payload.value),
+    );
+    if (!acceptBotHomeResult(token)) return result;
+    setChatHistoryLoading(false);
+    if (!result.ok) {
+      setChatHistoryError(result.error.message);
+      return result;
+    }
+    const chatId = result.value.chatId;
+    const segments = result.value.segments;
+    setChatHistory(segments);
+    setChatHistoryChatId(chatId);
+    setChatHistories((current) => ({ ...current, [chatId]: segments }));
     return result;
   };
 
@@ -2213,6 +2503,83 @@ export function useBotHome(
     );
   };
 
+  const deleteAutomation = async (
+    automationId: string,
+    expectedEpoch?: number | null,
+  ): Promise<BotCallResult<BotAutomationDeleteResultView> | null> => {
+    if (environmentId === null || botId === null) return null;
+    const payload = buildBotAutomationDeletePayload({ automationId, expectedEpoch });
+    if (!payload.ok) return validationFailure(payload.message);
+    const token = beginBotHomeRequest(environmentId, botId, null);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.automationsDelete](payload.value),
+    );
+    if (result.ok && acceptBotHomeResult(token)) {
+      setAutomations((current) =>
+        current.filter((automation) => automation.automationId !== result.value.automationId),
+      );
+      setAutomationRuns((current) =>
+        current.filter((run) => run.automationId !== result.value.automationId),
+      );
+    }
+    return result;
+  };
+
+  const cancelAutomationRun = async (
+    runId: string,
+    expectedEpoch?: number | null,
+  ): Promise<BotCallResult<BotAutomationCancelRunResultView> | null> => {
+    if (environmentId === null || botId === null) return null;
+    const payload = buildBotAutomationCancelRunPayload({ runId, expectedEpoch });
+    if (!payload.ok) return validationFailure(payload.message);
+    const token = beginBotHomeRequest(environmentId, botId, null);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.automationsCancelRun](payload.value),
+    );
+    if (result.ok && acceptBotHomeResult(token)) {
+      const updated = result.value.run;
+      setAutomationRuns((current) => {
+        const index = current.findIndex((run) => run.runId === updated.runId);
+        if (index === -1) return [updated, ...current];
+        return current.map((run, rowIndex) => (rowIndex === index ? updated : run));
+      });
+    }
+    return result;
+  };
+
+  const loadAutomationRuns = async (
+    input: {
+      readonly automationId?: string | null | undefined;
+      readonly limit?: number | null | undefined;
+    } = {},
+  ): Promise<BotCallResult<BotAutomationRunsPageResult> | null> => {
+    if (environmentId === null || botId === null) return null;
+    const payload = buildBotAutomationListRunsPayload({
+      botId: String(botId),
+      automationId: input.automationId,
+      limit: input.limit,
+    });
+    if (!payload.ok) return validationFailure(payload.message);
+    const token = beginBotHomeRequest(
+      environmentId,
+      botId,
+      `bot-home:automation-runs:${String(botId)}`,
+    );
+    setAutomationRunsLoading(true);
+    setAutomationRunsError(null);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.automationsListRuns](payload.value),
+    );
+    if (!acceptBotHomeResult(token)) return result;
+    setAutomationRunsLoading(false);
+    if (!result.ok) {
+      setAutomationRunsError(result.error.message);
+      return result;
+    }
+    setAutomationRuns(result.value.runs);
+    return result;
+  };
+
   const restoreBackup = async (
     backupDir: string,
     confirmMaintenanceRestore: boolean,
@@ -2252,6 +2619,9 @@ export function useBotHome(
     setGroupThreads([]);
     setGroupThreadsCursor(null);
     setGroupThreadsError(null);
+    setGroupMembers([]);
+    setGroupMembersLoading(false);
+    setGroupMembersError(null);
     setGroupMessages([]);
     setGroupMessagesHasMoreOlder(false);
     setGroupMessagesLoaded(false);
@@ -2339,6 +2709,157 @@ export function useBotHome(
     }
     setGroupMessages((current) => mergeBotGroupMessages(current, result.value.messages));
     setGroupMessagesHasMoreOlder(result.value.hasMoreOlder);
+  };
+
+  const loadGroupMembers = async (
+    groupIdInput?: string | null,
+  ): Promise<BotCallResult<BotGroupMembersPageResult> | null> => {
+    const groupId = groupIdInput ?? selectedGroupId;
+    if (environmentId === null || botId === null || groupId === null) return null;
+    const payload = buildBotGroupMembersListPayload({ groupId });
+    if (!payload.ok) return validationFailure(payload.message);
+    const token = beginBotHomeRequest(
+      environmentId,
+      botId,
+      `bot-home:group-members:${String(botId)}`,
+    );
+    setGroupMembersLoading(true);
+    setGroupMembersError(null);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.groupsMembersList](payload.value),
+    );
+    if (!acceptBotHomeResult(token) || !groupScopeIsCurrent(groupId)) return result;
+    setGroupMembersLoading(false);
+    if (!result.ok) {
+      setGroupMembersError(result.error.message);
+      return result;
+    }
+    setGroupMembers(result.value.members);
+    return result;
+  };
+
+  const addGroupMember = async (input: {
+    readonly groupId?: string | null | undefined;
+    readonly botId: string;
+    readonly machineId?: string | null | undefined;
+    readonly handle?: string | null | undefined;
+    readonly sessionId?: string | null | undefined;
+  }): Promise<BotCallResult<BotGroupMemberAddResultView> | null> => {
+    if (environmentId === null || botId === null) return null;
+    const groupId = input.groupId ?? selectedGroupId;
+    if (groupId === null) return validationFailure(mSource(msg("Choose a group room.")));
+    const payload = buildBotGroupMemberAddPayload({
+      groupId,
+      botId: input.botId,
+      machineId: input.machineId,
+      handle: input.handle,
+      sessionId: input.sessionId,
+    });
+    if (!payload.ok) return validationFailure(payload.message);
+    const token = beginBotHomeRequest(environmentId, botId, null);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.groupsMembersAdd](payload.value),
+    );
+    if (result.ok && acceptBotHomeResult(token)) {
+      const member = result.value.member;
+      if (groupScopeIsCurrent(groupId)) {
+        setGroupMembers((current) => {
+          const index = current.findIndex(
+            (candidate) =>
+              candidate.botId === member.botId &&
+              candidate.machineId === member.machineId &&
+              candidate.groupId === member.groupId,
+          );
+          if (index === -1) return [...current, member];
+          return current.map((candidate, rowIndex) => (rowIndex === index ? member : candidate));
+        });
+      }
+      setGroups((current) =>
+        current.map((group) => {
+          if (group.id !== groupId) return group;
+          const members = [
+            ...(group.members ?? []).filter(
+              (candidate) =>
+                !(candidate.botId === member.botId && candidate.machineId === member.machineId),
+            ),
+            member,
+          ];
+          return {
+            ...group,
+            members,
+            memberBotIds: Array.from(
+              new Set(members.filter((row) => row.active).map((row) => row.botId)),
+            ),
+          };
+        }),
+      );
+    }
+    return result;
+  };
+
+  const removeGroupMember = async (input: {
+    readonly groupId?: string | null | undefined;
+    readonly botId: string;
+    readonly machineId?: string | null | undefined;
+  }): Promise<BotCallResult<BotGroupMemberRemoveResultView> | null> => {
+    if (environmentId === null || botId === null) return null;
+    const groupId = input.groupId ?? selectedGroupId;
+    if (groupId === null) return validationFailure(mSource(msg("Choose a group room.")));
+    const payload = buildBotGroupMemberRemovePayload({
+      groupId,
+      botId: input.botId,
+      machineId: input.machineId,
+    });
+    if (!payload.ok) return validationFailure(payload.message);
+    const token = beginBotHomeRequest(environmentId, botId, null);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.groupsMembersRemove](payload.value),
+    );
+    if (result.ok && acceptBotHomeResult(token)) {
+      const removedMember = result.value.member;
+      const removedBotId = result.value.botId || payload.value.botId;
+      const removedMachineId = removedMember?.machineId ?? payload.value.machineId;
+      const matchesRemovedMember = (member: {
+        readonly botId: string;
+        readonly machineId: string;
+      }) =>
+        member.botId === removedBotId &&
+        (removedMachineId === undefined || member.machineId === removedMachineId);
+      if (groupScopeIsCurrent(groupId)) {
+        setGroupMembers((current) => {
+          let replaced = false;
+          const next = current.map((member) => {
+            if (!matchesRemovedMember(member)) return member;
+            replaced = true;
+            return removedMember === null
+              ? { ...member, active: false }
+              : { ...removedMember, active: false };
+          });
+          return !replaced && removedMember !== null
+            ? [...next, { ...removedMember, active: false }]
+            : next;
+        });
+      }
+      setGroups((current) =>
+        current.map((group) => {
+          if (group.id !== groupId) return group;
+          const members = (group.members ?? []).map((member) => {
+            if (!matchesRemovedMember(member)) return member;
+            return removedMember === null
+              ? { ...member, active: false }
+              : { ...removedMember, active: false };
+          });
+          return {
+            ...group,
+            members,
+            memberBotIds: Array.from(
+              new Set(members.filter((row) => row.active).map((row) => row.botId)),
+            ),
+          };
+        }),
+      );
+    }
+    return result;
   };
 
   const createGroup = async (
@@ -2896,11 +3417,13 @@ export function useBotHome(
   const applyImport = async (input: {
     readonly sourceDir: string;
     readonly botId?: string | null | undefined;
+    readonly selectedIds?: ReadonlyArray<string> | null | undefined;
   }): Promise<BotCallResult<BotImportApplyResult> | null> => {
     if (environmentId === null) return null;
     const payload = buildBotImportApplyPayload({
       sourceDir: input.sourceDir,
       botId: input.botId ?? (botId === null ? null : String(botId)),
+      selectedIds: input.selectedIds,
     });
     if (!payload.ok) return validationFailure(payload.message);
     const result = await runBotAction(environmentId, (client) =>
@@ -2965,6 +3488,7 @@ export function useBotHome(
   };
 
   return {
+    supported,
     bot,
     homeChat,
     items,
@@ -2981,6 +3505,9 @@ export function useBotHome(
     homeWriteIntents,
     closedHomeWriteIntents,
     automations,
+    automationRuns,
+    automationRunsLoading,
+    automationRunsError,
     connectorAccounts,
     suggestions,
     proactive,
@@ -2992,12 +3519,20 @@ export function useBotHome(
     groupThreadsCursor,
     groupThreadsLoading,
     groupThreadsError,
+    groupMembers,
+    groupMembersLoading,
+    groupMembersError,
     groupMessages,
     groupMessagesHasMoreOlder,
     groupMessagesLoading,
     groupMessagesError,
     groupMessagesAfterSequence,
     groupRunStop,
+    chatHistory,
+    chatHistories,
+    chatHistoryChatId,
+    chatHistoryLoading,
+    chatHistoryError,
     switchGate,
     backupManifest,
     backupVerification,
@@ -3005,19 +3540,25 @@ export function useBotHome(
     importApplyResult,
     coordinatorStatus,
     homeAuthorityRebind,
-    loading: environmentId === null || botId === null ? false : loading,
-    error: environmentId === null || botId === null ? null : error,
-    disabled: environmentId === null || botId === null ? false : disabled,
+    loading: environmentId === null || botId === null || !supported ? false : loading,
+    error: environmentId === null || botId === null || !supported ? null : error,
+    disabled: environmentId === null || botId === null ? false : !supported ? true : disabled,
     refresh,
     selectGroup,
     selectGroupThread,
     loadMoreGroupThreads,
     loadEarlierGroupMessages,
+    loadGroupMembers,
+    addGroupMember,
+    removeGroupMember,
+    listGroupMembers: loadGroupMembers,
     openHomeChat,
     resetHomeChat,
     openSideChat,
     closeSideChat,
     ensureChatReady,
+    loadChatHistory,
+    loadChatsHistory: loadChatHistory,
     createItem,
     updateItem,
     addItemComment,
@@ -3033,6 +3574,11 @@ export function useBotHome(
     upsertAutomation,
     setAutomationEnabled,
     runAutomationNow,
+    deleteAutomation,
+    cancelAutomationRun,
+    cancelRun: cancelAutomationRun,
+    loadAutomationRuns,
+    listAutomationRuns: loadAutomationRuns,
     createGroup,
     createGroupThread,
     sendGroupMessage,
@@ -3071,6 +3617,7 @@ export function useBotMemory(
   botId: BotId | null,
   path: string,
 ) {
+  const supported = useEnvironmentSupportsBots(environmentId);
   const [file, setFile] = useState<BotHomeFileView | null>(null);
   const [draft, setDraft] = useState("");
   const [revisions, setRevisions] = useState<ReadonlyArray<BotMemoryRevisionView>>([]);
@@ -3083,7 +3630,7 @@ export function useBotMemory(
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the selected bot memory file and its revisions
   useEffect(() => {
-    if (environmentId === null || botId === null) return;
+    if (environmentId === null || botId === null || !supported) return;
     let cancelled = false;
     // oxlint-disable-next-line react/set-state-in-effect -- a new file starts its read and clears the prior conflict
     setLoading(true);
@@ -3112,7 +3659,7 @@ export function useBotMemory(
       cancelled = true;
     };
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- refreshKey forces a fresh read
-  }, [environmentId, botId, path, refreshKey]);
+  }, [environmentId, botId, path, refreshKey, supported]);
 
   const refresh = () => setRefreshKey((key) => key + 1);
 
