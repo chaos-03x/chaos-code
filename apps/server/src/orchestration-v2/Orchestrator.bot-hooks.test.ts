@@ -515,7 +515,7 @@ const pendingCommandApprovalEvents = (input: {
 };
 
 it.effect(
-  "a completed greeting run marks kickoff delivered without ThreadManagementService in context",
+  "a completed greeting run marks first greeting delivered while kickoff stays pending until the owner turn",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -576,16 +576,36 @@ it.effect(
           ownerTurn: false,
           hasAssistantReply: true,
         });
-        const rows = yield* database.transaction(
+        const greetingRows = yield* database.transaction(
           Effect.flatMap(
             SqlClient.SqlClient,
             (sql) =>
-              sql<{ readonly kickoff_status: string }>`
-              SELECT kickoff_status FROM bots WHERE bot_id = ${botId} LIMIT 1
+              sql<{ readonly first_greeting_status: string; readonly kickoff_status: string }>`
+              SELECT first_greeting_status, kickoff_status FROM bots WHERE bot_id = ${botId} LIMIT 1
             `,
           ),
         );
-        assert.equal(rows[0]?.kickoff_status, "delivered");
+        assert.equal(greetingRows[0]?.first_greeting_status, "delivered");
+        assert.equal(greetingRows[0]?.kickoff_status, "pending");
+        yield* hook.onTurnCompleted!({
+          environmentId,
+          threadId,
+          runId: RunId.make("run:owner-first-turn"),
+          status: "completed",
+          ownerTurn: true,
+          hasAssistantReply: true,
+        });
+        const ownerRows = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly first_greeting_status: string; readonly kickoff_status: string }>`
+              SELECT first_greeting_status, kickoff_status FROM bots WHERE bot_id = ${botId} LIMIT 1
+            `,
+          ),
+        );
+        assert.equal(ownerRows[0]?.first_greeting_status, "delivered");
+        assert.equal(ownerRows[0]?.kickoff_status, "delivered");
       }).pipe(
         Effect.provide(layer),
         Effect.scoped,
