@@ -21,7 +21,6 @@ import { Textarea } from "../../ui/textarea";
 import { ScheduleEditor, type ScheduleKind } from "./BotBackupImportPanel";
 import {
   botItemSummaryStatusToServer,
-  defaultAutomationTimeZone,
   effectiveBotTimeZone,
   useBotsStore,
   type BotsControllerState,
@@ -389,10 +388,11 @@ export function BotAutomationsPanel({
   readonly botId: BotId;
 }) {
   const gt = useGT();
+  const defaultZone = effectiveBotTimeZone(controller.selectedBot);
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
   const [schedule, setSchedule] = useState("0 9 * * *");
-  const [timeZone, setTimeZone] = useState(defaultAutomationTimeZone);
+  const [timeZone, setTimeZone] = useState(defaultZone);
   const [delivery, setDelivery] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -416,7 +416,7 @@ export function BotAutomationsPanel({
     setTitle("");
     setPrompt("");
     setSchedule("0 9 * * *");
-    setTimeZone(defaultAutomationTimeZone());
+    setTimeZone(defaultZone);
     setDelivery("");
   };
   const startEditing = (automation: BotAutomationView) => {
@@ -591,7 +591,7 @@ export function BotAutomationsPanel({
             key={editingId ?? "new"}
             value={schedule}
             timeZone={timeZone}
-            defaultTimeZone={defaultAutomationTimeZone()}
+            defaultTimeZone={defaultZone}
             testIdPrefix="bot-automation-schedule"
             disabled={busy !== null}
             onChange={setSchedule}

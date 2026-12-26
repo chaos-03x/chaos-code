@@ -5393,7 +5393,13 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     );
     expect(focusedHtml).toContain("Every day at 9:00 AM PT");
     expect(focusedHtml).toContain("Every day at 3:00 AM PT");
-    expect(focusedHtml).not.toContain("America/Los_Angeles");
+    expect(focusedHtml).toContain('data-testid="bot-automation-schedule-timezone"');
+    expect(
+      focusedHtml.replace(
+        /<input[^>]*data-testid="bot-automation-schedule-timezone"[^>]*\/>/gu,
+        "",
+      ),
+    ).not.toContain("America/Los_Angeles");
     expect(effectiveBotTimeZone(botRecord({ timeZone: "America/Los_Angeles" }))).toBe(
       "America/Los_Angeles",
     );
