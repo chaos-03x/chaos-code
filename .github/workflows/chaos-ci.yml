@@ -2,7 +2,7 @@ name: Chaos CI
 
 # Public-repository CI for four unsigned artifacts:
 #   node26-linux-server  Node 26 sharded test suites + desktop/server/web bundle
-#   android-debug-apk    unsigned Debug Android APK
+#   android-debug-apk    standalone Release Android APK with embedded JS bundle
 #   desktop-mac-x64      unsigned macOS x64 DMG + ZIP
 #   desktop-win-x64      unsigned Windows x64 NSIS installer
 #
@@ -595,7 +595,7 @@ jobs:
           retention-days: 7
 
   android-debug-apk:
-    name: Android debug APK
+    name: Android standalone APK
     needs: [changes]
     if: ${{ !cancelled() && needs.changes.outputs.build_android_apk == 'true' }}
     runs-on: ubuntu-latest
@@ -647,28 +647,105 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-android-${{ runner.os }}-${{ hashFiles('apps/mobile/package.json', 'pnpm-lock.yaml', 'apps/mobile/app.config.*', 'apps/mobile/android/**') }}
+          key: gradle-android-${{ runner.os }}-${{ hashFiles('apps/mobile/package.json', 'pnpm-lock.yaml', 'apps/mobile/app.config.*', 'apps/mobile/plugins/**') }}
           restore-keys: |
             gradle-android-${{ runner.os }}-
 
       - name: Prebuild the Android project
         working-directory: apps/mobile
         env:
-          APP_VARIANT: development
+          APP_VARIANT: chaos
           EXPO_NO_GIT_STATUS: "1"
         run: vp exec expo prebuild --clean --platform android --no-install
 
-      # assembleDebug uses Gradle's automatic debug signing; no release
-      # signing configuration or signing credential is supplied.
-      - name: Assemble the debug APK
+      # Expo's template signs release builds with the generated debug.keystore;
+      # no release keystore or signing credential is supplied.
+      - name: Assemble the standalone APK
         working-directory: apps/mobile/android
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: ./gradlew :app:assembleRelease --no-daemon
 
-      - name: Upload the debug APK
+      - name: Verify the standalone APK bundle and identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk_dir="apps/mobile/android/app/build/outputs/apk/release"
+          if [ ! -d "$apk_dir" ]; then
+            echo "::error::Release APK directory not found: $apk_dir" >&2
+            exit 1
+          fi
+          mapfile -t apks < <(find "$apk_dir" -maxdepth 1 -type f -name '*.apk' | sort)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one release APK in $apk_dir, found ${#apks[@]}." >&2
+            ls -la "$apk_dir" >&2 || true
+            exit 1
+          fi
+          apk="${apks[0]}"
+          echo "APK: $apk"
+          python3 - "$apk" <<'PY'
+          import os
+          import sys
+          import zipfile
+
+          apk = sys.argv[1]
+          total_size = os.path.getsize(apk)
+          print(f"Total APK size: {total_size} bytes ({total_size / (1024 * 1024):.2f} MiB)")
+          with zipfile.ZipFile(apk) as archive:
+              names = archive.namelist()
+              bundle_entries = [i for i in archive.infolist() if i.filename.endswith(".bundle")]
+              for info in bundle_entries:
+                  print(
+                      f"Bundle entry: {info.filename} "
+                      f"uncompressed={info.file_size} bytes compressed={info.compress_size} bytes"
+                  )
+              if "assets/index.android.bundle" not in names:
+                  print("::error::APK is missing assets/index.android.bundle", file=sys.stderr)
+                  sys.exit(1)
+              info = archive.getinfo("assets/index.android.bundle")
+              if info.file_size <= 500_000:
+                  print(
+                      f"::error::assets/index.android.bundle is too small "
+                      f"({info.file_size} bytes <= 500000 bytes)",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              print(f"Verified assets/index.android.bundle: {info.file_size} bytes (> 500000)")
+          PY
+          sdk_root="${ANDROID_HOME:-}"
+          if [ -z "$sdk_root" ]; then
+            sdk_root="${ANDROID_SDK_ROOT:-}"
+          fi
+          if [ -z "$sdk_root" ]; then
+            echo "::error::ANDROID_HOME is not set" >&2
+            exit 1
+          fi
+          aapt2="$(find "$sdk_root/build-tools" -maxdepth 2 -type f -name aapt2 | sort -V | tail -n 1 || true)"
+          if [ -z "$aapt2" ]; then
+            echo "::error::aapt2 not found under $sdk_root/build-tools" >&2
+            exit 1
+          fi
+          badging="$("$aapt2" dump badging "$apk")"
+          printf '%s\n' "$badging" | grep -E "^(package:|application-label:)"
+          if ! grep -Fq "package: name='com.chaoscode.mobile'" <<< "$badging"; then
+            echo "::error::APK package is not com.chaoscode.mobile" >&2
+            exit 1
+          fi
+          if ! grep -Fq "application-label:'Chaos Code'" <<< "$badging"; then
+            echo "::error::APK application label is not 'Chaos Code'" >&2
+            exit 1
+          fi
+          apksigner="$(find "$sdk_root/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1 || true)"
+          if [ -n "$apksigner" ]; then
+            echo "Signature verification:"
+            "$apksigner" verify --verbose --print-certs "$apk" | sed -n '1,20p'
+          else
+            echo "apksigner not available; skipping signature verification summary."
+          fi
+
+      - name: Upload the standalone APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: chaos-android-debug-apk
-          path: apps/mobile/android/app/build/outputs/apk/debug/*.apk
+          name: chaos-android-standalone-apk
+          path: apps/mobile/android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 7
 

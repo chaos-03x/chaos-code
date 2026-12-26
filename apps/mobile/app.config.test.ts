@@ -21,7 +21,7 @@ async function loadConfig(variant: string | undefined) {
 
 it.each(["prod"])("rejects APP_VARIANT=%j before selecting production IDs", async (value) => {
   await expect(loadConfig(value)).rejects.toThrow(
-    "APP_VARIANT must be development, preview, or production.",
+    "APP_VARIANT must be development, preview, production, or chaos.",
   );
 });
 
@@ -42,4 +42,44 @@ it.each([
     { scheme: "https", host, pathPrefix: "/threads/" },
   ]);
   expect(assetLinks.map((link) => link.target.package_name)).toContain(identifier);
+});
+
+it.each([
+  ["development", "T3 Code Dev", "t3code-dev", "com.t3tools.t3code.dev"],
+  ["preview", "T3 Code Preview", "t3code-preview", "com.t3tools.t3code.preview"],
+  ["production", "T3 Code", "t3code", "com.t3tools.t3code"],
+  ["chaos", "Chaos Code", "chaos-code", "com.chaoscode.mobile"],
+])(
+  "keeps the %s identity independent of every other variant",
+  async (variant, name, scheme, identifier) => {
+    const config = await loadConfig(variant);
+    expect(config.name).toBe(name);
+    expect(config.scheme).toBe(scheme);
+    expect(config.ios?.bundleIdentifier).toBe(identifier);
+    expect(config.android?.package).toBe(identifier);
+  },
+);
+
+it("builds Chaos Code as a production-mode standalone app without upstream updates", async () => {
+  const config = await loadConfig("chaos");
+  expect(config.extra?.appVariant).toBe("chaos");
+  expect(config.updates).toEqual({ enabled: false });
+  expect(config.updates?.url).toBeUndefined();
+  expect(config.extra?.eas?.projectId).toBeUndefined();
+  expect(config.owner).toBeUndefined();
+  expect(config.extra?.eas?.observe).toEqual({ endpointUrl: "https://observe.invalid" });
+  expect(
+    config.plugins?.find((plugin) => Array.isArray(plugin) && plugin[0] === "expo-notifications"),
+  ).toEqual(["expo-notifications", expect.objectContaining({ mode: "production" })]);
+});
+
+it("keeps Chaos Code identifiers distinct from the official apps", async () => {
+  const config = await loadConfig("chaos");
+  const officialIdentifiers = [
+    "com.t3tools.t3code",
+    "com.t3tools.t3code.dev",
+    "com.t3tools.t3code.preview",
+  ];
+  expect(officialIdentifiers).not.toContain(config.android?.package);
+  expect(officialIdentifiers).not.toContain(config.ios?.bundleIdentifier);
 });
