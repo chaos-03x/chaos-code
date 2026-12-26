@@ -3,14 +3,14 @@
   <id>com.chaoscode.ChaosCode</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
-  <name>Chaos Code</name>
+  <name>Chaos</name>
   <summary>Desktop GUI for coding agents</summary>
   <developer id="com.chaoscode">
-    <name>Chaos Code</name>
+    <name>Chaos</name>
   </developer>
   <description>
     <p>
-      Chaos Code is a desktop app for coding agents. Work with your existing
+      Chaos is a desktop app for coding agents. Work with your existing
       agent subscriptions, review code changes, and run commands in your
       projects.
     </p>

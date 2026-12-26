@@ -89,7 +89,7 @@ export class DesktopEnvironment extends Context.Service<
   }
 >()("@t3tools/desktop/app/DesktopEnvironment") {}
 
-const APP_BASE_NAME = "Chaos Code";
+const APP_BASE_NAME = "Chaos";
 export const CHAOS_CODE_APP_ID = "com.chaoscode.desktop";
 export const CHAOS_CODE_DEV_APP_ID = "com.chaoscode.desktop.dev";
 

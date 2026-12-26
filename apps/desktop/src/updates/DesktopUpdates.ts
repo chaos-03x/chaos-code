@@ -395,7 +395,7 @@ function getAutoUpdateDisabledReason(args: {
     return args.policy.message ?? "Updates are turned off on this machine.";
   }
   if (args.hasOfficialUpstreamFeed) {
-    return "Automatic updates from the official T3 Code release feed are disabled in Chaos Code.";
+    return "Automatic updates from the official T3 Code release feed are disabled in Chaos.";
   }
   if (!args.hasUpdateFeedConfig) {
     return "Automatic updates are not available because no update feed is configured.";

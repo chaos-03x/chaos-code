@@ -37,7 +37,7 @@ const makeEnvironment = (path: Path.Path, overrides: Record<string, unknown> = {
     platform: "linux",
     isPackaged: true,
     isDevelopment: false,
-    displayName: "Chaos Code (Alpha)",
+    displayName: "Chaos (Alpha)",
     linuxDesktopEntryName: "com.chaoscode.ChaosCode.desktop",
     linuxApplicationsDir: "/home/alice/.local/share/applications",
     desktopLauncherPath: Option.none(),
@@ -207,7 +207,7 @@ describe("DesktopLinuxUrlHandler", () => {
     for (const dir of ["/home/alice/Applications", '/home/al ice/My "100%" $Apps\\x']) {
       const previous = dir + "/" + from;
       const previousEntry = DesktopLinuxUrlHandler.renderUrlHandlerDesktopEntry({
-        displayName: "Chaos Code (Beta)",
+        displayName: "Chaos (Beta)",
         execTarget: previous,
         scheme: "chaos-code",
       });
@@ -284,7 +284,7 @@ describe("DesktopLinuxUrlHandler", () => {
       assert.include(
         recorded.files[0]?.content,
         DesktopLinuxUrlHandler.renderUrlHandlerDesktopEntry({
-          displayName: "Chaos Code (Alpha)",
+          displayName: "Chaos (Alpha)",
           execTarget: process.execPath,
           scheme: "chaos-code",
           iconPath: "/home/alice/.local/share/icons/com.chaoscode.ChaosCode.desktop.png",

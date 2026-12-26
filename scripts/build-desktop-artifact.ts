@@ -2907,8 +2907,8 @@ export function resolvePackageManagerUserAgent(packageManager: string): string {
 
 export function resolveDesktopProductName(version: string): string {
   return resolveDesktopUpdateChannel(version) === "nightly"
-    ? "Chaos Code (Nightly)"
-    : (desktopPackageJson.productName ?? "Chaos Code");
+    ? "Chaos (Nightly)"
+    : (desktopPackageJson.productName ?? "Chaos");
 }
 
 export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
@@ -2932,7 +2932,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     afterPack: (yield* Path.Path).join(yield* RepoRoot, "scripts/prepare-server-compile-cache.cjs"),
     appId: DESKTOP_APP_ID,
     productName: resolveDesktopProductName(version),
-    artifactName: "Chaos-Code-${version}-${arch}.${ext}",
+    artifactName: "Chaos-${version}-${arch}.${ext}",
     electronLanguages: [...DESKTOP_ELECTRON_LANGUAGES],
     // runAsNode stays on: the app starts its server, helpers and the `t3` shim by running this
     // binary as Node, and that mode still accepts inspector flags.
@@ -3002,23 +3002,22 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
         // macOS 26 offers Messages/Mail codes in every text field unless opted out.
         NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac: true,
         NSLocalNetworkUsageDescription:
-          "Chaos Code connects to devices on your local network for remote environments and commands run by terminals and coding agents.",
-        NSCalendarsUsageDescription:
-          "Commands you run in Chaos Code may need access to your calendars.",
+          "Chaos connects to devices on your local network for remote environments and commands run by terminals and coding agents.",
+        NSCalendarsUsageDescription: "Commands you run in Chaos may need access to your calendars.",
         NSCalendarsFullAccessUsageDescription:
-          "Commands you run in Chaos Code may need to read and write your calendar events.",
+          "Commands you run in Chaos may need to read and write your calendar events.",
         NSCalendarsWriteOnlyAccessUsageDescription:
-          "Commands you run in Chaos Code may need to add events to your calendars.",
+          "Commands you run in Chaos may need to add events to your calendars.",
         NSScreenCaptureUsageDescription:
-          "Chaos Code captures the active window when you use the window capture shortcut.",
+          "Chaos captures the active window when you use the window capture shortcut.",
         NSCameraUsageDescription:
-          "Chaos Code lets commands run by terminals and coding agents use the camera.",
+          "Chaos lets commands run by terminals and coding agents use the camera.",
         NSMicrophoneUsageDescription:
-          "Chaos Code lets commands run by terminals and coding agents use the microphone.",
+          "Chaos lets commands run by terminals and coding agents use the microphone.",
         NSAppleEventsUsageDescription:
-          "Chaos Code lets commands run by terminals and coding agents control other apps.",
+          "Chaos lets commands run by terminals and coding agents control other apps.",
         NSSpeechRecognitionUsageDescription:
-          "Chaos Code transcribes your dictation on this Mac when you choose Apple Speech.",
+          "Chaos transcribes your dictation on this Mac when you choose Apple Speech.",
         // macOS lists an app under Default web browser only when it opens web
         // pages as documents as well as http and https links (see protocols).
         CFBundleDocumentTypes: [
@@ -3032,7 +3031,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       },
       protocols: [
         {
-          name: "Chaos Code",
+          name: "Chaos",
           schemes: ["chaos-code", "chaos-code-dev"],
         },
         {
@@ -3082,10 +3081,10 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       icon: "icons",
       category: "Development",
       synopsis: "Desktop GUI for coding agents",
-      maintainer: "Chaos Code",
+      maintainer: "Chaos",
       protocols: [
         {
-          name: "Chaos Code",
+          name: "Chaos",
           schemes: ["chaos-code", "chaos-code-dev"],
         },
       ],
@@ -3099,9 +3098,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     // electron-updater replaces an installed AppImage in place only when its name has no x.y.z version.
     buildConfig.appImage = {
       artifactName:
-        updateChannel === "nightly"
-          ? "Chaos-Code-Nightly-${arch}.${ext}"
-          : "Chaos-Code-${arch}.${ext}",
+        updateChannel === "nightly" ? "Chaos-Nightly-${arch}.${ext}" : "Chaos-${arch}.${ext}",
     };
     buildConfig.deb = {
       // FPM runs outside the staged app directory, so source paths must be absolute.
@@ -4211,10 +4208,10 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     private: true,
     packageManager: rootPackageJson.packageManager,
     description:
-      "Chaos Code is a desktop app for coding agents. Work with your existing agent subscriptions, review code changes, and run commands in your projects. Connect from desktop, web, or mobile to continue working remotely.",
+      "Chaos is a desktop app for coding agents. Work with your existing agent subscriptions, review code changes, and run commands in your projects. Connect from desktop, web, or mobile to continue working remotely.",
     license: "MIT",
     homepage: "https://github.com/chaos-03x/chaos-code",
-    author: "Chaos Code",
+    author: "Chaos",
     main: "apps/desktop/dist-electron/boot.cjs",
     build: yield* createBuildConfig(
       options.platform,

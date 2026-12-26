@@ -48,7 +48,7 @@ it.each([
   ["development", "T3 Code Dev", "t3code-dev", "com.t3tools.t3code.dev"],
   ["preview", "T3 Code Preview", "t3code-preview", "com.t3tools.t3code.preview"],
   ["production", "T3 Code", "t3code", "com.t3tools.t3code"],
-  ["chaos", "Chaos Code", "chaos-code", "com.chaoscode.mobile"],
+  ["chaos", "Chaos", "chaos-code", "com.chaoscode.mobile"],
 ])(
   "keeps the %s identity independent of every other variant",
   async (variant, name, scheme, identifier) => {
@@ -60,7 +60,7 @@ it.each([
   },
 );
 
-it("builds Chaos Code as a production-mode standalone app without upstream updates", async () => {
+it("builds Chaos as a production-mode standalone app without upstream updates", async () => {
   const config = await loadConfig("chaos");
   expect(config.extra?.appVariant).toBe("chaos");
   expect(config.updates).toEqual({ enabled: false });
@@ -73,7 +73,7 @@ it("builds Chaos Code as a production-mode standalone app without upstream updat
   ).toEqual(["expo-notifications", expect.objectContaining({ mode: "production" })]);
 });
 
-it("keeps Chaos Code identifiers distinct from the official apps", async () => {
+it("keeps Chaos identifiers distinct from the official apps", async () => {
   const config = await loadConfig("chaos");
   const officialIdentifiers = [
     "com.t3tools.t3code",
@@ -82,4 +82,44 @@ it("keeps Chaos Code identifiers distinct from the official apps", async () => {
   ];
   expect(officialIdentifiers).not.toContain(config.android?.package);
   expect(officialIdentifiers).not.toContain(config.ios?.bundleIdentifier);
+});
+
+it("wires Chaos to its own Star-C Android icon assets", async () => {
+  const config = await loadConfig("chaos");
+  expect(config.icon).toBe("../../assets/prod/black-ios-1024.png");
+  expect(config.ios?.icon).toBe("../../assets/prod/app-icon.icon");
+  expect(config.android?.adaptiveIcon).toEqual({
+    backgroundColor: "#132f34",
+    foregroundImage: "./assets/chaos-android-foreground.png",
+    monochromeImage: "./assets/chaos-android-monochrome.png",
+  });
+  expect(
+    config.plugins?.find((plugin) => Array.isArray(plugin) && plugin[0] === "expo-notifications"),
+  ).toEqual([
+    "expo-notifications",
+    expect.objectContaining({
+      icon: "./assets/chaos-android-notification.png",
+      color: "#44b7ad",
+      mode: "production",
+    }),
+  ]);
+});
+
+it("keeps the official variants on the upstream release Android assets", async () => {
+  const config = await loadConfig("production");
+  expect(config.android?.adaptiveIcon).toEqual({
+    backgroundColor: "#000000",
+    foregroundImage: "./assets/android-icon-foreground.png",
+    monochromeImage: "./assets/android-icon-mark.png",
+  });
+  expect(
+    config.plugins?.find((plugin) => Array.isArray(plugin) && plugin[0] === "expo-notifications"),
+  ).toEqual([
+    "expo-notifications",
+    expect.objectContaining({
+      icon: "./assets/android-notification-icon.png",
+      color: "#FFFFFF",
+      mode: "production",
+    }),
+  ]);
 });

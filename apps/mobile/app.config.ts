@@ -71,6 +71,17 @@ const RELEASE_ASSETS = {
   androidNotificationColor: "#FFFFFF",
 } as const;
 
+const CHAOS_ASSETS = {
+  appIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
+  iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIconComposerProject),
+  androidAdaptiveForeground: "./assets/chaos-android-foreground.png",
+  androidAdaptiveBackgroundColor: "#132f34",
+  androidAdaptiveBackgroundImage: undefined,
+  androidMonochromeIcon: "./assets/chaos-android-monochrome.png",
+  androidNotificationIcon: "./assets/chaos-android-notification.png",
+  androidNotificationColor: "#44b7ad",
+} as const;
+
 const VARIANT_CONFIG = {
   development: {
     appName: "T3 Code Dev",
@@ -97,12 +108,12 @@ const VARIANT_CONFIG = {
     assets: RELEASE_ASSETS,
   },
   chaos: {
-    appName: "Chaos Code",
+    appName: "Chaos",
     scheme: "chaos-code",
     iosBundleIdentifier: "com.chaoscode.mobile",
     androidPackage: "com.chaoscode.mobile",
     relyingParty: "clerk.t3.codes",
-    assets: RELEASE_ASSETS,
+    assets: CHAOS_ASSETS,
   },
 } as const;
 

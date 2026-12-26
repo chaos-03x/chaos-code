@@ -1,7 +1,7 @@
 {
   "uuid": "snap-shot@chaoscode.dev",
-  "name": "Chaos Code SnapShots",
-  "description": "Allows Chaos Code to capture the focused window, identify it for optional accessibility text, and animate it into Chaos Code. Disable this extension to revoke access.",
+  "name": "Chaos SnapShots",
+  "description": "Allows Chaos to capture the focused window, identify it for optional accessibility text, and animate it into Chaos. Disable this extension to revoke access.",
   "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
   "version": 3,
   "url": "https://github.com/chaos-03x/chaos-code"

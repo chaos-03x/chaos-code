@@ -91,7 +91,7 @@ describe("DesktopEnvironment", () => {
         { VITE_DEV_SERVER_URL: "http://localhost:5173" },
       );
       assert.equal(development.appUserModelId, "com.chaoscode.desktop.dev");
-      assert.equal(production.branding.baseName, "Chaos Code");
+      assert.equal(production.branding.baseName, "Chaos");
       assert.notEqual(production.appUserModelId, "com.t3tools.t3code");
       assert.equal(production.linuxDesktopEntryName, "com.chaoscode.ChaosCode.desktop");
     }),
