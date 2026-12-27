@@ -930,10 +930,12 @@ it.live(
           (message) => String(message.id) === String(greetingTurn.turn.message.messageId),
         );
         assert.isDefined(rawGreeting);
-        // The stored ingress turn carries only what the hook does not; the hook adds the preamble.
+        // The stored ingress turn is only the short kickoff; preamble and first-run rules ride
+        // silently through the provider hook and are never persisted as the visible prompt.
         assert.equal(occurrences(rawGreeting?.text ?? "", preambleMarker), 0);
-        assert.equal(occurrences(rawGreeting?.text ?? "", BOT_FIRST_RUN_RULES), 1);
+        assert.equal(occurrences(rawGreeting?.text ?? "", BOT_FIRST_RUN_RULES), 0);
         assert.equal(occurrences(rawGreeting?.text ?? "", BOT_CREATED_KICKOFF), 1);
+        assert.equal(rawGreeting?.text, BOT_CREATED_KICKOFF);
         assert.equal(occurrences(greetingPrompt, preambleMarker), 1);
         assert.equal(occurrences(greetingPrompt, BOT_FIRST_RUN_RULES), 1);
         assert.equal(occurrences(greetingPrompt, BOT_CREATED_KICKOFF), 1);

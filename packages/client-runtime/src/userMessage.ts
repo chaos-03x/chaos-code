@@ -40,6 +40,51 @@ export const IDLE_COMPACTION_TITLES = {
 const LEGACY_AUTOMATION_PREFIX = /^\[Triggered by schedule task: [^\r\n]+\]\r?\n\r?\n/;
 const LEGACY_AUTOMATION_MESSAGE_ID = /^scheduled-task-message:(.+):\d+:(?:scheduled|manual)$/;
 
+const BOT_GREETING_KICKOFF = "Chaos: you were just created. Start your first-run setup.";
+const LEGACY_BOT_FIRST_RUN_PREFIX =
+  "[Chaos: you are in your first run until your owner's first message here is handled.";
+
+/**
+ * A Bot's one-shot synthetic greeting, written by the server as an agent message so the turn
+ * starts. Chaos clients hide it; the model still receives the kickoff and first-run rules.
+ */
+export function isSyntheticBotGreetingMessage(message: {
+  readonly id?: string | undefined;
+  readonly role: string;
+  readonly text: string;
+  readonly createdBy?: OrchestrationV2Actor | undefined;
+  readonly creationSource?: OrchestrationV2CreationSource | undefined;
+  readonly scheduledTaskId?: ScheduledTaskId | undefined;
+  readonly notification?: unknown;
+  readonly delegatedCompletion?: unknown;
+  readonly attachments?: ReadonlyArray<unknown> | undefined;
+  readonly context?: { readonly guest?: GuestMessageAttribution | undefined } | undefined;
+}): boolean {
+  if (
+    message.role !== "user" ||
+    message.createdBy !== "agent" ||
+    message.creationSource !== "server" ||
+    message.scheduledTaskId !== undefined ||
+    message.notification !== undefined ||
+    message.delegatedCompletion !== undefined ||
+    message.context?.guest !== undefined ||
+    (message.attachments?.length ?? 0) > 0
+  ) {
+    return false;
+  }
+  const text = message.text;
+  if (text === BOT_GREETING_KICKOFF || text.startsWith(`${BOT_GREETING_KICKOFF} `)) {
+    return true;
+  }
+  if (!text.includes(`\n\n${BOT_GREETING_KICKOFF}`)) return false;
+  return (
+    text.startsWith(LEGACY_BOT_FIRST_RUN_PREFIX) ||
+    /^You are .+, a bot that runs in [^\n]+\. Your Bot Home files \(SOUL\.md, MEMORY\.md and skills\/\) are separate/.test(
+      text,
+    )
+  );
+}
+
 /** A recording shown as a player already has a visible attachment. Hide its inline file reference. */
 export function withoutVoiceReferences(
   text: string,

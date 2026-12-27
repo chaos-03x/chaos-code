@@ -335,7 +335,10 @@ import {
   type ThreadHistoryAutoLoadViewport,
   type ThreadHistoryGapSeam,
 } from "@t3tools/client-runtime/state/threads";
-import type { ThreadContentPresentation } from "./threadContentPresentation";
+import {
+  visibleThreadFeedEntries,
+  type ThreadContentPresentation,
+} from "./threadContentPresentation";
 import {
   resolveThreadFeedReflowAnchor,
   type ThreadFeedReflowAnchor,
@@ -3572,6 +3575,7 @@ function ThreadFeedPlaceholder(props: {
 // hooks can't drag this derivation into an uncached scope.
 function useThreadFeedPresentation(
   props: ThreadFeedProps,
+  feed: ReadonlyArray<ThreadFeedEntry>,
   expandedTurnIds: ReadonlySet<RunId>,
   expandedWorkGroups: Record<string, boolean>,
   revealedMessageId: MessageId | null,
@@ -3581,7 +3585,7 @@ function useThreadFeedPresentation(
   const locale = useLocale();
   const presentation = appendPendingThreadMessages(
     deriveThreadFeedPresentation(
-      props.feed,
+      feed,
       props.latestRun,
       expandedTurnIds,
       new Set(
@@ -3604,10 +3608,10 @@ function useThreadFeedPresentation(
       messages,
       locale,
     ),
-    props.feed,
+    feed,
     props.queuedMessages,
   );
-  const failedRunIds = failedFeedRunIds(props.feed, props.latestRun, feedCache);
+  const failedRunIds = failedFeedRunIds(feed, props.latestRun, feedCache);
   return { presentation, failedRunIds };
 }
 
@@ -3717,6 +3721,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const gt = useGT();
   const locale = useLocale();
   const m = useMessages();
+  const feed = useMemo(() => visibleThreadFeedEntries(props.feed), [props.feed]);
   const formatMessageTime = useMessageTimeFormatter();
   // Reading stops on leaving the thread: when another thread shows, or this one closes. Screens
   // opened over it, such as a file preview, keep it reading.
@@ -4422,13 +4427,13 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   // The image renderer is shared by every row; a size key names one host file, so merge them.
   const storedMediaSizes = useMemo(() => {
     const sizes: Record<string, { readonly width: number; readonly height: number }> = {};
-    for (const entry of props.feed) {
+    for (const entry of feed) {
       if (entry.type === "message" && entry.message.mediaSizes) {
         Object.assign(sizes, entry.message.mediaSizes);
       }
     }
     return sizes;
-  }, [props.feed]);
+  }, [feed]);
   const renderMarkdownImage: MarkdownImageRenderer = (image) => {
     const media = resolveMarkdownMediaPreview(image.href, {
       environmentId: props.environmentId,
@@ -4571,10 +4576,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const reviewCommentColors = useReviewCommentColors();
   const unsettledTurnId = threadFeedRunIsUnsettled(props.latestRun) ? props.latestRun.runId : null;
   const runlessWorkActive = props.runlessWorkActive ?? false;
-  const compactionLabelsByEntryId = useMemo(
-    () => threadFeedCompactionLabels(props.feed, m),
-    [props.feed, m],
-  );
+  const compactionLabelsByEntryId = useMemo(() => threadFeedCompactionLabels(feed, m), [feed, m]);
   // One sheet for the setup's card, chip, and summary row, so it stays open as setup moves between them.
   const [setupDetailsThreadId, setSetupDetailsThreadId] = useState<string | null>(null);
   const setupDetailsOpen = setupDetailsThreadId === props.threadId && !!props.worktreeSetup;
@@ -4628,7 +4630,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const [landedListKey, setLandedListKey] = useState<string | null>(null);
   // LegendList reports ready, and shows its rows, while rows measured during its initial scroll can
   // still leave it hundreds of points short of the end; isAtEnd stays true through that.
-  const settling = props.feed.length > 0 && landedListKey !== feedThreadKey;
+  const settling = feed.length > 0 && landedListKey !== feedThreadKey;
   const landingFallback = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reportMetrics = (ready: boolean) => {
     const state = listRef.current?.getState();
@@ -4683,10 +4685,10 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   // the committed list holds the target row with end maintenance off.
   // Opening at the last user message rides the same path once, from the first rows the feed shows.
   const [openAnchorMessageId, setOpenAnchorMessageId] = useState<MessageId | null | undefined>();
-  if (openAnchorMessageId === undefined && props.feed.length > 0) {
+  if (openAnchorMessageId === undefined && feed.length > 0) {
     const lastUserMessage =
       props.openAtLastUserMessage && !props.jumpToMessageId
-        ? props.feed.findLast((entry) => entry.type === "message" && entry.message.role === "user")
+        ? feed.findLast((entry) => entry.type === "message" && entry.message.role === "user")
         : undefined;
     setOpenAnchorMessageId(lastUserMessage?.type === "message" ? lastUserMessage.message.id : null);
   }
@@ -4701,6 +4703,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const [appendPendingTurn] = useState(createPendingTurnAppender);
   const { presentation: basePresentedFeed, failedRunIds } = useThreadFeedPresentation(
     props,
+    feed,
     expandedTurnIds,
     expandedWorkGroups,
     revealedMessageId,
@@ -4721,7 +4724,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const jumpRunId =
     jumpReady &&
     !presentedFeed.some((entry) => threadFeedEntryMatchesSource(entry, jumpToMessageId))
-      ? messageFoldRunId(props.feed, jumpToMessageId, presentedFeed, props.latestRun)
+      ? messageFoldRunId(feed, jumpToMessageId, presentedFeed, props.latestRun)
       : null;
   if (jumpRunId && !expandedTurnIds.has(jumpRunId)) {
     setInteractionState((current) => ({
@@ -4753,17 +4756,10 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       groupFeed(presentedFeed, {
         workflowOpeningMessageId: workflowOpening?.messageId,
         setupAnchorIndex,
-        unfoldedFeed: props.feed,
+        unfoldedFeed: feed,
         failedRunIds,
       }),
-    [
-      groupFeed,
-      presentedFeed,
-      workflowOpening?.messageId,
-      setupAnchorIndex,
-      props.feed,
-      failedRunIds,
-    ],
+    [groupFeed, presentedFeed, workflowOpening?.messageId, setupAnchorIndex, feed, failedRunIds],
   );
   const gapSeamsByRow = useMemo(
     () =>
@@ -4934,7 +4930,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       hasMoreHistory: props.historyControls?.hasMoreHistory ?? false,
       loading: props.historyControls?.loading ?? false,
       error: props.historyControls?.error ?? null,
-      leadingItemId: props.feed[0]?.id ?? null,
+      leadingItemId: feed[0]?.id ?? null,
       gaps,
     };
     const next = transitionThreadHistoryAutoLoad(historyAutoLoadRef.current, {
@@ -5017,7 +5013,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   }, [listRef, handleHeaderSizeChange, handleMetricsChange, handleTotalSizeChange]);
   const historyHasMore = props.historyControls?.hasMoreHistory ?? false;
   const historyError = props.historyControls?.error ?? null;
-  const historyLeadingItemId = props.feed[0]?.id ?? null;
+  const historyLeadingItemId = feed[0]?.id ?? null;
   const syncHistoryAutoLoad = useEffectEvent(
     (snapshot: {
       readonly threadKey: string;
@@ -5569,7 +5565,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
           className="flex-1"
           style={splitLayout && viewportWidth > 0 ? { width: viewportWidth } : undefined}
         >
-          {perfProbe && !settling && props.feed.length > 0 ? (
+          {perfProbe && !settling && feed.length > 0 ? (
             <PerfContentMark key={feedThreadKey} probe={perfProbe} thread={feedThreadKey} />
           ) : null}
           {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- ThreadFeedScrollView is passed through the iOS-only spread below; the prop rejects undefined. */}

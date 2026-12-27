@@ -48,7 +48,7 @@ import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
-import { BOT_FIRST_RUN_RULES, buildWorkerPreamble } from "../catalog/botPreamble.ts";
+import { buildWorkerPreamble } from "../catalog/botPreamble.ts";
 import * as BotMemoryTidyUpOps from "../automations/botMemoryTidyUpOps.ts";
 import * as BotLookAroundPrompt from "../automations/botLookAroundPrompt.ts";
 import * as BotImportService from "../backup/BotImportService.ts";
@@ -2691,6 +2691,9 @@ export const layerBotTurnContextHook: Layer.Layer<
       if (Option.isNone(role)) return null;
       const threadRole = role.value;
       if (threadRole.kind === "work" && threadRole.state !== "bot_managed") return null;
+      const syntheticBotGreeting =
+        "syntheticBotGreeting" in input &&
+        (input as { readonly syntheticBotGreeting?: unknown }).syntheticBotGreeting === true;
       rememberThreadSession(input.threadId, String(input.providerSessionId));
       if (threadRole.kind === "work" && input.isFreshSession) {
         // A dispatched worker does the task itself and reports through bot_worker_report; the
@@ -2726,7 +2729,8 @@ export const layerBotTurnContextHook: Layer.Layer<
       if (
         threadRole.kind === "conversation" &&
         threadRole.chatKind === "home" &&
-        (input.firstRunEligible ?? true)
+        (input.firstRunEligible ?? true) &&
+        !syntheticBotGreeting
       ) {
         // The owner's turn already starts the Home conversation: a greeting still waiting in the
         // outbox must not be queued behind it and sent after the owner has spoken.
@@ -2788,7 +2792,7 @@ export const layerBotTurnContextHook: Layer.Layer<
         threadRole.kind === "conversation" &&
         threadRole.chatKind === "home" &&
         kickoffRow?.kickoff_status === "pending" &&
-        (input.firstRunEligible ?? true);
+        ((input.firstRunEligible ?? true) || syntheticBotGreeting);
       const greetingDelivered = kickoffRow?.first_greeting_status !== "pending";
       const homeDirPath = yield* fetchMaterializedBotHome({
         botId: bot.botId,
@@ -6293,12 +6297,9 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
         templateId: kickoffRow?.template_id ?? fallbackTemplateId,
         goal,
       });
-      // The provider hook supplies this turn's preamble (identity, Soul, memory, core rules).
-      // Keep only what the hook does not: the first-run rules and the kickoff instruction.
-      const text = [BOT_FIRST_RUN_RULES, instruction]
-        .filter((part) => part.trim().length > 0)
-        .join("\n\n");
-      return { kind: "target", threadId: bound.value.threadId, text };
+      // The provider hook supplies this turn's preamble and first-run rules silently; the visible
+      // turn is only the short kickoff instruction, which Chaos clients hide.
+      return { kind: "target", threadId: bound.value.threadId, text: instruction };
     }
     if (action.commandType === "native.decision") {
       if (action.targetEnvironmentId !== String(currentEnvironmentId)) {

@@ -49,6 +49,7 @@ import { ReadOnlyComposerBar } from "./ReadOnlyComposerBar";
 import { ThreadInspectorHeader, type ThreadInspectorPresentation } from "./thread-inspector-header";
 import { CommandOutputNotice } from "./thread-command-output";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
+import { visibleThreadFeedEntries } from "./threadContentPresentation";
 
 function ActivityRow(props: {
   readonly activity: ThreadFeedActivity;
@@ -289,13 +290,15 @@ export function LinkedThreadView(props: {
   const feed =
     projection === null
       ? []
-      : buildThreadFeed(projection.visibleTurnItems, {
-          attempts: projection.attempts,
-          nodes: projection.nodes,
-          cache: feedCache,
-          resolve: m,
-          locale,
-        });
+      : visibleThreadFeedEntries(
+          buildThreadFeed(projection.visibleTurnItems, {
+            attempts: projection.attempts,
+            nodes: projection.nodes,
+            cache: feedCache,
+            resolve: m,
+            locale,
+          }),
+        );
   const scroll = useRef<React.ComponentRef<typeof ScrollView>>(null);
   // Follows new items only while the reader is already at the end.
   const atEnd = useRef(true);

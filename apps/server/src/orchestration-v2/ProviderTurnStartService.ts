@@ -51,6 +51,7 @@ import * as Struct from "effect/Struct";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as BotUpstreamHooks from "../bots/runtime/BotUpstreamHooks.ts";
+import { BOT_CREATED_KICKOFF } from "../bots/catalog/botTemplates.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import {
@@ -428,6 +429,44 @@ export const isProviderTurnStartRunStateMissingError = Schema.is(
 );
 
 const RESUME_PROMPT = "Continue where you left off.";
+
+const LEGACY_BOT_FIRST_RUN_PREFIX =
+  "[Chaos: you are in your first run until your owner's first message here is handled.";
+
+/**
+ * A Bot's synthetic first-greeting turn is stored as a server agent message. It is the one
+ * non-owner message that still starts first run so the hook injects the first-run rules.
+ */
+const isSyntheticBotGreetingMessage = (message: {
+  readonly text: string;
+  readonly createdBy: string;
+  readonly creationSource: string;
+  readonly scheduledTaskId?: unknown;
+  readonly notification?: unknown;
+  readonly delegatedCompletion?: unknown;
+  readonly attachments?: ReadonlyArray<unknown> | undefined;
+}): boolean => {
+  if (
+    message.createdBy !== "agent" ||
+    message.creationSource !== "server" ||
+    message.scheduledTaskId !== undefined ||
+    message.notification !== undefined ||
+    message.delegatedCompletion !== undefined ||
+    (message.attachments?.length ?? 0) > 0
+  ) {
+    return false;
+  }
+  if (message.text === BOT_CREATED_KICKOFF || message.text.startsWith(`${BOT_CREATED_KICKOFF} `)) {
+    return true;
+  }
+  if (!message.text.includes(`\n\n${BOT_CREATED_KICKOFF}`)) return false;
+  return (
+    message.text.startsWith(LEGACY_BOT_FIRST_RUN_PREFIX) ||
+    /^You are .+, a bot that runs in [^\n]+\. Your Bot Home files \(SOUL\.md, MEMORY\.md and skills\/\) are separate/.test(
+      message.text,
+    )
+  );
+};
 
 const START_GAVE_UP_MESSAGE =
   "Chaos could not start this turn. Send the message again; if it keeps failing, check the server logs.";
@@ -3268,6 +3307,7 @@ export const layer: Layer.Layer<
       const handoffContext = resumedHandoffContext ?? handoffContextForThread(loadedProviderThread);
       const { sameNativeThread, handoffUsage, deliveredItemIds, acceptedAttempts, budget } =
         handoffContext;
+      const syntheticGreeting = message !== undefined && isSyntheticBotGreetingMessage(message);
       // Bot chats get their identity from the bot runtime; an ordinary thread has no hook or a null answer.
       const firstRunEligible =
         message === undefined ||
@@ -3276,17 +3316,19 @@ export const layer: Layer.Layer<
           message.notification === undefined &&
           message.delegatedCompletion === undefined &&
           !isSlashCommandMessage(message));
+      const botTurnContextInput = {
+        threadId: projection.thread.id,
+        runId: run.id,
+        providerInstanceId: run.providerInstanceId,
+        providerSessionId,
+        providerThreadId: loadedProviderThread.id,
+        isFreshSession: !sameNativeThread,
+        firstRunEligible,
+        ...(syntheticGreeting ? { syntheticBotGreeting: true } : {}),
+      };
       const botTurnContext = Option.isSome(botTurnContextHook)
         ? yield* botTurnContextHook.value
-            .resolveTurnContext({
-              threadId: projection.thread.id,
-              runId: run.id,
-              providerInstanceId: run.providerInstanceId,
-              providerSessionId,
-              providerThreadId: loadedProviderThread.id,
-              isFreshSession: !sameNativeThread,
-              firstRunEligible,
-            })
+            .resolveTurnContext(botTurnContextInput)
             .pipe(Effect.orElseSucceed(() => null))
         : null;
       const retryHandoff = resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext));
@@ -3702,11 +3744,25 @@ export const layer: Layer.Layer<
           // Like pending history, pending images need a prompt; native resume carries none.
           const prompted = context !== "" || missedAttachments.length > 0;
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
+          // The synthetic Bot greeting's hook context already carries its kickoff and first-run
+          // rules, so the visible kickoff message is not repeated in the provider prompt.
+          const hookCarriesGreetingKickoff =
+            syntheticGreeting &&
+            botTurnContext !== null &&
+            botTurnContext.includes(BOT_CREATED_KICKOFF);
           // A resume has no text of its own; any other start may have steers joined to it.
-          const ownText = turnInput.resume ? userText : turnInput.message.text;
+          const ownText = hookCarriesGreetingKickoff
+            ? ""
+            : turnInput.resume
+              ? userText
+              : turnInput.message.text;
           const requestText =
             turnInput.resume && prompted && ownText === "" ? RESUME_PROMPT : ownText;
-          const text = slashCommand ? ownText : withInlineContext(context, requestText);
+          const text = slashCommand
+            ? ownText
+            : hookCarriesGreetingKickoff
+              ? context
+              : withInlineContext(context, requestText);
           let offerRecorded = false;
           const onPromptOffer = Effect.suspend(() => {
             // An adapter can send the same prompt again, also after its delivery was recorded.

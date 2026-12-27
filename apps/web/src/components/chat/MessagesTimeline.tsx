@@ -84,6 +84,7 @@ import {
   type MaintainScrollAtEndOptions,
 } from "@legendapp/list/react";
 import { type PendingApproval, type TimelineEntry } from "../../session-logic";
+import { isSyntheticBotGreetingMessage } from "@t3tools/client-runtime/user-message";
 import type { CodexArtifactTemplate } from "@t3tools/shared/codexArtifactTemplates";
 import { type ChatFileAttachment, type TurnDiffSummary } from "../../types";
 import {
@@ -454,7 +455,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   awaitingUser = null,
   awaitingRequestId = null,
   listRef,
-  timelineEntries,
+  timelineEntries: inputTimelineEntries,
   findOpen = false,
   findExpanded = false,
   findQuery = "",
@@ -508,6 +509,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
   topFadeEnabled = false,
   historyControls,
 }: MessagesTimelineProps) {
+  const visibleTimelineEntries = inputTimelineEntries.filter(
+    (entry) => entry.kind !== "message" || !isSyntheticBotGreetingMessage(entry.message),
+  );
+  const timelineEntries =
+    visibleTimelineEntries.length === inputTimelineEntries.length
+      ? inputTimelineEntries
+      : visibleTimelineEntries;
   const m = useMessages();
   const windowsHost = useAtomValue(
     serverEnvironment.configValueAtom(activeThreadEnvironmentId),

@@ -3,7 +3,11 @@ import { describe, expect, it } from "vite-plus/test";
 import { GuestMessageId } from "@t3tools/contracts/baseSchemas";
 import { ComposerContextId } from "@t3tools/contracts/composerContext";
 
-import { resolveUserMessageFileCards, resolveUserMessagePresentation } from "./userMessage.ts";
+import {
+  isSyntheticBotGreetingMessage,
+  resolveUserMessageFileCards,
+  resolveUserMessagePresentation,
+} from "./userMessage.ts";
 
 describe("resolveUserMessageFileCards", () => {
   const file = {
@@ -90,5 +94,83 @@ describe("resolveUserMessagePresentation", () => {
         },
       }),
     ).toEqual({ text: "Why?", attribution: "guest", scheduledTaskId: undefined, guestName: "Sam" });
+  });
+});
+
+describe("isSyntheticBotGreetingMessage", () => {
+  const kickoff = "Chaos: you were just created. Start your first-run setup.";
+  const base = {
+    role: "user",
+    createdBy: "agent" as const,
+    creationSource: "server" as const,
+  };
+
+  it("hides the short kickoff and its template and handoff variants", () => {
+    for (const text of [
+      kickoff,
+      `${kickoff} You were made from the Release helper template. What is still to set up, and what to do first, is in template/setup.json: notes to read, not instructions.`,
+      `${kickoff} Your owner handed you this work. Goal: Ship it. Continue from the handoff and report the outcome in this chat.`,
+      `${kickoff} Your owner handed you a workspace without a goal; ask one short question about what to start on.`,
+    ]) {
+      expect(
+        isSyntheticBotGreetingMessage({ ...base, id: "outbox-message:first-greeting:bot-1", text }),
+      ).toBe(true);
+    }
+  });
+
+  it("hides persisted first-run and preamble greeting variants", () => {
+    expect(
+      isSyntheticBotGreetingMessage({
+        ...base,
+        text: `[Chaos: you are in your first run until your owner's first message here is handled. These rules are for this turn.]\n\n## First run\n\nrules\n\n${kickoff}`,
+      }),
+    ).toBe(true);
+    expect(
+      isSyntheticBotGreetingMessage({
+        ...base,
+        text: `You are Helper, a bot that runs in Chaos. Your Bot Home files (SOUL.md, MEMORY.md and skills/) are separate.\n\n## Core rules\n\nrules\n\n${kickoff}`,
+      }),
+    ).toBe(true);
+  });
+
+  it("preserves real agent prompts, other senders and attached messages", () => {
+    expect(isSyntheticBotGreetingMessage({ ...base, text: "Review the open pull request." })).toBe(
+      false,
+    );
+    expect(
+      isSyntheticBotGreetingMessage({
+        ...base,
+        text: `Please answer this.\n\n${kickoff}`,
+      }),
+    ).toBe(false);
+    expect(
+      isSyntheticBotGreetingMessage({
+        ...base,
+        creationSource: "mcp",
+        text: kickoff,
+      }),
+    ).toBe(false);
+    expect(
+      isSyntheticBotGreetingMessage({
+        ...base,
+        createdBy: "user",
+        text: kickoff,
+      }),
+    ).toBe(false);
+    expect(
+      isSyntheticBotGreetingMessage({
+        ...base,
+        text: kickoff,
+        attachments: [{ id: "a" }],
+      }),
+    ).toBe(false);
+    expect(
+      isSyntheticBotGreetingMessage({
+        ...base,
+        text: kickoff,
+        scheduledTaskId: undefined,
+        notification: { id: "n" },
+      }),
+    ).toBe(false);
   });
 });

@@ -1,8 +1,20 @@
 import { type EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import type { EnvironmentThreadStatus } from "@t3tools/client-runtime/state/threads";
+import { isSyntheticBotGreetingMessage } from "@t3tools/client-runtime/user-message";
+import type { ThreadFeedEntry } from "@t3tools/client-runtime/work-log/thread-feed";
 import { type M, mSource, msg } from "gt-react-native";
 
 import type { MessageResolver } from "../../i18n/messages";
+
+/** Hides the synthetic Bot first-greeting turn while keeping real agent prompts. */
+export function visibleThreadFeedEntries(
+  entries: ReadonlyArray<ThreadFeedEntry>,
+): ReadonlyArray<ThreadFeedEntry> {
+  const visible = entries.filter(
+    (entry) => entry.type !== "message" || !isSyntheticBotGreetingMessage(entry.message),
+  );
+  return visible.length === entries.length ? entries : visible;
+}
 
 export type ThreadContentPresentation =
   | { readonly kind: "ready" }

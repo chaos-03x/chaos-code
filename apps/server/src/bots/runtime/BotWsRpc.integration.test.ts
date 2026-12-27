@@ -4389,12 +4389,13 @@ it.effect("delivers the first greeting once as a queued turn in the bot's open H
         assert.equal(sent?.["mode"], "queue");
         assert.equal(sent?.["createdBy"], "agent");
         const text = String(sent?.["text"] ?? "");
-        // The provider hook supplies the preamble; the ingress turn carries only first-run rules
-        // and the kickoff instruction, each exactly once.
+        // The provider hook supplies the preamble and first-run rules silently; the visible
+        // ingress turn carries only the short kickoff.
         assert.equal(occurrences(text, "You are First Greeting Bot, a bot that runs in Chaos"), 0);
         assert.equal(occurrences(text, "## SOUL.md"), 0);
-        assert.equal(occurrences(text, BOT_FIRST_RUN_RULES), 1);
+        assert.equal(occurrences(text, BOT_FIRST_RUN_RULES), 0);
         assert.equal(occurrences(text, BOT_CREATED_KICKOFF), 1);
+        assert.equal(text, BOT_CREATED_KICKOFF);
         const delivered = Option.getOrThrow(yield* outbox.get(actionId));
         assert.equal(delivered.status, "accepted");
         assert.equal(delivered.targetThreadId, String(created.homeChat.threadId));
