@@ -18,6 +18,11 @@ const REPO = NodePath.resolve(
   NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
   "../../../..",
 );
+const CONNECTOR_FIXTURE_PRELOAD = NodePath.join(
+  NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
+  "connector-fake-wire.mjs",
+);
+const CONNECTOR_FIXTURE_URL = NodeURL.pathToFileURL(CONNECTOR_FIXTURE_PRELOAD).href;
 
 // Mirror of scripts/dev-runner.ts. `vp run dev` has no --web-port flag: the web port is the base
 // plus a port offset, so an isolated run picks an offset whose port pair is free.
@@ -366,6 +371,10 @@ function startStack({ home, webPort, serverPort, token, extraEnv = {} }) {
     T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
     T3CODE_PORT_OFFSET: String(serverPort - BASE_SERVER_PORT),
     T3CODE_DEV_ALLOWED_ORIGINS: `http://127.0.0.1:${webPort}`,
+    CHAOS_VERIFY_CONNECTOR_FIXTURE: "1",
+    NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${CONNECTOR_FIXTURE_URL}`]
+      .filter((value) => value !== undefined && value.trim().length > 0)
+      .join(" "),
     ...extraEnv,
   };
   // Exactly what `vp run dev` runs (package.json "dev"), with flags passed after the task name.
@@ -1244,6 +1253,7 @@ async function createBotFromDialog({
   templateSearch = null,
   onBlankDialog = null,
   onTemplatePreview = null,
+  mascotScreenshot = null,
   dialogScreenshot = "bot-01-create-dialog",
   chipScreenshot = "bot-02-chip-created",
 }) {
@@ -1344,10 +1354,41 @@ async function createBotFromDialog({
     const glazeCount = await picker.locator('[data-testid^="bot-create-mascot-glaze-"]').count();
     check(
       checks,
-      `${prefix}create dialog: Ceramic picker exposes 6 shapes × 8 glazes`,
-      shapeCount === 6 && glazeCount === 8,
+      `${prefix}create dialog: Ceramic picker exposes 7 shapes × 8 glazes`,
+      shapeCount === 7 && glazeCount === 8,
       `${shapeCount} shapes, ${glazeCount} glazes`,
     );
+    const swatches = await picker.evaluate((root) =>
+      [...root.querySelectorAll('[data-testid^="bot-create-mascot-glaze-"]')].map((button) => {
+        const style = window.getComputedStyle(button);
+        return {
+          background: style.backgroundColor,
+          pressed: button.getAttribute("aria-pressed") === "true",
+          hasCheck: button.querySelector("svg") !== null,
+          borderRadius: style.borderRadius,
+        };
+      }),
+    );
+    check(
+      checks,
+      `${prefix}create dialog: glaze swatches are solid circles with a check on the selected glaze`,
+      swatches.length === 8 &&
+        swatches.every(
+          (swatch) =>
+            swatch.background !== "rgba(0, 0, 0, 0)" &&
+            swatch.background !== "transparent" &&
+            swatch.borderRadius !== "0px",
+        ) &&
+        swatches.filter((swatch) => swatch.pressed).length === 1 &&
+        swatches.filter((swatch) => swatch.hasCheck).length <= 1 &&
+        swatches.filter((swatch) => swatch.pressed && swatch.hasCheck).length === 1,
+      JSON.stringify(
+        swatches.map(({ background, pressed, hasCheck }) => ({ background, pressed, hasCheck })),
+      ),
+    );
+    if (mascotScreenshot !== null) {
+      await captureState(page, artifactsDir, mascotScreenshot, shots, checks);
+    }
   }
   await captureState(page, artifactsDir, dialogScreenshot, shots, checks);
 
@@ -1435,7 +1476,33 @@ async function openHomeThreadFromBotWorkspace(page, binding, botName = null) {
       ? page.locator('[data-testid^="bot-chip-"]').first()
       : page.locator('[data-testid^="bot-chip-"]').filter({ hasText: botName }).first();
   await chip.waitFor({ state: "visible", timeout: 120_000 });
-  if ((await chip.getAttribute("aria-pressed")) !== "true") await chip.click();
+  const onBoundThreadUrl = async () =>
+    binding === null
+      ? true
+      : page.evaluate(
+          (payload) => {
+            const pathname = decodeURIComponent(location.pathname);
+            return pathname.includes(payload.environmentId) && pathname.includes(payload.threadId);
+          },
+          { environmentId: binding.environment_id, threadId: binding.thread_id },
+        );
+  if (
+    binding === null
+      ? (await chip.getAttribute("aria-pressed")) !== "true"
+      : !(await onBoundThreadUrl())
+  ) {
+    await chip.click();
+    if (binding !== null) {
+      await page.waitForFunction(
+        (payload) => {
+          const pathname = decodeURIComponent(location.pathname);
+          return pathname.includes(payload.environmentId) && pathname.includes(payload.threadId);
+        },
+        { environmentId: binding.environment_id, threadId: binding.thread_id },
+        { timeout: 60_000 },
+      );
+    }
+  }
   const composer = page.getByTestId("composer-editor");
   const openThread = page.getByTestId("bot-chat-open-thread");
   const preparing = page.getByTestId("bot-preparing-home");
@@ -1507,7 +1574,45 @@ async function openBotThreadAndAssertChatFirst({
   return opened;
 }
 
-/** Enters the Bot settings dock (via the Home panel's settings button) and selects a tab. */
+const BOT_SETTINGS_SECTION_IDS = {
+  General: "general",
+  Organization: "organization",
+  Machine: "machine",
+  "Memory & SOUL": "memory",
+  "SOUL & Memory": "memory",
+  Automations: "automations",
+  Connectors: "connectors",
+  Groups: "groups",
+  "Backup & Templates": "backup",
+  "Backup & Import": "backup",
+};
+
+/**
+ * Opens one section of the dock's vertical settings directory. If another section is open it
+ * returns to the directory first; dirty guards are the caller's responsibility.
+ */
+async function openDockSection(page, sectionId) {
+  const directory = page.getByTestId("bot-settings-body-directory");
+  const sectionBody = page.getByTestId(`bot-settings-body-${sectionId}`);
+  if (await sectionBody.isVisible().catch(() => false)) return;
+  if (!(await directory.isVisible().catch(() => false))) {
+    await page.getByTestId("bot-settings-back").click();
+    await directory.waitFor({ state: "visible", timeout: 15_000 });
+  }
+  await page.getByTestId(`bot-dock-settings-row-${sectionId}`).click();
+  await sectionBody.waitFor({ state: "visible", timeout: 15_000 });
+  await page.waitForFunction(
+    (id) =>
+      document
+        .querySelector('[data-testid="bot-home-panel"]')
+        ?.getAttribute("data-settings-level") === "section" &&
+      document.querySelector(`[data-testid="bot-settings-body-${id}"]`) !== null,
+    sectionId,
+    { timeout: 10_000 },
+  );
+}
+
+/** Enters the Bot settings dock (via the Home panel's settings button) and selects a section. */
 async function openBotWorkspaceSection({ page, botName, binding, section, checks, label }) {
   const panel = page.getByTestId("bot-home-panel");
   const dockSettings = async () => {
@@ -1533,37 +1638,49 @@ async function openBotWorkspaceSection({ page, botName, binding, section, checks
     await page.getByTestId("bot-home-settings").click();
     await dockSettings();
   }
+  await page.getByTestId("bot-settings-body-directory").waitFor({
+    state: "visible",
+    timeout: 15_000,
+  });
   if (section !== null && section !== undefined) {
-    const sectionIds = {
-      General: "general",
-      Organization: "organization",
-      Machine: "machine",
-      "Memory & SOUL": "memory",
-      "SOUL & Memory": "memory",
-      Automations: "automations",
-      Connectors: "connectors",
-      Groups: "groups",
-      "Backup & Templates": "backup",
-      "Backup & Import": "backup",
-    };
-    const sectionId = sectionIds[section];
-    const tab =
-      sectionId === undefined
-        ? page
-            .getByRole("tablist", { name: "Bot settings sections" })
-            .getByRole("tab", { name: section, exact: true })
-        : page.getByTestId(`bot-dock-settings-tab-${sectionId}`);
-    await tab.click();
-    await page.waitForFunction(
-      (name) => {
-        const button = [...document.querySelectorAll('[role="tab"]')].find(
-          (node) => node.textContent?.trim() === name,
-        );
-        return button?.getAttribute("aria-selected") === "true";
-      },
-      section,
-      { timeout: 10_000 },
-    );
+    const sectionId = BOT_SETTINGS_SECTION_IDS[section];
+    if (sectionId === undefined) throw new Error(`Unknown settings section: ${section}`);
+    await openDockSection(page, sectionId);
+  }
+}
+
+async function refreshBotConnectors(page) {
+  const button = page.getByRole("button", { name: "Refresh connectors", exact: true });
+  if (await button.isEnabled().catch(() => false)) await button.click().catch(() => {});
+  await page.waitForTimeout(150);
+}
+
+async function waitForSelectorText(page, selector, predicate, timeout = 15_000) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const text = await page
+      .locator(selector)
+      .innerText()
+      .catch(() => "");
+    if (predicate(text)) return text;
+    if (Date.now() >= deadline) return text;
+    await page.waitForTimeout(120);
+  }
+}
+
+async function waitForConnectorRow(page, accountId, predicate, timeout = 25_000) {
+  const deadline = Date.now() + timeout;
+  const selector = `[data-testid="bot-connector-${accountId}"]`;
+  let text = "";
+  for (;;) {
+    text = await page
+      .locator(selector)
+      .innerText()
+      .catch(() => "");
+    if (predicate(text)) return text;
+    if (Date.now() >= deadline) return text;
+    await refreshBotConnectors(page);
+    await page.waitForTimeout(200);
   }
 }
 
@@ -2853,10 +2970,7 @@ async function runAutomationsGroupsConnectorsFlow({
     .catch(() => {});
   await captureState(page, artifactsDir, "workspace-08-automation-run-completed", shots, checks);
 
-  await page
-    .getByRole("tablist", { name: "Bot settings sections" })
-    .getByRole("tab", { name: "Groups", exact: true })
-    .click();
+  await openDockSection(page, "groups");
   const groupsPanel = page.getByTestId("bot-groups-panel");
   await groupsPanel.waitFor({ state: "visible", timeout: 30_000 });
   await captureState(page, artifactsDir, "workspace-09-groups-empty", shots, checks);
@@ -3050,10 +3164,7 @@ async function runAutomationsGroupsConnectorsFlow({
     .catch(() => {});
   await captureState(page, artifactsDir, "workspace-13-group-stopped", shots, checks);
 
-  await page
-    .getByRole("tablist", { name: "Bot settings sections" })
-    .getByRole("tab", { name: "Connectors", exact: true })
-    .click();
+  await openDockSection(page, "connectors");
   const connectorsPanel = page.getByTestId("bot-connectors-panel");
   await connectorsPanel.waitFor({ state: "visible", timeout: 30_000 });
   await captureState(page, artifactsDir, "workspace-14-connectors-empty", shots, checks);
@@ -3061,6 +3172,9 @@ async function runAutomationsGroupsConnectorsFlow({
   const accountId = `verify-connector-${runSuffix}`;
   await page.getByTestId("bot-connector-add-telegram").click();
   await page.getByTestId("bot-connector-add-flow").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-telegram-walkthrough").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-telegram-continue").click();
+  await page.getByTestId("bot-telegram-connect").waitFor({ state: "visible", timeout: 15_000 });
   await fillInputWithReadback({
     locator: page.getByTestId("bot-connector-account-id"),
     value: accountId,
@@ -3074,7 +3188,14 @@ async function runAutomationsGroupsConnectorsFlow({
     label: `${prefix}connector display name`,
     checks,
   });
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-token"),
+    value: "123450:FAKE-fixture-telegram-token",
+    label: `${prefix}connector fixture telegram token`,
+    checks,
+  });
   await page.getByTestId("bot-connector-submit").click();
+  await page.getByTestId("bot-telegram-pairing").waitFor({ state: "visible", timeout: 30_000 });
   const connectorWait = await waitForValue(
     () =>
       queryBots(home, (db) =>
@@ -3091,21 +3212,30 @@ async function runAutomationsGroupsConnectorsFlow({
   const connector = connectorWait.value;
   check(
     checks,
-    `${prefix}connector account is configured without claiming paired`,
+    `${prefix}fixture Telegram connector validates and connects as paired`,
     !connectorWait.timedOut &&
       connector !== null &&
       connector.platform === "telegram" &&
-      connector.status === "configured",
+      connector.status === "paired",
     JSON.stringify(connector),
   );
   if (connector === null) throw new Error(`Connector ${accountId} was not created.`);
+  await page.getByTestId("bot-telegram-done").click();
+  await page.getByTestId("bot-app-catalog").waitFor({ state: "visible", timeout: 15_000 });
+  await refreshBotConnectors(page);
   const connectorRow = page.getByTestId(`bot-connector-${accountId}`);
   await connectorRow.waitFor({ state: "visible", timeout: 30_000 });
-  const connectorRowText = await connectorRow.innerText();
+  const connectorRowText = await waitForSelectorText(
+    page,
+    `[data-testid="bot-connector-${accountId}"]`,
+    (text) => text.includes("Connected"),
+  );
   check(
     checks,
-    `${prefix}connector row renders without a fake Paired badge`,
-    connectorRowText.includes(`Connector ${runSuffix}`) && !connectorRowText.includes("Paired"),
+    `${prefix}connector row renders Connected from the deterministic fixture`,
+    connectorRowText.includes(`Connector ${runSuffix}`) &&
+      connectorRowText.includes("Connected") &&
+      !connectorRowText.includes("Paired"),
     connectorRowText.replace(/\s+/gu, " ").slice(0, 180),
   );
   await captureState(page, artifactsDir, "workspace-15-connector-configured", shots, checks);
@@ -3148,9 +3278,11 @@ async function runAutomationsGroupsConnectorsFlow({
 /** The Batch 2 visual audit captures, in order; the manifest lists exactly these. */
 const BOTS_FULL_SHOTS = [
   "01-create-blank",
+  "01b-create-solid-swatches",
   "02-template-preview",
   "03-created-template-thread",
   "04-pinned-grouped-bots",
+  "05a-settings-vertical-directory",
   "05-settings-drill-in-transcript",
   "06-identity-saved",
   "07-identity-dirty-confirm",
@@ -3159,13 +3291,32 @@ const BOTS_FULL_SHOTS = [
   "09-restore-confirm",
   "10-automation-overview",
   "11-connector-apps",
+  "11b-catalog-search-mcp",
+  "11c-catalog-search-slack",
   "12-connector-add-flow",
+  "12b-telegram-webhook-conflict",
+  "12c-telegram-pairing",
+  "12d-lark-qr-idle",
+  "12e-lark-qr-waiting",
+  "12f-lark-qr-pending",
+  "12g-lark-manual-setup",
+  "12h-lark-manual-connected",
+  "12i-lark-qr-connected",
+  "12j-slack-wizard",
+  "12k-slack-connected",
+  "12l-discord-wizard",
+  "12m-discord-connected",
+  "12n-connectors-connected",
   "13-locale-zh-automation",
   "14-locale-zh-memory",
   "15-desktop-light",
+  "15a-desktop-light-settings-directory",
   "16-desktop-dark",
+  "16a-desktop-dark-settings-directory",
   "17-narrow-light",
+  "17a-narrow-settings-light",
   "18-narrow-dark",
+  "18a-narrow-settings-dark",
   "19-narrow-return",
 ];
 
@@ -3332,6 +3483,8 @@ async function runBotsFullFlow({
     templateId: "dependency-updates",
     purpose: "Keeps dependencies current and reports back.",
     showApp: true,
+    openMascotPicker: true,
+    mascotScreenshot: "01b-create-solid-swatches",
     templateSearch: "dependency",
     onBlankDialog: async () => {
       await capture("01-create-blank");
@@ -3506,6 +3659,16 @@ async function runBotsFullFlow({
   await page.getByTestId("bot-settings-back").click();
   await page.waitForFunction(
     () =>
+      document
+        .querySelector('[data-testid="bot-home-panel"]')
+        ?.getAttribute("data-settings-level") === "directory" &&
+      document.querySelector('[data-testid="bot-settings-body-directory"]') !== null,
+    undefined,
+    { timeout: 15_000 },
+  );
+  await page.getByTestId("bot-settings-back").click();
+  await page.waitForFunction(
+    () =>
       document.querySelector('[data-testid="bot-home-panel"]')?.getAttribute("data-dock-view") !==
       "settings",
     undefined,
@@ -3562,6 +3725,10 @@ async function runBotsFullFlow({
   });
   await page.getByTestId("bot-home-settings").click();
   await assertBotSettingsDock(page, checks, "full");
+  await page.getByTestId("bot-settings-body-directory").waitFor({
+    state: "visible",
+    timeout: 15_000,
+  });
   const transcriptVisible = await page
     .locator("[data-user-message-bubble]")
     .filter({ hasText: transcriptMessage })
@@ -3572,15 +3739,67 @@ async function runBotsFullFlow({
     .getByTestId("composer-editor")
     .isVisible()
     .catch(() => false);
+  const directoryRows = await page.locator('[data-testid^="bot-dock-settings-row-"]').count();
+  const directoryGroups = await page.locator('[data-testid^="bot-dock-settings-group-"]').count();
+  const directoryText = await page.getByTestId("bot-settings-body-directory").innerText();
+  const legacySettingsTabs = await page
+    .getByRole("tablist", { name: "Bot settings sections" })
+    .count()
+    .catch(() => 0);
+  check(
+    checks,
+    `${prefix}settings opens a vertical grouped directory with the chat transcript and composer visible`,
+    transcriptVisible &&
+      composerVisible &&
+      directoryRows === 8 &&
+      directoryGroups === 3 &&
+      legacySettingsTabs === 0 &&
+      directoryText.includes("Profile, avatar and purpose") &&
+      directoryText.includes("Manage connected apps"),
+    `transcript=${String(transcriptVisible)} composer=${String(composerVisible)} rows=${directoryRows} groups=${directoryGroups} legacyTabs=${legacySettingsTabs}`,
+  );
+  await capture("05a-settings-vertical-directory");
+  await openDockSection(page, "general");
+  await page
+    .locator('[data-testid^="bot-general-mascot-glaze-"]')
+    .first()
+    .waitFor({ state: "visible", timeout: 15_000 })
+    .catch(() => {});
+  const generalSwatches = await page
+    .locator('[data-testid^="bot-general-mascot-glaze-"]')
+    .evaluateAll((buttons) =>
+      buttons.map((button) => {
+        const style = window.getComputedStyle(button);
+        return {
+          background: style.backgroundColor,
+          pressed: button.getAttribute("aria-pressed") === "true",
+          hasCheck: button.querySelector("svg") !== null,
+        };
+      }),
+    );
+  check(
+    checks,
+    `${prefix}settings mascot glazes render as solid swatches with the selected check`,
+    generalSwatches.length === 8 &&
+      generalSwatches.every(
+        (swatch) => swatch.background !== "rgba(0, 0, 0, 0)" && swatch.background !== "transparent",
+      ) &&
+      generalSwatches.filter((swatch) => swatch.pressed && swatch.hasCheck).length === 1,
+    JSON.stringify(generalSwatches.map(({ pressed, hasCheck }) => ({ pressed, hasCheck }))),
+  );
   const settingsBodyVisible = await page
     .getByTestId("bot-settings-body-general")
+    .isVisible()
+    .catch(() => false);
+  const sectionComposerVisible = await page
+    .getByTestId("composer-editor")
     .isVisible()
     .catch(() => false);
   check(
     checks,
     `${prefix}settings drill-in keeps the chat transcript and composer visible`,
-    transcriptVisible && composerVisible && settingsBodyVisible,
-    `transcript=${String(transcriptVisible)} composer=${String(composerVisible)} settings=${String(settingsBodyVisible)}`,
+    transcriptVisible && sectionComposerVisible && settingsBodyVisible,
+    `transcript=${String(transcriptVisible)} composer=${String(sectionComposerVisible)} settings=${String(settingsBodyVisible)}`,
   );
   await capture("05-settings-drill-in-transcript");
 
@@ -3633,7 +3852,7 @@ async function runBotsFullFlow({
     label: `${prefix}unsaved profile name`,
     checks,
   });
-  await page.getByTestId("bot-dock-settings-tab-automations").click();
+  await page.getByTestId("bot-settings-back").click();
   const dirtyDialog = page.getByRole("alertdialog");
   await dirtyDialog.waitFor({ state: "visible", timeout: 10_000 });
   const dirtyText = await dirtyDialog.innerText();
@@ -3655,9 +3874,14 @@ async function runBotsFullFlow({
     "general section retained",
   );
 
-  await page.getByTestId("bot-dock-settings-tab-automations").click();
+  await page.getByTestId("bot-settings-back").click();
   await dirtyDialog.waitFor({ state: "visible", timeout: 10_000 });
   await dirtyDialog.getByRole("button", { name: "Confirm", exact: true }).click();
+  await page.getByTestId("bot-settings-body-directory").waitFor({
+    state: "visible",
+    timeout: 15_000,
+  });
+  await openDockSection(page, "automations");
   await page.getByTestId("bot-automations-panel").waitFor({ state: "visible", timeout: 30_000 });
   await page.getByTestId("bot-automation-new").click();
   await fillInputWithReadback({
@@ -3698,14 +3922,17 @@ async function runBotsFullFlow({
     .catch(() => {});
 
   // Machine settings stay separate from profile/diagnostics; Diagnostics is collapsed.
-  await page.getByTestId("bot-dock-settings-tab-machine").click();
+  await openDockSection(page, "machine");
   await page.getByTestId("bot-machine-panel").waitFor({ state: "visible", timeout: 30_000 });
   const machineVisible = await page.getByTestId("bot-machine-panel").isVisible();
-  const selectedMachineTab = await page
-    .getByRole("tablist", { name: "Bot settings sections" })
-    .locator('[role="tab"][aria-selected="true"]')
+  const selectedMachineHeader = await page
+    .getByTestId("bot-home-panel")
+    .locator("header")
     .innerText()
     .catch(() => "");
+  const machineSettingsLevel = await page
+    .getByTestId("bot-home-panel")
+    .getAttribute("data-settings-level");
   const generalVisible = await page
     .getByTestId("bot-general-panel")
     .isVisible()
@@ -3716,17 +3943,18 @@ async function runBotsFullFlow({
     .catch(() => true);
   check(
     checks,
-    `${prefix}Machine tab shows machine controls without profile and keeps Diagnostics folded`,
+    `${prefix}Machine section shows machine controls without profile and keeps Diagnostics folded`,
     machineVisible &&
-      selectedMachineTab.trim() === "Machine" &&
+      machineSettingsLevel === "section" &&
+      selectedMachineHeader.includes("Machine") &&
       !generalVisible &&
       !diagnosticsOpen,
-    `machine=${String(machineVisible)} selected=${selectedMachineTab.trim()} general=${String(generalVisible)} diagnosticsOpen=${String(diagnosticsOpen)}`,
+    `machine=${String(machineVisible)} level=${String(machineSettingsLevel)} header=${selectedMachineHeader.replace(/\s+/gu, " ").slice(0, 80)} general=${String(generalVisible)} diagnosticsOpen=${String(diagnosticsOpen)}`,
   );
   await capture("08-machine");
 
   // Backup restore requires verify + ack + exact-path confirmation.
-  await page.getByTestId("bot-dock-settings-tab-backup").click();
+  await openDockSection(page, "backup");
   await page.getByTestId("bot-backup-panel").waitFor({ state: "visible", timeout: 30_000 });
   const backupDir = NodePath.join(home, "batch2-backups");
   await fillInputWithReadback({
@@ -3783,7 +4011,7 @@ async function runBotsFullFlow({
   await restoreConfirm.waitFor({ state: "hidden", timeout: 10_000 }).catch(() => {});
 
   // Save a MEMORY.md revision before switching to Chinese so its date can be checked.
-  await page.getByTestId("bot-dock-settings-tab-memory").click();
+  await openDockSection(page, "memory");
   await page.getByTestId("bot-memory-panel").waitFor({ state: "visible", timeout: 30_000 });
   const memoryTextarea = page.locator('textarea[aria-label="MEMORY.md"]');
   await page.waitForFunction(
@@ -3832,7 +4060,7 @@ async function runBotsFullFlow({
   );
 
   // Automation overview keeps the paused template schedule and explicit zone visible.
-  await page.getByTestId("bot-dock-settings-tab-automations").click();
+  await openDockSection(page, "automations");
   await page.getByTestId("bot-automations-panel").waitFor({ state: "visible", timeout: 30_000 });
   await page
     .waitForFunction(
@@ -3866,29 +4094,107 @@ async function runBotsFullFlow({
   );
   await capture("10-automation-overview");
 
-  // Connectors are app-led; All apps asks before discarding a typed setup.
-  await page.getByTestId("bot-dock-settings-tab-connectors").click();
+  // Unified app catalog: local chat connectors plus the remote MCP templates for this scope.
+  await openDockSection(page, "connectors");
+  const catalog = page.getByTestId("bot-app-catalog");
+  await catalog.waitFor({ state: "visible", timeout: 30_000 });
   await page.getByTestId("bot-connector-apps").waitFor({ state: "visible", timeout: 30_000 });
-  const telegramAppVisible = await page.getByTestId("bot-connector-app-telegram").isVisible();
-  const larkAppVisible = await page.getByTestId("bot-connector-app-lark").isVisible();
-  const githubAppAbsent = (await page.getByTestId("bot-connector-app-github").count()) === 0;
+  const localCatalogVisible = {};
+  for (const platform of ["telegram", "lark", "slack", "discord"]) {
+    localCatalogVisible[platform] = await page
+      .getByTestId(`bot-connector-app-${platform}`)
+      .isVisible()
+      .catch(() => false);
+  }
+  const mcpCatalogVisible = {
+    github: await page
+      .getByTestId("bot-app-github")
+      .isVisible()
+      .catch(() => false),
+    slack: await page
+      .getByTestId("bot-app-slack")
+      .isVisible()
+      .catch(() => false),
+    custom: await page
+      .getByTestId("bot-app-custom-url")
+      .isVisible()
+      .catch(() => false),
+  };
+  const catalogText = await catalog.innerText();
+  const telegramCardWidth =
+    (await page.getByTestId("bot-connector-app-telegram").boundingBox())?.width ?? 0;
   check(
     checks,
-    `${prefix}connector catalog is app-led with Telegram and Lark only`,
-    telegramAppVisible && larkAppVisible && githubAppAbsent,
-    `telegram=${String(telegramAppVisible)} lark=${String(larkAppVisible)} githubAbsent=${String(githubAppAbsent)}`,
+    `${prefix}unified connector catalog lists local apps, MCP templates and environment scope`,
+    Object.values(localCatalogVisible).every(Boolean) &&
+      Object.values(mcpCatalogVisible).every(Boolean) &&
+      catalogText.includes("Environment scope") &&
+      catalogText.includes("A Bot does not get its own OAuth grant") &&
+      telegramCardWidth >= 320,
+    JSON.stringify({
+      localCatalogVisible,
+      mcpCatalogVisible,
+      scope: catalogText.includes("Environment scope"),
+      telegramCardWidth,
+    }),
   );
   await capture("11-connector-apps");
+  const searchApps = catalog.getByRole("searchbox", { name: "Search apps" });
+  await fillInputWithReadback({
+    locator: searchApps,
+    value: "linear",
+    label: `${prefix}catalog MCP search`,
+    checks,
+  });
+  await page.getByTestId("bot-app-linear").waitFor({ state: "visible", timeout: 10_000 });
+  const linearVisible = await page.getByTestId("bot-app-linear").isVisible();
+  const linearScopeVisible = (await catalog.innerText()).includes("Environment scope");
+  const telegramFilteredOut = (await page.getByTestId("bot-connector-app-telegram").count()) === 0;
+  check(
+    checks,
+    `${prefix}catalog search finds a remote MCP template and keeps its environment scope`,
+    linearVisible && linearScopeVisible && telegramFilteredOut,
+    `linear=${String(linearVisible)} scope=${String(linearScopeVisible)} filtered=${String(telegramFilteredOut)}`,
+  );
+  await capture("11b-catalog-search-mcp");
+  await fillInputWithReadback({
+    locator: searchApps,
+    value: "slack",
+    label: `${prefix}catalog unified Slack search`,
+    checks,
+  });
+  await page.getByTestId("bot-connector-app-slack").waitFor({ state: "visible", timeout: 10_000 });
+  await page.getByTestId("bot-app-slack").waitFor({ state: "visible", timeout: 10_000 });
+  const localSlackVisible = await page.getByTestId("bot-connector-app-slack").isVisible();
+  const remoteSlackVisible = await page.getByTestId("bot-app-slack").isVisible();
+  check(
+    checks,
+    `${prefix}catalog search keeps local Slack Socket Mode and remote Slack MCP distinct`,
+    localSlackVisible && remoteSlackVisible,
+    `local=${String(localSlackVisible)} remote=${String(remoteSlackVisible)}`,
+  );
+  await capture("11c-catalog-search-slack");
+  await fillInputWithReadback({
+    locator: searchApps,
+    value: "",
+    label: `${prefix}catalog search clear`,
+    checks,
+  });
+
+  // Telegram: BotFather walkthrough, dirty guard, then deterministic webhook-conflict opt-in.
   await page.getByTestId("bot-connector-add-telegram").click();
   await page.getByTestId("bot-connector-add-flow").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-telegram-walkthrough").waitFor({ state: "visible", timeout: 15_000 });
   const addFlowText = await page.getByTestId("bot-connector-add-flow").innerText();
   check(
     checks,
     `${prefix}Telegram add flow shows app-specific setup guidance`,
-    addFlowText.includes("@BotFather") && addFlowText.includes("Bot token"),
+    addFlowText.includes("@BotFather") && addFlowText.toLowerCase().includes("token"),
     addFlowText.replace(/\s+/gu, " ").slice(0, 160),
   );
   await capture("12-connector-add-flow");
+  await page.getByTestId("bot-telegram-continue").click();
+  await page.getByTestId("bot-telegram-connect").waitFor({ state: "visible", timeout: 15_000 });
   await fillInputWithReadback({
     locator: page.getByTestId("bot-connector-account-id"),
     value: "batch2-draft",
@@ -3917,6 +4223,395 @@ async function runBotsFullFlow({
   await dirtyDialog.getByRole("button", { name: "Confirm", exact: true }).click();
   await page.getByTestId("bot-connector-apps").waitFor({ state: "visible", timeout: 15_000 });
 
+  await page.getByTestId("bot-connector-add-telegram").click();
+  await page.getByTestId("bot-telegram-walkthrough").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-telegram-continue").click();
+  await page.getByTestId("bot-telegram-connect").waitFor({ state: "visible", timeout: 15_000 });
+  const telegramConflictAccount = "fixture-telegram-conflict";
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-account-id"),
+    value: telegramConflictAccount,
+    label: `${prefix}conflict Telegram account`,
+    checks,
+  });
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-token"),
+    value: "123450:FAKE-fixture-telegram-conflict",
+    label: `${prefix}conflict Telegram fixture token`,
+    checks,
+  });
+  await page.getByTestId("bot-connector-submit").click();
+  const webhookConflict = page.getByTestId("bot-telegram-webhook-conflict");
+  await webhookConflict.waitFor({ state: "visible", timeout: 30_000 });
+  const conflictText = await webhookConflict.innerText();
+  const deleteWebhookButton = page.getByTestId("bot-telegram-delete-webhook");
+  const deleteDisabledBefore = await deleteWebhookButton.isDisabled().catch(() => false);
+  check(
+    checks,
+    `${prefix}Telegram webhook conflict names the fixture bot and demands explicit opt-in`,
+    conflictText.includes("@fixture_bot") &&
+      conflictText.includes("webhook.fixture.test/telegram-conflict") &&
+      deleteDisabledBefore,
+    conflictText.replace(/\s+/gu, " ").slice(0, 200),
+  );
+  await capture("12b-telegram-webhook-conflict");
+  await page.getByTestId("bot-telegram-webhook-optin").click();
+  const deleteEnabledAfter = !(await deleteWebhookButton.isDisabled().catch(() => true));
+  check(
+    checks,
+    `${prefix}webhook opt-in is required before deleting the existing Telegram webhook`,
+    deleteDisabledBefore && deleteEnabledAfter,
+    `disabledBefore=${String(deleteDisabledBefore)} enabledAfter=${String(deleteEnabledAfter)}`,
+  );
+  await deleteWebhookButton.click();
+  await page.getByTestId("bot-telegram-pairing").waitFor({ state: "visible", timeout: 30_000 });
+  await capture("12c-telegram-pairing");
+  await page.getByTestId("bot-telegram-done").click();
+  await page.getByTestId("bot-app-catalog").waitFor({ state: "visible", timeout: 15_000 });
+  const telegramSaved = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          "SELECT account_id, platform, status FROM connector_accounts WHERE account_id = ?",
+          telegramConflictAccount,
+        ),
+      ),
+    (row) => row !== null && row.status === "paired",
+    30_000,
+  );
+  check(
+    checks,
+    `${prefix}fixture Telegram account connects only after the webhook opt-in`,
+    !telegramSaved.timedOut &&
+      telegramSaved.value?.platform === "telegram" &&
+      telegramSaved.value?.status === "paired",
+    JSON.stringify(telegramSaved.value),
+  );
+
+  // Feishu QR registration: waiting QR, pending_enable probe, manual setup, then a connected QR.
+  await page.getByTestId("bot-connector-add-lark").click();
+  await page.getByTestId("bot-lark-qr-setup").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-lark-qr-idle").waitFor({ state: "visible", timeout: 15_000 });
+  await capture("12d-lark-qr-idle");
+  await page.getByTestId("bot-lark-qr-start").click();
+  await page.getByTestId("bot-lark-qr-waiting").waitFor({ state: "visible", timeout: 15_000 });
+  const qrLink = await page
+    .getByTestId("bot-lark-qr-link")
+    .inputValue()
+    .catch(() => "");
+  check(
+    checks,
+    `${prefix}Feishu QR waiting state renders an official accounts.feishu.cn link`,
+    qrLink.startsWith("https://accounts.feishu.cn/oauth/v1/app/registration") &&
+      qrLink.includes("user_code=FIXTURE-1"),
+    qrLink.slice(0, 160),
+  );
+  await capture("12e-lark-qr-waiting");
+  const pendingAlert = page.getByTestId("bot-lark-qr-pending-enable");
+  await pendingAlert.waitFor({ state: "visible", timeout: 30_000 });
+  const pendingAlertText = await pendingAlert.innerText();
+  const pendingAccount = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT account_id, platform, external_account_id, status, config_json
+             FROM connector_accounts WHERE platform = 'lark' AND external_account_id = ? LIMIT 1`,
+          "cli_00000000000000a1",
+        ),
+      ),
+    (row) => row !== null,
+    15_000,
+  );
+  const pendingConfig = JSON.parse(pendingAccount.value?.config_json ?? "{}");
+  check(
+    checks,
+    `${prefix}Feishu QR pending state saves the long-connection account and shows Needs enable`,
+    !pendingAccount.timedOut &&
+      pendingAccount.value?.status === "paired" &&
+      pendingConfig.appId === "cli_00000000000000a1" &&
+      pendingConfig.connectionMode === "long_connection" &&
+      pendingConfig.region === "feishu" &&
+      pendingConfig.appEnabled === false &&
+      pendingAlertText.includes("Needs enable") &&
+      pendingAlertText.includes("Fixture Pending Bot"),
+    `${pendingAlertText.replace(/\s+/gu, " ").slice(0, 160)} account=${pendingAccount.value?.account_id ?? "missing"}`,
+  );
+  await capture("12f-lark-qr-pending");
+
+  await page.getByTestId("bot-lark-qr-manual").click();
+  await page.getByTestId("bot-lark-legacy-setup").waitFor({ state: "visible", timeout: 15_000 });
+  await capture("12g-lark-manual-setup");
+  const manualLarkAccount = "fixture-lark-manual";
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-account-id"),
+    value: manualLarkAccount,
+    label: `${prefix}manual Lark account id`,
+    checks,
+  });
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-lark-app-id"),
+    value: "cli_00000000000000d4",
+    label: `${prefix}manual Lark app id`,
+    checks,
+  });
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-lark-app-secret"),
+    value: "FAKE-fixture-lark-secret-d4",
+    label: `${prefix}manual Lark app secret`,
+    checks,
+  });
+  await page.getByTestId("bot-connector-submit").click();
+  const manualSaved = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT account_id, platform, status, config_json
+             FROM connector_accounts WHERE account_id = ?`,
+          manualLarkAccount,
+        ),
+      ),
+    (row) => row !== null && row.status === "paired",
+    30_000,
+  );
+  const manualConfig = JSON.parse(manualSaved.value?.config_json ?? "{}");
+  check(
+    checks,
+    `${prefix}manual Feishu long connection saves app credentials write-only`,
+    !manualSaved.timedOut &&
+      manualConfig.appId === "cli_00000000000000d4" &&
+      manualConfig.connectionMode === "long_connection",
+    `account=${manualLarkAccount} status=${manualSaved.value?.status ?? "missing"}`,
+  );
+  await page.getByTestId("bot-app-catalog").waitFor({ state: "visible", timeout: 15_000 });
+  const manualRowText = await waitForConnectorRow(
+    page,
+    manualLarkAccount,
+    (text) => text.includes("Connected") && text.includes("Live connection: Connected"),
+  );
+  check(
+    checks,
+    `${prefix}manual Lark account row shows its live long connection connected`,
+    manualRowText.includes("Feishu · Long connection") &&
+      manualRowText.includes("Live connection: Connected") &&
+      manualRowText.includes("Connected"),
+    manualRowText.replace(/\s+/gu, " ").slice(0, 220),
+  );
+  await page
+    .getByTestId(`bot-connector-${manualLarkAccount}`)
+    .scrollIntoViewIfNeeded()
+    .catch(() => {});
+  await capture("12h-lark-manual-connected");
+
+  await page.getByTestId("bot-connector-add-lark").click();
+  await page.getByTestId("bot-lark-qr-setup").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-lark-qr-start").click();
+  await page.getByTestId("bot-lark-qr-code").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-lark-qr-connected").waitFor({ state: "visible", timeout: 30_000 });
+  const connectedAlertText = await page.getByTestId("bot-lark-qr-connected").innerText();
+  const qrConnectedAccount = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT account_id, platform, external_account_id, status, config_json
+             FROM connector_accounts WHERE platform = 'lark' AND external_account_id = ? LIMIT 1`,
+          "cli_00000000000000c3",
+        ),
+      ),
+    (row) => row !== null,
+    15_000,
+  );
+  const qrConnectedConfig = JSON.parse(qrConnectedAccount.value?.config_json ?? "{}");
+  check(
+    checks,
+    `${prefix}Feishu QR connected state saves the active app with long connection metadata`,
+    !qrConnectedAccount.timedOut &&
+      qrConnectedAccount.value?.status === "paired" &&
+      qrConnectedConfig.appId === "cli_00000000000000c3" &&
+      qrConnectedConfig.connectionMode === "long_connection" &&
+      qrConnectedConfig.appEnabled === true &&
+      connectedAlertText.includes("Fixture Feishu Bot") &&
+      connectedAlertText.includes("Fixture Workspace"),
+    connectedAlertText.replace(/\s+/gu, " ").slice(0, 180),
+  );
+  await capture("12i-lark-qr-connected");
+  await page.getByTestId("bot-connector-back").click();
+  await page.getByTestId("bot-app-catalog").waitFor({ state: "visible", timeout: 15_000 });
+  const qrRowText = await waitForConnectorRow(
+    page,
+    qrConnectedAccount.value?.account_id ?? "",
+    (text) => text.includes("Connected") && text.includes("Live connection: Connected"),
+  );
+  check(
+    checks,
+    `${prefix}QR-connected Lark account persists as a connected catalog row`,
+    qrRowText.includes("Fixture Feishu Bot") && qrRowText.includes("Live connection: Connected"),
+    qrRowText.replace(/\s+/gu, " ").slice(0, 220),
+  );
+
+  // Slack Socket Mode wizard and fixture socket connection.
+  await page.getByTestId("bot-connector-add-slack").click();
+  await page.getByTestId("bot-slack-setup").waitFor({ state: "visible", timeout: 15_000 });
+  const slackSetupText = await page.getByTestId("bot-slack-setup").innerText();
+  check(
+    checks,
+    `${prefix}Slack wizard states it is a local Socket Mode bot separate from the Slack MCP app`,
+    slackSetupText.includes("Socket Mode") && slackSetupText.includes("remote Slack MCP app"),
+    slackSetupText.replace(/\s+/gu, " ").slice(0, 180),
+  );
+  await capture("12j-slack-wizard");
+  const slackAccount = "fixture-slack";
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-account-id"),
+    value: slackAccount,
+    label: `${prefix}Slack account id`,
+    checks,
+  });
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-slack-app-token"),
+    value: "xapp-fake-fixture-slack-token",
+    label: `${prefix}Slack fixture app token`,
+    checks,
+  });
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-slack-bot-token"),
+    value: "xoxb-fake-fixture-slack-token",
+    label: `${prefix}Slack fixture bot token`,
+    checks,
+  });
+  await page.getByTestId("bot-connector-add-flow").getByTestId("bot-connector-submit").click();
+  const slackSaved = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          "SELECT account_id, platform, status FROM connector_accounts WHERE account_id = ?",
+          slackAccount,
+        ),
+      ),
+    (row) => row !== null && row.status === "paired",
+    30_000,
+  );
+  check(
+    checks,
+    `${prefix}Slack fixture account saves as paired`,
+    !slackSaved.timedOut &&
+      slackSaved.value?.platform === "slack" &&
+      slackSaved.value?.status === "paired",
+    JSON.stringify(slackSaved.value),
+  );
+  await page.getByTestId("bot-app-catalog").waitFor({ state: "visible", timeout: 15_000 });
+  const slackRowText = await waitForConnectorRow(
+    page,
+    slackAccount,
+    (text) => text.includes("Connected") && text.includes("Socket Mode state: Connected"),
+  );
+  check(
+    checks,
+    `${prefix}Slack row shows the fixture Socket Mode connection without echoing tokens`,
+    slackRowText.includes("Socket Mode state: Connected") &&
+      slackRowText.includes("Slack app: A_FIXTURE") &&
+      !slackRowText.includes("xapp-") &&
+      !slackRowText.includes("xoxb-"),
+    slackRowText.replace(/\s+/gu, " ").slice(0, 220),
+  );
+  await page
+    .getByTestId(`bot-connector-${slackAccount}`)
+    .scrollIntoViewIfNeeded()
+    .catch(() => {});
+  await capture("12k-slack-connected");
+
+  // Discord Gateway wizard and fixture gateway connection.
+  await page.getByTestId("bot-connector-add-discord").click();
+  await page.getByTestId("bot-discord-setup").waitFor({ state: "visible", timeout: 15_000 });
+  const discordSetupText = await page.getByTestId("bot-discord-setup").innerText();
+  check(
+    checks,
+    `${prefix}Discord wizard states it is a local Gateway bot separate from remote MCP apps`,
+    discordSetupText.includes("Discord Gateway") && discordSetupText.includes("remote MCP apps"),
+    discordSetupText.replace(/\s+/gu, " ").slice(0, 180),
+  );
+  await capture("12l-discord-wizard");
+  const discordAccount = "fixture-discord";
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-account-id"),
+    value: discordAccount,
+    label: `${prefix}Discord account id`,
+    checks,
+  });
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-discord-bot-token"),
+    value: "FAKE-fixture-discord-token",
+    label: `${prefix}Discord fixture bot token`,
+    checks,
+  });
+  await page.getByTestId("bot-connector-add-flow").getByTestId("bot-connector-submit").click();
+  const discordSaved = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          "SELECT account_id, platform, status FROM connector_accounts WHERE account_id = ?",
+          discordAccount,
+        ),
+      ),
+    (row) => row !== null && row.status === "paired",
+    30_000,
+  );
+  check(
+    checks,
+    `${prefix}Discord fixture account saves as paired`,
+    !discordSaved.timedOut &&
+      discordSaved.value?.platform === "discord" &&
+      discordSaved.value?.status === "paired",
+    JSON.stringify(discordSaved.value),
+  );
+  await page.getByTestId("bot-app-catalog").waitFor({ state: "visible", timeout: 15_000 });
+  const discordRowText = await waitForConnectorRow(
+    page,
+    discordAccount,
+    (text) => text.includes("Connected") && text.includes("Gateway state: Connected"),
+  );
+  check(
+    checks,
+    `${prefix}Discord row shows the fixture Gateway connection and bot user`,
+    discordRowText.includes("Gateway state: Connected") &&
+      discordRowText.includes("Bot user: 900000000000000001") &&
+      !discordRowText.includes("FAKE-fixture-discord-token"),
+    discordRowText.replace(/\s+/gu, " ").slice(0, 220),
+  );
+  await page
+    .getByTestId(`bot-connector-${discordAccount}`)
+    .scrollIntoViewIfNeeded()
+    .catch(() => {});
+  await capture("12m-discord-connected");
+  const connectorCounts = await queryBots(home, (db) =>
+    queryAll(
+      db,
+      "SELECT platform, status, COUNT(*) AS count FROM connector_accounts GROUP BY platform, status ORDER BY platform, status",
+    ),
+  );
+  const larkPairedCount = Number(
+    connectorCounts.find((row) => row.platform === "lark" && row.status === "paired")?.count ?? 0,
+  );
+  check(
+    checks,
+    `${prefix}isolated fixture leaves paired Telegram/Feishu/Slack/Discord accounts`,
+    connectorCounts.some((row) => row.platform === "telegram" && row.status === "paired") &&
+      larkPairedCount >= 2 &&
+      connectorCounts.some((row) => row.platform === "slack" && row.status === "paired") &&
+      connectorCounts.some((row) => row.platform === "discord" && row.status === "paired"),
+    JSON.stringify(connectorCounts),
+  );
+  await page
+    .getByTestId("bot-connector-apps")
+    .scrollIntoViewIfNeeded()
+    .catch(() => {});
+  await capture("12n-connectors-connected");
+
   // Chinese locale: localized schedule summary/zone and revision dates.
   await setWebLanguage(page, "zh");
   await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
@@ -3930,7 +4625,11 @@ async function runBotsFullFlow({
       { timeout: 30_000 },
     );
   }
-  await page.getByTestId("bot-dock-settings-tab-memory").click();
+  await page.getByTestId("bot-settings-body-directory").waitFor({
+    state: "visible",
+    timeout: 15_000,
+  });
+  await openDockSection(page, "memory");
   await page.getByTestId("bot-memory-panel").waitFor({ state: "visible", timeout: 30_000 });
   await page
     .locator('[data-testid^="bot-memory-revert-"]')
@@ -3945,7 +4644,7 @@ async function runBotsFullFlow({
     zhMemoryText.replace(/\s+/gu, " ").slice(-220),
   );
   await capture("14-locale-zh-memory");
-  await page.getByTestId("bot-dock-settings-tab-automations").click();
+  await openDockSection(page, "automations");
   await page.getByTestId("bot-automations-panel").waitFor({ state: "visible", timeout: 30_000 });
   const zhScheduleLabel = await page
     .locator('[data-testid^="bot-automation-schedule-label-"]')
@@ -3975,7 +4674,21 @@ async function runBotsFullFlow({
     "light",
   );
   await capture("15-desktop-light");
+  await page.getByTestId("bot-home-settings").click();
+  await page.getByTestId("bot-settings-body-directory").waitFor({
+    state: "visible",
+    timeout: 15_000,
+  });
+  check(
+    checks,
+    `${prefix}light desktop settings directory keeps the chat composer visible`,
+    (await page.getByTestId("composer-editor").isVisible()) &&
+      (await page.getByTestId("bot-settings-body-directory").isVisible()),
+    "light desktop directory beside chat",
+  );
+  await capture("15a-desktop-light-settings-directory");
   await setWebTheme(page, "dark");
+  await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
   check(
     checks,
     `${prefix}dark theme is applied for the desktop sample`,
@@ -3983,15 +4696,40 @@ async function runBotsFullFlow({
     "dark",
   );
   await capture("16-desktop-dark");
+  await page.getByTestId("bot-home-settings").click();
+  await page.getByTestId("bot-settings-body-directory").waitFor({
+    state: "visible",
+    timeout: 15_000,
+  });
+  check(
+    checks,
+    `${prefix}dark desktop settings directory keeps the chat composer visible`,
+    (await page.getByTestId("composer-editor").isVisible()) &&
+      (await page.getByTestId("bot-settings-body-directory").isVisible()),
+    "dark desktop directory beside chat",
+  );
+  await capture("16a-desktop-dark-settings-directory");
 
   await page.setViewportSize({ width: 390, height: 844 });
   await setWebTheme(page, "light");
   await page.goto(botThreadUrl, { waitUntil: "domcontentloaded" });
   await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
   await capture("17-narrow-light");
+  await page.getByTestId("bot-home-settings").click();
+  await page.getByTestId("bot-settings-body-directory").waitFor({
+    state: "visible",
+    timeout: 15_000,
+  });
+  await capture("17a-narrow-settings-light");
   await setWebTheme(page, "dark");
   await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
   await capture("18-narrow-dark");
+  await page.getByTestId("bot-home-settings").click();
+  await page.getByTestId("bot-settings-body-directory").waitFor({
+    state: "visible",
+    timeout: 15_000,
+  });
+  await capture("18a-narrow-settings-dark");
 
   // Narrow return: settings drill-in returns to the same overview scroll position, and closing
   // the full-width Bot sheet returns to the chat draft and transcript scroll.
@@ -4024,6 +4762,10 @@ async function runBotsFullFlow({
     undefined,
     { timeout: 30_000 },
   );
+  await page.getByTestId("bot-settings-body-directory").waitFor({
+    state: "visible",
+    timeout: 15_000,
+  });
   await page.getByTestId("bot-settings-back").click();
   await page.waitForFunction(
     () =>
@@ -4218,6 +4960,22 @@ async function main() {
     stackRestarts: [],
     sqlite: [],
     stack: { booted: false, restarts: 0, log: NodePath.join(artifactsDir, "dev-stack.log") },
+    fixture: {
+      label: "deterministic connector fixture (FAKE-fixture values only; no real provider calls)",
+      connectorWire: "in-process Node fetch/WebSocket interception",
+      preload: CONNECTOR_FIXTURE_PRELOAD,
+      larkQrApps: {
+        device1: "cli_00000000000000a1 (probe: activate_status 1 -> pending_enable)",
+        device2: "cli_00000000000000c3 (probe: connected)",
+        manual: "cli_00000000000000d4 (probe: connected)",
+      },
+      telegram: {
+        fixtureBot: "@fixture_bot (id 424242)",
+        conflictWebhook: "https://webhook.fixture.test/telegram-conflict",
+      },
+      slack: "wss://fake-slack.fixture.test (hello emitted)",
+      discord: "wss://fake-discord.fixture.test (Hello + READY emitted)",
+    },
     realModel: null,
     teardown: null,
     error: null,
@@ -4445,6 +5203,14 @@ async function main() {
       "dev stack is ready (server + Vite)",
       true,
       `${origin()} env=${environment.environmentId} manifest=${report.runManifest}`,
+    );
+    check(
+      report.checks,
+      "deterministic connector fixture preload is active in the isolated stack",
+      stack.lines.some((line) =>
+        line.includes("[verify-fixture] deterministic connector wire active"),
+      ),
+      CONNECTOR_FIXTURE_PRELOAD,
     );
 
     const { chromium } = resolvePlaywright();
