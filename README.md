@@ -1,3 +1,5 @@
+<p><img src="./assets/prod/logo.svg" width="64" height="64" alt="Chaos" /></p>
+
 # Chaos
 
 Chaos is a personal, trusted-device fork of [T3 Code](https://github.com/pingdotgg/t3code) that adds a persistent Bot runtime to T3 Code's control plane for coding agents.
@@ -22,7 +24,7 @@ It is built for one person coordinating their own trusted devices, not as a mult
 
 ### One-way import from T3 Code
 
-On first run of the packaged desktop app (or with `CHAOS_CODE_IMPORT_FROM_T3=1`), Chaos can copy a snapshot of official T3 Code data (`~/.t3/userdata`, or `CHAOS_CODE_T3_DATA_DIR`) into `~/.chaos-code/userdata`:
+Chaos can copy a snapshot of official T3 Code data (`~/.t3/userdata`, or `CHAOS_CODE_T3_DATA_DIR`) into `~/.chaos-code/userdata`. The packaged desktop app offers this in the first-run `/welcome` wizard, and the same import can be started later from **Settings -> Storage** (`Chaos data & T3 Code compatibility`):
 
 - `statev2.sqlite` and its `-wal` / `-shm` sidecars are cloned into a private temporary directory with APFS `COPYFILE_FICLONE` and a stability check; when cloning cannot settle (for example while a writer is active, or on filesystems without clone support), Chaos falls back to a read-only SQLite `VACUUM INTO` snapshot. The live source is never opened for writing.
 - Migration preflight validates the staged database's `recordedMigrations` history against this build's manifest (`checkMigrationHistory`) before attachments are copied, and validates it again before replacing anything in the target folder. Databases with newer, unknown, skipped, or corrupt migration state are refused with a clear error.
@@ -40,7 +42,7 @@ On first run of the packaged desktop app (or with `CHAOS_CODE_IMPORT_FROM_T3=1`)
 - `updates.enabled: false` and no Expo project or owner, so it never receives upstream T3 Code OTA updates;
 - signed with Expo's generated **debug keystore** for sideloading — no release keystore or signing credential is supplied, and it is not a Play Store build.
 
-Status: CI builds the APK and verifies its embedded JS bundle, package name, label and signature (**L4** artifact/bundle verification). Installation and cold boot on a physical Android device (**L5**) have **not** been verified yet.
+Status: CI builds the APK and verifies its embedded JS bundle, package name, label and signature (**L4** artifact/bundle verification). Installation and cold boot on a physical Android device (**L5**) have been verified. The APK remains signed with Expo's generated **debug keystore** for sideloading — no release keystore or signing credential is supplied, and it is not a Play Store build.
 
 ### CI
 
@@ -59,6 +61,8 @@ vp run check            # format, lint, typecheck and Effect rules
 vp run check:changed    # scoped check before pushing
 ```
 
+- `chaos` CLI: the fork's command (the upstream `t3` command renamed) is built from `apps/server` and installed by the desktop app. `chaos` starts the local server and web app, `chaos up` connects remote devices, and `chaos service install` registers the boot service (`com.chaoscode.service` / `chaos-code.service`).
+- Branding and identity checks: `node scripts/apply-chaos-branding.mjs` rewrites user-visible T3 copy to Chaos after upstream merges, and `node scripts/check-chaos-identity.mjs` verifies the fork's identity, asset and migration invariants.
 - Bot UI flows in a real browser: `node .agents/skills/verify-chaos-web/scripts/verify-chaos-web.mjs --mode smoke` (modes `bot-create`, `bot-create-template`, `bot-memory`, `bot-handoff-control`, `bot-automations-groups-connectors`, `restart`; add `--real-model` to route through the Magpie gateway). See [.agents/skills/verify-chaos-web/SKILL.md](./.agents/skills/verify-chaos-web/SKILL.md).
 - Real-model Bot eval: `node scripts/verify-bot-real-model.mjs [--scenarios 1,4,7] [--out report.md]` boots isolated server processes per scenario and asserts SQLite rows, Home files, worktrees and cross-machine delivery. It needs the local Magpie gateway and the `opencode` provider configured.
 - Upstream T3 Code user and contributor docs remain under [docs/README.md](./docs/README.md).
