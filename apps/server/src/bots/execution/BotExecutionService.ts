@@ -1,11 +1,11 @@
-import { CommandId, type EnvironmentId } from "@t3tools/contracts";
+import { CommandId, type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import { isSqlError, type SqlError } from "effect/sql/SqlError";
+import * as SqlError from "effect/sql/SqlError";
 
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import type * as ThreadControlStore from "../control/ThreadControlStore.ts";
@@ -738,10 +738,10 @@ export const makeBotExecutionService = (
       BOT_ACTION_TRACE_MAX_LIMIT,
     );
     const sql = yield* SqlClient.SqlClient;
-    const selectTrace = (effect: Effect.Effect<ReadonlyArray<ActionTraceRow>, SqlError>) =>
+    const selectTrace = (effect: Effect.Effect<ReadonlyArray<ActionTraceRow>, SqlError.SqlError>) =>
       effect.pipe(
         Effect.catchIf(
-          (error): error is SqlError => isSqlError(error),
+          (error): error is SqlError.SqlError => SqlError.isSqlError(error),
           (cause) =>
             Effect.fail(
               new BotActionOutbox.BotOutboxStorageError({

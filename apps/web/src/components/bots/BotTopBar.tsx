@@ -1,4 +1,6 @@
-import type { BotFolderView, BotId, BotSummary, EnvironmentId } from "@t3tools/contracts";
+import type { BotFolderView, BotSummary } from "@t3tools/contracts/bots";
+import type { BotId } from "@t3tools/contracts/botMcp";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { filterBotsByQuery, sortBotsForHeader } from "@t3tools/client-runtime/bots";
 import { T, useGT } from "gt-react";
 import {

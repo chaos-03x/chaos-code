@@ -1,11 +1,11 @@
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { BotId } from "@t3tools/contracts/botMcp";
 import {
-  BotId,
-  EnvironmentId,
   WS_METHODS,
   type BotChangesListView,
   type BotHomeWriteIntentView,
   type BotResourceChangeView,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {

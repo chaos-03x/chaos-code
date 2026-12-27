@@ -1,9 +1,6 @@
-import type {
-  BotTemplateCategory,
-  BotTemplateSummary,
-  ModelSelection,
-  ProjectId,
-} from "@t3tools/contracts";
+import type { BotTemplateCategory, BotTemplateSummary } from "@t3tools/contracts/bots";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   BOT_MASCOT_GLAZES,
   BOT_MASCOT_MATERIALS,

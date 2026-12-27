@@ -1,4 +1,4 @@
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { safeSuggestionLink, suggestionLinkLabel } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react-native";
 import { useState } from "react";

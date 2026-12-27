@@ -1,12 +1,8 @@
-import type {
-  BotId,
-  BotNeedSummary,
-  BotSuggestionView,
-  BotSummary,
-  EnvironmentId,
-  ScopedThreadRef,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { BotId } from "@t3tools/contracts/botMcp";
+import type { BotNeedSummary, BotSummary } from "@t3tools/contracts/bots";
+import type { BotSuggestionView } from "@t3tools/contracts/rpc";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   botIsApprovalWaitKind,
   botMascotAvatarKey,

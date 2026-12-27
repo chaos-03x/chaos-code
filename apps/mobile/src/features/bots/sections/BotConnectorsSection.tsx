@@ -1,5 +1,6 @@
 import * as Clipboard from "expo-clipboard";
-import type { BotConnectorPlatform, EnvironmentId } from "@t3tools/contracts";
+import type { BotConnectorPlatform } from "@t3tools/contracts/bots";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { botConnectorStatusLabel } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react-native";
 import { useEffect, useState } from "react";

@@ -4,7 +4,7 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- shared English status vocabulary; UI callers localize at their boundary. */
 
-import { BotId } from "@t3tools/contracts";
+import { BotId } from "@t3tools/contracts/botMcp";
 
 const STATUS_UNAVAILABLE = "Status unavailable";
 

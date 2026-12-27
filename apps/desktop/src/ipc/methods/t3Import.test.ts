@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { DesktopT3ImportProgressSchema, DesktopT3ImportStatusSchema } from "@t3tools/contracts";
+import { DesktopT3ImportProgressSchema, DesktopT3ImportStatusSchema } from "@t3tools/contracts/ipc";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";

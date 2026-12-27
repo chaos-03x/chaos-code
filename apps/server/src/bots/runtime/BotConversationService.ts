@@ -1,20 +1,16 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- resetHomeChat mints a chat id locally before its native thread exists.
 import * as NodeCrypto from "node:crypto";
 
+import { CommandId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { BotChatId, BotId } from "@t3tools/contracts/botMcp";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
-  BotChatId,
-  BotId,
-  CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
-  EnvironmentId,
-  ModelSelection,
-  ProjectId,
-  ThreadId,
   type ProviderInteractionMode,
   type RuntimeMode,
-  type ServerProvider,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerPolicy";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

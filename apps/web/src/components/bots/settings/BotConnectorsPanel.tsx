@@ -1,4 +1,6 @@
-import type { BotConnectorCredentials, BotConnectorPlatform, BotId } from "@t3tools/contracts";
+import type { BotConnectorCredentials } from "@t3tools/contracts/rpc";
+import type { BotConnectorPlatform } from "@t3tools/contracts/bots";
+import type { BotId } from "@t3tools/contracts/botMcp";
 import { botConnectorStatusLabel } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react";
 import {

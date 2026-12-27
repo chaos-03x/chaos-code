@@ -1,9 +1,6 @@
-import {
-  BotId,
-  EnvironmentId,
-  type BotChangesListView,
-  type BotResourceChangeView,
-} from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { BotId } from "@t3tools/contracts/botMcp";
+import type { BotChangesListView, BotResourceChangeView } from "@t3tools/contracts/rpc";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

@@ -1,31 +1,32 @@
 import {
   BotRuntimeError,
   BotWsRpcGroup,
+  type BotActionTraceView,
+  type BotHomeWriteIntentView,
+  type BotResourceChangeView,
+  type BotUndeliveredResultView,
+  type BotWorkspaceSnapshotView,
+  type BotWorkerStopInput,
+} from "@t3tools/contracts/rpc";
+import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_VERSION,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
-  type BotActionTraceView,
-  type BotCreateInput,
-  type BotHomeWriteIntentView,
-  type BotId,
-  type BotNeedSummary,
-  type BotResourceChangeView,
-  type BotSummary,
-  type BotTemplateCategory,
-  type BotTemplateSummary,
-  type BotUndeliveredResultView,
-  type BotWorkspaceSnapshotView,
-  type BotWorkerStopInput,
-  type EnvironmentId,
-  type ModelSelection,
-  type RunId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environment";
+import type {
+  BotCreateInput,
+  BotNeedSummary,
+  BotSummary,
+  BotTemplateCategory,
+  BotTemplateSummary,
+} from "@t3tools/contracts/bots";
+import type { BotId } from "@t3tools/contracts/botMcp";
+import type { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
-  appendClientConnectionParams,
-  readClientOwnerParams,
+  appendClientAnalyticsParams,
   RemoteEnvironmentAuthorization,
 } from "@t3tools/client-runtime/authorization";
 import {
@@ -524,12 +525,7 @@ const freshBotSocketAuthorization = Effect.fn("freshBotSocketAuthorization")(fun
         const presentation = yield* ClientCapabilities.ClientPresentation;
         const url = new URL(target.wsBaseUrl);
         if (url.pathname === "" || url.pathname === "/") url.pathname = "/ws";
-        appendClientConnectionParams(
-          url,
-          presentation.metadata,
-          "direct",
-          yield* readClientOwnerParams,
-        );
+        yield* appendClientAnalyticsParams(url, presentation.metadata, "direct");
         return {
           socketUrl: withBotProtocolParams(url.toString()),
           socketHeaders: undefined as Readonly<Record<string, string>> | undefined,

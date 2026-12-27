@@ -1,28 +1,27 @@
 // oxlint-disable t3code/no-dom-test-environment -- the only allowed test file cannot add a separate browser project file; this suite exercises effect timers and portals in jsdom
 // oxlint-disable t3code/require-disposable-render -- jsdom effects, owner-window timers and portals need a directly managed root and act in this unit environment
 // @vitest-environment jsdom
-import {
-  AuthOrchestrationOperateScope,
-  BotId,
-  EnvironmentId,
-  ProjectId,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-  type AuthSessionState,
-  type BotFolderView,
-  type BotHomeWriteIntentView,
-  type BotNeedSummary,
-  type BotProactiveSettingsView,
-  type BotSuggestionView,
-  type BotSummary,
-  type BotTemplateSummary,
-  type BotWorkerStopResult,
-  type BotWorkerSummary,
-  type BotWorkspaceSnapshotView,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, type AuthSessionState } from "@t3tools/contracts/auth";
+import { BotId } from "@t3tools/contracts/botMcp";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type {
+  BotFolderView,
+  BotNeedSummary,
+  BotSummary,
+  BotTemplateSummary,
+  BotWorkerSummary,
+} from "@t3tools/contracts/bots";
+import type {
+  BotHomeWriteIntentView,
+  BotProactiveSettingsView,
+  BotSuggestionView,
+  BotWorkerStopResult,
+  BotWorkspaceSnapshotView,
+} from "@t3tools/contracts/rpc";
 import { RegistryContext } from "@effect/atom-react";
-import { AsyncResult, AtomRegistry } from "effect/reactivity";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   BOT_MASCOT_ACTIVITIES,

@@ -1,10 +1,7 @@
-import type {
-  BotHomeWriteIntentView,
-  BotId,
-  BotMemoryPath,
-  EnvironmentId,
-} from "@t3tools/contracts";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import type { BotHomeWriteIntentView } from "@t3tools/contracts/rpc";
+import type { BotId, BotMemoryPath } from "@t3tools/contracts/botMcp";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import {
   botHomeWriteIntentAbandonCopy,
   botHomeWriteIntentAbandonLabel,

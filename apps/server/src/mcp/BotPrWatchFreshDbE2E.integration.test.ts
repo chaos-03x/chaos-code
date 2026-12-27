@@ -1,18 +1,12 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import {
-  CommandId,
-  EnvironmentId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ServerProvider,
-  SourceControlProviderKind,
-  ThreadId,
-  type OrchestrationProjectShell,
-  type PullRequestDetail,
-} from "@t3tools/contracts";
+import { CommandId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { PullRequestDetail } from "@t3tools/contracts/pullRequest";
+import { ServerProvider } from "@t3tools/contracts/server";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import type { ProviderChangeRequestDetail } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { fakePullRequestProvider } from "@t3tools/source-control-testing/fakeSourceControlDriver";
 import * as Context from "effect/Context";
@@ -21,7 +15,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import { McpSchema, McpServer } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
 
 import * as BotAutomationService from "../bots/automations/BotAutomationService.ts";
 import * as BotPrWatchBridge from "../bots/github/BotPrWatchBridge.ts";
@@ -32,6 +27,7 @@ import * as BotUpstreamHooks from "../bots/runtime/BotUpstreamHooks.ts";
 import * as BotRepository from "../bots/store/BotRepository.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import * as AgentPullRequestEnds from "../orchestration-v2/AgentPullRequestEnds.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as PullRequestWatchReactor from "../orchestration-v2/PullRequestWatchReactor.ts";
@@ -257,10 +253,11 @@ it.effect(
             }),
           ).pipe(Layer.provideMerge(Layer.succeedContext(runtimeContext)));
           const hookContext = yield* Layer.build(hookLayer);
+          const agentPullRequestEndsContext = yield* Layer.build(AgentPullRequestEnds.layer);
 
           const services = Context.merge(
             Context.merge(Context.merge(runtimeContext, automationContext), watchContext),
-            hookContext,
+            Context.merge(hookContext, agentPullRequestEndsContext),
           );
           const toolkitLayer = McpHttpServer.layerBotToolkit.pipe(
             Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),

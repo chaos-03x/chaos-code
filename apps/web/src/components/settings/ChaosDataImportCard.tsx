@@ -3,7 +3,7 @@ import type {
   DesktopT3ImportMode,
   DesktopT3ImportProgress,
   DesktopT3ImportStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/ipc";
 import { msg, useGT } from "gt-react";
 import { useEffect, useState, type ReactNode } from "react";
 

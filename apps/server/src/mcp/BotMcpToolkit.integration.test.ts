@@ -10,17 +10,15 @@ import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   MessageId,
-  OrchestratorMcpFailure,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   RunId,
-  ServerProvider,
   ThreadId,
-  type ProviderInteractionMode,
-  type RuntimeMode,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { ServerProvider } from "@t3tools/contracts/server";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -32,7 +30,8 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as HttpRouter from "effect/http/HttpRouter";
-import { McpSchema, McpServer } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
@@ -328,6 +327,7 @@ const layerConversationTestSupport = (
       ManagedProjectFolders.ManagedProjectFolders.of({
         scratchRoot: Effect.succeedSome("/tmp/bot-mcp-scratch"),
         settledScratchRoot: Effect.succeedSome("/tmp/bot-mcp-scratch"),
+        relocateScratchProject: Effect.void,
         ensureScratchProject: Effect.succeed({
           projectId: ProjectId.make("project:bot-mcp-native"),
         }),

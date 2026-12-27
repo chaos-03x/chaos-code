@@ -38,47 +38,43 @@ import {
 } from "@t3tools/client-runtime/connection";
 import {
   type BotChangesListInput,
-  type BotChatKind,
-  type BotChatStatus,
   type BotConnectorCredentials,
-  type BotConnectorPlatform,
-  type BotFolderId,
-  type BotFolderView,
   type BotHomeWriteIntentView,
-  type BotId,
-  type BotMemoryPath,
-  type BotNeedKind,
-  type BotNeedSummary,
   type BotProactiveKind,
   type BotProactiveLookAroundSettings,
   type BotProactiveSaveInput,
   type BotProactiveSettingsView,
   type BotProactiveTidyUpSettings,
-  type BotShellEvent,
   type BotSuggestionStatus,
   type BotSuggestionView,
   type BotSuggestionsListResult,
-  type BotSummary,
-  type BotTemplateCategory,
-  type BotTemplateSummary,
   type BotTidyUpUndoResult,
   type BotUndeliveredResultView,
-  type BotWorkerControlState,
-  type BotWorkerStatus,
   type BotWorkerStopInput,
   type BotWorkerStopResult,
-  type BotWorkerSummary,
   type BotWorkspaceSnapshotView,
   type BotWorkspaceGetInput,
-  type EnvironmentId,
-  type EnvironmentMachineKind,
-  type ModelSelection,
-  type ProjectId,
-  type RunId,
-  type ScopedThreadRef,
-  type ThreadId,
   BotWsRpcGroup,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
+import type {
+  BotChatKind,
+  BotChatStatus,
+  BotConnectorPlatform,
+  BotFolderId,
+  BotFolderView,
+  BotNeedKind,
+  BotNeedSummary,
+  BotShellEvent,
+  BotSummary,
+  BotTemplateCategory,
+  BotTemplateSummary,
+  BotWorkerStatus,
+  BotWorkerSummary,
+} from "@t3tools/contracts/bots";
+import type { BotId, BotMemoryPath, BotWorkerControlState } from "@t3tools/contracts/botMcp";
+import type { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentMachineKind, ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { mSource, msg } from "gt-react";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";

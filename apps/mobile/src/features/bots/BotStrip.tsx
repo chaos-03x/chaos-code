@@ -6,7 +6,8 @@ import {
   resolveBotMascotActivityFromTurnItem,
   resolveBotMascotState,
 } from "@t3tools/client-runtime/bots";
-import type { BotSummary, EnvironmentId } from "@t3tools/contracts";
+import type { BotSummary } from "@t3tools/contracts/bots";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";

@@ -1,5 +1,4 @@
-import type { ThreadId } from "@t3tools/contracts";
-import { ThreadId as ThreadIdSchema } from "@t3tools/contracts";
+import { type ThreadId, ThreadId as ThreadIdSchema } from "@t3tools/contracts/baseSchemas";
 import {
   botWorkerRunStatusLabel,
   isBotWorkerActiveRunStatus,

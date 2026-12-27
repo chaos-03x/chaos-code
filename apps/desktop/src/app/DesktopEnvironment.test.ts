@@ -96,4 +96,15 @@ describe("DesktopEnvironment", () => {
       assert.equal(production.linuxDesktopEntryName, "com.chaoscode.ChaosCode.desktop");
     }),
   );
+
+  it.effect("ignores a relative XDG_CONFIG_HOME", () =>
+    Effect.gen(function* () {
+      const environment = yield* makeEnvironment(
+        { platform: "linux", homeDirectory: "/home/alice" },
+        { XDG_CONFIG_HOME: "config" },
+      );
+
+      assert.equal(environment.appDataDirectory, "/home/alice/.config");
+    }),
+  );
 });

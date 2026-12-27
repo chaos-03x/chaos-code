@@ -2,22 +2,21 @@
 import {
   BotConflictError,
   BotFolderId,
-  BotId,
-  BotRuntimeError,
-  EnvironmentId,
-  ProjectId,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-  WS_METHODS,
-  type BotActionTraceView,
   type BotItemSummary,
   type BotNeedSummary,
   type BotSummary,
   type BotTemplateSummary,
   type BotWorkerSummary,
+} from "@t3tools/contracts/bots";
+import { BotId } from "@t3tools/contracts/botMcp";
+import {
+  BotRuntimeError,
+  WS_METHODS,
+  type BotActionTraceView,
   type BotWorkspaceSnapshotView,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   BotMascotEventCoordinator,
   applyBotSnapshotUpdate,

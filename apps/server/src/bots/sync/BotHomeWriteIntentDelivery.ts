@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- sha256 binds the pushed Home write to the intent content.
 import * as NodeCrypto from "node:crypto";
 
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

@@ -3,18 +3,17 @@ import {
   CommandId,
   EnvironmentId,
   MessageId,
-  PeerLinkError,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   ProjectId,
   TurnItemId,
   RunId,
-  ServerProvider,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { PeerLinkError } from "@t3tools/contracts/peerLink";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ServerProvider } from "@t3tools/contracts/server";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -30,7 +29,8 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
-import { McpSchema, McpServer } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
 
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import { BOT_TEMPLATE_SKILL_TEXT } from "../catalog/botTemplateSkills.ts";
@@ -216,6 +216,7 @@ const scriptedConversationLayer = (
     ManagedProjectFolders.ManagedProjectFolders.of({
       scratchRoot: Effect.succeedSome("/tmp/bot-conversation-scratch"),
       settledScratchRoot: Effect.succeedSome("/tmp/bot-conversation-scratch"),
+      relocateScratchProject: Effect.void,
       ensureScratchProject: Effect.succeed({
         projectId: ProjectId.make("project:bot-conversation-test"),
       }),

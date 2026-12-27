@@ -1,16 +1,14 @@
-import {
-  EnvironmentId,
-  ProjectId,
-  ThreadId,
-  type BotAutomationSummary,
-  type BotChatRecord,
-  type BotItemSummary,
-  type BotNeedSummary,
-  type BotShellEvent,
-  type BotSummary,
-  type BotTemplateSummary,
-  type BotWorkerSummary,
-} from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  BotAutomationSummary,
+  BotChatRecord,
+  BotItemSummary,
+  BotNeedSummary,
+  BotShellEvent,
+  BotSummary,
+  BotTemplateSummary,
+  BotWorkerSummary,
+} from "@t3tools/contracts/bots";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

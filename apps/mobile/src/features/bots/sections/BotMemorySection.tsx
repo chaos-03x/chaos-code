@@ -2,9 +2,9 @@ import type {
   BotActionTraceView,
   BotHomeWriteIntentView,
   BotUndeliveredResultView,
-  EnvironmentId,
-} from "@t3tools/contracts";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import {
   botActionStatusLabel,
   botHomeWriteIntentAbandonCopy,

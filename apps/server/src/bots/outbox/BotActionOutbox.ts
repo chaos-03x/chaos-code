@@ -8,7 +8,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import { isSqlError, type SqlError } from "effect/sql/SqlError";
+import * as SqlError from "effect/sql/SqlError";
 
 export const BOT_OUTBOX_STATUSES = [
   "pending",
@@ -383,7 +383,7 @@ function storageError(operation: string, cause: unknown): BotOutboxStorageError 
 function catchStorageErrors<A, E, R>(operation: string, effect: Effect.Effect<A, E, R>) {
   return effect.pipe(
     Effect.catchIf(
-      (error: E): error is E & SqlError => isSqlError(error),
+      (error: E): error is E & SqlError.SqlError => SqlError.isSqlError(error),
       (cause) => Effect.fail(storageError(operation, cause)),
     ),
   );
@@ -407,7 +407,7 @@ const epochRejected = (
 const getRow = (
   sql: SqlClient.SqlClient,
   actionId: string,
-): Effect.Effect<Option.Option<OutboxRow>, SqlError> =>
+): Effect.Effect<Option.Option<OutboxRow>, SqlError.SqlError> =>
   sql<OutboxRow>`
     SELECT *
     FROM bot_outbox_actions
@@ -418,7 +418,7 @@ const getRow = (
 const requireRow = (
   sql: SqlClient.SqlClient,
   actionId: string,
-): Effect.Effect<OutboxRow, BotOutboxNotFoundError | SqlError> =>
+): Effect.Effect<OutboxRow, BotOutboxNotFoundError | SqlError.SqlError> =>
   getRow(sql, actionId).pipe(
     Effect.flatMap(
       Option.match({
@@ -447,7 +447,10 @@ const writeTransition = (
   operation = "transition",
 ): Effect.Effect<
   BotOutboxAction,
-  BotOutboxNotFoundError | BotOutboxConflictError | BotOutboxIllegalTransitionError | SqlError
+  | BotOutboxNotFoundError
+  | BotOutboxConflictError
+  | BotOutboxIllegalTransitionError
+  | SqlError.SqlError
 > => {
   if (
     (expectedStatus === "dispatched_unknown" || expectedStatus === "frozen_unknown") &&

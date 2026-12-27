@@ -3,12 +3,12 @@
  * open rows from closed audit rows, and the owner-facing copy for retry, conflict, abandonment
  * and closed history.
  */
+import type { BotId } from "@t3tools/contracts/botMcp";
 import {
   WS_METHODS,
   type BotHomeWriteIntentView,
-  type BotId,
   type BotWsRpcGroup,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
 import type * as RpcClient from "effect/rpc/RpcClient";
 import type * as RpcClientError from "effect/rpc/RpcClientError";
 import { mSource, msg, type M } from "gt-i18n";

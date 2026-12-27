@@ -8,7 +8,8 @@ import { Button } from "../../../components/ui/Button";
 import { Chip } from "../../../components/ui/Chip";
 import { Notice } from "../../../components/ui/Notice";
 import { botGroupDrafts } from "@t3tools/client-runtime/bots";
-import type { BotSummary, EnvironmentId } from "@t3tools/contracts";
+import type { BotSummary } from "@t3tools/contracts/bots";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { BotMascot } from "../BotMascot";
 import type {
   BotGroupMemberView,

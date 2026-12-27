@@ -1,17 +1,17 @@
-import {
-  ProjectId,
-  type BotAutomationRunStatus,
-  type BotAutomationSummary,
-  type BotChatRecord,
-  type BotId,
-  type BotItemSummary,
-  type BotNeedSummary,
-  type BotShellEvent,
-  type BotSummary,
-  type BotTemplateCategory,
-  type BotTemplateSummary,
-  type BotWorkerSummary,
-} from "@t3tools/contracts";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { BotId } from "@t3tools/contracts/botMcp";
+import type {
+  BotAutomationRunStatus,
+  BotAutomationSummary,
+  BotChatRecord,
+  BotItemSummary,
+  BotNeedSummary,
+  BotShellEvent,
+  BotSummary,
+  BotTemplateCategory,
+  BotTemplateSummary,
+  BotWorkerSummary,
+} from "@t3tools/contracts/bots";
 
 export type BotShellState = {
   readonly bots: readonly BotSummary[];

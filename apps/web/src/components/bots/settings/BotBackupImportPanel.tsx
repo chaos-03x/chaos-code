@@ -1,4 +1,5 @@
-import type { BotId, BotTemplateSummary } from "@t3tools/contracts";
+import type { BotId } from "@t3tools/contracts/botMcp";
+import type { BotTemplateSummary } from "@t3tools/contracts/bots";
 import {
   friendlyTimeZoneLabel,
   humanizeBotSchedule,

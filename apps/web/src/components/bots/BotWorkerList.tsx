@@ -1,10 +1,6 @@
-import type {
-  BotId,
-  BotSummary,
-  BotWorkerControlState,
-  BotWorkerSummary,
-  EnvironmentId,
-} from "@t3tools/contracts";
+import type { BotId, BotWorkerControlState } from "@t3tools/contracts/botMcp";
+import type { BotSummary, BotWorkerSummary } from "@t3tools/contracts/bots";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   botMascotAvatarKey,
   isBotWorkerActiveRunStatus,

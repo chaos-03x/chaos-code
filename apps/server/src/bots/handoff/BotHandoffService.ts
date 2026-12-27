@@ -1,13 +1,9 @@
 // oxlint-disable effecttsgo/node-builtin-import -- randomUUID mints local handoff and worker ids; ids are not replay seeds or credentials.
 import * as NodeCrypto from "node:crypto";
 
-import type {
-  BotWorkerReportKind,
-  BotWorkerWorkspaceStrategy,
-  EnvironmentId,
-  ModelSelection,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { BotWorkerReportKind, BotWorkerWorkspaceStrategy } from "@t3tools/contracts/botMcp";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

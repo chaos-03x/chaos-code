@@ -2,14 +2,13 @@
 import * as NodeCrypto from "node:crypto";
 
 import {
-  BotChatId,
-  BotId,
   EnvironmentId,
   NonNegativeInt,
   RunId,
   ThreadId,
   TrimmedNonEmptyString,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { BotChatId, BotId } from "@t3tools/contracts/botMcp";
 import * as Schema from "effect/Schema";
 
 /**

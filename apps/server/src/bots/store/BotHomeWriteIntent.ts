@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- randomUUID mints intent ids; sha256 addresses write content for idempotency.
 import * as NodeCrypto from "node:crypto";
 
-import { canonicalJsonDigest } from "@t3tools/contracts";
+import { canonicalJsonDigest } from "@t3tools/contracts/canonicalDigest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

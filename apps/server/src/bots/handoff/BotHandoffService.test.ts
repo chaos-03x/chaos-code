@@ -1,13 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  CommandId,
-  EnvironmentId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ServerProvider,
-  ThreadId,
-} from "@t3tools/contracts";
+import { CommandId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ServerProvider } from "@t3tools/contracts/server";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -107,6 +101,7 @@ const conversationSupportLayer = (options?: HarnessOptions) =>
       ManagedProjectFolders.ManagedProjectFolders.of({
         scratchRoot: Effect.succeedSome("/tmp/bot-handoff-scratch"),
         settledScratchRoot: Effect.succeedSome("/tmp/bot-handoff-scratch"),
+        relocateScratchProject: Effect.void,
         ensureScratchProject: Effect.succeed({
           projectId: ProjectId.make("project:bot-handoff-native"),
         }),

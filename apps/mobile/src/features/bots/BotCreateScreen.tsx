@@ -18,7 +18,9 @@ import {
   type BotMascotMaterial,
   type BotMascotShapeId,
 } from "@t3tools/client-runtime/bots";
-import type { BotTemplateSummary, ModelSelection, ProjectId } from "@t3tools/contracts";
+import type { BotTemplateSummary } from "@t3tools/contracts/bots";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { useGT } from "gt-react-native";
 import { useEffect, useState } from "react";
 import { AppState, Pressable, ScrollView, View } from "react-native";

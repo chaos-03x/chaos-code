@@ -7,7 +7,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeWorkerThreads from "node:worker_threads";
-import type { DesktopT3ImportPhase } from "@t3tools/contracts";
+import type { DesktopT3ImportPhase } from "@t3tools/contracts/ipc";
 import * as Schema from "effect/Schema";
 
 const DATABASE_FILE_NAME = "statev2.sqlite";

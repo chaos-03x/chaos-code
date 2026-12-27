@@ -1,15 +1,8 @@
 /* oxlint-disable t3code/no-mock-soup-in-tests -- behavior tests reuse the lightweight React Native render harness from BotHomeScreen.render.test.tsx, whose allowlist entry is outside this task's file scope */
-import {
-  BotFolderId,
-  BotId,
-  BotRuntimeError,
-  EnvironmentId,
-  RunId,
-  ThreadId,
-  type BotHomeWriteIntentView,
-  type BotSummary,
-  type BotTemplateSummary,
-} from "@t3tools/contracts";
+import { BotFolderId, type BotSummary, type BotTemplateSummary } from "@t3tools/contracts/bots";
+import { BotId } from "@t3tools/contracts/botMcp";
+import { BotRuntimeError, type BotHomeWriteIntentView } from "@t3tools/contracts/rpc";
+import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   botActionStatusLabel,
   botConnectorStatusLabel,

@@ -1,7 +1,7 @@
 import * as Context from "effect/Context";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import type * as Rpc from "effect/rpc/Rpc";
-import { BotWsRpcGroup } from "@t3tools/contracts";
+import { BotWsRpcGroup } from "@t3tools/contracts/rpc";
 import * as Cause from "effect/Cause";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
@@ -12,28 +12,30 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import {
-  CommandId,
   AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
-  BotId,
+  type AuthEnvironmentScope,
+  EnvironmentAuthorizationError,
+} from "@t3tools/contracts/auth";
+import {
+  CommandId,
+  ProjectId,
+  RunId,
+  ThreadId,
+  EnvironmentId,
+} from "@t3tools/contracts/baseSchemas";
+import { BotId } from "@t3tools/contracts/botMcp";
+import {
   BotFolderId,
   type BotRpcError,
   BotConflictError,
   BotNotFoundError,
-  BotRuntimeError,
   BotValidationError,
-  type BotWorkspaceGetInput,
-  type AuthEnvironmentScope,
-  ProjectId,
-  type OrchestrationV2ThreadShell,
-  EnvironmentAuthorizationError,
-  RunId,
-  ThreadId,
-  EnvironmentId,
-  WS_METHODS,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/bots";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { BotRuntimeError, type BotWorkspaceGetInput, WS_METHODS } from "@t3tools/contracts/rpc";
 import * as ServerConfig from "../../config.ts";
 import * as BotConversationService from "./BotConversationService.ts";
 import * as BotAnswerService from "./BotAnswerService.ts";

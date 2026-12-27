@@ -6,7 +6,7 @@ import type * as SqlError from "effect/sql/SqlError";
 
 import type * as BotDatabase from "../persistence/BotDatabase.ts";
 
-import { CommandId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import { CommandId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 
 import type * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import {

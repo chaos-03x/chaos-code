@@ -1,10 +1,10 @@
 /**
  * Bot client state and the bot RPC surface, shared by web and mobile.
  *
- * Bot RPCs are not part of `WsRpcGroup` (see `BotWsRpcGroup` in `@t3tools/contracts`), so this
+ * Bot RPCs are not part of `WsRpcGroup` (see `BotWsRpcGroup` in `@t3tools/contracts/rpc`), so this
  * module lists their method names and keeps the state helpers React-free.
  */
-import { WS_METHODS } from "@t3tools/contracts";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 
 export * from "./botState.ts";
 export * from "./botMascot.ts";

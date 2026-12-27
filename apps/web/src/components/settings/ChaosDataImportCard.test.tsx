@@ -6,7 +6,7 @@ import type {
   DesktopT3ImportMode,
   DesktopT3ImportProgress,
   DesktopT3ImportStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/ipc";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";

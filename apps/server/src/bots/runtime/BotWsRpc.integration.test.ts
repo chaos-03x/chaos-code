@@ -9,22 +9,21 @@ import {
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  type AuthEnvironmentScope,
+} from "@t3tools/contracts/auth";
+import {
   AuthSessionId,
-  BotWsRpcGroup,
   CommandId,
   EnvironmentId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   RunId,
-  ServerProvider,
   ThreadId,
-  WS_METHODS,
-  type AuthEnvironmentScope,
-  type PeerLinkSummary,
-  PeerLinkError,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { type PeerLinkSummary, PeerLinkError } from "@t3tools/contracts/peerLink";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { BotWsRpcGroup, WS_METHODS } from "@t3tools/contracts/rpc";
+import { ServerProvider } from "@t3tools/contracts/server";
 import { assert, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -39,7 +38,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as RpcTest from "effect/rpc/RpcTest";
-import { RpcGroup } from "effect/rpc";
+import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -2769,6 +2768,7 @@ const makeLayerNativeConversation = (options?: BotTestHarnessOptions) => {
       ManagedProjectFolders.ManagedProjectFolders.of({
         scratchRoot: Effect.succeedSome("/tmp/bot-ws-scratch"),
         settledScratchRoot: Effect.succeedSome("/tmp/bot-ws-scratch"),
+        relocateScratchProject: Effect.void,
         ensureScratchProject: Effect.succeed({
           projectId: ProjectId.make("project:bot-ws-native"),
         }),

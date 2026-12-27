@@ -1,11 +1,8 @@
-import type {
-  BotActionTraceView,
-  BotFolderId,
-  BotFolderView,
-  BotId,
-  EnvironmentId,
-} from "@t3tools/contracts";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import type { BotActionTraceView } from "@t3tools/contracts/rpc";
+import type { BotFolderId, BotFolderView } from "@t3tools/contracts/bots";
+import type { BotId } from "@t3tools/contracts/botMcp";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import {
   BOT_MASCOT_GLAZES,
   BOT_MASCOT_MATERIALS,

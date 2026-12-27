@@ -2,7 +2,7 @@
  * Drain-safe pooled bot RPC client for web and mobile; no DOM or React Native imports.
  * A transport failure evicts at once but closes once, when the last caller leaves.
  */
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 const BOT_RPC_TRANSPORT_FAILURE_TAGS: ReadonlySet<string> = new Set([
   "RpcClientError",

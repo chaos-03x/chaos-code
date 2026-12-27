@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- randomUUID mints local entity ids; ids are not replay seeds or credentials.
 import * as NodeCrypto from "node:crypto";
 
-import { canonicalJsonDigest } from "@t3tools/contracts";
+import { canonicalJsonDigest } from "@t3tools/contracts/canonicalDigest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

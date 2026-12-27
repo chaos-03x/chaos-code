@@ -3,6 +3,14 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 
 import {
+  CommandId,
+  EnvironmentId,
+  GitRefName,
+  MessageId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
   BotAskOwnerInput,
   BotAutomationListInput,
   BotAutomationUpsertInput,
@@ -22,15 +30,6 @@ import {
   BotWorkerDispatchInput,
   BotWorkerListInput,
   BotWorkerReportInput,
-  CommandId,
-  EnvironmentId,
-  GitRefName,
-  MessageId,
-  OrchestratorMcpFailure,
-  ProjectId,
-  ProviderInstanceId,
-  canonicalJsonDigest,
-  isProviderAvailable,
   type BotAskOwnerResult,
   type BotAutomationListResult,
   type BotAutomationUpsertResult,
@@ -61,12 +60,13 @@ import {
   type BotWorkerDispatchResult,
   type BotWorkerListResult,
   type BotWorkerReportResult,
-  type ModelSelection,
-  type ProviderInteractionMode,
-  type RuntimeMode,
-  type ServerProvider,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/botMcp";
+import { canonicalJsonDigest } from "@t3tools/contracts/canonicalDigest";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { isProviderAvailable, type ServerProvider } from "@t3tools/contracts/server";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -76,7 +76,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import type { SqlError } from "effect/sql/SqlError";
+import type * as SqlError from "effect/sql/SqlError";
 
 import { LOOK_AROUND_REFUSAL } from "../automations/botLookAroundPrompt.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
@@ -1258,7 +1258,7 @@ const mapStorageFailure = (
     | OrchestratorMcpFailure
     | BotDatabase.BotDatabaseError
     | BotDatabase.BotDatabaseDisabledError
-    | SqlError,
+    | SqlError.SqlError,
 ): OrchestratorMcpFailure =>
   isOrchestratorMcpFailure(error)
     ? error
@@ -2282,7 +2282,7 @@ const upsertWaitWithSql = Effect.fn("BotMcpService.upsertWaitWithSql")(function*
   sql: SqlClient.SqlClient,
   botId: string,
   input: UpsertWaitSqlInput,
-): Effect.fn.Return<BotMcpWaitView, OrchestratorMcpFailure | SqlError> {
+): Effect.fn.Return<BotMcpWaitView, OrchestratorMcpFailure | SqlError.SqlError> {
   const reason = input.reason.trim();
   if (reason.length === 0) {
     return yield* invalidRequest("Wait reason must not be empty.");
@@ -2579,7 +2579,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       .pipe(Effect.mapError(mapStorageFailure));
   });
 
-  const withBot = <A, E extends OrchestratorMcpFailure | SqlError>(
+  const withBot = <A, E extends OrchestratorMcpFailure | SqlError.SqlError>(
     scope: McpInvocationContext.McpInvocationScope,
     input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
     effect: (sql: SqlClient.SqlClient, binding: ResolvedBotBinding) => Effect.Effect<A, E>,
@@ -2605,7 +2605,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       )
       .pipe(Effect.mapError(mapStorageFailure));
 
-  const withBotWrite = <A, E extends OrchestratorMcpFailure | SqlError>(
+  const withBotWrite = <A, E extends OrchestratorMcpFailure | SqlError.SqlError>(
     scope: McpInvocationContext.McpInvocationScope,
     input: { readonly botId?: string | undefined; readonly expectedEpoch?: number | undefined },
     effect: (sql: SqlClient.SqlClient, binding: ResolvedBotBinding) => Effect.Effect<A, E>,
@@ -2685,7 +2685,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
 
   const withHomeRoutedBotDetailed = Effect.fn("BotMcpService.withHomeRoutedBotDetailed")(function* <
     A,
-    E extends OrchestratorMcpFailure | SqlError,
+    E extends OrchestratorMcpFailure | SqlError.SqlError,
   >(
     operation: BotHomeSnapshot.BotHomeMcpOperation,
     mode: "read" | "write",
@@ -2733,7 +2733,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
 
   const withHomeRoutedBot = Effect.fn("BotMcpService.withHomeRoutedBot")(function* <
     A,
-    E extends OrchestratorMcpFailure | SqlError,
+    E extends OrchestratorMcpFailure | SqlError.SqlError,
   >(
     operation: BotHomeSnapshot.BotHomeMcpOperation,
     mode: "read" | "write",
@@ -5091,7 +5091,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       readonly environmentId: string;
       readonly threadId: string;
     },
-  ): Effect.fn.Return<void, OrchestratorMcpFailure | SqlError> {
+  ): Effect.fn.Return<void, OrchestratorMcpFailure | SqlError.SqlError> {
     if (yield* tableExistsWithSql(sql, "bot_coordinator_state")) {
       const hasSwitchColumn = yield* tableHasColumnWithSql(
         sql,
@@ -5298,7 +5298,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           environmentId: input.environmentId,
           threadId: input.threadId,
         });
-      const runSql = <A, E extends OrchestratorMcpFailure | SqlError>(
+      const runSql = <A, E extends OrchestratorMcpFailure | SqlError.SqlError>(
         effect: (sql: SqlClient.SqlClient) => Effect.Effect<A, E>,
       ) =>
         database
@@ -5310,7 +5310,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             }),
           )
           .pipe(Effect.mapError(mapStorageFailure));
-      const runFenced = <A, E extends OrchestratorMcpFailure | SqlError, R>(
+      const runFenced = <A, E extends OrchestratorMcpFailure | SqlError.SqlError, R>(
         effect: Effect.Effect<A, E, R>,
       ) =>
         database
@@ -5324,7 +5324,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           .pipe(Effect.mapError(mapStorageFailure));
       const runLockedFence = Effect.fn("BotMcpService.runLockedFence")(function* <
         A,
-        E extends OrchestratorMcpFailure | SqlError,
+        E extends OrchestratorMcpFailure | SqlError.SqlError,
         R,
       >(effect: Effect.Effect<A, E, R>) {
         const lock = Option.isSome(authorityLockAtMake)

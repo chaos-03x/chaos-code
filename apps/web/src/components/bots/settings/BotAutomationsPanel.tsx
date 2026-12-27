@@ -1,4 +1,5 @@
-import type { BotId, BotProactiveKind, BotProactiveSettingsView } from "@t3tools/contracts";
+import type { BotId } from "@t3tools/contracts/botMcp";
+import type { BotProactiveKind, BotProactiveSettingsView } from "@t3tools/contracts/rpc";
 import {
   botItemStatusLabel,
   friendlyTimeZoneLabel,

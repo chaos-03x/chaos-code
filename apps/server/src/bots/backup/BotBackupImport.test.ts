@@ -23,7 +23,7 @@ import * as BotBackup from "./BotBackupService.ts";
 import * as BotImport from "./BotImportService.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";

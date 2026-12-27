@@ -1,4 +1,6 @@
-import { BotId, EnvironmentId, ThreadId, type BotHomeWriteIntentView } from "@t3tools/contracts";
+import { BotId } from "@t3tools/contracts/botMcp";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { BotHomeWriteIntentView } from "@t3tools/contracts/rpc";
 import {
   botHomeWriteIntentAbandonCopy,
   botHomeWriteIntentConflictReasonBody,

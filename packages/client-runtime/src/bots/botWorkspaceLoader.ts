@@ -2,13 +2,13 @@
  * Batched bot reads and the client request keys that keep their retries idempotent.
  * `bots.workspace.get` replaces the per-resource fan-out, comments included, in one round trip.
  */
-import { WS_METHODS } from "@t3tools/contracts";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import type {
   BotChangesListInput,
   BotChangesListView,
   BotWorkspaceGetInput,
   BotWorkspaceSnapshotView,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
 
 /** Mirrors the server bound in `apps/server/src/ws.ts`. */
 export const BOT_CHANGES_DEFAULT_LIMIT = 200;

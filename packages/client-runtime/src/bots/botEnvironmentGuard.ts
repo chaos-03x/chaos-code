@@ -2,7 +2,9 @@
  * Monotonic environment, bot and request-sequence guard for asynchronous bot reads.
  * Pure TypeScript: no React, no Effect runtime, so web, mobile and Node tests share it.
  */
-import type { BotId, BotResourceChangeView, EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { BotId } from "@t3tools/contracts/botMcp";
+import type { BotResourceChangeView } from "@t3tools/contracts/rpc";
 
 export const BOT_RESOURCE_KIND = {
   bot: "bot",

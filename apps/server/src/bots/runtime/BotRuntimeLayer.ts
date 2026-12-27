@@ -3,21 +3,23 @@ import * as NodeCrypto from "node:crypto";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
-  BotConflictError,
-  BotId,
-  BotNotFoundError,
-  BotRuntimeError,
-  type BotRpcError,
-  BotValidationError,
   CommandId,
   EnvironmentId,
   MessageId,
   ProjectId,
-  ProviderInstanceId,
   ProviderSessionId,
   RuntimeRequestId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { BotId } from "@t3tools/contracts/botMcp";
+import {
+  BotConflictError,
+  BotNotFoundError,
+  type BotRpcError,
+  BotValidationError,
+} from "@t3tools/contracts/bots";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { BotRuntimeError } from "@t3tools/contracts/rpc";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";

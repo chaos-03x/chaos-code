@@ -1,14 +1,9 @@
 import {
   BotFolderId,
-  BotId,
-  EnvironmentId,
-  ThreadId,
-  type BotActionTraceView,
   type BotAutomationRunStatus,
   type BotAutomationSummary,
   type BotConnectorPlatform,
   type BotCreateInput,
-  type BotCustomTemplateView,
   type BotFolderView,
   type BotItemSummary,
   type BotStatus,
@@ -16,9 +11,11 @@ import {
   type BotTemplateCategory,
   type BotTemplateSummary,
   type BotWorkerSummary,
-  type ModelSelection,
-  type RunId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/bots";
+import { BotId } from "@t3tools/contracts/botMcp";
+import { EnvironmentId, ThreadId, type RunId } from "@t3tools/contracts/baseSchemas";
+import type { BotActionTraceView, BotCustomTemplateView } from "@t3tools/contracts/rpc";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   botGroupMessageSendPayload,
   botIsApprovalWaitKind,

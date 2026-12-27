@@ -5,13 +5,13 @@
  * through the monotonic environment guard, and refreshes current selections when another
  * client edits bots, items, waits or the selected bot's chat/home files.
  */
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { BotId } from "@t3tools/contracts/botMcp";
 import {
   WS_METHODS,
   type BotChangesListView,
-  type BotId,
   type BotResourceChangeView,
-  type EnvironmentId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/rpc";
 
 import type { BotEnvironmentController } from "./botEnvironmentGuard.ts";
 import {

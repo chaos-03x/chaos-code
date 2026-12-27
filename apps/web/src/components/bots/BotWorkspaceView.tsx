@@ -1,4 +1,6 @@
-import type { BotId, BotSummary, EnvironmentId } from "@t3tools/contracts";
+import type { BotId } from "@t3tools/contracts/botMcp";
+import type { BotSummary } from "@t3tools/contracts/bots";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import {
