@@ -15,8 +15,19 @@ export const BOT_MASCOT_SHAPE_IDS = [
   "drop",
   "onigiri",
   "bear",
+  "poop",
 ] as const;
 export type BotMascotShapeId = (typeof BOT_MASCOT_SHAPE_IDS)[number];
+
+/** Original 6 shapes used by deterministic Bot ID hashing so existing assignments never shift. */
+const DEFAULT_BOT_MASCOT_SHAPE_IDS: readonly BotMascotShapeId[] = [
+  "cube",
+  "dumpling",
+  "cloud",
+  "drop",
+  "onigiri",
+  "bear",
+];
 
 export const BOT_MASCOT_GLAZE_IDS = [
   "ivory",
@@ -32,6 +43,10 @@ export type BotMascotGlazeId = (typeof BOT_MASCOT_GLAZE_IDS)[number];
 
 export const BOT_MASCOT_MATERIALS = ["ceramic", "plush"] as const;
 export type BotMascotMaterial = (typeof BOT_MASCOT_MATERIALS)[number];
+
+export const BOT_MASCOT_BRAND_PRESETS = ["star-c"] as const;
+export type BotMascotBrandPreset = (typeof BOT_MASCOT_BRAND_PRESETS)[number];
+export const BOT_MASCOT_STAR_C_TOKEN = "brand:star-c" as const;
 
 export const BOT_MASCOT_ACTIVITIES = [
   "focus",
@@ -237,6 +252,28 @@ const SHAPES_BY_ID: Readonly<Record<BotMascotShapeId, BotMascotShape>> = {
     eyeH: 16.2,
     pip: { x: 97, y: 56 },
   },
+  poop: {
+    id: "poop",
+    label: "Swirl Poop",
+    viewBox: BOT_MASCOT_VIEWBOX,
+    bodyPath:
+      "M62 21 C71 21 76 28 73 35 C87 37 96 45 94 55 C106 58 111 68 106 77 C115 83 116 97 107 106 C99 113 84 114 64 114 C44 114 29 113 21 106 C12 97 13 83 22 77 C17 68 22 58 34 55 C32 45 41 37 55 35 C53 27 56 21 62 21 Z",
+    seamPath: "M38 56 C52 61 76 61 90 56 M25 79 C32 82 39 83 45 83 M83 83 C89 83 96 82 103 79",
+    highlightPath:
+      "M47 44 A11 4.5 -18 1 0 68 38 A11 4.5 -18 1 0 47 44 Z M31 65 A13 4.8 -12 1 0 56 60 A13 4.8 -12 1 0 31 65 Z M24 91 A12 5 -10 1 0 47 87 A12 5 -10 1 0 24 91 Z",
+    highlightOpacity: 0.5,
+    innerShadowPath:
+      "M20 96 C29 108 45 114 64 114 C84 114 100 108 109 96 C100 105 84 109 64 109 C44 109 28 105 20 96 Z",
+    innerShadowOpacity: 0.34,
+    specularPath: "M30 96 C26 88 29 81 36 77",
+    groundShadow: { cx: 64, cy: 115, rx: 39, ry: 3.4 },
+    groundHalo: { cx: 64, cy: 115.6, rx: 46, ry: 6.4 },
+    eyeY: 76.5,
+    eyeGap: 12.4,
+    eyeW: 12.2,
+    eyeH: 16.2,
+    pip: { x: 86, y: 48 },
+  },
 };
 
 export const BOT_MASCOT_SHAPES: readonly BotMascotShape[] = BOT_MASCOT_SHAPE_IDS.map(
@@ -389,6 +426,7 @@ export const BOT_MASCOT_GLAZES: readonly BotMascotGlaze[] = BOT_MASCOT_GLAZE_IDS
 const SHAPE_ID_SET: ReadonlySet<string> = new Set(BOT_MASCOT_SHAPE_IDS);
 const GLAZE_ID_SET: ReadonlySet<string> = new Set(BOT_MASCOT_GLAZE_IDS);
 const MATERIAL_ID_SET: ReadonlySet<string> = new Set(BOT_MASCOT_MATERIALS);
+const BRAND_PRESET_ID_SET: ReadonlySet<string> = new Set(BOT_MASCOT_BRAND_PRESETS);
 const ACTIVITY_ID_SET: ReadonlySet<string> = new Set(BOT_MASCOT_ACTIVITIES);
 
 export function isBotMascotShapeId(value: string): value is BotMascotShapeId {
@@ -407,6 +445,10 @@ export function isBotMascotActivity(value: string): value is BotMascotActivity {
   return ACTIVITY_ID_SET.has(value);
 }
 
+export function isBotMascotBrandPreset(value: string): value is BotMascotBrandPreset {
+  return BRAND_PRESET_ID_SET.has(value);
+}
+
 export function getBotMascotShape(id: BotMascotShapeId): BotMascotShape {
   return SHAPES_BY_ID[id];
 }
@@ -416,7 +458,8 @@ export function getBotMascotGlaze(id: BotMascotGlazeId): BotMascotGlaze {
 }
 
 export type BotMascotAppearance = {
-  readonly kind: BotMascotMaterial;
+  readonly kind: BotMascotMaterial | "brand";
+  readonly preset?: BotMascotBrandPreset | undefined;
   readonly shape: BotMascotShapeId;
   readonly glaze: BotMascotGlazeId;
   readonly customEmoji?: string;
@@ -433,15 +476,34 @@ function hashBotId(botId: string): number {
 
 export function defaultBotMascotAppearance(botId: string): BotMascotAppearance {
   const hash = hashBotId(botId);
-  const shape = BOT_MASCOT_SHAPE_IDS[hash % BOT_MASCOT_SHAPE_IDS.length]!;
+  const shape = DEFAULT_BOT_MASCOT_SHAPE_IDS[hash % DEFAULT_BOT_MASCOT_SHAPE_IDS.length]!;
   const glaze =
     BOT_MASCOT_GLAZE_IDS[
-      Math.floor(hash / BOT_MASCOT_SHAPE_IDS.length) % BOT_MASCOT_GLAZE_IDS.length
+      Math.floor(hash / DEFAULT_BOT_MASCOT_SHAPE_IDS.length) % BOT_MASCOT_GLAZE_IDS.length
     ]!;
   return { kind: "ceramic", shape, glaze };
 }
 
+export function brandStarCMascotAppearance(botId?: string): BotMascotAppearance {
+  const fallback = defaultBotMascotAppearance(botId ?? "chaos-star-c");
+  return {
+    kind: "brand",
+    preset: "star-c",
+    shape: fallback.shape,
+    glaze: fallback.glaze,
+  };
+}
+
+export function isBrandStarCMascot(appearance: BotMascotAppearance | null | undefined): boolean {
+  if (appearance === null || appearance === undefined) return false;
+  return (
+    appearance.kind === "brand" &&
+    (appearance.preset === undefined || appearance.preset === "star-c")
+  );
+}
+
 export function serializeBotMascot(appearance: BotMascotAppearance): string {
+  if (appearance.kind === "brand") return BOT_MASCOT_STAR_C_TOKEN;
   const kind = isBotMascotMaterial(appearance.kind) ? appearance.kind : "ceramic";
   return `${kind}:${appearance.shape}:${appearance.glaze}`;
 }
@@ -454,6 +516,13 @@ export function parseBotMascot(raw: string | null | undefined, botId: string): B
   const trimmed = raw?.trim() ?? "";
   if (trimmed.length > 0) {
     const parts = trimmed.split(":");
+    if (parts.length === 2) {
+      const kind = parts[0]?.trim().toLowerCase() ?? "";
+      const preset = parts[1]?.trim().toLowerCase() ?? "";
+      if (kind === "brand" && isBotMascotBrandPreset(preset)) {
+        return brandStarCMascotAppearance(botId);
+      }
+    }
     if (parts.length === 3) {
       const kind = parts[0]?.trim().toLowerCase() ?? "";
       const shape = parts[1]?.trim().toLowerCase() ?? "";
@@ -541,6 +610,9 @@ export type BotMascotPersonality = {
   readonly tiltBiasDeg: number;
   readonly gazeLeadMs: number;
   readonly plushSettleBounceFactor: number;
+  readonly starDeflectionSign: -1 | 1;
+  readonly starDeflectionOffsetPx: number;
+  readonly catchBounceScale: number;
 };
 
 const NEUTRAL_BOT_MASCOT_PERSONALITY: BotMascotPersonality = {
@@ -548,6 +620,9 @@ const NEUTRAL_BOT_MASCOT_PERSONALITY: BotMascotPersonality = {
   tiltBiasDeg: 0,
   gazeLeadMs: 80,
   plushSettleBounceFactor: 1.22,
+  starDeflectionSign: 1,
+  starDeflectionOffsetPx: 0,
+  catchBounceScale: 1,
 };
 
 function mixHash(hash: number, salt: number): number {
@@ -575,6 +650,9 @@ export function resolveBotMascotPersonality(botId?: string | null): BotMascotPer
     tiltBiasDeg: roundTo((unitFromHash(hash, 2) * 2 - 1) * 1.5, 2),
     gazeLeadMs: Math.round(72 + unitFromHash(hash, 3) * 16),
     plushSettleBounceFactor: roundTo(1.16 + unitFromHash(hash, 4) * 0.16, 3),
+    starDeflectionSign: unitFromHash(hash, 5) < 0.5 ? -1 : 1,
+    starDeflectionOffsetPx: roundTo(0.6 + unitFromHash(hash, 6) * 1.4, 2),
+    catchBounceScale: roundTo(0.85 + unitFromHash(hash, 7) * 0.35, 3),
   };
 }
 
@@ -629,8 +707,10 @@ export type BotMascotFrameInput = {
   readonly reducedMotion?: boolean;
   readonly activity?: BotMascotActivity | null | undefined;
   readonly botId?: string | null | undefined;
-  readonly material?: BotMascotMaterial | null | undefined;
+  readonly material?: BotMascotMaterial | "brand" | null | undefined;
   readonly allowBlush?: boolean | undefined;
+  readonly handoff?: BotMascotHandoffHint | null | undefined;
+  readonly starTransfer?: BotMascotStarTransfer | null | undefined;
 };
 
 export type BotMascotFrame = {
@@ -644,6 +724,10 @@ export type BotMascotFrame = {
   readonly blinkIntervalMs: number;
   readonly gazeLeadMs: number;
   readonly settleBounceFactor: number;
+  readonly starDeflectionSign: -1 | 1;
+  readonly starDeflectionOffsetPx: number;
+  readonly catchBounceScale: number;
+  readonly hideInPlaceStar: boolean;
   readonly blushOpacity: number;
   readonly size: number;
   readonly yaw: number;
@@ -818,6 +902,28 @@ function clampGaze(value: number | undefined, fallback: number): number {
   return clamp(value, -1, 1);
 }
 
+export function shouldHideBrandInPlaceStar(
+  handoff: BotMascotHandoffHint | null | undefined,
+  starTransfer: BotMascotStarTransfer | null | undefined,
+  botId?: string | null,
+): boolean {
+  if (starTransfer === null || starTransfer === undefined) return false;
+  if (!(starTransfer.progress < 1)) return false;
+  const id = botId?.trim() ?? "";
+  const hasHandoff = handoff !== null && handoff !== undefined;
+  if (id.length === 0 && !hasHandoff) return false;
+  if (id.length > 0 && starTransfer.fromBotId !== id && starTransfer.toBotId !== id) {
+    return false;
+  }
+  if (hasHandoff) {
+    if (handoff.mode !== "transfer") return false;
+    if (!handoff.starVisible) return false;
+    if (!(handoff.progress < 1)) return false;
+    if (handoff.refId !== starTransfer.id) return false;
+  }
+  return true;
+}
+
 export function resolveBotMascotFrame(input: BotMascotFrameInput): BotMascotFrame {
   const shape = SHAPES_BY_ID[input.appearance.shape];
   const glaze = GLAZES_BY_ID[input.appearance.glaze];
@@ -839,6 +945,14 @@ export function resolveBotMascotFrame(input: BotMascotFrameInput): BotMascotFram
   const activityPose = ACTIVITY_POSE_BY_ID[activity];
   const personality = resolveBotMascotPersonality(input.botId);
   const settleBounceFactor = material === "plush" ? personality.plushSettleBounceFactor : 1;
+  const motionCuesEnabled = !reducedMotion;
+  const starDeflectionSign: -1 | 1 = motionCuesEnabled ? personality.starDeflectionSign : 1;
+  const starDeflectionOffsetPx = motionCuesEnabled ? personality.starDeflectionOffsetPx : 0;
+  const catchBounceScale = motionCuesEnabled ? personality.catchBounceScale : 1;
+  const hideInPlaceStar =
+    !reducedMotion &&
+    isBrandStarCMascot(input.appearance) &&
+    shouldHideBrandInPlaceStar(input.handoff, input.starTransfer, input.botId);
   const blushOpacity =
     input.allowBlush === true && (state === "done" || state === "greeting")
       ? material === "plush"
@@ -866,6 +980,10 @@ export function resolveBotMascotFrame(input: BotMascotFrameInput): BotMascotFram
     blinkIntervalMs: personality.blinkIntervalMs,
     gazeLeadMs: personality.gazeLeadMs,
     settleBounceFactor,
+    starDeflectionSign,
+    starDeflectionOffsetPx,
+    catchBounceScale,
+    hideInPlaceStar,
     blushOpacity,
     size,
     yaw,
@@ -963,6 +1081,7 @@ type BotMascotEventCommon = {
   readonly botId: string;
   readonly refId: string;
   readonly atMs: number;
+  readonly eventId?: string | null | undefined;
   readonly partnerBotId?: string | null | undefined;
 };
 
@@ -1076,7 +1195,9 @@ function normalizeBotMascotEvent(
 export function botMascotEventKey(event: BotMascotEvent): string {
   const normalized = normalizeBotMascotEvent(event);
   const kind = normalized === null || normalized.kind === "ignore" ? event.kind : normalized.kind;
-  return `${event.environmentId}:${event.botId}:${event.refId}:${kind}`;
+  const base = `${event.environmentId}:${event.botId}:${event.refId}:${kind}`;
+  const eventId = typeof event.eventId === "string" ? event.eventId.trim() : "";
+  return eventId.length > 0 ? `${base}:${eventId}` : base;
 }
 
 export function botMascotAvatarKey(environmentId: string, botId: string): string {
@@ -1225,10 +1346,6 @@ function isBlockingMascotState(state: BotMascotState): boolean {
   return state === "paused" || state === "failed" || state === "needs-you" || state === "waiting";
 }
 
-function isPausedOrFailedMascotState(state: BotMascotState): boolean {
-  return state === "paused" || state === "failed" || state === "needs-you";
-}
-
 export class BotMascotEventCoordinator {
   private readonly minActivityDwellMs: number;
   private readonly handoffDurationMs: number;
@@ -1310,6 +1427,80 @@ export class BotMascotEventCoordinator {
 
   setVisibleAvatars(visibleAvatars: readonly string[] | null): void {
     this.visibleAvatars = visibleAvatars === null ? null : new Set(visibleAvatars);
+  }
+
+  syncBots(bots: readonly BotMascotCoordinatorBot[], atMs?: number): void {
+    const effectiveAt =
+      atMs !== undefined && Number.isFinite(atMs) ? Math.max(atMs, this.clockAtMs) : this.clockAtMs;
+    for (const bot of bots) {
+      if (bot.environmentId.length === 0 || bot.botId.length === 0) continue;
+      const key = botMascotAvatarKey(bot.environmentId, bot.botId);
+      const incomingState: BotMascotState =
+        typeof bot.state === "string" &&
+        (BOT_MASCOT_STATES as readonly string[]).includes(bot.state)
+          ? bot.state
+          : "idle";
+      const incomingActivity: BotMascotActivity =
+        typeof bot.activity === "string" && isBotMascotActivity(bot.activity)
+          ? bot.activity
+          : "focus";
+      const existing = this.bots.get(key);
+      if (existing === undefined) {
+        this.bots.set(key, {
+          environmentId: bot.environmentId,
+          botId: bot.botId,
+          state: incomingState,
+          activity: incomingActivity,
+          activityStartedAtMs: Number.NEGATIVE_INFINITY,
+          pendingActivity: null,
+          preempted: false,
+          preemptedReason: null,
+          preemptedAtMs: Number.NEGATIVE_INFINITY,
+          lastSignalAtMs: effectiveAt,
+          celebration: null,
+        });
+        continue;
+      }
+      if (incomingState === "paused" || incomingState === "needs-you") {
+        if (existing.state !== incomingState) {
+          existing.state = incomingState;
+          existing.preempted = true;
+          existing.preemptedReason = incomingState;
+          existing.preemptedAtMs = Math.max(existing.preemptedAtMs, effectiveAt);
+          existing.lastSignalAtMs = Math.max(existing.lastSignalAtMs, effectiveAt);
+          existing.activity = "focus";
+          existing.activityStartedAtMs = Number.NEGATIVE_INFINITY;
+          existing.pendingActivity = null;
+          existing.celebration = null;
+          if (
+            this.starTransfer !== null &&
+            this.starTransfer.environmentId === existing.environmentId &&
+            (this.starTransfer.fromBotId === existing.botId ||
+              this.starTransfer.toBotId === existing.botId)
+          ) {
+            this.starTransfer = null;
+          }
+          this.localHints.delete(key);
+        }
+      } else if (incomingState !== "failed" && incomingState !== "waiting") {
+        if (
+          existing.state === "paused" ||
+          existing.state === "needs-you" ||
+          existing.state === "failed" ||
+          existing.state === "waiting"
+        ) {
+          existing.preempted = false;
+          existing.preemptedReason = null;
+          existing.state = existing.celebration !== null ? "done" : incomingState;
+        } else if (
+          existing.celebration === null &&
+          existing.state === "done" &&
+          incomingState !== "done"
+        ) {
+          existing.state = incomingState;
+        }
+      }
+    }
   }
 
   setReducedMotion(reducedMotion: boolean): void {
@@ -1493,7 +1684,9 @@ export class BotMascotEventCoordinator {
 
   private eventKey(event: BotMascotEvent, normalized: NormalizedBotMascotEvent): string {
     const kind = normalized.kind === "ignore" ? event.kind : normalized.kind;
-    return `${event.environmentId}:${event.botId}:${event.refId}:${kind}`;
+    const base = `${event.environmentId}:${event.botId}:${event.refId}:${kind}`;
+    const eventId = typeof event.eventId === "string" ? event.eventId.trim() : "";
+    return eventId.length > 0 ? `${base}:${eventId}` : base;
   }
 
   private refKey(environmentId: string, botId: string, refId: string): string {
@@ -1671,7 +1864,7 @@ export class BotMascotEventCoordinator {
     const refKey = this.refKey(event.environmentId, event.botId, event.refId);
     if (bot.preempted && event.atMs <= bot.preemptedAtMs) return false;
     const existing = this.dispatches.get(refKey);
-    if (existing !== undefined && existing.status !== "pending") return true;
+    if (existing !== undefined) return true;
     const partnerBotId =
       typeof event.partnerBotId === "string" && event.partnerBotId.length > 0
         ? event.partnerBotId
@@ -1688,7 +1881,7 @@ export class BotMascotEventCoordinator {
       bot.preempted = false;
       bot.preemptedReason = null;
     }
-    if (isPausedOrFailedMascotState(bot.state)) return true;
+    if (bot.state === "paused" || bot.state === "needs-you") return true;
     bot.state = "working";
     bot.lastSignalAtMs = Math.max(bot.lastSignalAtMs, event.atMs);
     if (this.reducedMotion) return true;
@@ -1753,8 +1946,9 @@ export class BotMascotEventCoordinator {
       bot.preempted = false;
       bot.preemptedReason = null;
     }
-    if (isPausedOrFailedMascotState(bot.state)) return true;
-    const blockCelebration = isBlockingMascotState(bot.state);
+    const blockCelebration =
+      bot.state === "paused" || bot.state === "needs-you" || bot.state === "waiting";
+    if (bot.state === "paused" || bot.state === "needs-you") return true;
     if (this.reducedMotion) return true;
     const mainVisible = this.isVisible(event.environmentId, event.botId);
     const partnerVisible =
@@ -1816,4 +2010,491 @@ export class BotMascotEventCoordinator {
     this.liveMotion = true;
     return true;
   }
+}
+
+export type BotMascotObservedWorker = {
+  readonly avatarId: string;
+  readonly workerId?: string | null | undefined;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly botId?: string | null | undefined;
+  readonly itemId?: string | null | undefined;
+  readonly delegationId?: string | null | undefined;
+  readonly dispatchRefId?: string | null | undefined;
+  readonly controlState?: string | null | undefined;
+  readonly status?: string | null | undefined;
+  readonly runStatus?: string | null | undefined;
+  readonly latestRunId?: string | null | undefined;
+};
+
+export type BotMascotObservedAction = {
+  readonly actionId: string;
+  readonly commandType: string;
+  readonly status: string;
+  readonly itemId?: string | null | undefined;
+  readonly workerId?: string | null | undefined;
+  readonly delegationId?: string | null | undefined;
+  readonly reportKind?: string | null | undefined;
+  readonly reportConfirmed?: boolean | null | undefined;
+  readonly targetThreadId?: string | null | undefined;
+  readonly runId?: string | null | undefined;
+  readonly createdAt?: string | null | undefined;
+  readonly updatedAt?: string | null | undefined;
+};
+
+export type BotMascotObservedComment = {
+  readonly commentId: string;
+  readonly itemId: string;
+  readonly authorKind: string;
+  readonly authorId?: string | null | undefined;
+  readonly createdAt?: string | null | undefined;
+};
+
+export type BotMascotObservedItem = {
+  readonly id: string;
+  readonly status: string;
+  readonly updatedAt?: string | null | undefined;
+  readonly closedAt?: string | null | undefined;
+};
+
+export type BotMascotObservedWait = {
+  readonly waitId: string;
+  readonly status?: string | null | undefined;
+};
+
+export type BotMascotObservedEventsInput = {
+  readonly environmentId: string;
+  readonly botId: string;
+  readonly botStatus?: string | null | undefined;
+  readonly workers?: ReadonlyArray<BotMascotObservedWorker> | null | undefined;
+  readonly actions?: ReadonlyArray<BotMascotObservedAction> | null | undefined;
+  readonly comments?: ReadonlyArray<BotMascotObservedComment> | null | undefined;
+  readonly items?: ReadonlyArray<BotMascotObservedItem> | null | undefined;
+  readonly waits?: ReadonlyArray<BotMascotObservedWait> | null | undefined;
+  readonly workerIdByThreadKey?: Readonly<Record<string, string>> | null | undefined;
+};
+
+export type BuildBotMascotObservedEventsInput = BotMascotObservedEventsInput;
+
+function trimmedString(value: string | null | undefined): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function normalizedToken(value: string | null | undefined): string {
+  return trimmedString(value).toLowerCase();
+}
+
+function dispatchStatusFromActionStatus(status: string): BotMascotDispatchStatus {
+  switch (normalizedToken(status)) {
+    case "accepted":
+      return "accepted";
+    case "launched":
+      return "launched";
+    case "completed":
+      return "accepted";
+    case "failed":
+      return "failed";
+    case "blocked":
+      return "blocked";
+    case "cancelled":
+    case "canceled":
+      return "cancelled";
+    case "rejected":
+      return "rejected";
+    case "user_taken_over":
+    case "taken-over":
+    case "taken_over":
+      return "user_taken_over";
+    case "planned":
+    case "claimed":
+    case "pending":
+      return "planned";
+    case "dispatched_unknown":
+    case "frozen_unknown":
+    case "unknown_outcome":
+    case "unknown":
+    default:
+      return "unknown_outcome";
+  }
+}
+
+function preemptKindForDispatchStatus(
+  status: BotMascotDispatchStatus,
+): BotMascotPreemptReason | null {
+  switch (status) {
+    case "cancelled":
+    case "rejected":
+      return "cancelled";
+    case "failed":
+    case "blocked":
+      return "failed";
+    case "user_taken_over":
+    case "taken-over":
+      return "taken-over";
+    case "dispatched_unknown":
+    case "frozen_unknown":
+    case "unknown_outcome":
+      return "unknown-outcome";
+    default:
+      return null;
+  }
+}
+
+type ObservedReportResolution =
+  | { readonly kind: "report"; readonly outcome: "success" | "quiet" }
+  | { readonly kind: BotMascotPreemptReason }
+  | { readonly kind: "ignore" };
+
+function resolveObservedReportActionOutcome(
+  action: BotMascotObservedAction,
+): ObservedReportResolution {
+  const status = normalizedToken(action.status);
+  if (status === "cancelled" || status === "canceled" || status === "rejected") {
+    return { kind: "cancelled" };
+  }
+  if (status === "user_taken_over" || status === "taken-over" || status === "taken_over") {
+    return { kind: "taken-over" };
+  }
+  if (
+    status === "dispatched_unknown" ||
+    status === "frozen_unknown" ||
+    status === "unknown" ||
+    status === "unknown_outcome"
+  ) {
+    return { kind: "unknown-outcome" };
+  }
+  if (status === "failed" || status === "blocked") return { kind: "failed" };
+  if (status === "pending" || status === "claimed" || status === "planned") {
+    return { kind: "ignore" };
+  }
+  if (status !== "accepted" && status !== "completed" && status !== "launched") {
+    return { kind: "ignore" };
+  }
+  const reportKind = normalizedToken(action.reportKind);
+  if (reportKind === "failed" || reportKind === "interrupted") return { kind: "failed" };
+  if (reportKind === "cancelled" || reportKind === "canceled" || reportKind === "rejected") {
+    return { kind: "cancelled" };
+  }
+  if (
+    reportKind === "taken_over" ||
+    reportKind === "taken-over" ||
+    reportKind === "user_taken_over"
+  ) {
+    return { kind: "taken-over" };
+  }
+  if (
+    reportKind === "unknown" ||
+    reportKind === "unknown_outcome" ||
+    reportKind === "dispatched_unknown" ||
+    reportKind === "frozen_unknown"
+  ) {
+    return { kind: "unknown-outcome" };
+  }
+  if (reportKind === "completed") {
+    if (action.reportConfirmed !== true) return { kind: "ignore" };
+    return { kind: "report", outcome: "success" };
+  }
+  if (
+    reportKind === "progress" ||
+    reportKind === "needs_input" ||
+    reportKind === "needs-input" ||
+    reportKind === "needsinput"
+  ) {
+    return { kind: "report", outcome: "quiet" };
+  }
+  return { kind: "ignore" };
+}
+
+/**
+ * Derives mascot events only from observed records with explicit correlation: accepted dispatch
+ * actions or active workers with a stable delegation ref, and reports carrying both workerId and
+ * delegationId for a bot-managed worker. Comments and item status never attribute or confirm work.
+ */
+export function buildBotMascotObservedEvents(
+  input: BotMascotObservedEventsInput,
+): BotMascotEvent[] {
+  const environmentId = trimmedString(input.environmentId);
+  const botId = trimmedString(input.botId);
+  if (environmentId.length === 0 || botId.length === 0) return [];
+
+  const events: BotMascotEvent[] = [];
+  const seenEventKeys = new Set<string>();
+  const emittedDispatchRefIds = new Set<string>();
+  const pushEvent = (event: BotMascotEvent): void => {
+    const key = botMascotEventKey(event);
+    if (seenEventKeys.has(key)) return;
+    seenEventKeys.add(key);
+    events.push(event);
+  };
+  const delegationRefId = (delegationId: string): string => `delegation:${delegationId}`;
+
+  const workers = input.workers ?? [];
+  const workerIdByAvatar = new Map<string, string>();
+  for (const worker of workers) {
+    const avatarId = trimmedString(worker.avatarId);
+    const workerId =
+      trimmedString(worker.workerId) ||
+      trimmedString(
+        input.workerIdByThreadKey?.[
+          `${trimmedString(worker.environmentId)}:${trimmedString(worker.threadId)}`
+        ],
+      ) ||
+      trimmedString(
+        input.workerIdByThreadKey?.[`${environmentId}:${trimmedString(worker.threadId)}`],
+      );
+    if (workerId.length > 0 && avatarId.length > 0) workerIdByAvatar.set(avatarId, workerId);
+  }
+  const resolveWorkerId = (worker: BotMascotObservedWorker): string =>
+    trimmedString(worker.workerId) ||
+    workerIdByAvatar.get(trimmedString(worker.avatarId)) ||
+    trimmedString(
+      input.workerIdByThreadKey?.[
+        `${trimmedString(worker.environmentId)}:${trimmedString(worker.threadId)}`
+      ],
+    ) ||
+    trimmedString(
+      input.workerIdByThreadKey?.[`${environmentId}:${trimmedString(worker.threadId)}`],
+    ) ||
+    "";
+  const workerBelongsToBot = (worker: BotMascotObservedWorker): boolean => {
+    const workerBotId = trimmedString(worker.botId);
+    return workerBotId.length === 0 || workerBotId === botId;
+  };
+  const workerForId = (
+    workerId: string | null | undefined,
+  ): BotMascotObservedWorker | undefined => {
+    const id = trimmedString(workerId);
+    if (id.length === 0) return undefined;
+    return workers.find((worker) => workerBelongsToBot(worker) && resolveWorkerId(worker) === id);
+  };
+  const workerForDelegation = (
+    delegationId: string | null | undefined,
+  ): BotMascotObservedWorker | undefined => {
+    const id = trimmedString(delegationId);
+    if (id.length === 0) return undefined;
+    const matches = workers.filter(
+      (worker) => workerBelongsToBot(worker) && trimmedString(worker.delegationId) === id,
+    );
+    if (matches.length === 0) return undefined;
+    const first = matches[0]!;
+    const firstWorkerId = resolveWorkerId(first);
+    return matches.every((worker) => resolveWorkerId(worker) === firstWorkerId) ? first : undefined;
+  };
+  const isTakenOver = (worker: BotMascotObservedWorker): boolean => {
+    const state = normalizedToken(worker.controlState);
+    return state === "user_taken_over" || state === "taken_over" || state === "taken-over";
+  };
+  const isBotManaged = (worker: BotMascotObservedWorker): boolean => {
+    const state = normalizedToken(worker.controlState);
+    return state.length === 0 || state === "bot_managed";
+  };
+
+  const botStatus = normalizedToken(input.botStatus);
+  if (botStatus === "paused" || botStatus === "archived") {
+    pushEvent({
+      kind: "paused",
+      environmentId,
+      botId,
+      refId: `bot-status:${botStatus}`,
+      atMs: 0,
+    });
+  }
+  for (const wait of input.waits ?? []) {
+    if (normalizedToken(wait.status ?? "active") !== "active") continue;
+    pushEvent({
+      kind: "needs-you",
+      environmentId,
+      botId,
+      refId: `wait:${wait.waitId}:needs-you`,
+      atMs: 0,
+    });
+  }
+
+  const itemById = new Map((input.items ?? []).map((item) => [item.id, item] as const));
+  const isCancelledItemStatus = (status: string | null | undefined): boolean => {
+    const token = normalizedToken(status);
+    return token === "canceled" || token === "cancelled";
+  };
+  const isDispatchCommand = (commandType: string): boolean => {
+    const token = normalizedToken(commandType);
+    return token === "worker.dispatch" || token === "bot.worker.dispatch";
+  };
+  const isReportCommand = (commandType: string): boolean => {
+    const token = normalizedToken(commandType);
+    return token === "worker.report" || token === "bot.worker.report";
+  };
+  const dispatchRefFor = (
+    action: BotMascotObservedAction,
+    worker: BotMascotObservedWorker | undefined,
+  ): string => {
+    const delegationId = trimmedString(action.delegationId) || trimmedString(worker?.delegationId);
+    if (delegationId.length > 0) return delegationRefId(delegationId);
+    const dispatchRef = trimmedString(worker?.dispatchRefId);
+    if (dispatchRef.length > 0) return `dispatch:${dispatchRef}`;
+    return `dispatch:${trimmedString(action.actionId)}`;
+  };
+
+  const actions = input.actions ?? [];
+  const dispatchHandledAvatars = new Set<string>();
+  const takenOverHandledAvatars = new Set<string>();
+
+  for (const action of actions) {
+    if (!isDispatchCommand(action.commandType)) continue;
+    const actionWorkerId = trimmedString(action.workerId);
+    const actionDelegationId = trimmedString(action.delegationId);
+    if (actionWorkerId.length === 0 && actionDelegationId.length === 0) continue;
+    const worker =
+      actionWorkerId.length > 0
+        ? workerForId(actionWorkerId)
+        : workerForDelegation(actionDelegationId);
+    if (worker === undefined) continue;
+    const mapped = dispatchStatusFromActionStatus(action.status);
+    if (mapped === "planned") continue;
+    const avatarId = trimmedString(worker.avatarId);
+    if (avatarId.length > 0) dispatchHandledAvatars.add(avatarId);
+    const refId = dispatchRefFor(action, worker);
+    const actionId = trimmedString(action.actionId);
+    const base = {
+      environmentId,
+      botId,
+      refId,
+      ...(actionId.length > 0 ? { eventId: actionId } : {}),
+      atMs: 0,
+    };
+    if (isTakenOver(worker)) {
+      if (avatarId.length > 0) takenOverHandledAvatars.add(avatarId);
+      pushEvent({ kind: "taken-over", ...base });
+      continue;
+    }
+    if (!isBotManaged(worker)) continue;
+    if (mapped === "accepted" || mapped === "launched") {
+      if (emittedDispatchRefIds.has(refId)) continue;
+      emittedDispatchRefIds.add(refId);
+      pushEvent({
+        kind: "dispatch",
+        ...base,
+        status: mapped,
+        partnerBotId: avatarId,
+      });
+      continue;
+    }
+    const preemptKind = preemptKindForDispatchStatus(mapped);
+    if (preemptKind !== null) pushEvent({ kind: preemptKind, ...base });
+  }
+
+  for (const worker of workers) {
+    const avatarId = trimmedString(worker.avatarId);
+    if (avatarId.length === 0) continue;
+    if (!workerBelongsToBot(worker)) continue;
+    if (dispatchHandledAvatars.has(avatarId)) continue;
+    if (isTakenOver(worker)) {
+      if (takenOverHandledAvatars.has(avatarId)) continue;
+      takenOverHandledAvatars.add(avatarId);
+      pushEvent({
+        kind: "taken-over",
+        environmentId,
+        botId,
+        refId: `worker-dispatch:${avatarId}`,
+        atMs: 0,
+      });
+      continue;
+    }
+    if (!isBotManaged(worker)) continue;
+    const delegationId = trimmedString(worker.delegationId);
+    const dispatchRef = trimmedString(worker.dispatchRefId);
+    const refId =
+      delegationId.length > 0
+        ? delegationRefId(delegationId)
+        : dispatchRef.length > 0
+          ? `dispatch:${dispatchRef}`
+          : "";
+    if (refId.length === 0) continue;
+    const status = normalizedToken(worker.status);
+    const runStatus = normalizedToken(worker.runStatus);
+    if (
+      status === "failed" ||
+      status === "cancelled" ||
+      status === "canceled" ||
+      status === "completed"
+    ) {
+      continue;
+    }
+    if (
+      runStatus === "failed" ||
+      runStatus === "completed" ||
+      runStatus === "idle" ||
+      runStatus === "unknown"
+    ) {
+      continue;
+    }
+    const accepted =
+      runStatus === "running" ||
+      (runStatus.length === 0 &&
+        (status === "running" || status === "waiting" || status === "needs_you"));
+    if (!accepted) continue;
+    if (emittedDispatchRefIds.has(refId)) continue;
+    emittedDispatchRefIds.add(refId);
+    const workerId = resolveWorkerId(worker);
+    pushEvent({
+      kind: "dispatch",
+      environmentId,
+      botId,
+      refId,
+      status: "accepted",
+      partnerBotId: avatarId,
+      ...(workerId.length > 0
+        ? { eventId: `worker:${workerId}` }
+        : { eventId: `worker:${avatarId}` }),
+      atMs: 0,
+    });
+  }
+
+  for (const action of actions) {
+    if (!isReportCommand(action.commandType)) continue;
+    const actionWorkerId = trimmedString(action.workerId);
+    const actionDelegationId = trimmedString(action.delegationId);
+    if (actionWorkerId.length === 0 || actionDelegationId.length === 0) continue;
+    const worker = workerForId(actionWorkerId);
+    if (worker === undefined) continue;
+    const statusToken = normalizedToken(action.status);
+    if (statusToken === "pending" || statusToken === "claimed" || statusToken === "planned") {
+      continue;
+    }
+    const refId = delegationRefId(actionDelegationId);
+    const actionId = trimmedString(action.actionId);
+    const base = {
+      environmentId,
+      botId,
+      refId,
+      ...(actionId.length > 0 ? { eventId: actionId } : {}),
+      atMs: 0,
+    };
+    if (isTakenOver(worker)) {
+      const avatarId = trimmedString(worker.avatarId);
+      if (avatarId.length > 0) takenOverHandledAvatars.add(avatarId);
+      pushEvent({ kind: "taken-over", ...base });
+      continue;
+    }
+    if (!isBotManaged(worker)) continue;
+    const itemId = trimmedString(action.itemId) || trimmedString(worker.itemId);
+    if (itemId.length > 0) {
+      const item = itemById.get(itemId);
+      if (item !== undefined && isCancelledItemStatus(item.status)) continue;
+    }
+    const resolution = resolveObservedReportActionOutcome(action);
+    if (resolution.kind === "ignore") continue;
+    if (resolution.kind === "report") {
+      pushEvent({
+        kind: "report",
+        ...base,
+        outcome: resolution.outcome,
+        confirmed: action.reportConfirmed === true,
+        partnerBotId: trimmedString(worker.avatarId),
+      });
+      continue;
+    }
+    pushEvent({ kind: resolution.kind, ...base });
+  }
+
+  return events;
 }

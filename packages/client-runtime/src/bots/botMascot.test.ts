@@ -2,12 +2,14 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   BOT_MASCOT_ACTIVITIES,
+  BOT_MASCOT_BRAND_PRESETS,
   BOT_MASCOT_FACE_ORIGIN,
   BOT_MASCOT_GLAZES,
   BOT_MASCOT_GLAZE_IDS,
   BOT_MASCOT_MATERIALS,
   BOT_MASCOT_SHAPES,
   BOT_MASCOT_SHAPE_IDS,
+  BOT_MASCOT_STAR_C_TOKEN,
   BOT_MASCOT_STATES,
   BOT_MASCOT_VIEWBOX,
   BotMascotEventCoordinator,
@@ -15,25 +17,36 @@ import {
   DEFAULT_BOT_MASCOT_YAW,
   botMascotAvatarKey,
   botMascotEventKey,
+  brandStarCMascotAppearance,
+  buildBotMascotObservedEvents,
   defaultBotMascotAppearance,
   environmentSupportsBots,
   filterBotCapableEnvironments,
   getBotMascotGlaze,
   getBotMascotShape,
   isBotMascotActivity,
+  isBotMascotBrandPreset,
   isBotMascotMaterial,
+  isBrandStarCMascot,
   parseBotMascot,
   resolveBotMascotActivityFromTurnItem,
   resolveBotMascotFrame,
   resolveBotMascotPersonality,
   resolveBotMascotState,
   serializeBotMascot,
+  shouldHideBrandInPlaceStar,
   type BotMascotActivity,
   type BotMascotAppearance,
   type BotMascotBadgeTone,
   type BotMascotEvent,
   type BotMascotEyeKind,
+  type BotMascotHandoffHint,
   type BotMascotMaterial,
+  type BotMascotObservedAction,
+  type BotMascotObservedEventsInput,
+  type BotMascotObservedItem,
+  type BotMascotObservedWorker,
+  type BotMascotStarTransfer,
   type BotMascotState,
 } from "./index.ts";
 
@@ -44,9 +57,17 @@ const APPEARANCE: BotMascotAppearance = {
 };
 
 describe("Matte Ceramic mascot shapes and glazes", () => {
-  it("exposes all six Ceramic silhouettes with exact viewBox and glaze paths", () => {
-    expect(BOT_MASCOT_SHAPE_IDS).toEqual(["cube", "dumpling", "cloud", "drop", "onigiri", "bear"]);
-    expect(BOT_MASCOT_SHAPES).toHaveLength(6);
+  it("exposes all seven Ceramic silhouettes with exact viewBox and glaze paths", () => {
+    expect(BOT_MASCOT_SHAPE_IDS).toEqual([
+      "cube",
+      "dumpling",
+      "cloud",
+      "drop",
+      "onigiri",
+      "bear",
+      "poop",
+    ]);
+    expect(BOT_MASCOT_SHAPES).toHaveLength(7);
     expect(BOT_MASCOT_SHAPES.map((shape) => shape.id)).toEqual([...BOT_MASCOT_SHAPE_IDS]);
 
     const bodyPaths = new Set<string>();
@@ -73,7 +94,7 @@ describe("Matte Ceramic mascot shapes and glazes", () => {
       expect(shape.pip.y).toBeLessThan(128);
       expect(getBotMascotShape(shape.id)).toBe(shape);
     }
-    expect(bodyPaths.size).toBe(6);
+    expect(bodyPaths.size).toBe(7);
   });
 
   it("keeps every status pip clear of the eyes, including the bear silhouette", () => {
@@ -165,7 +186,9 @@ describe("defaultBotMascotAppearance", () => {
     const looks = Array.from({ length: 256 }, (_, index) =>
       defaultBotMascotAppearance(`bot_${index}`),
     );
-    expect(new Set(looks.map((look) => look.shape))).toEqual(new Set(BOT_MASCOT_SHAPE_IDS));
+    expect(new Set(looks.map((look) => look.shape))).toEqual(
+      new Set(["cube", "dumpling", "cloud", "drop", "onigiri", "bear"]),
+    );
     expect(new Set(looks.map((look) => look.glaze))).toEqual(new Set(BOT_MASCOT_GLAZE_IDS));
   });
 });
@@ -539,7 +562,15 @@ describe("bot capabilities helpers", () => {
 describe("Honey Plush material compatibility", () => {
   it("keeps the production material list, shape order, and glaze order", () => {
     expect(BOT_MASCOT_MATERIALS).toEqual(["ceramic", "plush"]);
-    expect(BOT_MASCOT_SHAPE_IDS).toEqual(["cube", "dumpling", "cloud", "drop", "onigiri", "bear"]);
+    expect(BOT_MASCOT_SHAPE_IDS).toEqual([
+      "cube",
+      "dumpling",
+      "cloud",
+      "drop",
+      "onigiri",
+      "bear",
+      "poop",
+    ]);
     expect(BOT_MASCOT_GLAZE_IDS).toEqual([
       "ivory",
       "celadon",
@@ -1462,6 +1493,1384 @@ describe("BotMascotEventCoordinator", () => {
     expect(late.starTransfer).toBeNull();
     expect(
       late.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration,
+    ).toBeNull();
+  });
+
+  it("lets a real dispatch fly after a failed report or failed preempt without reloading", () => {
+    for (const mode of ["report", "preempt"] as const) {
+      const coordinator = makeCoordinator();
+      coordinator.dispatch(dispatchEvent("d_fail", 100));
+      if (mode === "report") {
+        coordinator.dispatch(reportEvent("d_fail", 200, "failed", true));
+      } else {
+        coordinator.dispatch(preemptEvent("failed", "d_fail", 200));
+      }
+      const failed = coordinator.snapshot(200);
+      expect(failed.starTransfer).toBeNull();
+      const failedMain = failed.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+      expect(failedMain?.state).toBe("failed");
+      expect(failedMain?.preempted).toBe(true);
+
+      coordinator.dispatch(dispatchEvent("d_after_fail", 300));
+      const recovered = coordinator.snapshot(300);
+      expect(recovered.starTransfer?.id).toBe(
+        `${COORDINATOR_ENV}:${COORDINATOR_MAIN}:d_after_fail`,
+      );
+      expect(recovered.starTransfer?.direction).toBe("to-worker");
+      const workingMain = recovered.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+      expect(workingMain?.state).toBe("working");
+      expect(workingMain?.preempted).toBe(false);
+
+      coordinator.dispatch(reportEvent("d_after_fail", 1200, "success", true));
+      const returned = coordinator.snapshot(1200);
+      expect(returned.starTransfer?.direction).toBe("to-main");
+      expect(
+        returned.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration?.refId,
+      ).toBe("d_after_fail");
+    }
+  });
+
+  it("blocks dispatch while needs-you is active and resumes after syncBots clears it", () => {
+    const coordinator = makeCoordinator();
+    coordinator.syncBots(
+      [
+        {
+          environmentId: COORDINATOR_ENV,
+          botId: COORDINATOR_MAIN,
+          state: "needs-you",
+          activity: "focus",
+        },
+        {
+          environmentId: COORDINATOR_ENV,
+          botId: COORDINATOR_WORKER,
+          state: "working",
+          activity: "focus",
+        },
+      ],
+      100,
+    );
+    const waiting = coordinator.snapshot(100);
+    const waitingMain = waiting.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(waitingMain?.state).toBe("needs-you");
+    expect(waitingMain?.preempted).toBe(true);
+    expect(waitingMain?.preemptedReason).toBe("needs-you");
+
+    coordinator.dispatch(dispatchEvent("d_needs", 200));
+    const blocked = coordinator.snapshot(200);
+    expect(blocked.starTransfer).toBeNull();
+    expect(blocked.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.state).toBe(
+      "needs-you",
+    );
+
+    coordinator.syncBots(
+      [
+        {
+          environmentId: COORDINATOR_ENV,
+          botId: COORDINATOR_MAIN,
+          state: "idle",
+          activity: "focus",
+        },
+        {
+          environmentId: COORDINATOR_ENV,
+          botId: COORDINATOR_WORKER,
+          state: "working",
+          activity: "focus",
+        },
+      ],
+      300,
+    );
+    const cleared = coordinator.snapshot(300);
+    const clearedMain = cleared.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(clearedMain?.state).toBe("idle");
+    expect(clearedMain?.preempted).toBe(false);
+    expect(clearedMain?.preemptedReason).toBeNull();
+
+    coordinator.dispatch(dispatchEvent("d_after_needs", 400));
+    const resumed = coordinator.snapshot(400);
+    expect(resumed.starTransfer?.id).toBe(`${COORDINATOR_ENV}:${COORDINATOR_MAIN}:d_after_needs`);
+    expect(resumed.starTransfer?.direction).toBe("to-worker");
+    expect(resumed.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.state).toBe(
+      "working",
+    );
+  });
+
+  it("preempts an in-flight star when syncBots re-enters paused after a resume", () => {
+    const coordinator = makeCoordinator();
+    const botsFor = (state: BotMascotState) => [
+      {
+        environmentId: COORDINATOR_ENV,
+        botId: COORDINATOR_MAIN,
+        state,
+        activity: "focus" as const,
+      },
+      {
+        environmentId: COORDINATOR_ENV,
+        botId: COORDINATOR_WORKER,
+        state: "working" as const,
+        activity: "focus" as const,
+      },
+    ];
+    coordinator.syncBots(botsFor("paused"), 100);
+    expect(
+      coordinator.snapshot(100).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.state,
+    ).toBe("paused");
+
+    coordinator.syncBots(botsFor("idle"), 200);
+    const resumed = coordinator.snapshot(200);
+    const resumedMain = resumed.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(resumedMain?.state).toBe("idle");
+    expect(resumedMain?.preempted).toBe(false);
+
+    coordinator.dispatch(dispatchEvent("d_paused_cycle", 300));
+    const flying = coordinator.snapshot(300);
+    expect(flying.starTransfer?.id).toBe(`${COORDINATOR_ENV}:${COORDINATOR_MAIN}:d_paused_cycle`);
+
+    coordinator.syncBots(botsFor("paused"), 400);
+    const preempted = coordinator.snapshot(400);
+    expect(preempted.starTransfer).toBeNull();
+    const preemptedMain = preempted.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(preemptedMain?.state).toBe("paused");
+    expect(preemptedMain?.preempted).toBe(true);
+    expect(preemptedMain?.preemptedReason).toBe("paused");
+
+    coordinator.syncBots(botsFor("paused"), 500);
+    const repeated = coordinator.snapshot(500);
+    const repeatedMain = repeated.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)];
+    expect(repeatedMain?.state).toBe("paused");
+    expect(repeatedMain?.preempted).toBe(true);
+    expect(repeatedMain?.preemptedReason).toBe("paused");
+  });
+});
+
+describe("Chaos brand Star-C preset", () => {
+  it("keeps legacy shapes and fixed Bot ID hashes byte-identical", () => {
+    expect(BOT_MASCOT_BRAND_PRESETS).toEqual(["star-c"]);
+    expect(BOT_MASCOT_STAR_C_TOKEN).toBe("brand:star-c");
+    expect(isBotMascotBrandPreset("star-c")).toBe(true);
+    expect(isBotMascotBrandPreset("STAR-C")).toBe(false);
+    expect(isBotMascotBrandPreset("other")).toBe(false);
+    expect(BOT_MASCOT_SHAPE_IDS).toEqual([
+      "cube",
+      "dumpling",
+      "cloud",
+      "drop",
+      "onigiri",
+      "bear",
+      "poop",
+    ]);
+    expect(parseBotMascot("ceramic:poop:apricot", "bot_poop")).toEqual({
+      kind: "ceramic",
+      shape: "poop",
+      glaze: "apricot",
+    });
+    expect(parseBotMascot("plush:poop:celadon", "bot_poop")).toEqual({
+      kind: "plush",
+      shape: "poop",
+      glaze: "celadon",
+    });
+    expect(defaultBotMascotAppearance("bot_alpha")).toEqual({
+      kind: "ceramic",
+      shape: "drop",
+      glaze: "sky",
+    });
+    expect(defaultBotMascotAppearance("bot_beta")).toEqual({
+      kind: "ceramic",
+      shape: "bear",
+      glaze: "tangerine",
+    });
+    expect(defaultBotMascotAppearance("chaos")).toEqual({
+      kind: "ceramic",
+      shape: "bear",
+      glaze: "obsidian",
+    });
+    expect(defaultBotMascotAppearance("bot_0")).toEqual({
+      kind: "ceramic",
+      shape: "bear",
+      glaze: "tangerine",
+    });
+    expect(defaultBotMascotAppearance("bot_legacy")).toEqual({
+      kind: "ceramic",
+      shape: "cube",
+      glaze: "tangerine",
+    });
+    expect(defaultBotMascotAppearance("bot_plush_default")).toEqual({
+      kind: "ceramic",
+      shape: "drop",
+      glaze: "lavender",
+    });
+  });
+
+  it("builds brand:star-c with safe shape and glaze fallbacks", () => {
+    const appearance = brandStarCMascotAppearance("bot_alpha");
+    expect(appearance).toEqual({
+      kind: "brand",
+      preset: "star-c",
+      shape: "drop",
+      glaze: "sky",
+    });
+    expect(brandStarCMascotAppearance()).toEqual({
+      kind: "brand",
+      preset: "star-c",
+      shape: "onigiri",
+      glaze: "sky",
+    });
+    expect(isBrandStarCMascot(appearance)).toBe(true);
+    expect(isBrandStarCMascot({ kind: "brand", shape: "cube", glaze: "ivory" })).toBe(true);
+    expect(isBrandStarCMascot({ kind: "ceramic", shape: "cube", glaze: "ivory" })).toBe(false);
+    expect(isBrandStarCMascot(null)).toBe(false);
+    expect(isBrandStarCMascot(undefined)).toBe(false);
+  });
+
+  it("roundtrips brand:star-c and preserves ceramic, plush, emoji, and unknown fallbacks", () => {
+    const botId = "bot_brand_parse";
+    const brand = brandStarCMascotAppearance(botId);
+    expect(serializeBotMascot(brand)).toBe("brand:star-c");
+    expect(serializeBotMascot({ kind: "brand", shape: "cube", glaze: "ivory" })).toBe(
+      "brand:star-c",
+    );
+    expect(parseBotMascot("brand:star-c", botId)).toEqual(brand);
+    expect(parseBotMascot("  BRAND : Star-C  ", botId)).toEqual(brand);
+    expect(parseBotMascot(serializeBotMascot(brand), "other_bot")).toEqual(
+      brandStarCMascotAppearance("other_bot"),
+    );
+    expect(parseBotMascot("ceramic:cube:ivory", botId)).toEqual({
+      kind: "ceramic",
+      shape: "cube",
+      glaze: "ivory",
+    });
+    expect(parseBotMascot("plush: Bear : Tangerine ", botId)).toEqual({
+      kind: "plush",
+      shape: "bear",
+      glaze: "tangerine",
+    });
+    const fallback = defaultBotMascotAppearance(botId);
+    expect(parseBotMascot("🦊", botId)).toEqual({ ...fallback, customEmoji: "🦊" });
+    for (const raw of [
+      null,
+      undefined,
+      "",
+      "brand:",
+      "brand:unknown",
+      "brand:star-c:extra",
+      "brand:cube:ivory",
+      "ceramic:unknown:ivory",
+      "silk:cube:ivory",
+      "unknown",
+    ]) {
+      expect(parseBotMascot(raw, botId)).toEqual(fallback);
+    }
+  });
+
+  it("runs brand Star-C through the same state, physics, and deterministic personality path", () => {
+    const botId = "bot_alpha";
+    const brand = brandStarCMascotAppearance(botId);
+    const ceramicEquivalent: BotMascotAppearance = {
+      kind: "ceramic",
+      shape: brand.shape,
+      glaze: brand.glaze,
+    };
+    const personality = resolveBotMascotPersonality(botId);
+    expect(personality.starDeflectionSign === -1 || personality.starDeflectionSign === 1).toBe(
+      true,
+    );
+    expect(personality.starDeflectionOffsetPx).toBeGreaterThanOrEqual(0.6);
+    expect(personality.starDeflectionOffsetPx).toBeLessThanOrEqual(2);
+    expect(personality.catchBounceScale).toBeGreaterThanOrEqual(0.85);
+    expect(personality.catchBounceScale).toBeLessThanOrEqual(1.2);
+    expect(resolveBotMascotPersonality(botId)).toEqual(personality);
+    for (const state of BOT_MASCOT_STATES) {
+      const brandFrame = resolveBotMascotFrame({
+        appearance: brand,
+        state,
+        size: 72,
+        yaw: 0.4,
+        pitch: -0.2,
+        activity: "reading",
+        botId,
+      });
+      const ceramicFrame = resolveBotMascotFrame({
+        appearance: ceramicEquivalent,
+        state,
+        size: 72,
+        yaw: 0.4,
+        pitch: -0.2,
+        activity: "reading",
+        botId,
+      });
+      expect(brandFrame.material).toBe("ceramic");
+      expect(brandFrame.eyeKind).toBe(ceramicFrame.eyeKind);
+      expect(brandFrame.badgeTone).toBe(ceramicFrame.badgeTone);
+      expect(brandFrame.nearEye).toEqual(ceramicFrame.nearEye);
+      expect(brandFrame.farEye).toEqual(ceramicFrame.farEye);
+      expect(brandFrame.bodyTiltDeg).toBe(ceramicFrame.bodyTiltDeg);
+      expect(brandFrame.bodyOffsetX).toBe(ceramicFrame.bodyOffsetX);
+      expect(brandFrame.bodyOffsetY).toBe(ceramicFrame.bodyOffsetY);
+      expect(brandFrame.faceOffsetX).toBe(ceramicFrame.faceOffsetX);
+      expect(brandFrame.faceOffsetY).toBe(ceramicFrame.faceOffsetY);
+      expect(brandFrame.faceTiltDeg).toBe(ceramicFrame.faceTiltDeg);
+      expect(brandFrame.settleBounceFactor).toBe(ceramicFrame.settleBounceFactor);
+      expect(brandFrame.blinkIntervalMs).toBe(personality.blinkIntervalMs);
+      expect(brandFrame.gazeLeadMs).toBe(personality.gazeLeadMs);
+      expect(brandFrame.starDeflectionSign).toBe(personality.starDeflectionSign);
+      expect(brandFrame.starDeflectionOffsetPx).toBe(personality.starDeflectionOffsetPx);
+      expect(brandFrame.catchBounceScale).toBe(personality.catchBounceScale);
+      expect(brandFrame.personality).toEqual(personality);
+    }
+  });
+
+  it("keeps Chaos personality cues deterministic, varied, and disabled under reduced motion", () => {
+    const neutral = resolveBotMascotPersonality(undefined);
+    expect(neutral.starDeflectionSign).toBe(1);
+    expect(neutral.starDeflectionOffsetPx).toBe(0);
+    expect(neutral.catchBounceScale).toBe(1);
+    const personalities = Array.from({ length: 64 }, (_, index) =>
+      resolveBotMascotPersonality(`bot_chaos_${index}`),
+    );
+    expect(new Set(personalities.map((item) => item.starDeflectionSign)).size).toBe(2);
+    expect(new Set(personalities.map((item) => item.starDeflectionOffsetPx)).size).toBeGreaterThan(
+      1,
+    );
+    expect(new Set(personalities.map((item) => item.catchBounceScale)).size).toBeGreaterThan(1);
+    for (const personality of personalities) {
+      expect(personality.starDeflectionOffsetPx).toBeGreaterThanOrEqual(0.6);
+      expect(personality.starDeflectionOffsetPx).toBeLessThanOrEqual(2);
+      expect(personality.catchBounceScale).toBeGreaterThanOrEqual(0.85);
+      expect(personality.catchBounceScale).toBeLessThanOrEqual(1.2);
+    }
+    const appearance = brandStarCMascotAppearance("bot_chaos_1");
+    const active = resolveBotMascotFrame({
+      appearance,
+      state: "working",
+      size: 72,
+      botId: "bot_chaos_1",
+    });
+    const reduced = resolveBotMascotFrame({
+      appearance,
+      state: "working",
+      size: 72,
+      botId: "bot_chaos_1",
+      reducedMotion: true,
+    });
+    expect(active.starDeflectionOffsetPx).toBeGreaterThan(0);
+    expect(reduced.starDeflectionSign).toBe(1);
+    expect(reduced.starDeflectionOffsetPx).toBe(0);
+    expect(reduced.catchBounceScale).toBe(1);
+  });
+
+  it("hides the in-place brand star only while a cross-avatar transfer is in flight", () => {
+    const handoff: BotMascotHandoffHint = {
+      refId: "delegation:d1",
+      mode: "transfer",
+      direction: "to-worker",
+      role: "sender",
+      startedAtMs: 100,
+      durationMs: 900,
+      progress: 0.25,
+      partnerVisible: true,
+      starVisible: true,
+      reactionDelayMs: 0,
+    };
+    const transfer: BotMascotStarTransfer = {
+      id: "delegation:d1",
+      environmentId: COORDINATOR_ENV,
+      fromBotId: COORDINATOR_MAIN,
+      toBotId: COORDINATOR_WORKER,
+      direction: "to-worker",
+      startedAtMs: 100,
+      durationMs: 900,
+      progress: 0.25,
+    };
+    expect(shouldHideBrandInPlaceStar(null, null, COORDINATOR_MAIN)).toBe(false);
+    expect(shouldHideBrandInPlaceStar(handoff, transfer, COORDINATOR_MAIN)).toBe(true);
+    expect(shouldHideBrandInPlaceStar(handoff, transfer, COORDINATOR_WORKER)).toBe(true);
+    expect(shouldHideBrandInPlaceStar(handoff, transfer, "bot_other")).toBe(false);
+    expect(
+      shouldHideBrandInPlaceStar({ ...handoff, mode: "local-hint" }, transfer, COORDINATOR_MAIN),
+    ).toBe(false);
+    expect(
+      shouldHideBrandInPlaceStar({ ...handoff, starVisible: false }, transfer, COORDINATOR_MAIN),
+    ).toBe(false);
+    expect(
+      shouldHideBrandInPlaceStar({ ...handoff, progress: 1 }, transfer, COORDINATOR_MAIN),
+    ).toBe(false);
+    expect(
+      shouldHideBrandInPlaceStar(
+        { ...handoff, refId: "delegation:other" },
+        transfer,
+        COORDINATOR_MAIN,
+      ),
+    ).toBe(false);
+    expect(
+      shouldHideBrandInPlaceStar(handoff, { ...transfer, progress: 1 }, COORDINATOR_MAIN),
+    ).toBe(false);
+
+    const coordinator = makeCoordinator();
+    coordinator.dispatch(dispatchEvent("d_star_c", 100));
+    const outbound = coordinator.snapshot(100);
+    const mainHandoff =
+      outbound.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.handoff ?? null;
+    const workerHandoff =
+      outbound.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_WORKER)]?.handoff ?? null;
+    const brandMain = brandStarCMascotAppearance(COORDINATOR_MAIN);
+    const brandWorker = brandStarCMascotAppearance(COORDINATOR_WORKER);
+    const mainFrame = resolveBotMascotFrame({
+      appearance: brandMain,
+      state: "working",
+      size: 72,
+      botId: COORDINATOR_MAIN,
+      handoff: mainHandoff,
+      starTransfer: outbound.starTransfer,
+    });
+    const workerFrame = resolveBotMascotFrame({
+      appearance: brandWorker,
+      state: "working",
+      size: 72,
+      botId: COORDINATOR_WORKER,
+      handoff: workerHandoff,
+      starTransfer: outbound.starTransfer,
+    });
+    const unrelatedFrame = resolveBotMascotFrame({
+      appearance: brandStarCMascotAppearance("bot_other"),
+      state: "idle",
+      size: 72,
+      botId: "bot_other",
+      handoff: null,
+      starTransfer: outbound.starTransfer,
+    });
+    const ceramicFrame = resolveBotMascotFrame({
+      appearance: APPEARANCE,
+      state: "working",
+      size: 72,
+      botId: COORDINATOR_MAIN,
+      handoff: mainHandoff,
+      starTransfer: outbound.starTransfer,
+    });
+    const idleFrame = resolveBotMascotFrame({
+      appearance: brandMain,
+      state: "idle",
+      size: 72,
+      botId: COORDINATOR_MAIN,
+    });
+    const reducedFrame = resolveBotMascotFrame({
+      appearance: brandMain,
+      state: "working",
+      size: 72,
+      botId: COORDINATOR_MAIN,
+      handoff: mainHandoff,
+      starTransfer: outbound.starTransfer,
+      reducedMotion: true,
+    });
+    expect(mainFrame.hideInPlaceStar).toBe(true);
+    expect(workerFrame.hideInPlaceStar).toBe(true);
+    expect(unrelatedFrame.hideInPlaceStar).toBe(false);
+    expect(ceramicFrame.hideInPlaceStar).toBe(false);
+    expect(idleFrame.hideInPlaceStar).toBe(false);
+    expect(reducedFrame.hideInPlaceStar).toBe(false);
+
+    const landed = coordinator.snapshot(1000);
+    expect(landed.starTransfer).toBeNull();
+    const landedFrame = resolveBotMascotFrame({
+      appearance: brandMain,
+      state: "working",
+      size: 72,
+      botId: COORDINATOR_MAIN,
+      handoff: landed.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.handoff ?? null,
+      starTransfer: landed.starTransfer,
+    });
+    expect(landedFrame.hideInPlaceStar).toBe(false);
+
+    const localCoordinator = makeCoordinator({}, { visibleAvatars: [COORDINATOR_MAIN] });
+    localCoordinator.dispatch(dispatchEvent("d_star_c_local", 100));
+    const localSnapshot = localCoordinator.snapshot(100);
+    const localFrame = resolveBotMascotFrame({
+      appearance: brandMain,
+      state: "working",
+      size: 72,
+      botId: COORDINATOR_MAIN,
+      handoff:
+        localSnapshot.bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.handoff ?? null,
+      starTransfer: localSnapshot.starTransfer,
+    });
+    expect(localFrame.hideInPlaceStar).toBe(false);
+  });
+});
+
+describe("buildBotMascotObservedEvents attribution", () => {
+  const OBSERVED_ENV = "env_observed";
+  const OBSERVED_BOT = "bot_observed_main";
+  const workerA: BotMascotObservedWorker = {
+    avatarId: "worker:worker-a",
+    workerId: "worker-a",
+    botId: OBSERVED_BOT,
+    environmentId: OBSERVED_ENV,
+    threadId: "thread-a",
+    controlState: "bot_managed",
+    status: "running",
+    runStatus: "running",
+    delegationId: "delegation-a",
+  };
+  const workerB: BotMascotObservedWorker = {
+    avatarId: "worker:worker-b",
+    workerId: "worker-b",
+    botId: OBSERVED_BOT,
+    environmentId: OBSERVED_ENV,
+    threadId: "thread-b",
+    controlState: "bot_managed",
+    status: "running",
+    runStatus: "running",
+    delegationId: "delegation-b",
+  };
+  const observedWorker = (
+    overrides: Partial<BotMascotObservedWorker> = {},
+  ): BotMascotObservedWorker => ({
+    avatarId: "worker:worker-a",
+    workerId: "worker-a",
+    botId: OBSERVED_BOT,
+    environmentId: OBSERVED_ENV,
+    threadId: "thread-a",
+    controlState: "bot_managed",
+    status: "running",
+    runStatus: "running",
+    ...overrides,
+  });
+  const dispatchAction = (
+    overrides: Partial<BotMascotObservedAction> = {},
+  ): BotMascotObservedAction => ({
+    actionId: "dispatch-a",
+    commandType: "bot.worker.dispatch",
+    status: "accepted",
+    workerId: "worker-a",
+    delegationId: "delegation-a",
+    targetThreadId: "thread-a",
+    ...overrides,
+  });
+  const reportAction = (
+    overrides: Partial<BotMascotObservedAction> = {},
+  ): BotMascotObservedAction => ({
+    actionId: "report-a",
+    commandType: "worker.report",
+    status: "accepted",
+    workerId: "worker-a",
+    delegationId: "delegation-a",
+    reportKind: "completed",
+    reportConfirmed: true,
+    ...overrides,
+  });
+  const observedItem = (id: string, status: string): BotMascotObservedItem => ({ id, status });
+
+  it("attributes concurrent out-of-order Worker A and Worker B reports without cross-wire", () => {
+    const input: BotMascotObservedEventsInput = {
+      environmentId: OBSERVED_ENV,
+      botId: OBSERVED_BOT,
+      workers: [workerA, workerB],
+      items: [observedItem("item-a", "done"), observedItem("item-b", "done")],
+      comments: [
+        {
+          commentId: "comment-b-wrong",
+          itemId: "item-b",
+          authorKind: "worker",
+          authorId: "worker-b",
+        },
+        {
+          commentId: "comment-a-unrelated",
+          itemId: "item-a",
+          authorKind: "worker",
+          authorId: "worker-a",
+        },
+      ],
+      actions: [
+        dispatchAction({
+          actionId: "dispatch-a",
+          workerId: "worker-a",
+          delegationId: "delegation-a",
+        }),
+        dispatchAction({
+          actionId: "dispatch-b",
+          status: "completed",
+          workerId: "worker-b",
+          delegationId: "delegation-b",
+          itemId: "item-b",
+        }),
+        dispatchAction({
+          actionId: "dispatch-a",
+          status: "completed",
+          workerId: "worker-a",
+          delegationId: "delegation-a",
+        }),
+        reportAction({
+          actionId: "report-b-1",
+          workerId: "worker-b",
+          delegationId: "delegation-b",
+          itemId: "item-b",
+        }),
+        reportAction({
+          actionId: "report-b-1",
+          status: "completed",
+          workerId: "worker-b",
+          delegationId: "delegation-b",
+          itemId: "item-b",
+        }),
+        reportAction({
+          actionId: "report-a-1",
+          workerId: "worker-a",
+          delegationId: "delegation-a",
+          itemId: "item-a",
+        }),
+        reportAction({
+          actionId: "report-a-1",
+          status: "completed",
+          workerId: "worker-a",
+          delegationId: "delegation-a",
+          itemId: "item-a",
+        }),
+      ],
+    };
+    const events = buildBotMascotObservedEvents(input);
+    expect(events).toEqual([
+      expect.objectContaining({
+        kind: "dispatch",
+        refId: "delegation:delegation-a",
+        eventId: "dispatch-a",
+        status: "accepted",
+        partnerBotId: "worker:worker-a",
+      }),
+      expect.objectContaining({
+        kind: "dispatch",
+        refId: "delegation:delegation-b",
+        eventId: "dispatch-b",
+        status: "accepted",
+        partnerBotId: "worker:worker-b",
+      }),
+      expect.objectContaining({
+        kind: "report",
+        refId: "delegation:delegation-b",
+        eventId: "report-b-1",
+        outcome: "success",
+        confirmed: true,
+        partnerBotId: "worker:worker-b",
+      }),
+      expect.objectContaining({
+        kind: "report",
+        refId: "delegation:delegation-a",
+        eventId: "report-a-1",
+        outcome: "success",
+        confirmed: true,
+        partnerBotId: "worker:worker-a",
+      }),
+    ]);
+    expect(events.filter((event) => event.kind === "report")).toHaveLength(2);
+    expect(
+      events.some((event) => event.kind === "dispatch" && event.eventId === "report-b-1"),
+    ).toBe(false);
+
+    const coordinator = new BotMascotEventCoordinator();
+    coordinator.hydrate({
+      atMs: 0,
+      bots: [
+        {
+          environmentId: OBSERVED_ENV,
+          botId: OBSERVED_BOT,
+          state: "working",
+          activity: "focus",
+        },
+        {
+          environmentId: OBSERVED_ENV,
+          botId: "worker:worker-a",
+          state: "working",
+          activity: "focus",
+        },
+        {
+          environmentId: OBSERVED_ENV,
+          botId: "worker:worker-b",
+          state: "working",
+          activity: "focus",
+        },
+      ],
+    });
+    const [dispatchA, dispatchB, reportB, reportA] = events as [
+      BotMascotEvent,
+      BotMascotEvent,
+      BotMascotEvent,
+      BotMascotEvent,
+    ];
+    coordinator.dispatch({ ...dispatchA, atMs: 100 });
+    expect(coordinator.snapshot(100).starTransfer?.toBotId).toBe("worker:worker-a");
+    coordinator.dispatch({ ...dispatchB, atMs: 1100 });
+    expect(coordinator.snapshot(1100).starTransfer?.toBotId).toBe("worker:worker-b");
+    coordinator.dispatch({ ...reportB, atMs: 2100 });
+    const returningB = coordinator.snapshot(2100);
+    expect(returningB.starTransfer?.fromBotId).toBe("worker:worker-b");
+    expect(returningB.starTransfer?.toBotId).toBe(OBSERVED_BOT);
+    expect(
+      returningB.bots[botMascotAvatarKey(OBSERVED_ENV, OBSERVED_BOT)]?.celebration?.refId,
+    ).toBe("delegation:delegation-b");
+    coordinator.dispatch({ ...reportA, atMs: 3100 });
+    const returningA = coordinator.snapshot(3100);
+    expect(returningA.starTransfer?.fromBotId).toBe("worker:worker-a");
+    expect(returningA.starTransfer?.toBotId).toBe(OBSERVED_BOT);
+    expect(
+      returningA.bots[botMascotAvatarKey(OBSERVED_ENV, OBSERVED_BOT)]?.celebration?.refId,
+    ).toBe("delegation:delegation-a");
+  });
+
+  it("fires sequential delegations on the same worker with distinct delegationIds", () => {
+    const sharedWorker = observedWorker({ delegationId: "delegation-1" });
+    const input: BotMascotObservedEventsInput = {
+      environmentId: OBSERVED_ENV,
+      botId: OBSERVED_BOT,
+      workers: [sharedWorker],
+      actions: [
+        dispatchAction({ actionId: "dispatch-1", delegationId: "delegation-1" }),
+        dispatchAction({ actionId: "dispatch-2", delegationId: "delegation-2" }),
+        reportAction({ actionId: "report-1", delegationId: "delegation-1" }),
+        reportAction({ actionId: "report-2", delegationId: "delegation-2" }),
+      ],
+    };
+    const events = buildBotMascotObservedEvents(input);
+    expect(events).toHaveLength(4);
+    expect(events.map((event) => [event.kind, event.refId, event.partnerBotId])).toEqual([
+      ["dispatch", "delegation:delegation-1", "worker:worker-a"],
+      ["dispatch", "delegation:delegation-2", "worker:worker-a"],
+      ["report", "delegation:delegation-1", "worker:worker-a"],
+      ["report", "delegation:delegation-2", "worker:worker-a"],
+    ]);
+    expect(
+      events
+        .filter((event) => event.kind === "report")
+        .map((event) => (event.kind === "report" ? event.outcome : null)),
+    ).toEqual(["success", "success"]);
+
+    const coordinator = new BotMascotEventCoordinator();
+    coordinator.hydrate({
+      atMs: 0,
+      bots: [
+        {
+          environmentId: OBSERVED_ENV,
+          botId: OBSERVED_BOT,
+          state: "working",
+          activity: "focus",
+        },
+        {
+          environmentId: OBSERVED_ENV,
+          botId: "worker:worker-a",
+          state: "working",
+          activity: "focus",
+        },
+      ],
+    });
+    const [dispatch1, dispatch2, report1, report2] = events as [
+      BotMascotEvent,
+      BotMascotEvent,
+      BotMascotEvent,
+      BotMascotEvent,
+    ];
+    coordinator.dispatch({ ...dispatch1, atMs: 100 });
+    coordinator.dispatch({ ...report1, atMs: 1100 });
+    expect(
+      coordinator.snapshot(1100).bots[botMascotAvatarKey(OBSERVED_ENV, OBSERVED_BOT)]?.celebration
+        ?.refId,
+    ).toBe("delegation:delegation-1");
+    coordinator.dispatch({ ...dispatch2, atMs: 2100 });
+    expect(coordinator.snapshot(2100).starTransfer?.toBotId).toBe("worker:worker-a");
+    coordinator.dispatch({ ...report2, atMs: 3100 });
+    const secondReturn = coordinator.snapshot(3100);
+    expect(secondReturn.starTransfer?.fromBotId).toBe("worker:worker-a");
+    expect(
+      secondReturn.bots[botMascotAvatarKey(OBSERVED_ENV, OBSERVED_BOT)]?.celebration?.refId,
+    ).toBe("delegation:delegation-2");
+  });
+
+  it("maps failed, unknown, cancelled, and taken-over outcomes without success or flight", () => {
+    const idleWorker: BotMascotObservedWorker = {
+      ...workerA,
+      status: "completed",
+      runStatus: "completed",
+    };
+    const build = (action: BotMascotObservedAction, worker: BotMascotObservedWorker = idleWorker) =>
+      buildBotMascotObservedEvents({
+        environmentId: OBSERVED_ENV,
+        botId: OBSERVED_BOT,
+        workers: [worker],
+        actions: [action],
+        items: [observedItem("item-a", "done")],
+      });
+    const expectOnlyPreempt = (
+      events: BotMascotEvent[],
+      kind: "failed" | "cancelled" | "taken-over" | "unknown-outcome",
+    ) => {
+      expect(events.some((event) => event.kind === "dispatch")).toBe(false);
+      expect(events.some((event) => event.kind === "report")).toBe(false);
+      expect(events.some((event) => event.kind === kind)).toBe(true);
+    };
+
+    expectOnlyPreempt(build(reportAction({ reportKind: "failed" })), "failed");
+    expectOnlyPreempt(build(reportAction({ status: "failed" })), "failed");
+    expectOnlyPreempt(build(reportAction({ status: "dispatched_unknown" })), "unknown-outcome");
+    expectOnlyPreempt(build(reportAction({ status: "frozen_unknown" })), "unknown-outcome");
+    expectOnlyPreempt(build(reportAction({ status: "unknown" })), "unknown-outcome");
+    expectOnlyPreempt(build(reportAction({ status: "unknown_outcome" })), "unknown-outcome");
+    expectOnlyPreempt(build(reportAction({ status: "cancelled" })), "cancelled");
+    expectOnlyPreempt(build(reportAction({ status: "rejected" })), "cancelled");
+    expectOnlyPreempt(build(reportAction({ status: "user_taken_over" })), "taken-over");
+    expectOnlyPreempt(
+      build(reportAction(), { ...workerA, controlState: "user_taken_over" }),
+      "taken-over",
+    );
+    expectOnlyPreempt(build(dispatchAction({ status: "failed" })), "failed");
+    expectOnlyPreempt(build(dispatchAction({ status: "dispatched_unknown" })), "unknown-outcome");
+    expectOnlyPreempt(build(dispatchAction({ status: "frozen_unknown" })), "unknown-outcome");
+    expectOnlyPreempt(build(dispatchAction({ status: "cancelled" })), "cancelled");
+    expectOnlyPreempt(build(dispatchAction({ status: "rejected" })), "cancelled");
+    expectOnlyPreempt(
+      build(dispatchAction(), { ...workerA, controlState: "user_taken_over" }),
+      "taken-over",
+    );
+
+    expect(build(reportAction({ reportKind: "progress" }))).toEqual([
+      expect.objectContaining({ kind: "report", outcome: "quiet", confirmed: true }),
+    ]);
+    expect(build(reportAction({ reportKind: "needs_input" }))).toEqual([
+      expect.objectContaining({ kind: "report", outcome: "quiet", confirmed: true }),
+    ]);
+  });
+
+  it("never treats item done or action accepted alone as report success", () => {
+    const idleWorker: BotMascotObservedWorker = {
+      ...workerA,
+      status: "completed",
+      runStatus: "completed",
+    };
+    const build = (action: BotMascotObservedAction) =>
+      buildBotMascotObservedEvents({
+        environmentId: OBSERVED_ENV,
+        botId: OBSERVED_BOT,
+        workers: [idleWorker],
+        actions: [action],
+        items: [observedItem("item-a", "done")],
+      });
+    const quietProgress = build(
+      reportAction({ itemId: "item-a", reportKind: "progress", reportConfirmed: true }),
+    );
+    expect(quietProgress).toEqual([
+      expect.objectContaining({ kind: "report", outcome: "quiet", confirmed: true }),
+    ]);
+    expect(
+      quietProgress.some((event) => event.kind === "report" && event.outcome === "success"),
+    ).toBe(false);
+    for (const action of [
+      reportAction({ itemId: "item-a", reportKind: undefined, reportConfirmed: true }),
+      reportAction({ itemId: "item-a", status: "completed", reportKind: undefined }),
+      reportAction({ itemId: "item-a", reportKind: "completed", reportConfirmed: false }),
+      reportAction({ itemId: "item-a", reportKind: "completed", reportConfirmed: undefined }),
+    ]) {
+      const events = build(action);
+      expect(events.some((event) => event.kind === "report")).toBe(false);
+    }
+    expect(
+      build(reportAction({ itemId: "item-a", reportKind: "completed", reportConfirmed: true })),
+    ).toEqual([
+      expect.objectContaining({
+        kind: "report",
+        outcome: "success",
+        confirmed: true,
+        partnerBotId: "worker:worker-a",
+      }),
+    ]);
+
+    const coordinator = new BotMascotEventCoordinator();
+    coordinator.hydrate({
+      atMs: 0,
+      bots: [
+        {
+          environmentId: OBSERVED_ENV,
+          botId: OBSERVED_BOT,
+          state: "working",
+          activity: "focus",
+        },
+        {
+          environmentId: OBSERVED_ENV,
+          botId: "worker:worker-a",
+          state: "working",
+          activity: "focus",
+        },
+      ],
+    });
+    const dispatch = buildBotMascotObservedEvents({
+      environmentId: OBSERVED_ENV,
+      botId: OBSERVED_BOT,
+      workers: [idleWorker],
+      actions: [dispatchAction()],
+    })[0]!;
+    coordinator.dispatch({ ...dispatch, atMs: 100 });
+    const quietReport = build(
+      reportAction({ itemId: "item-a", reportKind: "progress", reportConfirmed: true }),
+    )[0]!;
+    coordinator.dispatch({ ...quietReport, atMs: 1200 });
+    const snapshot = coordinator.snapshot(1200);
+    expect(snapshot.starTransfer?.direction).toBe("to-main");
+    expect(snapshot.bots[botMascotAvatarKey(OBSERVED_ENV, OBSERVED_BOT)]?.celebration).toBeNull();
+  });
+
+  it("drops missing-correlation reports and never synthesizes dispatch from reports", () => {
+    const idleWorker: BotMascotObservedWorker = {
+      ...workerA,
+      status: "completed",
+      runStatus: "completed",
+    };
+    const build = (
+      action: BotMascotObservedAction,
+      workers: ReadonlyArray<BotMascotObservedWorker> = [idleWorker],
+    ) =>
+      buildBotMascotObservedEvents({
+        environmentId: OBSERVED_ENV,
+        botId: OBSERVED_BOT,
+        workers,
+        actions: [action],
+        items: [observedItem("item-a", "done")],
+        comments: [
+          {
+            commentId: "comment-1",
+            itemId: "item-a",
+            authorKind: "worker",
+            authorId: "worker-a",
+          },
+        ],
+      });
+    for (const action of [
+      reportAction({ workerId: undefined }),
+      reportAction({ workerId: "" }),
+      reportAction({ delegationId: undefined }),
+      reportAction({ delegationId: "   " }),
+      reportAction({ workerId: undefined, delegationId: undefined }),
+      reportAction({ workerId: "worker-unknown" }),
+      reportAction({ status: "failed", workerId: undefined }),
+      reportAction({ status: "cancelled", delegationId: undefined }),
+    ]) {
+      expect(build(action)).toEqual([]);
+    }
+    expect(build(reportAction(), [{ ...workerA, botId: "bot_other" }])).toEqual([]);
+    expect(build(reportAction())).toEqual([
+      expect.objectContaining({
+        kind: "report",
+        outcome: "success",
+        confirmed: true,
+        partnerBotId: "worker:worker-a",
+      }),
+    ]);
+    expect(build(reportAction()).some((event) => event.kind === "dispatch")).toBe(false);
+    expect(
+      build(reportAction({ itemId: "item-a" }), [
+        idleWorker,
+        {
+          ...idleWorker,
+          avatarId: "worker:worker-other",
+          workerId: "worker-other",
+        },
+      ]),
+    ).toEqual([
+      expect.objectContaining({
+        kind: "report",
+        partnerBotId: "worker:worker-a",
+      }),
+    ]);
+  });
+
+  it("emits dispatch only for bot-managed workers with stable refs and skips cancelled items", () => {
+    const idleWorker: BotMascotObservedWorker = {
+      ...workerA,
+      status: "completed",
+      runStatus: "completed",
+    };
+    const dispatchOnly = (
+      workers: ReadonlyArray<BotMascotObservedWorker>,
+      actions: ReadonlyArray<BotMascotObservedAction> = [],
+    ) =>
+      buildBotMascotObservedEvents({
+        environmentId: OBSERVED_ENV,
+        botId: OBSERVED_BOT,
+        workers,
+        actions,
+        items: [observedItem("item-a", "done"), observedItem("item-cancelled", "cancelled")],
+      });
+
+    expect(dispatchOnly([observedWorker({ delegationId: "delegation-stable" })])).toEqual([
+      expect.objectContaining({
+        kind: "dispatch",
+        refId: "delegation:delegation-stable",
+        partnerBotId: "worker:worker-a",
+        status: "accepted",
+      }),
+    ]);
+    expect(
+      dispatchOnly([observedWorker({ delegationId: undefined, dispatchRefId: "ref-1" })]),
+    ).toEqual([
+      expect.objectContaining({
+        kind: "dispatch",
+        refId: "dispatch:ref-1",
+        partnerBotId: "worker:worker-a",
+      }),
+    ]);
+    expect(
+      dispatchOnly([observedWorker({ delegationId: undefined, dispatchRefId: undefined })]),
+    ).toEqual([]);
+    expect(
+      dispatchOnly([
+        observedWorker({ delegationId: "delegation-owned", controlState: "user_owned" }),
+      ]),
+    ).toEqual([]);
+    expect(
+      dispatchOnly([
+        observedWorker({ delegationId: "delegation-taken", controlState: "user_taken_over" }),
+      ]).some((event) => event.kind === "dispatch"),
+    ).toBe(false);
+    expect(
+      dispatchOnly([observedWorker({ delegationId: "delegation-done", status: "completed" })]),
+    ).toEqual([]);
+    expect(
+      dispatchOnly([observedWorker({ delegationId: "delegation-unknown", runStatus: "unknown" })]),
+    ).toEqual([]);
+    expect(
+      dispatchOnly(
+        [idleWorker],
+        [
+          dispatchAction({
+            workerId: undefined,
+            delegationId: undefined,
+            targetThreadId: "thread-a",
+          }),
+        ],
+      ),
+    ).toEqual([]);
+    expect(dispatchOnly([idleWorker], [dispatchAction({ workerId: "worker-unknown" })])).toEqual(
+      [],
+    );
+    expect(dispatchOnly([idleWorker], [dispatchAction({ workerId: undefined })])).toEqual([
+      expect.objectContaining({
+        kind: "dispatch",
+        refId: "delegation:delegation-a",
+        partnerBotId: "worker:worker-a",
+      }),
+    ]);
+    expect(dispatchOnly([idleWorker], [reportAction({ itemId: "item-cancelled" })])).toEqual([]);
+    expect(dispatchOnly([idleWorker], [reportAction({ itemId: "item-a" })])).toEqual([
+      expect.objectContaining({ kind: "report", outcome: "success" }),
+    ]);
+  });
+
+  it("deduplicates repeated status ticks and includes eventId in coordinator keys", () => {
+    const keyedEvent: BotMascotEvent = {
+      kind: "dispatch",
+      environmentId: OBSERVED_ENV,
+      botId: OBSERVED_BOT,
+      refId: "delegation:delegation-a",
+      eventId: "dispatch-a",
+      status: "accepted",
+      atMs: 0,
+    };
+    expect(botMascotEventKey(keyedEvent)).toBe(
+      `${OBSERVED_ENV}:${OBSERVED_BOT}:delegation:delegation-a:dispatch:dispatch-a`,
+    );
+    expect(botMascotEventKey({ ...keyedEvent, eventId: undefined })).toBe(
+      `${OBSERVED_ENV}:${OBSERVED_BOT}:delegation:delegation-a:dispatch`,
+    );
+    const events = buildBotMascotObservedEvents({
+      environmentId: OBSERVED_ENV,
+      botId: OBSERVED_BOT,
+      workers: [workerA],
+      actions: [
+        dispatchAction({ actionId: "dispatch-a", status: "accepted" }),
+        dispatchAction({ actionId: "dispatch-a", status: "completed" }),
+        reportAction({ actionId: "report-a", status: "accepted" }),
+        reportAction({ actionId: "report-a", status: "completed" }),
+      ],
+    });
+    expect(events.filter((event) => event.kind === "dispatch")).toHaveLength(1);
+    expect(events.filter((event) => event.kind === "report")).toHaveLength(1);
+
+    const coordinator = new BotMascotEventCoordinator();
+    coordinator.hydrate({
+      atMs: 0,
+      bots: [
+        {
+          environmentId: OBSERVED_ENV,
+          botId: OBSERVED_BOT,
+          state: "working",
+          activity: "focus",
+        },
+        {
+          environmentId: OBSERVED_ENV,
+          botId: "worker:worker-a",
+          state: "working",
+          activity: "focus",
+        },
+      ],
+    });
+    const [dispatch, report] = events as [BotMascotEvent, BotMascotEvent];
+    coordinator.dispatch({ ...dispatch, atMs: 100 });
+    coordinator.dispatch({ ...dispatch, atMs: 200 });
+    coordinator.dispatch({ ...dispatch, eventId: "dispatch-other", atMs: 300 });
+    const stillFirst = coordinator.snapshot(300);
+    expect(stillFirst.starTransfer?.startedAtMs).toBe(100);
+    coordinator.dispatch({ ...report, atMs: 1200 });
+    const firstCelebration =
+      coordinator.snapshot(1200).bots[botMascotAvatarKey(OBSERVED_ENV, OBSERVED_BOT)]?.celebration
+        ?.startedAtMs;
+    coordinator.dispatch({ ...report, atMs: 1300 });
+    coordinator.dispatch({ ...report, eventId: "report-other", atMs: 1400 });
+    expect(
+      coordinator.snapshot(1400).bots[botMascotAvatarKey(OBSERVED_ENV, OBSERVED_BOT)]?.celebration
+        ?.startedAtMs,
+    ).toBe(firstCelebration);
+  });
+
+  it("never replays hydration history, preserves dedup across reconnect, and clears on machine switch", () => {
+    const historyInput: BotMascotObservedEventsInput = {
+      environmentId: "env_history",
+      botId: "bot_history",
+      workers: [
+        observedWorker({
+          environmentId: "env_history",
+          botId: "bot_history",
+          delegationId: "delegation-history",
+        }),
+      ],
+      actions: [
+        dispatchAction({
+          actionId: "dispatch-history",
+          delegationId: "delegation-history",
+        }),
+        reportAction({
+          actionId: "report-history",
+          delegationId: "delegation-history",
+        }),
+      ],
+    };
+    const historyEvents = buildBotMascotObservedEvents(historyInput);
+    expect(historyEvents.map((event) => event.kind)).toEqual(["dispatch", "report"]);
+    const coordinator = new BotMascotEventCoordinator();
+    const baseline = coordinator.hydrate({
+      atMs: 1000,
+      bots: [
+        {
+          environmentId: "env_history",
+          botId: "bot_history",
+          state: "working",
+          activity: "focus",
+        },
+        {
+          environmentId: "env_history",
+          botId: "worker:worker-a",
+          state: "working",
+          activity: "focus",
+        },
+      ],
+      history: historyEvents.map((event) => ({ ...event, atMs: 10 })),
+    });
+    expect(baseline.static).toBe(true);
+    expect(baseline.starTransfer).toBeNull();
+    expect(baseline.bots[botMascotAvatarKey("env_history", "bot_history")]?.celebration).toBeNull();
+    coordinator.dispatch({ ...historyEvents[0]!, atMs: 1000 });
+    coordinator.dispatch({ ...historyEvents[1]!, atMs: 1000 });
+    const afterReplay = coordinator.snapshot(1000);
+    expect(afterReplay.starTransfer).toBeNull();
+    expect(
+      afterReplay.bots[botMascotAvatarKey("env_history", "bot_history")]?.celebration,
+    ).toBeNull();
+
+    const liveDispatch = buildBotMascotObservedEvents({
+      ...historyInput,
+      actions: [
+        dispatchAction({
+          actionId: "dispatch-live",
+          delegationId: "delegation-live",
+        }),
+      ],
+    })[0]!;
+    coordinator.dispatch({ ...liveDispatch, atMs: 2000 });
+    expect(coordinator.snapshot(2000).starTransfer?.direction).toBe("to-worker");
+    const reconnected = coordinator.hydrate({
+      atMs: 5000,
+      bots: [
+        {
+          environmentId: "env_history",
+          botId: "bot_history",
+          state: "working",
+          activity: "focus",
+        },
+        {
+          environmentId: "env_history",
+          botId: "worker:worker-a",
+          state: "working",
+          activity: "focus",
+        },
+      ],
+    });
+    expect(reconnected.starTransfer).toBeNull();
+    expect(reconnected.static).toBe(true);
+    coordinator.dispatch({ ...liveDispatch, atMs: 5100 });
+    expect(coordinator.snapshot(5100).starTransfer).toBeNull();
+    const nextDispatch = buildBotMascotObservedEvents({
+      ...historyInput,
+      actions: [
+        dispatchAction({
+          actionId: "dispatch-next",
+          delegationId: "delegation-next",
+        }),
+      ],
+    })[0]!;
+    coordinator.dispatch({ ...nextDispatch, atMs: 5200 });
+    expect(coordinator.snapshot(5200).starTransfer?.direction).toBe("to-worker");
+
+    const machineB = new BotMascotEventCoordinator();
+    const bEvents = buildBotMascotObservedEvents({
+      environmentId: "env_b",
+      botId: "bot_b",
+      workers: [
+        observedWorker({
+          environmentId: "env_b",
+          botId: "bot_b",
+          delegationId: "delegation-b",
+        }),
+      ],
+      actions: [
+        dispatchAction({
+          actionId: "dispatch-b",
+          workerId: "worker-a",
+          delegationId: "delegation-b",
+        }),
+      ],
+    });
+    const baselineB = machineB.hydrate({
+      atMs: 2000,
+      bots: [
+        {
+          environmentId: "env_b",
+          botId: "bot_b",
+          state: "working",
+          activity: "focus",
+        },
+      ],
+      history: bEvents.map((event) => ({ ...event, atMs: 10 })),
+    });
+    expect(baselineB.static).toBe(true);
+    expect(baselineB.starTransfer).toBeNull();
+    machineB.dispatch({ ...bEvents[0]!, atMs: 2000 });
+    expect(machineB.snapshot(2000).starTransfer).toBeNull();
+
+    const switching = makeCoordinator();
+    switching.dispatch(dispatchEvent("d_switch", 100));
+    expect(switching.snapshot(100).starTransfer).not.toBeNull();
+    const cleared = switching.hydrate({ atMs: 5000, bots: [] });
+    expect(cleared.starTransfer).toBeNull();
+    expect(cleared.static).toBe(true);
+  });
+
+  it("does not let a late dispatch fly a returned star backwards", () => {
+    const coordinator = new BotMascotEventCoordinator();
+    coordinator.hydrate({
+      atMs: 0,
+      bots: [
+        {
+          environmentId: OBSERVED_ENV,
+          botId: OBSERVED_BOT,
+          state: "working",
+          activity: "focus",
+        },
+        {
+          environmentId: OBSERVED_ENV,
+          botId: "worker:worker-a",
+          state: "working",
+          activity: "focus",
+        },
+      ],
+    });
+    const dispatch: BotMascotEvent = {
+      kind: "dispatch",
+      environmentId: OBSERVED_ENV,
+      botId: OBSERVED_BOT,
+      refId: "delegation:delegation-a",
+      eventId: "dispatch-1",
+      status: "accepted",
+      partnerBotId: "worker:worker-a",
+      atMs: 100,
+    };
+    const report: BotMascotEvent = {
+      kind: "report",
+      environmentId: OBSERVED_ENV,
+      botId: OBSERVED_BOT,
+      refId: "delegation:delegation-a",
+      eventId: "report-1",
+      outcome: "success",
+      confirmed: true,
+      partnerBotId: "worker:worker-a",
+      atMs: 1200,
+    };
+    coordinator.dispatch(dispatch);
+    expect(coordinator.snapshot(100).starTransfer?.direction).toBe("to-worker");
+    coordinator.dispatch(report);
+    const returning = coordinator.snapshot(1200);
+    expect(returning.starTransfer?.direction).toBe("to-main");
+    expect(returning.starTransfer?.startedAtMs).toBe(1200);
+    coordinator.dispatch({ ...dispatch, eventId: "dispatch-late-1", atMs: 1300 });
+    const duringReturn = coordinator.snapshot(1300);
+    expect(duringReturn.starTransfer?.direction).toBe("to-main");
+    expect(duringReturn.starTransfer?.startedAtMs).toBe(1200);
+    coordinator.dispatch({ ...dispatch, eventId: "dispatch-late-2", atMs: 2500 });
+    const afterLanding = coordinator.snapshot(2500);
+    expect(afterLanding.starTransfer).toBeNull();
+    expect(afterLanding.bots[botMascotAvatarKey(OBSERVED_ENV, OBSERVED_BOT)]?.star).toBe("none");
+    expect(
+      afterLanding.bots[botMascotAvatarKey(OBSERVED_ENV, OBSERVED_BOT)]?.celebration,
+    ).toBeNull();
+    coordinator.dispatch({ ...dispatch, eventId: "dispatch-stale", atMs: 900 });
+    expect(coordinator.snapshot(2600).starTransfer).toBeNull();
+  });
+
+  it("keeps observed events static under reduced motion and clears live transfers", () => {
+    const events = buildBotMascotObservedEvents({
+      environmentId: OBSERVED_ENV,
+      botId: OBSERVED_BOT,
+      workers: [workerA],
+      actions: [dispatchAction(), reportAction()],
+    });
+    expect(events.map((event) => event.kind)).toEqual(["dispatch", "report"]);
+    const coordinator = new BotMascotEventCoordinator({ reducedMotion: true });
+    coordinator.hydrate({
+      atMs: 0,
+      bots: [
+        {
+          environmentId: OBSERVED_ENV,
+          botId: OBSERVED_BOT,
+          state: "working",
+          activity: "focus",
+        },
+        {
+          environmentId: OBSERVED_ENV,
+          botId: "worker:worker-a",
+          state: "working",
+          activity: "focus",
+        },
+      ],
+    });
+    coordinator.dispatch({ ...events[0]!, atMs: 100 });
+    const outbound = coordinator.snapshot(100);
+    expect(outbound.static).toBe(true);
+    expect(outbound.starTransfer).toBeNull();
+    expect(outbound.bots[botMascotAvatarKey(OBSERVED_ENV, OBSERVED_BOT)]?.handoff).toBeNull();
+    coordinator.dispatch({ ...events[1]!, atMs: 1200 });
+    const returning = coordinator.snapshot(1200);
+    expect(returning.static).toBe(true);
+    expect(returning.starTransfer).toBeNull();
+    expect(returning.bots[botMascotAvatarKey(OBSERVED_ENV, OBSERVED_BOT)]?.celebration).toBeNull();
+
+    const live = makeCoordinator();
+    live.dispatch(dispatchEvent("d_reduce_live", 100));
+    expect(live.snapshot(100).starTransfer).not.toBeNull();
+    live.setReducedMotion(true);
+    expect(live.snapshot(100).starTransfer).toBeNull();
+    live.dispatch(reportEvent("d_reduce_live", 1200));
+    expect(
+      live.snapshot(1200).bots[botMascotAvatarKey(COORDINATOR_ENV, COORDINATOR_MAIN)]?.celebration,
     ).toBeNull();
   });
 });

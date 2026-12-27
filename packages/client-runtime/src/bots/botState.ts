@@ -1,4 +1,4 @@
-import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { ProjectId, type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { BotId } from "@t3tools/contracts/botMcp";
 import type {
   BotAutomationRunStatus,
@@ -12,6 +12,77 @@ import type {
   BotTemplateSummary,
   BotWorkerSummary,
 } from "@t3tools/contracts/bots";
+
+export interface AggregatedBotEntry {
+  readonly environmentId: EnvironmentId;
+  readonly machineLabel: string;
+  readonly connected: boolean;
+  readonly bot: BotSummary;
+  readonly defaultMachine?: string | null | undefined;
+  readonly activeEpoch?: number | undefined;
+}
+
+function compareAggregatedBotCandidate(
+  candidate: { readonly entry: AggregatedBotEntry; readonly index: number },
+  current: { readonly entry: AggregatedBotEntry; readonly index: number },
+): number {
+  const connectedDiff = Number(candidate.entry.connected) - Number(current.entry.connected);
+  if (connectedDiff !== 0) return connectedDiff;
+
+  const nonArchivedDiff =
+    Number(candidate.entry.bot.status !== "archived") -
+    Number(current.entry.bot.status !== "archived");
+  if (nonArchivedDiff !== 0) return nonArchivedDiff;
+
+  const candidateOwns =
+    candidate.entry.defaultMachine != null &&
+    candidate.entry.defaultMachine === String(candidate.entry.environmentId);
+  const currentOwns =
+    current.entry.defaultMachine != null &&
+    current.entry.defaultMachine === String(current.entry.environmentId);
+  const ownerDiff = Number(candidateOwns) - Number(currentOwns);
+  if (ownerDiff !== 0) return ownerDiff;
+
+  const epochDiff = (candidate.entry.activeEpoch ?? 0) - (current.entry.activeEpoch ?? 0);
+  if (epochDiff !== 0) return epochDiff;
+
+  const candidateUpdated = Date.parse(candidate.entry.bot.updatedAt);
+  const currentUpdated = Date.parse(current.entry.bot.updatedAt);
+  if (Number.isFinite(candidateUpdated) && Number.isFinite(currentUpdated)) {
+    const updatedDiff = candidateUpdated - currentUpdated;
+    if (updatedDiff !== 0) return updatedDiff;
+  }
+
+  return current.index - candidate.index;
+}
+
+/**
+ * Deduplicates bots across connected environments and preserves the header pin/position order.
+ * Prefers connected entries, non-archived rows, the owning defaultMachine, and higher activeEpoch.
+ */
+export function aggregateBotsAcrossEnvironments(
+  entries: ReadonlyArray<AggregatedBotEntry>,
+): ReadonlyArray<AggregatedBotEntry> {
+  const byBotId = new Map<string, { readonly entry: AggregatedBotEntry; readonly index: number }>();
+  for (const [index, entry] of entries.entries()) {
+    const key = String(entry.bot.id);
+    const existing = byBotId.get(key);
+    const candidate = { entry, index };
+    if (existing === undefined || compareAggregatedBotCandidate(candidate, existing) > 0) {
+      byBotId.set(key, candidate);
+    }
+  }
+  const winning = [...byBotId.values()];
+  const orderedIds = sortBotsForHeader(
+    winning.map(({ entry }) => entry.bot),
+    null,
+  ).map((bot) => String(bot.id));
+  const entryById = new Map(winning.map(({ entry }) => [String(entry.bot.id), entry] as const));
+  return orderedIds.flatMap((id) => {
+    const entry = entryById.get(id);
+    return entry === undefined ? [] : [entry];
+  });
+}
 
 export type BotShellState = {
   readonly bots: readonly BotSummary[];

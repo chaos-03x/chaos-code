@@ -13,6 +13,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   AUTOMATION_SIDEBAR_CAP,
+  aggregateBotsAcrossEnvironments,
   applyBotSnapshotUpdate,
   botCreateDraftIdempotencyKey,
   buildBotCreateDraft,
@@ -23,6 +24,7 @@ import {
   partitionWorkersByState,
   rankSidebarBotAutomations,
   sortBotsForHeader,
+  type AggregatedBotEntry,
   type BotShellState,
 } from "./botState.ts";
 
@@ -613,5 +615,83 @@ describe("applyBotSnapshotUpdate", () => {
     expect(sharedFirst).toEqual(sharedSecond);
     expect(sharedFirst.needs).toHaveLength(3);
     expect(computeGlobalNeedsYouBadge(sharedFirst.needs)).toBe(3);
+  });
+});
+
+describe("aggregateBotsAcrossEnvironments", () => {
+  it("deduplicates across environments preferring connected, non-archived, owner, higher epoch, and preserves header order", () => {
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const entries: ReadonlyArray<AggregatedBotEntry> = [
+      {
+        environmentId: envA,
+        machineLabel: "Mac",
+        connected: false,
+        bot: botSummary("bot-shared", { name: "Shared Offline", updatedAt: T2 }),
+      },
+      {
+        environmentId: envB,
+        machineLabel: "tx-dev",
+        connected: true,
+        bot: botSummary("bot-shared", { name: "Shared Live", updatedAt: T0 }),
+      },
+      {
+        environmentId: envA,
+        machineLabel: "Mac",
+        connected: true,
+        bot: botSummary("bot-archived-pref", { status: "archived", updatedAt: T2 }),
+      },
+      {
+        environmentId: envB,
+        machineLabel: "tx-dev",
+        connected: true,
+        bot: botSummary("bot-archived-pref", { status: "active", updatedAt: T0 }),
+      },
+      {
+        environmentId: envA,
+        machineLabel: "Mac",
+        connected: true,
+        defaultMachine: "env-b",
+        activeEpoch: 5,
+        bot: botSummary("bot-moved", { name: "Mirror", updatedAt: T2 }),
+      },
+      {
+        environmentId: envB,
+        machineLabel: "tx-dev",
+        connected: true,
+        defaultMachine: "env-b",
+        activeEpoch: 2,
+        bot: botSummary("bot-moved", { name: "Owner", updatedAt: T0 }),
+      },
+      {
+        environmentId: envA,
+        machineLabel: "Mac",
+        connected: true,
+        defaultMachine: "env-a",
+        activeEpoch: 2,
+        bot: botSummary("bot-epoch", { name: "Epoch 2", pinned: true }),
+      },
+      {
+        environmentId: envB,
+        machineLabel: "tx-dev",
+        connected: true,
+        defaultMachine: "env-b",
+        activeEpoch: 4,
+        bot: botSummary("bot-epoch", { name: "Epoch 4", pinned: true }),
+      },
+    ];
+    const aggregated = aggregateBotsAcrossEnvironments(entries);
+    expect(aggregated.map((entry) => entry.bot.id)).toEqual([
+      "bot-epoch",
+      "bot-shared",
+      "bot-archived-pref",
+      "bot-moved",
+    ]);
+    expect(aggregated.find((entry) => entry.bot.id === "bot-shared")?.bot.name).toBe("Shared Live");
+    expect(aggregated.find((entry) => entry.bot.id === "bot-archived-pref")?.bot.status).toBe(
+      "active",
+    );
+    expect(aggregated.find((entry) => entry.bot.id === "bot-moved")?.bot.name).toBe("Owner");
+    expect(aggregated.find((entry) => entry.bot.id === "bot-epoch")?.bot.name).toBe("Epoch 4");
   });
 });

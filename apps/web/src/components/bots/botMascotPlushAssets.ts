@@ -48,6 +48,14 @@ import bearObsidian from "../../assets/mascot-plush/bear-obsidian.webp";
 import bearPeach from "../../assets/mascot-plush/bear-peach.webp";
 import bearSky from "../../assets/mascot-plush/bear-sky.webp";
 import bearTangerine from "../../assets/mascot-plush/bear-tangerine.webp";
+import poopApricot from "../../assets/mascot-plush/poop-apricot.webp";
+import poopCeladon from "../../assets/mascot-plush/poop-celadon.webp";
+import poopIvory from "../../assets/mascot-plush/poop-ivory.webp";
+import poopLavender from "../../assets/mascot-plush/poop-lavender.webp";
+import poopObsidian from "../../assets/mascot-plush/poop-obsidian.webp";
+import poopPeach from "../../assets/mascot-plush/poop-peach.webp";
+import poopSky from "../../assets/mascot-plush/poop-sky.webp";
+import poopTangerine from "../../assets/mascot-plush/poop-tangerine.webp";
 
 export const BOT_MASCOT_PLUSH_ASSET_URLS: Readonly<
   Record<BotMascotShapeId, Readonly<Record<BotMascotGlazeId, string>>>
@@ -111,6 +119,16 @@ export const BOT_MASCOT_PLUSH_ASSET_URLS: Readonly<
     peach: bearPeach,
     tangerine: bearTangerine,
     obsidian: bearObsidian,
+  },
+  poop: {
+    ivory: poopIvory,
+    celadon: poopCeladon,
+    apricot: poopApricot,
+    sky: poopSky,
+    lavender: poopLavender,
+    peach: poopPeach,
+    tangerine: poopTangerine,
+    obsidian: poopObsidian,
   },
 };
 

@@ -64,6 +64,16 @@ export const BOT_MASCOT_PLUSH_ASSET_SOURCES: Readonly<
     tangerine: require("../../../assets/mascot-plush/bear-tangerine.webp"),
     obsidian: require("../../../assets/mascot-plush/bear-obsidian.webp"),
   },
+  poop: {
+    ivory: require("../../../assets/mascot-plush/poop-ivory.webp"),
+    celadon: require("../../../assets/mascot-plush/poop-celadon.webp"),
+    apricot: require("../../../assets/mascot-plush/poop-apricot.webp"),
+    sky: require("../../../assets/mascot-plush/poop-sky.webp"),
+    lavender: require("../../../assets/mascot-plush/poop-lavender.webp"),
+    peach: require("../../../assets/mascot-plush/poop-peach.webp"),
+    tangerine: require("../../../assets/mascot-plush/poop-tangerine.webp"),
+    obsidian: require("../../../assets/mascot-plush/poop-obsidian.webp"),
+  },
 };
 
 export function getBotMascotPlushAssetSource(
