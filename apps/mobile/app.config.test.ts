@@ -1,6 +1,7 @@
 import { DEFAULT_HOSTED_APP_URL } from "@t3tools/shared/connectAuth";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
+import chaosUpstream from "../../chaos-upstream.json" with { type: "json" };
 import appleAppSiteAssociation from "../web/public/.well-known/apple-app-site-association.json";
 import assetLinks from "../web/public/.well-known/assetlinks.json";
 
@@ -82,11 +83,11 @@ it("builds Chaos as a production-mode standalone app without upstream updates", 
   expect(config.extra?.appVariant).toBe("chaos");
   expect(config.name).toBe("Chaos");
   expect(config.scheme).toBe("t3code-dev");
-  expect(config.version).toBe("0.2.0-rc.5");
+  expect(config.version).toBe(chaosUpstream.chaosVersion);
   expect(config.ios?.bundleIdentifier).toBe("com.chaoscode.mobile");
-  expect(config.ios?.buildNumber).toBe("4");
+  expect(config.ios?.buildNumber).toBe(String(chaosUpstream.mobileBuildNumber));
   expect(config.android?.package).toBe("com.t3tools.t3code.dev");
-  expect(config.android?.versionCode).toBe(4);
+  expect(config.android?.versionCode).toBe(chaosUpstream.mobileBuildNumber);
   expect(config.ios?.associatedDomains).not.toContain("applinks:app.t3.codes");
   expect(config.ios?.associatedDomains).toEqual([]);
   expect(config.ios?.appleTeamId).toBeUndefined();

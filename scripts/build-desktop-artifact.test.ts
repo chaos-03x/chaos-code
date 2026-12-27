@@ -19,6 +19,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import { CHAOS_VERSION } from "@t3tools/shared/chaosRelease";
 
+import chaosUpstream from "../chaos-upstream.json" with { type: "json" };
 import {
   buildDesktopBundles,
   BundleNotSelfContainedError,
@@ -263,7 +264,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
             Effect.provideService(HostProcess.Platform, "darwin"),
             Effect.provideService(HostProcess.Architecture, "arm64"),
           );
-        assert.equal(CHAOS_VERSION, "0.2.0-rc.5");
+        assert.equal(CHAOS_VERSION, chaosUpstream.chaosVersion);
         assert.equal((yield* resolve()).version, CHAOS_VERSION);
         assert.equal(
           (yield* resolve({ ...baseInput, buildVersion: Option.some("9.9.9") })).version,
