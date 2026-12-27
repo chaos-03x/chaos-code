@@ -77,13 +77,14 @@ export function readCodexAuthHandoff(value: string, development: boolean) {
   try {
     const url = new URL(value);
     const scheme = development ? CHAOS_DEV_PROTOCOL_SCHEME : CHAOS_PROTOCOL_SCHEME;
-    // Accept every Chaos app scheme plus legacy upstream `t3code:` links.
+    // Accept every Chaos app scheme plus legacy `chaos-code`, `t3code-dev`, and upstream `t3code` links.
     const acceptedProtocols = new Set([
       `${scheme}:`,
       `${CHAOS_PROTOCOL_SCHEME}:`,
       `${CHAOS_DEV_PROTOCOL_SCHEME}:`,
       "chaos-code:",
       "t3code:",
+      "t3code-dev:",
     ]);
     if (
       value.length > 32_768 ||

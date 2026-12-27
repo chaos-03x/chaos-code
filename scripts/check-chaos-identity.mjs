@@ -168,8 +168,13 @@ if (desktopBuildScript !== null) {
   );
   checkIncludes(
     desktopBuildScript,
+    '"t3code"',
+    "scripts/build-desktop-artifact.ts: missing t3code production desktop scheme",
+  );
+  checkIncludes(
+    desktopBuildScript,
     '"t3code-dev"',
-    "scripts/build-desktop-artifact.ts: missing t3code-dev dual-track scheme",
+    "scripts/build-desktop-artifact.ts: missing legacy t3code-dev desktop scheme",
   );
   checkIncludes(
     desktopBuildScript,
@@ -341,8 +346,12 @@ process.stdout.write(JSON.stringify(DESKTOP_RENDERER_ORIGINS));`;
 const desktopRendererOrigins = evaluateDesktopRendererOrigins();
 if (desktopRendererOrigins !== null) {
   check(
+    Array.isArray(desktopRendererOrigins) && desktopRendererOrigins.includes("t3code://app"),
+    `apps/server/src/httpCors.ts: DESKTOP_RENDERER_ORIGINS must trust t3code://app (got ${JSON.stringify(desktopRendererOrigins)})`,
+  );
+  check(
     Array.isArray(desktopRendererOrigins) && desktopRendererOrigins.includes("t3code-dev://app"),
-    `apps/server/src/httpCors.ts: DESKTOP_RENDERER_ORIGINS must trust t3code-dev://app (got ${JSON.stringify(desktopRendererOrigins)})`,
+    `apps/server/src/httpCors.ts: DESKTOP_RENDERER_ORIGINS must trust legacy t3code-dev://app (got ${JSON.stringify(desktopRendererOrigins)})`,
   );
   check(
     Array.isArray(desktopRendererOrigins) && desktopRendererOrigins.includes("chaos-code://app"),
@@ -354,8 +363,9 @@ if (desktopRendererOrigins !== null) {
     `apps/server/src/httpCors.ts: DESKTOP_RENDERER_ORIGINS must trust chaos-code-dev://app (got ${JSON.stringify(desktopRendererOrigins)})`,
   );
   check(
-    Array.isArray(desktopRendererOrigins) && !desktopRendererOrigins.includes("t3code://app"),
-    `apps/server/src/httpCors.ts: DESKTOP_RENDERER_ORIGINS must not trust official production t3code://app (got ${JSON.stringify(desktopRendererOrigins)})`,
+    Array.isArray(desktopRendererOrigins) &&
+      desktopRendererOrigins.every((origin) => typeof origin === "string" && !origin.includes("*")),
+    `apps/server/src/httpCors.ts: DESKTOP_RENDERER_ORIGINS must not trust wildcard origins (got ${JSON.stringify(desktopRendererOrigins)})`,
   );
 }
 

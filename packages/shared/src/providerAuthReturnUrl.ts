@@ -11,6 +11,7 @@ export function providerAuthReturnUrl(value: string | undefined): string | undef
         `${CHAOS_DEV_PROTOCOL_SCHEME}:`,
         "chaos-code:",
         "t3code:",
+        "t3code-dev:",
       ].includes(url.protocol) && url.host === "app";
     const web =
       ["http:", "https:"].includes(url.protocol) &&

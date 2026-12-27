@@ -948,6 +948,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           origin: "https://box.tail1234.ts.net",
           "x-forwarded-host": "box.tail1234.ts.net",
         });
+        yield* upgrade({ origin: "t3code://app" });
         yield* upgrade({ origin: "t3code-dev://app" });
         yield* upgrade({ origin: "chaos-code://app" });
         yield* upgrade({ origin: "chaos-code-dev://app" });
@@ -956,8 +957,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
 
         const otherPort = yield* Effect.flip(upgrade({ origin: "http://192.168.1.50:8080" }));
         expect(otherPort._tag).toBe("ServerAuthInvalidCredentialError");
-        const officialProduction = yield* Effect.flip(upgrade({ origin: "t3code://app" }));
-        expect(officialProduction._tag).toBe("ServerAuthInvalidCredentialError");
+        const otherHost = yield* Effect.flip(upgrade({ origin: "t3code://other" }));
+        expect(otherHost._tag).toBe("ServerAuthInvalidCredentialError");
+        const otherLegacyHost = yield* Effect.flip(upgrade({ origin: "t3code-dev://other" }));
+        expect(otherLegacyHost._tag).toBe("ServerAuthInvalidCredentialError");
         const opaque = yield* Effect.flip(upgrade({ origin: "null" }));
         expect(opaque._tag).toBe("ServerAuthInvalidCredentialError");
       }).pipe(

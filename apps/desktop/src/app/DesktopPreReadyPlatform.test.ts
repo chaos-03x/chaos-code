@@ -141,7 +141,7 @@ describe("DesktopPreReadyPlatform", () => {
         assert.include(identity.desktopEntry ?? "", "Name=Chaos (Beta)");
         assert.include(
           identity.desktopEntry ?? "",
-          "MimeType=x-scheme-handler/t3code-dev;x-scheme-handler/chaos-code;",
+          "MimeType=x-scheme-handler/t3code;x-scheme-handler/t3code-dev;x-scheme-handler/chaos-code;",
         );
         assert.include(
           identity.desktopEntry ?? "",

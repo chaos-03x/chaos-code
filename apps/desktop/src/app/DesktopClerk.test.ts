@@ -187,7 +187,7 @@ describe("DesktopClerk", () => {
       assert.strictEqual(createClerkBridgeMock.mock.calls[0]?.[0]?.storage, storageAdapter);
       assert.strictEqual(
         createClerkBridgeMock.mock.calls[0]?.[0]?.renderer?.scheme,
-        isDevelopment ? "chaos-code-dev" : "t3code-dev",
+        isDevelopment ? "chaos-code-dev" : "t3code",
       );
     },
   );
@@ -423,6 +423,12 @@ describe("DesktopClerk", () => {
         "/tmp",
         nightly,
       );
+      listeners.get("second-instance")!(
+        {},
+        ["nightly", "t3code://app/?__clerk_oauth_attempt=ghi"],
+        "/tmp",
+        nightly,
+      );
       yield* Effect.yieldNow;
       assert.equal(messages.length, 0);
 
@@ -495,7 +501,6 @@ it.effect(
       yield* clerk.configure();
       const event = { preventDefault: vi.fn() };
       listeners.get("open-url")!(event, "chaos-code-dev://app/auth/callback?code=clerk-code");
-      listeners.get("open-url")!(event, "t3code://app/welcome");
       assert.equal(loadURL.mock.calls.length, 0);
       assert.equal(event.preventDefault.mock.calls.length, 0);
       listeners.get("second-instance")!({}, [
@@ -636,6 +641,7 @@ it.effect("hands web and app links to the renderer and leaves other links alone"
       assert.strictEqual(open("http://localhost:3000/"), 1);
       assert.strictEqual(open("chaos-code-dev://new?prompt=hi"), 1);
       assert.strictEqual(open("chaos-code-dev://threads/env-1/thread-1"), 1);
+      assert.strictEqual(open("t3code://new?prompt=prod"), 1);
       assert.strictEqual(open("t3code-dev://new?prompt=dev"), 1);
       assert.strictEqual(open("chaos-code://new?prompt=legacy"), 1);
       assert.strictEqual(open(pairLink), 1);
@@ -648,6 +654,7 @@ it.effect("hands web and app links to the renderer and leaves other links alone"
         "http://localhost:3000/",
         "chaos-code-dev://new?prompt=hi",
         "chaos-code-dev://threads/env-1/thread-1",
+        "chaos-code-dev://new?prompt=prod",
         "chaos-code-dev://new?prompt=dev",
         "chaos-code-dev://new?prompt=legacy",
         pairLink,

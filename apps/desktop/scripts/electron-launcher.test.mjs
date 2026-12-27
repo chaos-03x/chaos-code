@@ -5,7 +5,10 @@ import * as NodeOS from "node:os";
 import { assert, it } from "vite-plus/test";
 
 import { devAppPattern } from "./dev-app-cleanup.ts";
-import { makeDevelopmentEnvironmentScript } from "./electron-launcher.mjs";
+import {
+  makeDevelopmentEnvironmentScript,
+  resolveAppProtocolSchemes,
+} from "./electron-launcher.mjs";
 
 it
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Native pgrep is unavailable on Windows.
@@ -62,6 +65,11 @@ it
       }),
     );
   }
+});
+
+it("registers t3code plus legacy schemes for packaged builds and chaos-code-dev for development", () => {
+  assert.deepEqual(resolveAppProtocolSchemes(false), ["t3code", "t3code-dev", "chaos-code"]);
+  assert.deepEqual(resolveAppProtocolSchemes(true), ["chaos-code-dev"]);
 });
 
 it("dev environment script carries the desktop user data override into link cold starts", () => {

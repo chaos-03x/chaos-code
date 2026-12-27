@@ -3,9 +3,14 @@ import { providerAuthReturnUrl } from "@t3tools/shared/providerAuthReturnUrl";
 
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 
-// Dual-track Chaos app schemes: packaged `t3code-dev` (official dev slot), legacy `chaos-code`,
-// and local dev `chaos-code-dev`. Normalize every inbound link to the current build's scheme.
-const CHAOS_APP_SCHEME_PREFIXES = ["t3code-dev:", "chaos-code:", "chaos-code-dev:"] as const;
+// Chaos app schemes: production `t3code`, legacy `t3code-dev` and `chaos-code`, and local dev
+// `chaos-code-dev`. Normalize every inbound link to the current build's scheme.
+const CHAOS_APP_SCHEME_PREFIXES = [
+  "t3code:",
+  "t3code-dev:",
+  "chaos-code:",
+  "chaos-code-dev:",
+] as const;
 
 function normalizeAppLinkScheme(value: string, isDevelopment: boolean): string {
   const target = `${ElectronProtocol.getDesktopScheme(isDevelopment)}:`;

@@ -33,7 +33,7 @@ const callbackUrl = `http://127.0.0.1:54213/auth/callback?state=${"a".repeat(43)
 
 describe("Codex desktop handoff", () => {
   it("keeps the hosted return route, account, and environment with the code in a fragment", () => {
-    expect(codexAuthHandoffUrl(input, false).startsWith("t3code-dev://auth/codex?")).toBe(true);
+    expect(codexAuthHandoffUrl(input, false).startsWith("t3code://auth/codex?")).toBe(true);
     expect(codexAuthHandoffUrl(input, true).startsWith("chaos-code-dev://auth/codex?")).toBe(true);
     expect(readCodexAuthHandoff(codexAuthHandoffUrl(input), false)).toEqual(input);
     const delivery = codexAuthDeliveryUrl(input, callbackUrl);
@@ -47,19 +47,17 @@ describe("Codex desktop handoff", () => {
       returnUrl: input.returnUrl,
     });
   });
-  it.each(["t3code-dev", "chaos-code", "chaos-code-dev"])(
+  it.each(["t3code", "t3code-dev", "chaos-code", "chaos-code-dev"])(
     "accepts %s handoff links in packaged and development builds",
     (scheme) => {
-      const link = codexAuthHandoffUrl(input).replace("t3code-dev:", `${scheme}:`);
+      const link = codexAuthHandoffUrl(input).replace("t3code:", `${scheme}:`);
       expect(readCodexAuthHandoff(link, false)).toEqual(input);
       expect(readCodexAuthHandoff(link, true)).toEqual(input);
     },
   );
   it("rejects other handlers, schemes, arbitrary return sites, and non-OpenAI authorization", () => {
     const link = codexAuthHandoffUrl(input);
-    expect(
-      readCodexAuthHandoff(link.replace("t3code-dev:", "t3code-preview:"), false),
-    ).toBeUndefined();
+    expect(readCodexAuthHandoff(link.replace("t3code:", "t3code-preview:"), false)).toBeUndefined();
     expect(readCodexAuthHandoff(link.replace("auth/codex", "auth/other"), false)).toBeUndefined();
     expect(
       readCodexAuthHandoff(

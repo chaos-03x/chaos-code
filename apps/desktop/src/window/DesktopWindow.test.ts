@@ -434,7 +434,7 @@ describe("DesktopWindow", () => {
   });
 
   it("rejects renderer navigations whose origin only serializes as null", () => {
-    for (const applicationUrl of ["t3code-dev://app/", "chaos-code-dev://app/"]) {
+    for (const applicationUrl of ["t3code://app/", "chaos-code-dev://app/"]) {
       assert.isTrue(
         DesktopWindow.isSameOriginRendererNavigation({
           applicationUrl,
@@ -444,18 +444,19 @@ describe("DesktopWindow", () => {
       );
     }
     for (const [applicationUrl, navigationUrl] of [
-      ["t3code-dev://app/", "t3code-dev://other/"],
-      ["t3code-dev://app/", "t3code-dev://app.example/"],
-      ["t3code-dev://app/", "t3code-dev://app:8080/"],
-      ["t3code-dev://app/", "t3code-dev://user@other/"],
-      ["t3code-dev://app/", "t3code-dev:app"],
-      ["t3code-dev://app/", "chaos-code://app/"],
-      ["t3code-dev://app/", "t3code://app/"],
-      ["t3code-dev://app/", "file:///etc/passwd"],
-      ["t3code-dev://app/", "data:text/html,<p>hi</p>"],
-      ["t3code-dev://app/", "javascript:alert(1)"],
-      ["t3code-dev://app/", "about:blank"],
-      ["t3code-dev://app/", "blob:t3code-dev://app/0b5e2c4a"],
+      ["t3code://app/", "t3code://other/"],
+      ["t3code://app/", "t3code://app.example/"],
+      ["t3code://app/", "t3code://app:8080/"],
+      ["t3code://app/", "t3code://user@other/"],
+      ["t3code://app/", "t3code:app"],
+      ["t3code://app/", "chaos-code://app/"],
+      ["t3code://app/", "t3code-dev://app/"],
+      ["t3code://app/", "file:///etc/passwd"],
+      ["t3code://app/", "data:text/html,<p>hi</p>"],
+      ["t3code://app/", "javascript:alert(1)"],
+      ["t3code://app/", "about:blank"],
+      ["t3code://app/", "blob:t3code://app/0b5e2c4a"],
+      ["chaos-code-dev://app/", "t3code://app/"],
       ["chaos-code-dev://app/", "t3code-dev://app/"],
       ["chaos-code-dev://app/", "chaos-code://app/"],
     ] as const) {
@@ -1055,6 +1056,7 @@ describe("DesktopWindow", () => {
           ["chaos-code-dev://app/threads?id=1#latest", false],
           ["chaos-code-dev://other/", true],
           ["chaos-code://app/", true],
+          ["t3code://app/", true],
           ["t3code-dev://app/", true],
         ] as const) {
           const preventDefault = vi.fn();

@@ -17,9 +17,9 @@ export const CHAOS_BRANDING_EXCEPTIONS = [
   },
   {
     path: "README.md",
-    line: /T3 Code|T3 Tools|~\/\.t3|t3code-dev|com\.t3tools/,
+    line: /T3 Code|T3 Tools|~\/\.t3|t3code(?:-dev)?:\/\/|com\.t3tools/,
     reason:
-      "The fork's attribution, trademark disclaimer, dual-track Connect identifiers and one-way import notes.",
+      "The fork's attribution, trademark disclaimer, desktop/mobile scheme notes and one-way import notes.",
   },
   {
     path: "AGENTS.md",
@@ -417,20 +417,26 @@ export const CHAOS_BRANDING_EXCEPTIONS = [
     reason: "Git commit author email uses upstream's noreply domain.",
   },
   {
+    path: "apps/server/src/httpCors.ts",
+    line: /^\s*"t3code-dev:\/\/app",$/,
+    reason:
+      "Exact legacy dev-slot desktop origin stays trusted for already-installed Chaos clients.",
+  },
+  {
     path: "apps/mobile/src/App.tsx",
     line: /^\s*"t3code(?:-dev|-preview)?:\/\/",$/,
     reason:
-      "Dual-track scheme prefixes (official dev-slot t3code-dev, legacy chaos-code and upstream t3code) stay for backward-compatible deep links.",
+      "Mobile scheme prefixes (official dev-slot t3code-dev, legacy chaos-code and production t3code) stay for backward-compatible deep links.",
   },
   {
     path: "apps/mobile/src/widgets/AgentActivity.tsx",
     line: /t3code:\/\//,
-    reason: "Legacy upstream scheme stays for existing widget notification links.",
+    reason: "Widget notification links use the production t3code:// scheme.",
   },
   {
     path: "apps/mobile/src/widgets/AgentActivityWidget.tsx",
     line: /t3code:\/\//,
-    reason: "Legacy upstream scheme stays for existing widget notification links.",
+    reason: "Widget notification links use the production t3code:// scheme.",
   },
   {
     path: "apps/mobile/src/features/settings/SettingsThreadRowsRouteScreen.tsx",

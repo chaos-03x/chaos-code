@@ -416,6 +416,24 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     }),
   );
 
+  it.effect("registers t3code plus legacy URL schemes for packaged macOS and Linux builds", () =>
+    Effect.gen(function* () {
+      const schemes = (platform: "mac" | "linux", target: string) =>
+        createBuildConfig(platform, target, "0.0.33", false, false, undefined, undefined).pipe(
+          Effect.map((config) => {
+            const platformConfig = config[platform] as {
+              protocols: ReadonlyArray<{ name: string; schemes: ReadonlyArray<string> }>;
+            };
+            return platformConfig.protocols[0]?.schemes;
+          }),
+        );
+
+      const expected = ["t3code", "t3code-dev", "chaos-code"];
+      assert.deepEqual(yield* schemes("mac", "dmg"), expected);
+      assert.deepEqual(yield* schemes("linux", "AppImage"), expected);
+    }),
+  );
+
   it.effect("names updatable AppImages without a version and apart per channel", () =>
     Effect.gen(function* () {
       const appImageName = (version: string) =>

@@ -19,7 +19,8 @@ import { proxyRequest } from "./FrontendServer.ts";
 export const DESKTOP_HOST = "app";
 const DESKTOP_PRODUCTION_SCHEME = CHAOS_PROTOCOL_SCHEME;
 const DESKTOP_DEVELOPMENT_SCHEME = CHAOS_DEV_PROTOCOL_SCHEME;
-const DESKTOP_LEGACY_PRODUCTION_SCHEME = "chaos-code";
+// Production links use `t3code`; keep legacy schemes registered for old links and upgrades.
+const DESKTOP_LEGACY_PRODUCTION_SCHEMES = ["t3code-dev", "chaos-code"] as const;
 
 export function getDesktopScheme(isDevelopment: boolean): string {
   return isDevelopment ? DESKTOP_DEVELOPMENT_SCHEME : DESKTOP_PRODUCTION_SCHEME;
@@ -28,7 +29,7 @@ export function getDesktopScheme(isDevelopment: boolean): string {
 export function getDesktopSchemes(isDevelopment: boolean): readonly string[] {
   return isDevelopment
     ? [DESKTOP_DEVELOPMENT_SCHEME]
-    : [DESKTOP_PRODUCTION_SCHEME, DESKTOP_LEGACY_PRODUCTION_SCHEME];
+    : [DESKTOP_PRODUCTION_SCHEME, ...DESKTOP_LEGACY_PRODUCTION_SCHEMES];
 }
 
 export function getDesktopOrigin(isDevelopment: boolean): string {

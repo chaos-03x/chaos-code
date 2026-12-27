@@ -8,8 +8,7 @@ const HOSTED_PAIRING_HOST_PARAM = "host";
 const HOSTED_PAIRING_LABEL_PARAM = "label";
 const PAIRING_APP_LINK_PARAM = "pairingUrl";
 const APP_LINK_PROTOCOL = /^chaos-code(?:-[a-z]+)?:$/;
-// Dual-track Chaos also uses the official dev-slot `t3code-dev` scheme; keep upstream `t3code`
-// compatibility for existing links.
+// Chaos uses production `t3code`; accept legacy `t3code-dev` and dev-slot links for compatibility.
 const LEGACY_APP_LINK_PROTOCOL = /^t3code(?:-[a-z]+)?:$/;
 const SUPPORTED_REMOTE_BACKEND_PROTOCOLS = new Set(["http:", "https:", "ws:", "wss:"]);
 
@@ -193,11 +192,11 @@ export const readHostedPairingRequest = (url: URL): HostedPairingRequest | null 
   };
 };
 
-/** Wraps a pairing URL in the `t3code-dev://pair` link that desktop opens and mobile scans. */
+/** Wraps a pairing URL in the production `t3code` pair link that desktop opens and mobile scans. */
 export const buildPairingAppLink = (pairingUrl: string): string =>
   `${CHAOS_PROTOCOL_SCHEME}://pair?${new URLSearchParams([[PAIRING_APP_LINK_PARAM, pairingUrl]])}`;
 
-/** Reads the pairing URL from a `t3code-dev://pair`, legacy `chaos-code://pair`, or dev link. */
+/** Reads the pairing URL from a production `t3code`, legacy `t3code-dev` or `chaos-code`, or dev pair link. */
 export const readPairingAppLink = (value: string): string | null => {
   const url = parseUrl(value);
   if (!url) return null;

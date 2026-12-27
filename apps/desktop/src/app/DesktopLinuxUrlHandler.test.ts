@@ -215,7 +215,7 @@ describe("DesktopLinuxUrlHandler", () => {
       const previousEntry = DesktopLinuxUrlHandler.renderUrlHandlerDesktopEntry({
         displayName: "Chaos (Beta)",
         execTarget: previous,
-        schemes: ["t3code-dev", "chaos-code"],
+        schemes: ["t3code", "t3code-dev", "chaos-code"],
       });
       assert.equal(
         DesktopLinuxUrlHandler.replacedVersionedAppImagePath({
@@ -244,12 +244,16 @@ describe("DesktopLinuxUrlHandler", () => {
         assert.include(recorded.files[0]?.content, `Exec=${HANDLER_PATH} %U`);
         assert.include(
           recorded.files[0]?.content,
-          "MimeType=x-scheme-handler/t3code-dev;x-scheme-handler/chaos-code;",
+          "MimeType=x-scheme-handler/t3code;x-scheme-handler/t3code-dev;x-scheme-handler/chaos-code;",
         );
         assert.deepEqual(recorded.commands, [
           {
             command: "update-desktop-database",
             args: ["/home/alice/.local/share/applications"],
+          },
+          {
+            command: "xdg-mime",
+            args: ["default", "com.chaoscode.ChaosCode.desktop", "x-scheme-handler/t3code"],
           },
           {
             command: "xdg-mime",
@@ -299,7 +303,7 @@ describe("DesktopLinuxUrlHandler", () => {
         DesktopLinuxUrlHandler.renderUrlHandlerDesktopEntry({
           displayName: "Chaos (Alpha)",
           execTarget: process.execPath,
-          schemes: ["t3code-dev", "chaos-code"],
+          schemes: ["t3code", "t3code-dev", "chaos-code"],
           iconPath: "/home/alice/.local/share/icons/com.chaoscode.ChaosCode.desktop.png",
         }),
       );
@@ -350,7 +354,7 @@ describe("DesktopLinuxUrlHandler", () => {
 
       assert.deepEqual(
         desktopDatabaseFailed.commands.map(({ command }) => command),
-        ["update-desktop-database", "xdg-mime", "xdg-mime"],
+        ["update-desktop-database", "xdg-mime", "xdg-mime", "xdg-mime"],
       );
       assert.equal(xdgMimeFailed.files.length, 1);
       assert.deepEqual(writeFailed.commands, []);
