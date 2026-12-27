@@ -13,6 +13,7 @@ it("keeps lazy Linux imports and worker bundles from executing desktop startup t
   const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-desktop-bundle-"));
   try {
     const workerEntries = [
+      "src/app/DesktopT3ImportWorker.ts",
       "src/app/DesktopWaylandOutputWorker.ts",
       "src/backend/DesktopBackendRecoveryWorker.ts",
       "src/electron/WindowsForegroundFocusWorker.ts",
