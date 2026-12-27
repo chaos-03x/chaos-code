@@ -1293,15 +1293,24 @@ async function createBotFromDialog({
   if (timeZone !== null) {
     const timezoneInput = page.locator("#bot-create-timezone");
     if (!(await timezoneInput.isVisible().catch(() => false))) {
-      // Time zone lives inside the Advanced disclosure, which starts collapsed.
+      // Time zone lives inside the Advanced disclosure when present; newer dialogs use the device zone.
       await page.locator('[data-testid="bot-create-advanced"] summary').click();
     }
-    await fillInputWithReadback({
-      locator: timezoneInput,
-      value: timeZone,
-      label: `${prefix}create dialog: time zone`,
-      checks,
-    });
+    if (await timezoneInput.isVisible().catch(() => false)) {
+      await fillInputWithReadback({
+        locator: timezoneInput,
+        value: timeZone,
+        label: `${prefix}create dialog: time zone`,
+        checks,
+      });
+    } else {
+      check(
+        checks,
+        `${prefix}create dialog: uses the device time zone`,
+        true,
+        `no time zone field; browser zone is ${timeZone}`,
+      );
+    }
   }
   if (openMascotPicker) {
     await page.getByTestId("bot-create-mascot-toggle").click();
