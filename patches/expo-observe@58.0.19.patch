@@ -53,3 +53,23 @@ index f6fd70e..e006db5 100644
        }
  
        Function("configure") { config: Config ->
+diff --git a/android/build.gradle b/android/build.gradle
+index 6c41ca6..e4b7c56 100644
+--- a/android/build.gradle
++++ b/android/build.gradle
+@@ -40,7 +40,14 @@
+ }
+ 
+ dependencies {
+-  implementation project(':expo-app-metrics')
++  def appMetricsProject = rootProject.findProject(':expo-app-metrics')
++  if (appMetricsProject != null) {
++    implementation appMetricsProject
++  } else {
++    def appMetricsPkgFile = new File(projectDir.canonicalFile.parentFile.parentFile, 'expo-app-metrics/package.json')
++    def appMetricsVersion = new groovy.json.JsonSlurper().parseText(appMetricsPkgFile.text).version
++    implementation "expo.modules.appmetrics:expo.modules.appmetrics:${appMetricsVersion}"
++  }
+   implementation project(':expo-eas-client')
+   implementation project(':expo-updates-interface')
+   implementation "com.facebook.react:react-android"
