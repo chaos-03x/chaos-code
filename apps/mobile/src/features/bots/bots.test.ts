@@ -61,12 +61,17 @@ vi.mock("react-native", () => ({
   },
 }));
 
+vi.mock("../../state/workspace", () => ({
+  useWorkspaceEnvironments: () => [],
+}));
+
 vi.mock("../../state/entities", () => ({
   useProjects: () => [],
   useEnvironmentServerConfig: () => ({
     providers: [],
     environment: { capabilities: { bots: true } },
   }),
+  useServerConfigs: () => new Map(),
 }));
 
 import {
@@ -1006,6 +1011,124 @@ describe("bot navigation param normalization", () => {
         environments: [environments[2]!],
       }),
     ).toBeNull();
+  });
+});
+
+describe("bot environment resolution with mixed official and Chaos servers", () => {
+  const OFFICIAL_ENVIRONMENT_ID = EnvironmentId.make("environment:official");
+  const CHAOS_ENVIRONMENT_ID = EnvironmentId.make("environment:chaos");
+
+  it("prefers a connected Bots-capable Chaos environment over an earlier connected official one", () => {
+    const environments = [
+      {
+        environmentId: OFFICIAL_ENVIRONMENT_ID,
+        connectionState: "connected",
+        isEnabled: true,
+        supportsBots: false,
+      },
+      {
+        environmentId: CHAOS_ENVIRONMENT_ID,
+        connectionState: "connected",
+        isEnabled: true,
+        supportsBots: true,
+      },
+    ];
+    expect(resolveBotEnvironmentId({ selectedEnvironmentId: null, environments })).toBe(
+      CHAOS_ENVIRONMENT_ID,
+    );
+  });
+
+  it("prefers a Bots-capable environment over a connected official one, preferring connected Chaos", () => {
+    const disconnectedChaos = EnvironmentId.make("environment:chaos-disconnected");
+    const connectedChaos = EnvironmentId.make("environment:chaos-connected");
+    const environments = [
+      {
+        environmentId: OFFICIAL_ENVIRONMENT_ID,
+        connectionState: "connected",
+        isEnabled: true,
+        supportsBots: false,
+      },
+      {
+        environmentId: disconnectedChaos,
+        connectionState: "disconnected",
+        isEnabled: true,
+        supportsBots: true,
+      },
+      {
+        environmentId: connectedChaos,
+        connectionState: "connected",
+        isEnabled: true,
+        supportsBots: true,
+      },
+    ];
+    expect(resolveBotEnvironmentId({ selectedEnvironmentId: null, environments })).toBe(
+      connectedChaos,
+    );
+    expect(
+      resolveBotEnvironmentId({
+        selectedEnvironmentId: null,
+        environments: environments.filter(
+          (environment) => environment.environmentId !== connectedChaos,
+        ),
+      }),
+    ).toBe(disconnectedChaos);
+  });
+
+  it("keeps an explicit official environment selection scoped to that environment", () => {
+    const environments = [
+      {
+        environmentId: OFFICIAL_ENVIRONMENT_ID,
+        connectionState: "connected",
+        isEnabled: true,
+        supportsBots: false,
+      },
+      {
+        environmentId: CHAOS_ENVIRONMENT_ID,
+        connectionState: "connected",
+        isEnabled: true,
+        supportsBots: true,
+      },
+    ];
+    expect(
+      resolveBotEnvironmentId({
+        selectedEnvironmentId: OFFICIAL_ENVIRONMENT_ID,
+        environments,
+      }),
+    ).toBe(OFFICIAL_ENVIRONMENT_ID);
+  });
+
+  it("keeps the existing fallback order when every environment is official", () => {
+    const disconnectedOfficial = EnvironmentId.make("environment:official-disconnected");
+    const connectedOfficial = EnvironmentId.make("environment:official-connected");
+    const disabledChaos = EnvironmentId.make("environment:chaos-disabled");
+    const environments = [
+      {
+        environmentId: disconnectedOfficial,
+        connectionState: "disconnected",
+        isEnabled: true,
+      },
+      {
+        environmentId: connectedOfficial,
+        connectionState: "connected",
+        isEnabled: true,
+        supportsBots: false,
+      },
+      {
+        environmentId: disabledChaos,
+        connectionState: "connected",
+        isEnabled: false,
+        supportsBots: true,
+      },
+    ];
+    expect(resolveBotEnvironmentId({ selectedEnvironmentId: null, environments })).toBe(
+      connectedOfficial,
+    );
+    expect(
+      resolveBotEnvironmentId({
+        selectedEnvironmentId: null,
+        environments: [environments[0]!, environments[2]!],
+      }),
+    ).toBe(disconnectedOfficial);
   });
 });
 

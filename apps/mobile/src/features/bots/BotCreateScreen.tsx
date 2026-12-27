@@ -48,12 +48,11 @@ import {
   botTemplatePrefill,
   deviceTimeZone,
   normalizeBotCreateRouteParams,
-  resolveBotEnvironmentId,
   type BotTemplateCategoryFilter,
 } from "./botLogic";
 import { BotMascot } from "./BotMascot";
 import { ChaosBrandMascot } from "./ChaosBrandMascot";
-import { useBotTemplates, useMobileBots } from "./useMobileBots";
+import { useBotTemplates, useMobileBots, useResolvedBotEnvironmentId } from "./useMobileBots";
 
 const MODEL_DEFAULT_ACTION = "model:default";
 const PROJECT_NONE_ACTION = "project:none";
@@ -259,10 +258,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
   const params = normalizeBotCreateRouteParams(route.params);
   const environments = useWorkspaceEnvironments();
   const allProjects = useProjects();
-  const environmentId = resolveBotEnvironmentId({
-    selectedEnvironmentId: params.environmentId,
-    environments,
-  });
+  const environmentId = useResolvedBotEnvironmentId(params.environmentId);
   const serverConfig = useEnvironmentServerConfig(environmentId);
   const projects = allProjects.filter(
     (project) => project.environmentId === environmentId && project.archivedAt == null,

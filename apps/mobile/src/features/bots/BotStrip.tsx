@@ -14,15 +14,15 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { cn } from "../../lib/cn";
 import { useOpenThread } from "../threads/thread-inspector-navigation";
-import { botHomeRouteTarget, mobileBotsForFolderView, resolveBotEnvironmentId } from "./botLogic";
+import { botHomeRouteTarget, mobileBotsForFolderView } from "./botLogic";
 import { BotMascot, useBotMascotLive } from "./BotMascot";
 import { ChaosBrandMascot } from "./ChaosBrandMascot";
 import {
   resolveBotHomeThreadTarget,
   useEnvironmentSupportsBots,
   useMobileBots,
+  useResolvedBotEnvironmentId,
 } from "./useMobileBots";
-import { useWorkspaceEnvironments } from "../../state/workspace";
 
 function useFocusAndForeground(): boolean {
   const focused = useIsFocused();
@@ -177,11 +177,7 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
   const gt = useGT();
   const navigation = useNavigation();
   const openThread = useOpenThread();
-  const environments = useWorkspaceEnvironments();
-  const environmentId = resolveBotEnvironmentId({
-    selectedEnvironmentId: props.environmentId,
-    environments,
-  });
+  const environmentId = useResolvedBotEnvironmentId(props.environmentId);
   const active = useFocusAndForeground();
   const supported = useEnvironmentSupportsBots(environmentId);
   const { bots, folders, loading, error, disabled, refresh } = useMobileBots(environmentId, active);

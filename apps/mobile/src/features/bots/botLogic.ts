@@ -167,6 +167,7 @@ export interface BotEnvironmentChoice {
   readonly environmentId: EnvironmentId;
   readonly connectionState?: string | undefined;
   readonly isEnabled?: boolean | undefined;
+  readonly supportsBots?: boolean | undefined;
 }
 
 export interface BotRecordLike {
@@ -269,6 +270,11 @@ export function resolveBotEnvironmentId(input: {
     }
   }
   return (
+    enabled.find(
+      (environment) =>
+        environment.supportsBots === true && environment.connectionState === "connected",
+    )?.environmentId ??
+    enabled.find((environment) => environment.supportsBots === true)?.environmentId ??
     enabled.find((environment) => environment.connectionState === "connected")?.environmentId ??
     enabled[0]?.environmentId ??
     null

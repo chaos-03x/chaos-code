@@ -83,7 +83,8 @@ import * as Socket from "effect/socket/Socket";
 import { useEffect, useRef, useState } from "react";
 
 import { appAtomRegistry } from "../../state/atom-registry";
-import { useEnvironmentServerConfig } from "../../state/entities";
+import { useEnvironmentServerConfig, useServerConfigs } from "../../state/entities";
+import { useWorkspaceEnvironments } from "../../state/workspace";
 import {
   botChangeTouchesBot,
   botChatThreadState,
@@ -103,6 +104,7 @@ import {
   botCreateInputFromDraft,
   mergeBotGroupMessages,
   nextBotGroupAfterSequence,
+  resolveBotEnvironmentId,
   resolveBotReconfirmTargetEnvironmentId,
   BOT_GROUP_MESSAGE_OPERATION,
   BOT_WAIT_ANSWER_OPERATION,
@@ -1035,6 +1037,22 @@ export async function resolveBotThreadHomeTarget(
 export function useEnvironmentSupportsBots(environmentId: EnvironmentId | null): boolean {
   const config = useEnvironmentServerConfig(environmentId);
   return environmentSupportsBots(config?.environment.capabilities);
+}
+
+export function useResolvedBotEnvironmentId(
+  selectedEnvironmentId: EnvironmentId | null | undefined,
+): EnvironmentId | null {
+  const environments = useWorkspaceEnvironments();
+  const serverConfigs = useServerConfigs();
+  return resolveBotEnvironmentId({
+    selectedEnvironmentId,
+    environments: environments.map((environment) => ({
+      ...environment,
+      supportsBots: environmentSupportsBots(
+        serverConfigs.get(environment.environmentId)?.environment.capabilities,
+      ),
+    })),
+  });
 }
 
 /**

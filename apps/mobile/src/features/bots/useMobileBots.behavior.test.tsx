@@ -558,6 +558,12 @@ vi.mock("../../state/workspace", () => ({
 vi.mock("../../state/entities", () => ({
   useProjects: () => mocks.projects,
   useEnvironmentServerConfig: () => mocks.serverConfig,
+  useServerConfigs: () =>
+    new Map(
+      (mocks.environments as ReadonlyArray<{ readonly environmentId: EnvironmentId }>).map(
+        (environment) => [environment.environmentId, mocks.serverConfig] as const,
+      ),
+    ),
 }));
 
 vi.mock("../../state/server", () => ({

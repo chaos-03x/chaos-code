@@ -351,6 +351,7 @@ vi.mock("../../state/entities", () => ({
     providers: [],
     environment: { capabilities: { bots: true } },
   }),
+  useServerConfigs: () => new Map(),
 }));
 
 vi.mock("../../state/workspace", () => ({

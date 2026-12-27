@@ -20,7 +20,6 @@ import {
   activeBotWorkers,
   botChatThreadState,
   normalizeBotHomeRouteParams,
-  resolveBotEnvironmentId,
   resolveBotReconfirmTargetEnvironmentId,
   type BotMemoryFileName,
 } from "./botLogic";
@@ -47,7 +46,13 @@ import { ProactiveSettingsCard } from "./sections/BotProactiveSection";
 import { SuggestionsSection } from "./sections/BotSuggestionsSection";
 import { ThreadControlCard } from "./sections/BotWorkersSection";
 import type { BotProfileUpdateInput } from "./sections/botSectionPrimitives";
-import { useBotHome, useBotMemory, useBotTemplates, useMobileBots } from "./useMobileBots";
+import {
+  useBotHome,
+  useBotMemory,
+  useBotTemplates,
+  useMobileBots,
+  useResolvedBotEnvironmentId,
+} from "./useMobileBots";
 
 function useFocusAndForeground(): boolean {
   const focused = useIsFocused();
@@ -74,10 +79,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
   const openThread = useOpenThread();
   const params = normalizeBotHomeRouteParams(route.params);
   const environments = useWorkspaceEnvironments();
-  const environmentId = resolveBotEnvironmentId({
-    selectedEnvironmentId: params.environmentId,
-    environments,
-  });
+  const environmentId = useResolvedBotEnvironmentId(params.environmentId);
   const botId = params.botId;
   const active = useFocusAndForeground();
   const preparedConnection = usePreparedConnection(environmentId);
