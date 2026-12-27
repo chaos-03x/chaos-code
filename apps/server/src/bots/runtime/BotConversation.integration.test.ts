@@ -924,7 +924,7 @@ it.live(
         assert.lengthOf(turns, 1, "the greeting turn must reach the provider once");
         const greetingTurn = turns[0]!;
         const greetingPrompt = greetingTurn.turn.message.text;
-        const preambleMarker = "You are Single Context Bot, a bot that runs in Chaos Code";
+        const preambleMarker = "You are Single Context Bot, a bot that runs in Chaos";
         const projection = yield* threads.getThreadProjection(homeThreadId);
         const rawGreeting = projection.messages.find(
           (message) => String(message.id) === String(greetingTurn.turn.message.messageId),
@@ -1439,7 +1439,7 @@ it.live("reopening the database resolves the same home chat and thread without r
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
-it.live("ordinary T3 threads stay outside bot identity and turn context", () =>
+it.live("ordinary Chaos threads stay outside bot identity and turn context", () =>
   withConversationRuntime(() =>
     Effect.gen(function* () {
       const identity = yield* BotUpstreamHooks.BotMcpIdentityHook;

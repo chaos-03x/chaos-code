@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 
 import * as ServerConfig from "./config.ts";
 
-it.effect("derives state files under the Chaos Code home's userdata directory", () =>
+it.effect("derives state files under the Chaos home's userdata directory", () =>
   Effect.gen(function* () {
     const paths = yield* ServerConfig.deriveServerPaths("/home/alice/.chaos-code", undefined);
     assert.equal(paths.stateDir, "/home/alice/.chaos-code/userdata");

@@ -169,7 +169,7 @@ function AppSettingsSection() {
       {isChaosVariant ? null : (
         <SettingsRow
           icon="star"
-          label={gt`Rate T3 Code`}
+          label={gt`Rate Chaos`}
           onPress={() => void tryOpenExternalUrl(storeReviewUrl(storePlatform))}
         />
       )}

@@ -72,11 +72,16 @@ Resolve every conflict in this order; each domain clears before the next.
 
 ## 5. Pass post-sync gates
 
-Update `chaos-upstream.json` with `upstreamTag`, `upstreamCommit`, `migrationHead`, and `syncedAt`; bump `chaosVersion` and `mobileBuildNumber` for a release. Then run, in order:
+Update `chaos-upstream.json` with `upstreamTag`, `upstreamCommit`, `migrationHead`, and `syncedAt`; for a release, bump `chaosVersion` and `mobileBuildNumber` and keep the four manifest versions (`apps/server`, `apps/desktop`, `apps/web`, `packages/contracts`) equal to `chaosVersion`. The fork's CLI is `chaos` (`t3` remains the internal package and MCP key). Then run the branding pass and identity check, followed by these pre-push CI-regression gates:
 
-```sh
-node scripts/check-chaos-identity.mjs
-```
+1. **Branding + identity:** `node scripts/apply-chaos-branding.mjs`, then `node scripts/check-chaos-identity.mjs` (zero violations, zero stale exceptions).
+2. **Cross-platform test-diff scan:** check added test/spec lines in the upstream merge for upstream-only identity assertions that a macOS run cannot catch:
+
+   ```sh
+   git diff <old-upstream>..<new-upstream> -- '**/*.test.*' '**/*.spec.*' | grep -E '^\+.*(t3code\.service|com\.t3tools|t3code-dev://|t3code://|T3 Code|~/.t3)'
+   ```
+
+3. **Full Desktop suite:** run `pnpm --dir apps/desktop exec vp test run` whenever Desktop or `apps/desktop/vite.config.ts` changed.
 
 Run `i18n:generate` per app, format only the translation catalogs, check catalogs, and run targeted per-package tests:
 
@@ -95,7 +100,7 @@ pnpm --dir apps/mobile exec vp test run app.config.test.ts src/features/bots/
 
 The web and mobile runs include `reactCompilerCoverage`. Commit the raw multi-thousand-file merge with `--no-verify` only after every Chaos-touched file passes `vp run check`; commit follow-up fixes normally with hooks enabled.
 
-**Done when:** zero anchored conflict markers, zero `@t3tools/contracts` root barrel imports, `Migrations` byte-identical to `<tag>`, `check-chaos-identity.mjs` exits 0, i18n check is clean, and all targeted suites pass.
+**Done when:** zero anchored conflict markers, zero `@t3tools/contracts` root barrel imports, `Migrations` byte-identical to `<tag>`, the three pre-push gates pass, `check-chaos-identity.mjs` exits 0, i18n check is clean, and all targeted suites pass.
 
 ## 6. Publish one SHA and roll back in pairs
 

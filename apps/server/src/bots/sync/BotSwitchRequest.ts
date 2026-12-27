@@ -127,7 +127,7 @@ export const verifyBotSwitchRequest = (input: {
       return {
         ok: false,
         code: "protocol_version_mismatch",
-        message: `This machine accepts bot-switch protocol v${BOT_SWITCH_REQUEST_VERSION}, but the other machine sent v${String(version)}. Update both machines to the same Chaos Code version.`,
+        message: `This machine accepts bot-switch protocol v${BOT_SWITCH_REQUEST_VERSION}, but the other machine sent v${String(version)}. Update both machines to the same Chaos version.`,
       };
     }
   }

@@ -3914,7 +3914,7 @@ it.effect("dispatches a wired automation into the chat's bound thread", () =>
       const unboundRun = yield* automations.runNow("unbound-auto");
       assert.equal(unboundRun.status, "dispatch_failed");
       assert.isFalse(unboundRun.modelWoken);
-      assert.match(unboundRun.errorMessage ?? "", /no bound T3 thread/i);
+      assert.match(unboundRun.errorMessage ?? "", /no bound Chaos thread/i);
     }),
   ),
 );
@@ -4204,10 +4204,7 @@ it.effect("delivers the first greeting once as a queued turn in the bot's open H
         const text = String(sent?.["text"] ?? "");
         // The provider hook supplies the preamble; the ingress turn carries only first-run rules
         // and the kickoff instruction, each exactly once.
-        assert.equal(
-          occurrences(text, "You are First Greeting Bot, a bot that runs in Chaos Code"),
-          0,
-        );
+        assert.equal(occurrences(text, "You are First Greeting Bot, a bot that runs in Chaos"), 0);
         assert.equal(occurrences(text, "## SOUL.md"), 0);
         assert.equal(occurrences(text, BOT_FIRST_RUN_RULES), 1);
         assert.equal(occurrences(text, BOT_CREATED_KICKOFF), 1);
@@ -4256,7 +4253,7 @@ it.effect(
           assert.isNull(waiting.leaseId);
           assert.isNotNull(waiting.nextAttemptAt);
           assert.equal(waiting.attemptNumber, 1);
-          assert.include(waiting.lastError ?? "", "no bound T3 thread yet");
+          assert.include(waiting.lastError ?? "", "no bound Chaos thread yet");
 
           // The backoff delays the retry instead of hot-looping the next tick.
           yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
@@ -4323,11 +4320,11 @@ it.effect(
             if (attempt < maxAttempts) {
               assert.equal(current.status, "pending");
               assert.equal(current.attemptNumber, attempt);
-              assert.include(current.lastError ?? "", "no bound T3 thread yet");
+              assert.include(current.lastError ?? "", "no bound Chaos thread yet");
             } else {
               assert.equal(current.status, "rejected");
               assert.equal(current.attemptNumber, maxAttempts);
-              assert.include(current.lastError ?? "", "no bound T3 thread yet");
+              assert.include(current.lastError ?? "", "no bound Chaos thread yet");
               assert.include(current.lastError ?? "", `after ${maxAttempts} attempts`);
             }
           }

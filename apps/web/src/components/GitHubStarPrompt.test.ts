@@ -8,7 +8,7 @@ vi.mock("./ui/toast", () => ({ toastManager: { add: toastAdd } }));
 const environmentId = EnvironmentId.make("environment-1");
 
 describe("Chaos GitHub star prompt", () => {
-  it("never prompts to star the upstream T3 Code repository", async () => {
+  it("never prompts to star the upstream Chaos repository", async () => {
     vi.useFakeTimers();
     const { recordPromptSent, startGitHubStarPromptSync } = await import("./GitHubStarPrompt");
     const stop = startGitHubStarPromptSync();

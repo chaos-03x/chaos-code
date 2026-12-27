@@ -4,12 +4,35 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
+import { CHAOS_BRANDING_EXCEPTIONS } from "./lib/chaos-branding-exceptions.mjs";
+import {
+  applyCopyRules,
+  CHAOS_BRANDING_REGISTRY,
+  exceptionCoversAnyOf,
+  findBrandingException,
+  findLocaleT3Leftovers,
+  findT3Marker,
+  isCommentLine,
+  isCopyFile,
+  isLocaleCatalog,
+  isScannedFile,
+  isTestFile,
+  listTrackedFiles,
+  mayHoldT3Marker,
+  T3_WORDMARK_GLYPH,
+} from "./lib/chaos-branding.mjs";
+
 const repoRoot = NodePath.resolve(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)), "..");
 const violations = [];
+const violationGroups = new Map();
+let currentGroup = "identity & migration";
 let checkCount = 0;
 
 const fail = (message) => {
   violations.push(message);
+  const group = violationGroups.get(currentGroup) ?? [];
+  group.push(message);
+  violationGroups.set(currentGroup, group);
 };
 
 const check = (condition, message) => {
@@ -201,6 +224,7 @@ const view = {
   updates: config.updates,
   ios: {
     bundleIdentifier: config.ios?.bundleIdentifier,
+    appleTeamId: config.ios?.appleTeamId,
     associatedDomains: config.ios?.associatedDomains,
   },
   android: {
@@ -251,6 +275,14 @@ if (chaosMobileConfig !== null) {
   check(
     !JSON.stringify(chaosMobileConfig).includes("app.t3.codes"),
     "apps/mobile/app.config.ts: Chaos variant still activates app.t3.codes",
+  );
+  check(
+    !JSON.stringify(chaosMobileConfig.ios?.associatedDomains ?? []).includes("clerk.t3.codes"),
+    "apps/mobile/app.config.ts: Chaos variant still associates clerk.t3.codes",
+  );
+  check(
+    chaosMobileConfig.ios?.appleTeamId !== "ARK85ZXQ4Z",
+    "apps/mobile/app.config.ts: Chaos variant still hardcodes appleTeamId ARK85ZXQ4Z",
   );
 }
 
@@ -401,12 +433,145 @@ check(
   "packages/contracts/src/index.ts: root contracts barrel must not exist",
 );
 
+// 7. Chaos branding registry anchors.
+currentGroup = "branding registry";
+for (const entry of CHAOS_BRANDING_REGISTRY) {
+  const text = readText(entry.path);
+  if (text === null) continue;
+  for (const required of entry.requires ?? []) {
+    check(text.includes(required), `${entry.path}: missing ${required}`);
+  }
+  for (const alternatives of entry.requiresAnyOf ?? []) {
+    check(
+      alternatives.some((candidate) => text.includes(candidate)),
+      `${entry.path}: missing one of ${alternatives.join(" / ")}`,
+    );
+  }
+  for (const forbidden of entry.forbids ?? []) {
+    check(!text.includes(forbidden), `${entry.path}: contains upstream ${forbidden}`);
+  }
+}
+
+// 8. Four-manifest version parity with chaos-upstream.json.
+currentGroup = "version parity";
+if (metadata !== null && typeof metadata.chaosVersion === "string") {
+  for (const manifestPath of [
+    "apps/server/package.json",
+    "apps/desktop/package.json",
+    "apps/web/package.json",
+    "packages/contracts/package.json",
+  ]) {
+    const manifestText = readText(manifestPath);
+    if (manifestText === null) continue;
+    try {
+      const manifest = JSON.parse(manifestText);
+      check(
+        manifest.version === metadata.chaosVersion,
+        `${manifestPath}: version ${JSON.stringify(manifest.version)} must match chaos-upstream.json chaosVersion ${JSON.stringify(metadata.chaosVersion)}`,
+      );
+    } catch (error) {
+      fail(
+        `${manifestPath}: invalid JSON (${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
+  }
+}
+
+// 9. Strict whole-repo branding scan, respecting CHAOS_BRANDING_EXCEPTIONS.
+currentGroup = "strict scan";
+const trackedFiles = listTrackedFiles(repoRoot);
+const usedExceptions = new Set();
+const readBytes = (relativePath) => {
+  const fullPath = NodePath.join(repoRoot, relativePath);
+  return NodeFS.lstatSync(fullPath, { throwIfNoEntry: false })?.isFile()
+    ? NodeFS.readFileSync(fullPath)
+    : undefined;
+};
+const excused = (path, line) => {
+  const exception = findBrandingException(path, line);
+  if (exception) usedExceptions.add(exception);
+  return exception !== undefined;
+};
+for (const path of trackedFiles.filter(isScannedFile)) {
+  const bytes = readBytes(path);
+  if (bytes === undefined || bytes.subarray(0, 8000).includes(0)) continue;
+  const text = bytes.toString("utf8");
+  const copyFile = isCopyFile(path);
+  if (!copyFile && !mayHoldT3Marker(path, text)) continue;
+  const strict = !isTestFile(path);
+  text.split("\n").forEach((line, index) => {
+    if (copyFile && applyCopyRules(line, path) !== line) {
+      if (!excused(path, line)) {
+        fail(`${path}:${index + 1}: T3 copy; run node scripts/apply-chaos-branding.mjs`);
+      }
+      return;
+    }
+    if (!strict || isCommentLine(path, line)) return;
+    const marker = findT3Marker(path, line);
+    if (marker !== undefined && !excused(path, line)) {
+      fail(
+        `${path}:${index + 1}: T3 text ${JSON.stringify(marker)}; fix it or add an exception to scripts/lib/chaos-branding-exceptions.mjs`,
+      );
+    }
+  });
+}
+
+// 10. Shipped assets must not contain upstream's T3 wordmark glyph.
+currentGroup = "shipped brand assets";
+const shippedRoots = ["apps/web/", "apps/desktop/", "apps/mobile/", "assets/", "packages/"];
+for (const path of trackedFiles) {
+  if (!shippedRoots.some((root) => path.startsWith(root))) continue;
+  if (!isScannedFile(path) || isTestFile(path)) continue;
+  const bytes = readBytes(path);
+  if (bytes === undefined || bytes.subarray(0, 8000).includes(0)) continue;
+  const text = bytes.toString("utf8");
+  if (!text.includes(T3_WORDMARK_GLYPH)) continue;
+  text.split("\n").forEach((line, index) => {
+    if (!line.includes(T3_WORDMARK_GLYPH)) return;
+    if (isCommentLine(path, line)) return;
+    if (findBrandingException(path, line)) return;
+    fail(
+      `${path}:${index + 1}: shipped asset contains upstream T3 wordmark glyph ${T3_WORDMARK_GLYPH}`,
+    );
+  });
+}
+
+// 11. Locale catalogs must not say T3 more often than English.
+currentGroup = "locale leftovers";
+for (const path of trackedFiles.filter(isLocaleCatalog)) {
+  const text = readText(path);
+  const english = readText(NodePath.posix.join(NodePath.posix.dirname(path), "en.json"));
+  if (text === null || english === null) continue;
+  try {
+    for (const key of findLocaleT3Leftovers(JSON.parse(text), JSON.parse(english))) {
+      fail(`${path}: "${key}" says T3 more often than English; translate it by hand`);
+    }
+  } catch (error) {
+    fail(
+      `${path}: invalid translation JSON (${error instanceof Error ? error.message : String(error)})`,
+    );
+  }
+}
+
+// 12. Exception staleness: every exception must still suppress at least one line.
+currentGroup = "exception staleness";
+for (const exception of CHAOS_BRANDING_EXCEPTIONS) {
+  if (!usedExceptions.has(exception) && exceptionCoversAnyOf(exception, trackedFiles)) {
+    fail(
+      `${exception.path}: the exception${exception.line ? ` for ${exception.line}` : ""} no longer matches anything; remove it from scripts/lib/chaos-branding-exceptions.mjs`,
+    );
+  }
+}
+
 if (violations.length > 0) {
   console.error(`Chaos identity check failed with ${violations.length} violation(s):`);
-  for (const violation of violations) {
-    console.error(`  - ${violation}`);
+  for (const [group, messages] of violationGroups) {
+    console.error(`\n${group} (${messages.length}):`);
+    for (const message of messages) console.error(`  - ${message}`);
   }
   process.exitCode = 1;
 } else {
-  console.log(`Chaos identity check passed (${checkCount} checks).`);
+  console.log(
+    `Chaos identity check passed (${checkCount} checks, ${CHAOS_BRANDING_EXCEPTIONS.length} exceptions).`,
+  );
 }

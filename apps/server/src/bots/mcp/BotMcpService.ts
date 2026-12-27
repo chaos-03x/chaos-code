@@ -824,7 +824,7 @@ const resolveBindingWithSql = Effect.fn("BotMcpService.resolveBindingWithSql")(f
     return yield* new OrchestratorMcpFailure({
       code: "thread_credential_required",
       message:
-        "Bot tools act as a bound T3 thread session, so they need an agent running inside a bound thread.",
+        "Bot tools act as a bound Chaos thread session, so they need an agent running inside a bound thread.",
     });
   }
   if (

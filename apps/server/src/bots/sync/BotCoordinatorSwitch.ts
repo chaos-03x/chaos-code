@@ -934,7 +934,7 @@ const postPeerJson = Effect.fnUntraced(function* <A>(input: {
       return yield* new BotSwitchPeerError({
         machineId: input.machineId,
         operation: input.operation,
-        reason: `Target answered HTTP ${response.status}: ${truncatePeerText(text)}. That machine runs an older Chaos Code that still requires signed bot-switch grants; update both machines to the same version.`,
+        reason: `Target answered HTTP ${response.status}: ${truncatePeerText(text)}. That machine runs an older Chaos that still requires signed bot-switch grants; update both machines to the same version.`,
         code: "protocol_version_mismatch",
       });
     }

@@ -40,7 +40,7 @@ class TakeoverProofError extends Schema.TaggedError<TakeoverProofError>()("Takeo
 
 const BIN_PATH = NodeURL.fileURLToPath(new URL("../../bin.ts", import.meta.url));
 const REPO_ROOT = NodePath.resolve(NodePath.dirname(BIN_PATH), "../../..");
-const READY_MARKER = "T3 Code server is ready.";
+const READY_MARKER = "Chaos server is ready.";
 const DEV_URL = "http://127.0.0.1:5733";
 const SOUL_CONTENT = "# Soul\nYou are the takeover proof bot.\n";
 const MEMORY_CONTENT = "# Memory\n- initial fact: takeover proof\n";

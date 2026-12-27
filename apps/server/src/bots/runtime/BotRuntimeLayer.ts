@@ -691,7 +691,7 @@ export const makeBotConnectorInboundDispatcher = (
       bound = yield* resolveBoundBotThread(database, bot.botId, chat);
     }
     if (Option.isNone(bound)) {
-      return refuse(`Chat ${chat.chatId} has no bound T3 thread yet.`);
+      return refuse(`Chat ${chat.chatId} has no bound Chaos thread yet.`);
     }
     if (
       bound.value.environmentId !== undefined &&
@@ -4160,7 +4160,7 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
     if (ready.threadId === null) {
       return yield* botCoordinatorTurnFailure(
         machineId,
-        `chat ${ready.chat.chatId} has no bound T3 thread yet`,
+        `chat ${ready.chat.chatId} has no bound Chaos thread yet`,
         "chat_not_ready",
       );
     }
@@ -5123,7 +5123,7 @@ const handoffNotificationText = (payload: Record<string, unknown>): string | nul
   const itemId =
     typeof source.itemId === "string" && source.itemId.length > 0 ? source.itemId : null;
   return [
-    `A T3 thread was handed off to this bot (handoff ${handoffId}).`,
+    `A Chaos thread was handed off to this bot (handoff ${handoffId}).`,
     goal === null ? null : `Goal: ${goal}`,
     `Source thread: ${sourceThreadId} at position ${messagePosition}.`,
     itemId === null ? null : `Tracked item: ${itemId}.`,
@@ -5939,7 +5939,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
         bound = yield* resolveBoundBotThread(database, action.botId, chat);
       }
       if (Option.isNone(bound)) {
-        return { kind: "rejected", reason: `Chat ${chatId} has no bound T3 thread yet.` };
+        return { kind: "rejected", reason: `Chat ${chatId} has no bound Chaos thread yet.` };
       }
       return { kind: "target", threadId: bound.value.threadId, text };
     }
@@ -5970,7 +5970,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
         bound = yield* resolveBoundBotThread(database, action.botId, chat);
       }
       if (Option.isNone(bound)) {
-        return { kind: "rejected", reason: `Chat ${chatId} has no bound T3 thread yet.` };
+        return { kind: "rejected", reason: `Chat ${chatId} has no bound Chaos thread yet.` };
       }
       return { kind: "target", threadId: bound.value.threadId, text: notification };
     }
@@ -6125,7 +6125,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
       if (Option.isNone(bound)) {
         return {
           kind: "rejected",
-          reason: `Worker report chat ${selectedChat.chatId} has no bound T3 thread yet.`,
+          reason: `Worker report chat ${selectedChat.chatId} has no bound Chaos thread yet.`,
         };
       }
       const text = workerReportWakeText(report);
@@ -6209,7 +6209,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
       if (Option.isNone(bound)) {
         return {
           kind: "retry",
-          reason: `Home chat ${home.chatId} has no bound T3 thread yet.`,
+          reason: `Home chat ${home.chatId} has no bound Chaos thread yet.`,
         };
       }
       const remoteBound =
@@ -7526,7 +7526,7 @@ export const makeBotTidyUpModelTurn = (options: {
         .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
       const activeChat = proactive.chat;
       if (proactive.threadId === null) {
-        return yield* dispatchError(`Chat ${activeChat.chatId} has no bound T3 thread yet.`);
+        return yield* dispatchError(`Chat ${activeChat.chatId} has no bound Chaos thread yet.`);
       }
       const threadId = String(proactive.threadId);
       if (
@@ -8076,7 +8076,7 @@ export const makeBotLookAroundDispatcher = (options: {
         .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
       const activeChat = proactive.chat;
       if (proactive.threadId === null) {
-        return yield* dispatchError(`Chat ${activeChat.chatId} has no bound T3 thread yet.`);
+        return yield* dispatchError(`Chat ${activeChat.chatId} has no bound Chaos thread yet.`);
       }
       const threadId = String(proactive.threadId);
       if (
@@ -8331,7 +8331,7 @@ export const layerServerIntegrations: Layer.Layer<
           const bound = yield* resolveBoundBotThread(database, bot.botId, chat);
           if (Option.isNone(bound)) {
             return yield* dispatchError(
-              `Chat ${chat.chatId} has no bound T3 thread; the automation cannot wake the bot.`,
+              `Chat ${chat.chatId} has no bound Chaos thread; the automation cannot wake the bot.`,
             );
           }
           if (

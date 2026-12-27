@@ -690,14 +690,14 @@ it.effect(
 
           const first = yield* context.prepareTurnContext(botId, "session-1");
           assert.isTrue(first.firstRunActive);
-          assert.include(first.preamble, "[Chaos Code: you are in your first run");
+          assert.include(first.preamble, "[Chaos: you are in your first run");
           assert.equal(first.changeNote, null);
           assert.equal(first.compactionGen, 0);
 
           yield* context.markFirstRunCompleted("session-1");
           const second = yield* context.prepareTurnContext(botId, "session-1");
           assert.isFalse(second.firstRunActive);
-          assert.notInclude(second.preamble, "[Chaos Code: you are in your first run");
+          assert.notInclude(second.preamble, "[Chaos: you are in your first run");
           assert.equal(second.changeNote, null);
           assert.equal(second.preamble.includes("## SOUL.md"), true);
           assert.equal(second.preamble.includes("## MEMORY.md"), true);
@@ -743,7 +743,7 @@ it.effect(
             firstRun: false,
           });
           assert.isFalse(automation.firstRunActive);
-          assert.notInclude(automation.preamble, "[Chaos Code: you are in your first run");
+          assert.notInclude(automation.preamble, "[Chaos: you are in your first run");
           assert.include(automation.preamble, "## SOUL.md");
           assert.include(automation.preamble, "## MEMORY.md");
 

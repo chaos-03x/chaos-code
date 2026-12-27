@@ -332,7 +332,7 @@ Blameless: describe systems and decisions, never fault people. Post the draft he
 `,
   "workspace-hygiene": `---
 name: workspace-hygiene
-description: When a Chaos Code workspace is done or abandoned, and what to check before removing it.
+description: When a Chaos workspace is done or abandoned, and what to check before removing it.
 ---
 
 # Workspace hygiene

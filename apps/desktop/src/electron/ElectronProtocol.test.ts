@@ -52,7 +52,7 @@ const frontendLayer = (settings = DesktopAppSettings.layerTest()) =>
   );
 
 describe("ElectronProtocol", () => {
-  it("uses a Chaos Code origin scheme instead of the official T3 Code schemes", () => {
+  it("uses a Chaos origin scheme instead of the official Chaos schemes", () => {
     assert.equal(ElectronProtocol.getDesktopScheme(false), "chaos-code");
     assert.equal(ElectronProtocol.getDesktopScheme(true), "chaos-code-dev");
     assert.equal(ElectronProtocol.getDesktopOrigin(false), "chaos-code://app");

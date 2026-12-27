@@ -251,7 +251,7 @@ export function lookAroundPrompt(input: {
   return [
     `${LOOK_AROUND_PROMPT_OPENING} and suggest up to ${SUGGESTION_LIMITS.perRun} next steps for their Suggestions list.`,
     "",
-    "Chaos Code started this background run. This run only reads. Read files, run read-only commands (`gh pr view|list|checks|diff`, `gh issue|run view|list`, `git log|show|diff|status|rev-parse|ls-files`), read your notes and lists with `bot_memory_read`, `bot_chat_list`, `bot_item_list`, `bot_automation_list` and `bot_worker_list`, and suggest. Anything else is refused; do not retry it, suggest it instead. Do not edit MEMORY.md or any other file.",
+    "Chaos started this background run. This run only reads. Read files, run read-only commands (`gh pr view|list|checks|diff`, `gh issue|run view|list`, `git log|show|diff|status|rev-parse|ls-files`), read your notes and lists with `bot_memory_read`, `bot_chat_list`, `bot_item_list`, `bot_automation_list` and `bot_worker_list`, and suggest. Anything else is refused; do not retry it, suggest it instead. Do not edit MEMORY.md or any other file.",
     "",
     `Look for: ${input.focus.trim() === "" ? DEFAULT_FOCUS : input.focus.trim()}`,
     "",

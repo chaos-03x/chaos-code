@@ -6,7 +6,7 @@ import * as Path from "effect/Path";
 
 import { clearStaleGpuCaches, resolveUserDataPath } from "./DesktopUserData.ts";
 
-it.effect("uses a distinct Chaos Code profile and migrates only Chaos Code legacy keys", () =>
+it.effect("uses a distinct Chaos profile and migrates only Chaos legacy keys", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -31,7 +31,7 @@ it.effect("uses a distinct Chaos Code profile and migrates only Chaos Code legac
     assert.equal(resolved, destination);
     assert.equal(yield* fs.readFileString(path.join(destination, "Local State")), state);
     assert.isFalse(yield* fs.exists(path.join(destination, "IndexedDB")));
-    yield* fs.writeFileString(path.join(destination, "Local State"), "existing Chaos Code state");
+    yield* fs.writeFileString(path.join(destination, "Local State"), "existing Chaos state");
     yield* resolveUserDataPath({
       appDataDirectory: directory,
       isDevelopment: false,
@@ -39,16 +39,16 @@ it.effect("uses a distinct Chaos Code profile and migrates only Chaos Code legac
     });
     assert.equal(
       yield* fs.readFileString(path.join(destination, "Local State")),
-      "existing Chaos Code state",
+      "existing Chaos state",
     );
     const officialOnlyDirectory = yield* fs.makeTempDirectoryScoped({
       prefix: "chaos-code-official-only-",
     });
-    yield* fs.makeDirectory(path.join(officialOnlyDirectory, "T3 Code (Alpha)"), {
+    yield* fs.makeDirectory(path.join(officialOnlyDirectory, "Chaos (Alpha)"), {
       recursive: true,
     });
     yield* fs.writeFileString(
-      path.join(officialOnlyDirectory, "T3 Code (Alpha)", "Local State"),
+      path.join(officialOnlyDirectory, "Chaos (Alpha)", "Local State"),
       "official T3",
     );
     yield* fs.makeDirectory(path.join(officialOnlyDirectory, "t3code"), { recursive: true });

@@ -539,7 +539,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
       });
       expect(plan.program).toEqual([runtime.entryPath, "__service-launcher"]);
       const unit = yield* fs.readFileString(plan.unitPath);
-      expect(unit).toContain("Description=Chaos Code server");
+      expect(unit).toContain("Description=Chaos server");
       expect(unit).not.toContain("T3CODE_INSTALL_BIN_DIR");
       expect(unit).toContain(`ExecStart=${runtime.entryPath} __service-launcher`);
       expect(unit).not.toContain("ManagedOOMPreference=");
@@ -830,7 +830,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
     }),
   );
 
-  it.effect("restart and install leave a service that serves another T3 home alone", () =>
+  it.effect("restart and install leave a service that serves another Chaos home alone", () =>
     Effect.gen(function* () {
       const { service, fs, baseDir, commands, makeService } = yield* makeHarness();
       const plan = yield* service.install();
@@ -1007,7 +1007,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
     }),
   );
 
-  it.effect("keeps macOS service logs in Library when the T3 home is elsewhere", () =>
+  it.effect("keeps macOS service logs in Library when the Chaos home is elsewhere", () =>
     Effect.gen(function* () {
       const { makeService, fs, home } = yield* makeHarness("darwin");
       const path = yield* Path.Path;
@@ -1026,7 +1026,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
     }),
   );
 
-  it.effect("repairs a macOS service whose logs are still in the T3 home", () =>
+  it.effect("repairs a macOS service whose logs are still in the Chaos home", () =>
     Effect.gen(function* () {
       const { service, fs, home, baseDir } = yield* makeHarness("darwin");
       const path = yield* Path.Path;
@@ -1138,7 +1138,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
       );
       expect(BootService.bootServiceProgramOf(task)).toBe(runtime.entryPath);
       expect(BootService.bootServiceBaseDirOf(task)).toBe(plan.baseDir);
-      expect(task).toContain("<Description>Chaos Code server</Description>");
+      expect(task).toContain("<Description>Chaos server</Description>");
       expect(task).toContain("chaos-code-task.xml");
       expect(task).toContain("<UserId>PC\\theo</UserId>");
       expect(task).toContain("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>");
@@ -1427,7 +1427,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
     }),
   );
 
-  it.effect("puts the runtime an update installs on PATH through a symlinked T3 home", () =>
+  it.effect("puts the runtime an update installs on PATH through a symlinked Chaos home", () =>
     Effect.gen(function* () {
       const { makeService, fs, home, baseDir, runtime } = yield* makeHarness("darwin");
       const path = yield* Path.Path;

@@ -66,7 +66,6 @@ export function WorkspaceListHeader(props: WorkspaceListHeaderProps) {
 
   return (
     <AppBar
-      // oxlint-disable-next-line t3code/no-untranslated-copy -- product wordmark
       title="Chaos"
       titleContent={
         <WorkspaceBrandTitle

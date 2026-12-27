@@ -371,7 +371,7 @@ it.effect("coexists with a sibling T3 SQLite database without modifying it", () 
         const sql = yield* SqlClient.SqlClient;
         yield* sql`CREATE TABLE threads (thread_id TEXT PRIMARY KEY, title TEXT NOT NULL)`;
         yield* sql`
-          INSERT INTO threads (thread_id, title) VALUES ('thread-1', 'T3 thread')
+          INSERT INTO threads (thread_id, title) VALUES ('thread-1', 'Chaos thread')
         `;
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: t3DbPath })));
 
@@ -393,7 +393,7 @@ it.effect("coexists with a sibling T3 SQLite database without modifying it", () 
           SELECT thread_id, title FROM threads ORDER BY thread_id
         `;
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: t3DbPath, readonly: true })));
-      assert.deepStrictEqual(t3Rows, [{ thread_id: "thread-1", title: "T3 thread" }]);
+      assert.deepStrictEqual(t3Rows, [{ thread_id: "thread-1", title: "Chaos thread" }]);
     }),
   ),
 );

@@ -679,7 +679,7 @@ process.exit(0);
       }),
   );
 
-  it.effect("waits without exiting and restarts once the other owner releases the T3 home", () =>
+  it.effect("waits without exiting and restarts once the other owner releases the Chaos home", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -716,7 +716,7 @@ process.exit(0);
         {
           stateDirOwnerPollMs: 10,
           writeLog: (line) => {
-            if (line.includes("owns this T3 home")) refused.resolve();
+            if (line.includes("owns this Chaos home")) refused.resolve();
           },
           onChildSpawn: (child) => {
             spawnCount += 1;
@@ -800,7 +800,7 @@ process.exit(0);
           {
             stateDirOwnerPollMs: 10,
             writeLog: (line) => {
-              if (line.includes("owns this T3 home")) refused.resolve();
+              if (line.includes("owns this Chaos home")) refused.resolve();
             },
             onChildSpawn: (child) => {
               child.on("message", (message) => {

@@ -112,12 +112,12 @@ const buildChangeNote = (
   const notes: string[] = [];
   if (compacted) {
     notes.push(
-      "[Chaos Code: the conversation was compacted. The instructions and current home files are repeated below; treat this preamble as current.]",
+      "[Chaos: the conversation was compacted. The instructions and current home files are repeated below; treat this preamble as current.]",
     );
   }
   if (changedPaths.length > 0) {
     notes.push(
-      `[Chaos Code: home files changed since your last turn: ${changedPaths.join(", ")}. The preamble below is current; re-read the changed files before acting.]`,
+      `[Chaos: home files changed since your last turn: ${changedPaths.join(", ")}. The preamble below is current; re-read the changed files before acting.]`,
     );
   }
   return notes.length === 0 ? null : notes.join("\n\n");

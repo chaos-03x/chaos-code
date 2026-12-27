@@ -39,7 +39,7 @@ class FullLoopProofError extends Schema.TaggedError<FullLoopProofError>()("FullL
 
 const BIN_PATH = NodeURL.fileURLToPath(new URL("../../bin.ts", import.meta.url));
 const REPO_ROOT = NodePath.resolve(NodePath.dirname(BIN_PATH), "../../..");
-const READY_MARKER = "T3 Code server is ready.";
+const READY_MARKER = "Chaos server is ready.";
 const DEV_URL = "http://127.0.0.1:5733";
 const MEMORY_PATH = "MEMORY.md";
 const MEMORY_V1 = "# Memory\n- initial cross-machine fact\n";
@@ -1694,15 +1694,15 @@ it.live(
           // The new bot's first greeting survives the create-time move and executes on B.
           const greetingPrompt = yield* waitForPrompt(
             captureB,
-            "Chaos Code: you were just created",
+            "Chaos: you were just created",
             remoteHomeThread,
           );
           assert.equal(greetingPrompt.threadId, remoteHomeThread);
           assert.isFalse(
-            promptSeen(captureH, "Chaos Code: you were just created"),
+            promptSeen(captureH, "Chaos: you were just created"),
             "the first greeting must execute on B, not on H",
           );
-          yield* waitForDone(captureB, "Chaos Code: you were just created", remoteHomeThread);
+          yield* waitForDone(captureB, "Chaos: you were just created", remoteHomeThread);
           const remoteKickoff = yield* waitUntil("remote bot kickoff delivered on B", () => {
             const rows = queryRows<{ readonly kickoff_status: string | null }>(
               botsDbPath(dirB),

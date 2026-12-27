@@ -402,7 +402,7 @@ const verifyExecutionRequest = Effect.fn("BotSwitchPeerHttp.verifyExecutionReque
       return refusal(
         409,
         "protocol_version_mismatch",
-        "The other machine still sends signed bot-switch grants (protocol v1). Update both machines to the same Chaos Code version; signed grants are no longer accepted.",
+        "The other machine still sends signed bot-switch grants (protocol v1). Update both machines to the same Chaos version; signed grants are no longer accepted.",
       );
     }
     if (rawRequest === undefined) {
@@ -2836,7 +2836,7 @@ export const makeExecuteLocalTurn =
         .pipe(Effect.mapError((cause) => failure(errorText(cause), "chat_not_ready")));
       if (ready.threadId === null) {
         return yield* failure(
-          `Chat ${ready.chat.chatId} has no bound T3 thread yet`,
+          `Chat ${ready.chat.chatId} has no bound Chaos thread yet`,
           "chat_not_ready",
         );
       }

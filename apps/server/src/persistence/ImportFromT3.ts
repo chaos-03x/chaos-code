@@ -140,7 +140,7 @@ export class T3ImportTargetExistsError extends Schema.TaggedError<T3ImportTarget
   { targetDatabasePath: Schema.String },
 ) {
   override get message() {
-    return `Refusing to overwrite existing Chaos Code database at ${this.targetDatabasePath}. Pass overwrite: true to replace it.`;
+    return `Refusing to overwrite existing Chaos database at ${this.targetDatabasePath}. Pass overwrite: true to replace it.`;
   }
 }
 

@@ -440,7 +440,7 @@ export const BotWaitUpsertInput = Schema.Struct({
   prKey: Schema.optionalKey(
     TrimmedNonEmptyString.annotate({
       description:
-        "Pull request to watch, as `owner/repo#123` or `<host>/owner/repo#123` (for example `github.com/owner/repo#123`). The key is normalized to canonical `<host>/<owner>/<repo>#<N>`; legacy `owner/repo#N` means `github.com/owner/repo#N`. Requires `itemId` and `headSha` and arms a durable watch on this bot's T3 thread that wakes this bot on CI and review changes.",
+        "Pull request to watch, as `owner/repo#123` or `<host>/owner/repo#123` (for example `github.com/owner/repo#123`). The key is normalized to canonical `<host>/<owner>/<repo>#<N>`; legacy `owner/repo#N` means `github.com/owner/repo#N`. Requires `itemId` and `headSha` and arms a durable watch on this bot's Chaos thread that wakes this bot on CI and review changes.",
     }),
   ),
   headSha: Schema.optionalKey(

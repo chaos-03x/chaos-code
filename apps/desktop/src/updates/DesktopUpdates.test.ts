@@ -102,7 +102,7 @@ describe("DesktopUpdates", () => {
     ).pipe(Effect.provide(harness.layer));
   });
 
-  it.effect("disables automatic updates from the official upstream T3 Code feed", () => {
+  it.effect("disables automatic updates from the official upstream Chaos feed", () => {
     const harness = makeHarness({
       appUpdateYml: "provider: github\nowner: pingdotgg\nrepo: t3code\n",
       env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
@@ -114,7 +114,7 @@ describe("DesktopUpdates", () => {
         yield* updates.configure;
         const state = yield* updates.getState;
         assert.equal(state.status, "disabled");
-        assert.include(state.message ?? "", "official T3 Code release feed are disabled");
+        assert.include(state.message ?? "", "official Chaos release feed are disabled");
         assert.isFalse((yield* updates.check("menu")).checked);
         assert.equal(harness.checkCount(), 0);
         assert.equal(harness.feedUrls().length, 0);
@@ -1090,7 +1090,7 @@ describe("describeUpdateErrorCause", () => {
 });
 
 describe("DesktopUpdates under a managed policy", () => {
-  const message = "Example Corp manages T3 Code updates.";
+  const message = "Example Corp manages Chaos updates.";
   const managed = (
     policy: Partial<DesktopUpdatePolicy.UpdatePolicy>,
   ): DesktopUpdatePolicy.UpdatePolicy => ({

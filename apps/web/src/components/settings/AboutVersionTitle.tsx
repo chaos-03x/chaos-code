@@ -31,10 +31,7 @@ export function AboutVersionTitle() {
   return (
     <span className="inline-flex flex-col gap-0.5">
       <span className="inline-flex items-baseline gap-2">
-        <span>
-          {/* oxlint-disable-next-line t3code/no-untranslated-copy -- product wordmark */}
-          {"Chaos"}
-        </span>{" "}
+        <span>{"Chaos"}</span>{" "}
         <code className="text-2xs font-medium">
           <SharedTooltipTrigger
             render={

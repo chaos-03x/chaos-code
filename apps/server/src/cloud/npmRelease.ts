@@ -32,7 +32,7 @@ const decodeInput = Schema.decodeUnknownEffect(ServerNpmReleaseInput);
 
 const CHAOS_NPM_UPDATE_REGISTRY_ENV = "CHAOS_CODE_NPM_UPDATE_REGISTRY";
 export const CHAOS_NPM_UPDATE_DISABLED_REASON =
-  "Chaos does not poll the upstream T3 Code npm package. Set CHAOS_CODE_NPM_UPDATE_REGISTRY to a custom registry to enable npm update lookups.";
+  "Chaos does not poll the upstream Chaos npm package. Set CHAOS_CODE_NPM_UPDATE_REGISTRY to a custom registry to enable npm update lookups.";
 
 type RegistryConfig =
   | { readonly _tag: "missing" }

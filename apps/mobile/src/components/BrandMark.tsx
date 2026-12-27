@@ -24,7 +24,6 @@ export function BrandMark(props: { readonly compact?: boolean; readonly stageLab
       <ChaosBrandMascot size={iconSize} />
       <View className="gap-1">
         <View className="flex-row items-center gap-2">
-          {/* oxlint-disable-next-line t3code/no-untranslated-copy -- product wordmark */}
           <Text className="text-lg font-t3-bold tracking-[-0.4px] text-foreground">{"Chaos"}</Text>
           {stageLabel ? (
             <View className="rounded-full bg-subtle px-2 py-1">
