@@ -230,6 +230,8 @@ interface SourceDatabaseSnapshot {
   readonly databasePath: string;
 }
 
+export type { SourceDatabaseSnapshot };
+
 const signatureOf = async (sourceDir: string): Promise<string> => {
   const parts: Array<string> = [];
   for (const name of DATABASE_SNAPSHOT_FILES) {
@@ -628,7 +630,7 @@ const removeSqliteSidecars = async (databasePath: string): Promise<void> => {
   );
 };
 
-const isSameOrNestedPath = (sourceDir: string, targetDir: string): boolean => {
+export const isSameOrNestedPath = (sourceDir: string, targetDir: string): boolean => {
   if (sourceDir === targetDir) return true;
   const relative = NodePath.relative(sourceDir, targetDir);
   return relative === "" || (!relative.startsWith("..") && !NodePath.isAbsolute(relative));

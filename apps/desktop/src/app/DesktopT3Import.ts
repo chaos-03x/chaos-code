@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import type {
+  DesktopT3ImportIncrementalSummary,
   DesktopT3ImportMode,
   DesktopT3ImportPhase,
   DesktopT3ImportProgress,
@@ -27,10 +28,18 @@ import {
   T3_PENDING_IMPORT_DIR_NAME,
   T3_PENDING_IMPORT_READY_FILE_NAME,
 } from "../../../server/src/persistence/ImportFromT3.ts";
+import {
+  applyPendingT3UserDataIncremental,
+  stageT3UserDataIncrementalInProcess,
+} from "../../../server/src/persistence/ImportFromT3Incremental.ts";
 import type {
   StageT3UserDataFullSnapshotOptions,
   StageT3UserDataFullSnapshotResult,
 } from "../../../server/src/persistence/ImportFromT3.ts";
+import type {
+  StageT3UserDataIncrementalOptions,
+  StageT3UserDataIncrementalResult,
+} from "../../../server/src/persistence/ImportFromT3Incremental.ts";
 import * as DesktopHomeOwner from "../backend/DesktopHomeOwner.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 
@@ -69,6 +78,10 @@ interface ApplyPendingT3ImportResult {
   readonly targetDir: string;
   readonly backupPaths: ReadonlyArray<string>;
   readonly appliedEntries: ReadonlyArray<string>;
+}
+
+interface ValidatedReadyFile {
+  readonly mode: "full_snapshot" | "incremental";
 }
 
 const HOME_LOCK_FILE_NAME = "server-owner.sqlite";
@@ -117,7 +130,10 @@ const resolvePendingEntryPath = (pendingDir: string, entry: string): string => {
   return resolved;
 };
 
-const validateReadyFile = async (readyPath: string, pendingDir: string): Promise<void> => {
+const validateReadyFile = async (
+  readyPath: string,
+  pendingDir: string,
+): Promise<ValidatedReadyFile> => {
   let parsed: unknown;
   try {
     parsed = JSON.parse(await NodeFSP.readFile(readyPath, "utf8"));
@@ -127,10 +143,22 @@ const validateReadyFile = async (readyPath: string, pendingDir: string): Promise
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new Error("The pending T3 Code import has an invalid ready.json file.");
   }
-  const record = parsed as { readonly version?: unknown; readonly copiedFiles?: unknown };
+  const record = parsed as {
+    readonly version?: unknown;
+    readonly mode?: unknown;
+    readonly copiedFiles?: unknown;
+  };
   if (record.version !== 1) {
     throw new Error("The pending T3 Code import uses an unsupported ready.json version.");
   }
+  if (
+    record.mode !== undefined &&
+    record.mode !== "full_snapshot" &&
+    record.mode !== "incremental"
+  ) {
+    throw new Error("The pending T3 Code import uses an unsupported ready.json mode.");
+  }
+  const mode = record.mode === "incremental" ? "incremental" : "full_snapshot";
   if (record.copiedFiles !== undefined) {
     if (
       !Array.isArray(record.copiedFiles) ||
@@ -145,6 +173,7 @@ const validateReadyFile = async (readyPath: string, pendingDir: string): Promise
       }
     }
   }
+  return { mode };
 };
 
 const cleanupBackupArtifacts = async (paths: ReadonlyArray<string>): Promise<void> => {
@@ -168,7 +197,15 @@ const applyPendingStagedImport = async (input: {
       "Chaos is still using this data folder; refusing to apply the pending T3 Code import.",
     );
   }
-  await validateReadyFile(readyPath, pendingDir);
+  const ready = await validateReadyFile(readyPath, pendingDir);
+  if (ready.mode === "incremental") {
+    const result = await applyPendingT3UserDataIncremental({ targetDir, pendingDir, readyPath });
+    return {
+      targetDir,
+      backupPaths: result.backupPaths,
+      appliedEntries: result.appliedEntries,
+    };
+  }
   const stagedDatabasePath = NodePath.join(pendingDir, "statev2.sqlite");
   if (!(await pathExists(stagedDatabasePath))) {
     throw new Error("The pending T3 Code import is missing its staged database.");
@@ -342,6 +379,7 @@ const updateProgress = (
     readonly sourceDir: string | null;
     readonly targetDir: string | null;
     readonly error?: string | null;
+    readonly incrementalSummary?: DesktopT3ImportIncrementalSummary | null;
   },
 ): DesktopT3ImportProgress => {
   currentProgress = {
@@ -350,6 +388,9 @@ const updateProgress = (
     sourceDir: context.sourceDir,
     targetDir: context.targetDir,
     error: context.error ?? null,
+    ...(context.incrementalSummary === undefined
+      ? {}
+      : { incrementalSummary: context.incrementalSummary }),
     updatedAt: new Date().toISOString(),
   };
   return currentProgress;
@@ -411,23 +452,38 @@ const resolveImportWorkerPath = (): string | null => {
   }
 };
 
-const stageT3UserDataFullSnapshotInWorker = (
-  options: StageT3UserDataFullSnapshotOptions,
-): Promise<StageT3UserDataFullSnapshotResult> =>
+type StageT3ImportWorkerOptions =
+  | ({ readonly mode: "full_snapshot" } & StageT3UserDataFullSnapshotOptions)
+  | ({ readonly mode: "incremental" } & StageT3UserDataIncrementalOptions);
+type StageT3ImportWorkerResult =
+  | StageT3UserDataFullSnapshotResult
+  | StageT3UserDataIncrementalResult;
+
+const stageT3ImportInWorker = (
+  options: StageT3ImportWorkerOptions,
+): Promise<StageT3ImportWorkerResult> =>
   new Promise((resolve, reject) => {
     const workerPath = resolveImportWorkerPath();
     if (workerPath === null) {
-      stageT3UserDataFullSnapshotInProcess(options).then(resolve, reject);
+      const staged =
+        options.mode === "incremental"
+          ? stageT3UserDataIncrementalInProcess(options)
+          : stageT3UserDataFullSnapshotInProcess(options);
+      staged.then(resolve, reject);
       return;
     }
     let child: NodeChildProcess.ChildProcess;
     try {
-      child = NodeChildProcess.fork(workerPath, [options.sourceDir, options.targetDir], {
-        execPath: process.execPath,
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-        execArgv: [],
-        stdio: ["ignore", "ignore", "inherit", "ipc"],
-      });
+      child = NodeChildProcess.fork(
+        workerPath,
+        [options.mode, options.sourceDir, options.targetDir],
+        {
+          execPath: process.execPath,
+          env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+          execArgv: [],
+          stdio: ["ignore", "ignore", "inherit", "ipc"],
+        },
+      );
     } catch (error) {
       reject(error instanceof Error ? error : new Error(String(error)));
       return;
@@ -438,7 +494,7 @@ const stageT3UserDataFullSnapshotInWorker = (
       settled = true;
       reject(error);
     };
-    const succeed = (result: StageT3UserDataFullSnapshotResult) => {
+    const succeed = (result: StageT3ImportWorkerResult) => {
       if (settled) return;
       settled = true;
       resolve(result);
@@ -456,7 +512,7 @@ const stageT3UserDataFullSnapshotInWorker = (
         return;
       }
       if (typed.type === "result" && typeof typed.result === "object" && typed.result !== null) {
-        succeed(typed.result as StageT3UserDataFullSnapshotResult);
+        succeed(typed.result as StageT3ImportWorkerResult);
         return;
       }
       if (typed.type === "error") {
@@ -471,6 +527,22 @@ const stageT3UserDataFullSnapshotInWorker = (
       fail(new Error(`T3 Code import worker exited before finishing (code ${code}).`));
     });
   });
+
+const stageT3UserDataFullSnapshotInWorker = (
+  options: StageT3UserDataFullSnapshotOptions,
+): Promise<StageT3UserDataFullSnapshotResult> =>
+  stageT3ImportInWorker({
+    ...options,
+    mode: "full_snapshot",
+  }) as Promise<StageT3UserDataFullSnapshotResult>;
+
+const stageT3UserDataIncrementalInWorker = (
+  options: StageT3UserDataIncrementalOptions,
+): Promise<StageT3UserDataIncrementalResult> =>
+  stageT3ImportInWorker({
+    ...options,
+    mode: "incremental",
+  }) as Promise<StageT3UserDataIncrementalResult>;
 
 let importInProgress = false;
 
@@ -508,6 +580,36 @@ export const startT3Import = Effect.fn("desktop.t3Import.start")(function* (
         targetDir,
         copiedFiles: result.copiedFiles,
         backupPaths: result.backupPaths,
+      });
+    } else if (mode === "incremental") {
+      const result = yield* Effect.tryPromise({
+        try: () =>
+          stageT3UserDataIncrementalInWorker({
+            sourceDir,
+            targetDir,
+            onProgress: (phase) => {
+              updateProgress(phase, { mode, sourceDir, targetDir });
+            },
+          }),
+        catch: (cause) => {
+          const error = toImportError(cause);
+          updateProgress("failed", { mode, sourceDir, targetDir, error: error.message });
+          return error;
+        },
+      });
+      updateProgress("ready_to_relaunch", {
+        mode,
+        sourceDir,
+        targetDir,
+        incrementalSummary: result.summary,
+      });
+      yield* Effect.logInfo("Staged T3 Code incremental import", {
+        sourceDir,
+        targetDir,
+        pendingDir: result.pendingDir,
+        copiedFiles: result.copiedFiles,
+        strippedTokenTables: result.strippedTokenTables,
+        summary: result.summary,
       });
     } else {
       const result = yield* Effect.tryPromise({

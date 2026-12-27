@@ -1149,7 +1149,11 @@ export const DesktopAppleSpeechTranscribeInputSchema = Schema.Struct({
 export const SystemSettingsPaneSchema = Schema.Literals(["full-disk-access"]);
 export type SystemSettingsPane = typeof SystemSettingsPaneSchema.Type;
 
-export const DesktopT3ImportModeSchema = Schema.Literals(["config_only", "full_snapshot"]);
+export const DesktopT3ImportModeSchema = Schema.Literals([
+  "config_only",
+  "full_snapshot",
+  "incremental",
+]);
 export type DesktopT3ImportMode = typeof DesktopT3ImportModeSchema.Type;
 
 export const DesktopT3ImportPhaseSchema = Schema.Literals([
@@ -1165,12 +1169,23 @@ export const DesktopT3ImportPhaseSchema = Schema.Literals([
 ]);
 export type DesktopT3ImportPhase = typeof DesktopT3ImportPhaseSchema.Type;
 
+export const DesktopT3ImportIncrementalSummarySchema = Schema.Struct({
+  threadsImported: Schema.Number,
+  threadsSkipped: Schema.Number,
+  projectsImported: Schema.Number,
+  projectsReused: Schema.Number,
+  eventsImported: Schema.Number,
+  attachmentsCopied: Schema.Number,
+});
+export type DesktopT3ImportIncrementalSummary = typeof DesktopT3ImportIncrementalSummarySchema.Type;
+
 export const DesktopT3ImportProgressSchema = Schema.Struct({
   phase: DesktopT3ImportPhaseSchema,
   mode: Schema.NullOr(DesktopT3ImportModeSchema),
   sourceDir: Schema.NullOr(Schema.String),
   targetDir: Schema.NullOr(Schema.String),
   error: Schema.NullOr(Schema.String),
+  incrementalSummary: Schema.optionalKey(Schema.NullOr(DesktopT3ImportIncrementalSummarySchema)),
   updatedAt: Schema.String,
 });
 export type DesktopT3ImportProgress = typeof DesktopT3ImportProgressSchema.Type;

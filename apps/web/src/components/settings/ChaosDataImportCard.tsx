@@ -247,17 +247,27 @@ export function ChaosDataImportCard({ mode }: { readonly mode: "welcome" | "sett
       case "copying_config":
         return gt`Copying settings and themes…`;
       case "ready_to_relaunch":
-        return gt`Snapshot ready. Relaunch Chaos to finish.`;
+        return progress.mode === "incremental"
+          ? gt`Incremental import ready. Relaunch Chaos to finish.`
+          : gt`Snapshot ready. Relaunch Chaos to finish.`;
       case "completed":
         return progress.mode === "config_only"
           ? gt`Settings imported. Relaunch Chaos to finish.`
-          : gt`Import complete.`;
+          : progress.mode === "incremental"
+            ? gt`Incremental import complete.`
+            : gt`Import complete.`;
       case "failed":
         return progress.error ?? gt`Import failed.`;
     }
   })();
 
   const errorMessage = error ?? (progress?.phase === "failed" ? progress.error : null);
+  const incrementalSummary =
+    progress?.incrementalSummary ?? status?.progress.incrementalSummary ?? null;
+  const incrementalSummaryMessage =
+    incrementalSummary === null
+      ? null
+      : gt`New threads: ${{ imported: incrementalSummary.threadsImported }}, skipped existing: ${{ skipped: incrementalSummary.threadsSkipped }}, new projects: ${{ projects: incrementalSummary.projectsImported }}, reused projects: ${{ reused: incrementalSummary.projectsReused }}, events: ${{ events: incrementalSummary.eventsImported }}, attachment files: ${{ attachments: incrementalSummary.attachmentsCopied }}.`;
   const targetDir = status?.targetDir ?? DEFAULT_CHAOS_DATA_DIR;
   const canImport = status?.sourceExists === true && !needsRelaunch;
 
@@ -277,6 +287,9 @@ export function ChaosDataImportCard({ mode }: { readonly mode: "welcome" | "sett
         </p>
         <p className="text-xs text-muted-foreground">
           {gt`Import settings only copies settings, keybindings, and themes. Import full snapshot replaces statev2.sqlite, attachments, themes, and settings on restart, archives existing state into a consistent backup generation, and pauses imported scheduled tasks.`}
+        </p>
+        <p className="text-xs text-muted-foreground">
+          {gt`Import new threads is incremental: it keeps existing Chaos threads, projects, settings, and Bot links, and adds only T3 Code threads that are not already in Chaos, their missing projects, and referenced attachments.`}
         </p>
         {loading && status === null ? (
           <p className="text-xs text-muted-foreground">{gt`Checking for T3 Code data…`}</p>
@@ -314,6 +327,11 @@ export function ChaosDataImportCard({ mode }: { readonly mode: "welcome" | "sett
                 {phaseMessage}
               </p>
             ) : null}
+            {incrementalSummaryMessage !== null && progress?.phase !== "failed" ? (
+              <p role="status" className="text-xs text-muted-foreground">
+                {incrementalSummaryMessage}
+              </p>
+            ) : null}
             {errorMessage !== null && progress?.phase !== "failed" ? (
               <p role="alert" className="text-xs text-destructive">
                 {errorMessage}
@@ -334,6 +352,14 @@ export function ChaosDataImportCard({ mode }: { readonly mode: "welcome" | "sett
                 onClick={() => runImport("full_snapshot")}
               >
                 {gt`Import full T3 Code snapshot`}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!canImport || active || status?.targetDatabaseExists !== true}
+                onClick={() => runImport("incremental")}
+              >
+                {gt`Import new T3 Code threads (incremental)`}
               </Button>
               <Button size="sm" variant="outline" disabled={active} onClick={chooseFolder}>
                 {gt`Choose another folder`}
@@ -432,7 +458,7 @@ export function ChaosDataImportCard({ mode }: { readonly mode: "welcome" | "sett
             description={
               <span className="block space-y-1">
                 <span className="block">
-                  {gt`Import settings only copies settings, keybindings, and themes without touching your database. Import full snapshot replaces statev2.sqlite, attachments, themes, and settings on restart; existing state is archived into a consistent .pre-import-* backup generation (with statev2.sqlite.pre-import-*.bak and settings.json.pre-import-*.bak snapshots) before anything changes. Imported scheduled tasks are paused until you re-enable them. T3 Code's original data is never modified.`}
+                  {gt`Import settings only copies settings, keybindings, and themes without touching your database. Import full snapshot replaces statev2.sqlite, attachments, themes, and settings on restart; existing state is archived into a consistent .pre-import-* backup generation (with statev2.sqlite.pre-import-*.bak and settings.json.pre-import-*.bak snapshots) before anything changes. Import new threads is incremental: it keeps all existing Chaos rows and Bot links, stages only missing T3 Code threads and their missing projects, and copies only their referenced attachments. Imported scheduled tasks are paused until you re-enable them. T3 Code's original data is never modified.`}
                 </span>
                 {status?.targetHasBotsDatabase === true ? (
                   <span role="note" className="block text-destructive">
@@ -449,6 +475,11 @@ export function ChaosDataImportCard({ mode }: { readonly mode: "welcome" | "sett
                     }
                   >
                     {phaseMessage}
+                  </span>
+                ) : null}
+                {incrementalSummaryMessage !== null && progress?.phase !== "failed" ? (
+                  <span role="status" className="block text-muted-foreground">
+                    {incrementalSummaryMessage}
                   </span>
                 ) : null}
                 {errorMessage !== null && progress?.phase !== "failed" ? (
@@ -485,6 +516,14 @@ export function ChaosDataImportCard({ mode }: { readonly mode: "welcome" | "sett
                   onClick={() => runImport("full_snapshot")}
                 >
                   {gt`Import full snapshot`}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!canImport || active || status?.targetDatabaseExists !== true}
+                  onClick={() => runImport("incremental")}
+                >
+                  {gt`Import new threads (incremental)`}
                 </Button>
               </>
             }

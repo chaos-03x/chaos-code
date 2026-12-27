@@ -49,6 +49,18 @@ function progressFor(mode: DesktopT3ImportMode): DesktopT3ImportProgress {
     sourceDir: "/Users/test/.t3/userdata",
     targetDir: "/Users/test/.chaos-code/userdata",
     error: null,
+    ...(mode === "incremental"
+      ? {
+          incrementalSummary: {
+            threadsImported: 2,
+            threadsSkipped: 1,
+            projectsImported: 1,
+            projectsReused: 1,
+            eventsImported: 3,
+            attachmentsCopied: 2,
+          },
+        }
+      : {}),
     updatedAt: "2026-01-01T00:00:00.000Z",
   };
 }
@@ -145,6 +157,7 @@ describe("ChaosDataImportCard", () => {
     });
     expect(button(container, "Import settings only (instant)")).toBeTruthy();
     expect(button(container, "Import full T3 Code snapshot")).toBeTruthy();
+    expect(button(container, "Import new T3 Code threads (incremental)")).toBeTruthy();
     expect(button(container, "Choose another folder")).toBeTruthy();
     expect(button(container, "Skip and start fresh")).toBeTruthy();
     expect(container.textContent).toContain("Never imported: auth_*");
@@ -219,6 +232,51 @@ describe("ChaosDataImportCard", () => {
       expect(container.textContent).toContain("bots.sqlite");
       expect(container.textContent).toContain("Bot native thread links may detach");
     });
+  });
+
+  it("starts an incremental import from both entry points and reports counts", async () => {
+    const bridge = makeBridge();
+    window.desktopBridge = bridge as unknown as DesktopBridge;
+    const welcome = await mount("welcome");
+    await vi.waitFor(() => {
+      expect(button(welcome, "Import new T3 Code threads (incremental)")).toBeTruthy();
+    });
+    expect(welcome.textContent).toContain("Import new threads is incremental");
+    await click(welcome, "Import new T3 Code threads (incremental)");
+    expect(bridge.startT3Import).toHaveBeenCalledWith({
+      mode: "incremental",
+      sourceDir: "/Users/test/.t3/userdata",
+    });
+    await vi.waitFor(() => {
+      expect(welcome.textContent).toContain("Incremental import ready. Relaunch Chaos to finish.");
+      expect(welcome.textContent).toContain("New threads: 2, skipped existing: 1");
+      expect(welcome.textContent).toContain("attachment files: 2");
+    });
+    await click(welcome, "Relaunch Chaos to finish");
+    expect(bridge.relaunchForT3Import).toHaveBeenCalledOnce();
+
+    bridge.startT3Import.mockClear();
+    const settings = await mount("settings");
+    await vi.waitFor(() => {
+      expect(button(settings, "Import new threads (incremental)")).toBeTruthy();
+    });
+    expect(settings.textContent).toContain("Import new threads is incremental");
+    await click(settings, "Import new threads (incremental)");
+    expect(bridge.startT3Import).toHaveBeenCalledWith({
+      mode: "incremental",
+      sourceDir: "/Users/test/.t3/userdata",
+    });
+  });
+
+  it("disables incremental import until a Chaos database exists", async () => {
+    const bridge = makeBridge({ targetDatabaseExists: false });
+    window.desktopBridge = bridge as unknown as DesktopBridge;
+    const container = await mount("settings");
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("No Chaos database yet.");
+    });
+    expect(button(container, "Import new threads (incremental)").disabled).toBe(true);
+    expect(button(container, "Import full snapshot").disabled).toBe(false);
   });
 
   it("shows an error when the desktop host rejects an import", async () => {

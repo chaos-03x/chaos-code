@@ -4,12 +4,14 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import { stageT3UserDataIncrementalInProcess } from "../../../server/src/persistence/ImportFromT3Incremental.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
-import { applyPendingT3ImportIfPresent } from "./DesktopT3Import.ts";
+import { applyPendingT3ImportIfPresent, startT3Import } from "./DesktopT3Import.ts";
 
 const layerForStateDir = (root: string, stateDir: string) =>
   Layer.succeed(
@@ -88,6 +90,83 @@ const readScalar = (databasePath: string, sql: string): number => {
     database.close();
   }
 };
+
+const INCREMENTAL_SCHEMA_SQL = `
+CREATE TABLE projection_projects (
+  project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL,
+  scripts_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE orchestration_v2_projection_threads (
+  thread_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
+  default_provider TEXT NOT NULL, runtime_mode TEXT NOT NULL, interaction_mode TEXT NOT NULL,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL
+);
+CREATE TABLE orchestration_events (
+  sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE,
+  aggregate_kind TEXT NOT NULL, stream_id TEXT NOT NULL, stream_version INTEGER NOT NULL,
+  event_type TEXT NOT NULL, occurred_at TEXT NOT NULL, command_id TEXT,
+  causation_event_id TEXT, correlation_id TEXT, actor_kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL, metadata_json TEXT NOT NULL,
+  application_event_version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE orchestration_v2_projection_messages (
+  message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, role TEXT NOT NULL,
+  streaming INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+CREATE TABLE orchestration_v2_projection_metadata (
+  projection_name TEXT PRIMARY KEY, schema_version INTEGER NOT NULL,
+  last_sequence INTEGER NOT NULL, updated_at TEXT NOT NULL
+);
+`;
+
+const makeIncrementalFixture = async () => {
+  const root = await makeTempDir("chaos-desktop-t3-incremental-");
+  const sourceDir = NodePath.join(root, ".t3", "userdata");
+  const stateDir = NodePath.join(root, ".chaos-code", "userdata");
+  await NodeFSP.mkdir(NodePath.join(sourceDir, "attachments"), { recursive: true });
+  await NodeFSP.mkdir(NodePath.join(stateDir, "attachments"), { recursive: true });
+  const source = new NodeSqlite.DatabaseSync(NodePath.join(sourceDir, "statev2.sqlite"));
+  try {
+    source.exec(INCREMENTAL_SCHEMA_SQL);
+    source.exec(`
+      INSERT INTO projection_projects VALUES
+        ('proj-existing', 'Source existing', '/source/existing', '[]', '${iso}', '${iso}'),
+        ('proj-new', 'New project', '/source/new', '[]', '${iso}', '${iso}');
+      INSERT INTO orchestration_v2_projection_threads VALUES
+        ('thread-existing', 'proj-existing', 'Source existing thread', 'codex', 'full-access', 'default', '${iso}', '${iso}', '{"id":"thread-existing","projectId":"proj-existing"}'),
+        ('thread-new', 'proj-new', 'New thread', 'codex', 'full-access', 'default', '${iso}', '${iso}', '{"id":"thread-new","projectId":"proj-new"}');
+      INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json, application_event_version) VALUES
+        ('ev-existing', 'thread', 'thread-existing', 0, 'thread.created', '${iso}', 'server', '{"id":"thread-existing"}', '{}', 2),
+        ('ev-new', 'thread', 'thread-new', 0, 'thread.created', '${iso}', 'server', '{"id":"thread-new"}', '{}', 2);
+      INSERT INTO orchestration_v2_projection_messages VALUES
+        ('msg-new', 'thread-new', 'user', 0, '${iso}', '${iso}', '{"id":"msg-new","attachments":[{"id":"att-desktop","type":"image","name":"a.png","mimeType":"image/png","sizeBytes":4}]}');
+      INSERT INTO orchestration_v2_projection_metadata VALUES ('thread-projections', 2, 1, '${iso}');
+    `);
+  } finally {
+    source.close();
+  }
+  await NodeFSP.writeFile(NodePath.join(sourceDir, "attachments", "att-desktop.png"), "data");
+  const target = new NodeSqlite.DatabaseSync(NodePath.join(stateDir, "statev2.sqlite"));
+  try {
+    target.exec(INCREMENTAL_SCHEMA_SQL);
+    target.exec(`
+      INSERT INTO projection_projects VALUES
+        ('proj-existing', 'Target existing', '/target/existing', '[]', '${iso}', '${iso}');
+      INSERT INTO orchestration_v2_projection_threads VALUES
+        ('thread-existing', 'proj-existing', 'Target existing thread', 'codex', 'full-access', 'default', '${iso}', '${iso}', '{"id":"thread-existing","projectId":"proj-existing"}');
+      INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json, application_event_version) VALUES
+        ('ev-target-existing', 'thread', 'thread-existing', 0, 'thread.created', '${iso}', 'server', '{"id":"thread-existing"}', '{}', 2);
+      INSERT INTO orchestration_v2_projection_metadata VALUES ('thread-projections', 2, 1, '${iso}');
+    `);
+  } finally {
+    target.close();
+  }
+  await NodeFSP.writeFile(NodePath.join(stateDir, "attachments", "keep.bin"), "keep");
+  return { root, sourceDir, stateDir };
+};
+
+const iso = "2026-12-27T00:00:00.000Z";
 
 describe("DesktopT3Import", () => {
   it.effect("returns immediately without touching disk when no pending import exists", () =>
@@ -729,5 +808,191 @@ describe("DesktopT3Import", () => {
         yield* Effect.promise(() => NodeFSP.rm(root, { recursive: true, force: true }));
       }
     }),
+  );
+
+  it.effect(
+    "starts an incremental import through the desktop path and applies it on relaunch",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* Effect.promise(() => makeIncrementalFixture());
+        try {
+          const layer = Layer.mergeAll(
+            layerForStateDir(fixture.root, fixture.stateDir),
+            Layer.succeed(HostProcess.Environment, {
+              CHAOS_CODE_T3_DATA_DIR: fixture.sourceDir,
+            }),
+          );
+          const status = yield* startT3Import({ mode: "incremental" }).pipe(Effect.provide(layer));
+          assert.equal(status.progress.phase, "ready_to_relaunch");
+          assert.equal(status.progress.mode, "incremental");
+          assert.equal(status.progress.incrementalSummary?.threadsImported, 1);
+          assert.equal(status.progress.incrementalSummary?.threadsSkipped, 1);
+          assert.equal(status.progress.incrementalSummary?.projectsImported, 1);
+          assert.equal(status.progress.incrementalSummary?.attachmentsCopied, 1);
+          assert.isTrue(status.pendingImportReady);
+
+          const applied = yield* applyPendingT3ImportIfPresent().pipe(
+            Effect.provide(layerForStateDir(fixture.root, fixture.stateDir)),
+          );
+          assert.isTrue(applied);
+          assert.isFalse(
+            yield* Effect.promise(() =>
+              NodeFSP.stat(NodePath.join(fixture.stateDir, ".pending-t3-import")).then(
+                () => true,
+                () => false,
+              ),
+            ),
+          );
+          const targetDbPath = NodePath.join(fixture.stateDir, "statev2.sqlite");
+          assert.equal(
+            yield* Effect.promise(() =>
+              Promise.resolve(
+                readScalar(
+                  targetDbPath,
+                  "SELECT COUNT(*) AS n FROM orchestration_v2_projection_threads WHERE thread_id = 'thread-new'",
+                ),
+              ),
+            ),
+            1,
+          );
+          assert.equal(
+            yield* Effect.promise(() =>
+              Promise.resolve(
+                readScalar(
+                  targetDbPath,
+                  "SELECT COUNT(*) AS n FROM orchestration_v2_projection_threads WHERE thread_id = 'thread-existing' AND title = 'Target existing thread'",
+                ),
+              ),
+            ),
+            1,
+          );
+          assert.equal(
+            yield* Effect.promise(() =>
+              Promise.resolve(
+                readScalar(
+                  targetDbPath,
+                  "SELECT COUNT(*) AS n FROM orchestration_v2_projection_threads",
+                ),
+              ),
+            ),
+            2,
+          );
+          assert.equal(
+            yield* Effect.promise(() =>
+              Promise.resolve(
+                readScalar(
+                  targetDbPath,
+                  "SELECT COUNT(*) AS n FROM projection_projects WHERE project_id = 'proj-existing' AND title = 'Target existing'",
+                ),
+              ),
+            ),
+            1,
+          );
+          assert.equal(
+            yield* Effect.promise(() =>
+              NodeFSP.readFile(
+                NodePath.join(fixture.stateDir, "attachments", "att-desktop.png"),
+                "utf8",
+              ),
+            ),
+            "data",
+          );
+          assert.equal(
+            yield* Effect.promise(() =>
+              NodeFSP.readFile(NodePath.join(fixture.stateDir, "attachments", "keep.bin"), "utf8"),
+            ),
+            "keep",
+          );
+          const secondApply = yield* applyPendingT3ImportIfPresent().pipe(
+            Effect.provide(layerForStateDir(fixture.root, fixture.stateDir)),
+          );
+          assert.isFalse(secondApply);
+        } finally {
+          yield* Effect.promise(() => NodeFSP.rm(fixture.root, { recursive: true, force: true }));
+        }
+      }),
+  );
+
+  it.effect(
+    "rolls back an incremental relaunch collision without losing files or target rows",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* Effect.promise(() => makeIncrementalFixture());
+        try {
+          yield* Effect.promise(() =>
+            stageT3UserDataIncrementalInProcess({
+              sourceDir: fixture.sourceDir,
+              targetDir: fixture.stateDir,
+            }),
+          );
+          const targetDbPath = NodePath.join(fixture.stateDir, "statev2.sqlite");
+          const beforeRows = readScalar(
+            targetDbPath,
+            "SELECT COUNT(*) AS n FROM orchestration_v2_projection_threads",
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(fixture.stateDir, "attachments", "att-desktop.png"),
+              "conflict",
+            ),
+          );
+          const failed = yield* applyPendingT3ImportIfPresent().pipe(
+            Effect.provide(layerForStateDir(fixture.root, fixture.stateDir)),
+          );
+          assert.isFalse(failed);
+          assert.equal(
+            readScalar(
+              targetDbPath,
+              "SELECT COUNT(*) AS n FROM orchestration_v2_projection_threads",
+            ),
+            beforeRows,
+          );
+          assert.equal(
+            yield* Effect.promise(() =>
+              NodeFSP.readFile(
+                NodePath.join(fixture.stateDir, "attachments", "att-desktop.png"),
+                "utf8",
+              ),
+            ),
+            "conflict",
+          );
+          assert.isTrue(
+            yield* Effect.promise(() =>
+              NodeFSP.stat(
+                NodePath.join(fixture.stateDir, ".pending-t3-import", "ready.json"),
+              ).then(
+                () => true,
+                () => false,
+              ),
+            ),
+          );
+
+          yield* Effect.promise(() =>
+            NodeFSP.rm(NodePath.join(fixture.stateDir, "attachments", "att-desktop.png")),
+          );
+          const applied = yield* applyPendingT3ImportIfPresent().pipe(
+            Effect.provide(layerForStateDir(fixture.root, fixture.stateDir)),
+          );
+          assert.isTrue(applied);
+          assert.equal(
+            yield* Effect.promise(() =>
+              NodeFSP.readFile(
+                NodePath.join(fixture.stateDir, "attachments", "att-desktop.png"),
+                "utf8",
+              ),
+            ),
+            "data",
+          );
+          assert.equal(
+            readScalar(
+              targetDbPath,
+              "SELECT COUNT(*) AS n FROM orchestration_v2_projection_threads WHERE thread_id = 'thread-new'",
+            ),
+            1,
+          );
+        } finally {
+          yield* Effect.promise(() => NodeFSP.rm(fixture.root, { recursive: true, force: true }));
+        }
+      }),
   );
 });
