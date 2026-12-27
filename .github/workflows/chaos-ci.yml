@@ -657,8 +657,9 @@ jobs:
     needs: [changes]
     if: ${{ !cancelled() && needs.changes.outputs.build_android_apk == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
+      APP_VARIANT: chaos
       T3CODE_CLERK_PUBLISHABLE_KEY: pk_live_Y2xlcmsudDMuY29kZXMk
       T3CODE_CLERK_JWT_TEMPLATE: t3-relay
       T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: hzxSgY2cH10sDU2r
@@ -717,7 +718,6 @@ jobs:
       - name: Prebuild the Android project
         working-directory: apps/mobile
         env:
-          APP_VARIANT: chaos
           EXPO_NO_GIT_STATUS: "1"
         run: vp exec expo prebuild --clean --platform android --no-install
 
@@ -725,7 +725,7 @@ jobs:
       # no release keystore or signing credential is supplied.
       - name: Assemble the standalone APK
         working-directory: apps/mobile/android
-        run: ./gradlew :app:assembleRelease --no-daemon
+        run: ./gradlew :app:assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a
 
       - name: Verify the standalone APK bundle and identity
         shell: bash
@@ -744,12 +744,16 @@ jobs:
           fi
           apk="${apks[0]}"
           echo "APK: $apk"
-          python3 - "$apk" <<'PY'
+          expected_version="$(node -p 'JSON.parse(require("node:fs").readFileSync("chaos-upstream.json","utf8")).chaosVersion')"
+          echo "Expected Chaos version: $expected_version"
+          python3 - "$apk" "$expected_version" <<'PY'
+          import json
           import os
           import sys
           import zipfile
 
           apk = sys.argv[1]
+          expected_version = sys.argv[2]
           total_size = os.path.getsize(apk)
           print(f"Total APK size: {total_size} bytes ({total_size / (1024 * 1024):.2f} MiB)")
           with zipfile.ZipFile(apk) as archive:
@@ -772,6 +776,68 @@ jobs:
                   )
                   sys.exit(1)
               print(f"Verified assets/index.android.bundle: {info.file_size} bytes (> 500000)")
+
+              config_entries = [
+                  name
+                  for name in names
+                  if name == "assets/app.config"
+                  or name.endswith("app.config")
+                  or "expo-constants/app.config" in name
+              ]
+              config_entry = "assets/app.config" if "assets/app.config" in names else next(
+                  (
+                      name
+                      for name in config_entries
+                      if name.endswith("app.config") or "expo-constants/app.config" in name
+                  ),
+                  None,
+              )
+              if config_entry != "assets/app.config":
+                  print(
+                      "assets/app.config not found; embedded Expo config entries: "
+                      + (", ".join(config_entries) if config_entries else "(none found)")
+                  )
+              if config_entry is None:
+                  print(
+                      "::error::APK is missing an embedded Expo app.config entry",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              print(f"Embedded Expo config entry: {config_entry}")
+              cfg = json.loads(archive.read(config_entry).decode("utf-8"))
+              app_variant = cfg.get("extra", {}).get("appVariant")
+              version = cfg.get("version")
+              updates = cfg.get("updates") or {}
+              updates_enabled = updates.get("enabled")
+              updates_url = str(updates.get("url") or "")
+              if app_variant != "chaos":
+                  print(
+                      f"::error::Embedded Expo config extra.appVariant is {app_variant!r}, expected 'chaos'",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              if version != expected_version:
+                  print(
+                      f"::error::Embedded Expo config version is {version!r}, expected {expected_version!r}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              if updates_enabled is not False:
+                  print(
+                      f"::error::Embedded Expo config updates.enabled is {updates_enabled!r}, expected False",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              if "u.expo.dev" in updates_url:
+                  print(
+                      f"::error::Embedded Expo config updates.url points at u.expo.dev: {updates_url!r}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              print(
+                  f"Verified embedded Expo config: appVariant={app_variant} "
+                  f"version={version} updates.enabled={updates_enabled}"
+              )
           PY
           sdk_root="${ANDROID_HOME:-}"
           if [ -z "$sdk_root" ]; then
