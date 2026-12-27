@@ -1,5 +1,8 @@
-import { friendlyTimeZoneLabel, humanizeBotSchedule } from "@t3tools/client-runtime/bots";
-import { useGT } from "gt-react-native";
+import {
+  humanizeBotScheduleLocalized,
+  localizedBotTimeZoneLabel,
+} from "@t3tools/client-runtime/bots";
+import { useGT, useLocale, useMessages } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 
@@ -12,6 +15,7 @@ import { Notice } from "../../../components/ui/Notice";
 import {
   botAutomationPromptFromView,
   botAutomationRunCanCancel,
+  botScheduleDraftDirty,
   botScheduleDraftFromAutomation,
   botScheduleDraftPreview,
   botScheduleDraftToExpression,
@@ -19,9 +23,11 @@ import {
   defaultAutomationTimeZone,
   defaultBotScheduleDraft,
   formatBotScheduleTimeField,
+  isBotPrWatchAutomation,
   isValidIanaTimeZone,
   type BotScheduleDraft,
 } from "../botLogic";
+import { useReportBotDraftDirty } from "../botDraftGuard";
 import type {
   BotAutomationRunView,
   BotAutomationView,
@@ -44,6 +50,8 @@ export function SchedulePresetPicker(props: {
   readonly allowEvent?: boolean;
 }) {
   const gt = useGT();
+  const resolve = useMessages();
+  const locale = useLocale();
   const [advancedOpen, setAdvancedOpen] = useState(props.draft.kind === "custom");
   const advancedVisible = advancedOpen || props.draft.kind === "custom";
   const presetKinds =
@@ -58,12 +66,18 @@ export function SchedulePresetPicker(props: {
   };
   const eventOptions: ReadonlyArray<{ readonly source: string; readonly label: string }> = [
     { source: "pr.changed", label: gt`PR changes` },
+    { source: "pr.approved", label: gt`PR approved` },
+    { source: "ci.failed", label: gt`CI fails` },
+    { source: "github", label: gt`GitHub PR watch` },
     { source: "ci", label: gt`CI` },
     { source: "telegram", label: gt`Telegram` },
     { source: "lark", label: gt`Lark` },
     { source: "webhook", label: gt`Webhook` },
   ];
-  const preview = botScheduleDraftPreview(props.draft, props.previewTimeZone);
+  const preview = botScheduleDraftPreview(props.draft, props.previewTimeZone, {
+    resolve,
+    locale,
+  });
 
   const selectKind = (kind: SchedulePickerPresetKind) => {
     props.onChange({ ...props.draft, kind });
@@ -262,10 +276,12 @@ export function AutomationRow(props: {
   readonly onRunResult: (message: string) => void;
 }) {
   const gt = useGT();
+  const resolve = useMessages();
+  const locale = useLocale();
   const { automation } = props;
   const active = automation.status === "active" && automation.enabled;
-  const nextRun = formatMoment(automation.nextRunAt);
-  const lastRun = formatMoment(automation.lastRunAt);
+  const nextRun = formatMoment(automation.nextRunAt, locale);
+  const lastRun = formatMoment(automation.lastRunAt, locale);
   const scheduleExpression =
     automation.schedule ??
     (automation.eventSource
@@ -273,10 +289,12 @@ export function AutomationRow(props: {
       : automation.onceAt
         ? `once:${automation.onceAt}`
         : "");
-  const scheduleLabel = humanizeBotSchedule(scheduleExpression, automation.timeZone, {
+  const scheduleLabel = humanizeBotScheduleLocalized(scheduleExpression, automation.timeZone, {
     includeTimeZone: false,
+    resolve,
+    locale,
   });
-  const timeZoneLabel = friendlyTimeZoneLabel(automation.timeZone);
+  const timeZoneLabel = localizedBotTimeZoneLabel(automation.timeZone, locale);
 
   const setEnabled = async (enabled: boolean) => {
     const result = await props.onSetEnabled(automation.automationId, enabled);
@@ -347,6 +365,13 @@ export function AutomationRow(props: {
   );
 }
 
+interface AutomationEditorBaseline {
+  readonly title: string;
+  readonly prompt: string;
+  readonly schedule: string;
+  readonly timeZone: string;
+}
+
 export function AutomationsCard(props: {
   readonly botId: string | null;
   readonly expectedEpoch?: number | null | undefined;
@@ -360,25 +385,40 @@ export function AutomationsCard(props: {
   readonly onDelete?: MobileBotHomeReturn["deleteAutomation"] | undefined;
   readonly onCancelRun?: MobileBotHomeReturn["cancelAutomationRun"] | undefined;
   readonly onLoadRuns?: MobileBotHomeReturn["loadAutomationRuns"] | undefined;
+  readonly onDraftDirtyChange?: ((dirty: boolean) => void) | undefined;
 }) {
   const gt = useGT();
+  const locale = useLocale();
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingStatus, setEditingStatus] = useState<BotAutomationView["status"]>("active");
+  const [editorBaseline, setEditorBaseline] = useState<AutomationEditorBaseline | null>(null);
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
   const [scheduleDraft, setScheduleDraft] = useState<BotScheduleDraft>(() =>
     defaultBotScheduleDraft(),
   );
   const [timeZone, setTimeZone] = useState(() => defaultAutomationTimeZone());
-  const [timeZoneOptions] = useState(() => botTimeZoneOptions());
+  const timeZoneOptions = botTimeZoneOptions(defaultAutomationTimeZone(), locale);
   const [customTimeZoneOpen, setCustomTimeZoneOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const editorDirty =
+    editorOpen &&
+    editorBaseline !== null &&
+    (title !== editorBaseline.title ||
+      prompt !== editorBaseline.prompt ||
+      timeZone !== editorBaseline.timeZone ||
+      botScheduleDraftDirty(scheduleDraft, editorBaseline.schedule));
+
+  useReportBotDraftDirty(editorDirty, props.onDraftDirtyChange);
 
   const resetForm = () => {
     setEditingId(null);
     setEditingStatus("active");
+    setEditorBaseline(null);
     setTitle("");
     setPrompt("");
     setScheduleDraft(defaultBotScheduleDraft());
@@ -386,17 +426,53 @@ export function AutomationsCard(props: {
     setCustomTimeZoneOpen(false);
   };
 
+  const openNewEditor = () => {
+    resetForm();
+    const defaultDraft = defaultBotScheduleDraft();
+    const defaultExpression = botScheduleDraftToExpression(defaultDraft);
+    setEditorBaseline({
+      title: "",
+      prompt: "",
+      schedule: defaultExpression.ok ? defaultExpression.value : "",
+      timeZone: defaultAutomationTimeZone(),
+    });
+    setError(null);
+    setNotice(null);
+    setEditorOpen(true);
+  };
+
   const edit = (automation: BotAutomationView) => {
     const automationTimeZone = automation.timeZone.trim();
+    const automationPrompt = botAutomationPromptFromView(automation);
+    const automationSchedule = botScheduleDraftFromAutomation(automation);
+    const baselineSchedule =
+      automation.schedule?.trim() ??
+      (automation.eventSource
+        ? `event:${automation.eventSource}`
+        : automation.onceAt
+          ? `once:${automation.onceAt}`
+          : "");
     setEditingId(automation.automationId);
     setEditingStatus(automation.status);
+    setEditorBaseline({
+      title: automation.name,
+      prompt: automationPrompt,
+      schedule: baselineSchedule,
+      timeZone: automationTimeZone,
+    });
     setTitle(automation.name);
-    setPrompt(botAutomationPromptFromView(automation));
-    setScheduleDraft(botScheduleDraftFromAutomation(automation));
+    setPrompt(automationPrompt);
+    setScheduleDraft(automationSchedule);
     setTimeZone(automationTimeZone);
     setCustomTimeZoneOpen(!timeZoneOptions.some((option) => option.value === automationTimeZone));
     setError(null);
     setNotice(null);
+    setEditorOpen(true);
+  };
+
+  const closeEditor = () => {
+    resetForm();
+    setEditorOpen(false);
   };
 
   const upsert = async () => {
@@ -434,6 +510,7 @@ export function AutomationsCard(props: {
             : gt`Saved ${{ name: result.value.automation.name }}.`,
         );
         resetForm();
+        setEditorOpen(false);
       } else {
         setError(errorMessage(result));
       }
@@ -453,7 +530,10 @@ export function AutomationsCard(props: {
       setError(errorMessage(result));
       return;
     }
-    if (editingId === automationId) resetForm();
+    if (editingId === automationId) {
+      resetForm();
+      setEditorOpen(false);
+    }
     setNotice(gt`Deleted the automation.`);
   };
 
@@ -494,15 +574,24 @@ export function AutomationsCard(props: {
     if (result !== null && !result.ok) setError(errorMessage(result));
   };
 
+  const toggleHistory = () => {
+    const next = !historyOpen;
+    setHistoryOpen(next);
+    if (next) void loadRuns();
+  };
+
+  const runs = props.runs ?? [];
+  const automations = props.automations.filter((automation) => !isBotPrWatchAutomation(automation));
+
   return (
     <BotCard title={gt`Automations`} subtitle={gt`Scheduled and event-driven bot runs`}>
-      {props.automations.length === 0 ? (
+      {automations.length === 0 ? (
         <Text className="text-sm text-foreground-muted">
           {gt`No automations yet. Create one to schedule recurring work.`}
         </Text>
       ) : (
         <View className="gap-2">
-          {props.automations.map((automation) => (
+          {automations.map((automation) => (
             <AutomationRow
               key={automation.automationId}
               automation={automation}
@@ -527,164 +616,196 @@ export function AutomationsCard(props: {
           ))}
         </View>
       )}
+      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      {notice !== null ? <Notice message={notice} onDismiss={() => setNotice(null)} /> : null}
+      {editorOpen ? (
+        <View className="gap-2 rounded-xl border border-border-subtle bg-subtle p-3">
+          <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+            {editingId === null ? gt`New automation` : gt`Edit automation`}
+          </Text>
+          <AppTextInput
+            accessibilityLabel={gt`Automation title`}
+            placeholder={gt`Automation title`}
+            value={title}
+            onChangeText={setTitle}
+          />
+          <AppTextInput
+            accessibilityLabel={gt`Automation prompt`}
+            placeholder={gt`What should the bot do each run?`}
+            value={prompt}
+            onChangeText={setPrompt}
+            multiline
+            textAlignVertical="top"
+            className="min-h-20"
+          />
+          <View className="gap-1.5">
+            <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+              {gt`Schedule`}
+            </Text>
+            <SchedulePresetPicker
+              draft={scheduleDraft}
+              onChange={setScheduleDraft}
+              disabled={busy !== null}
+              previewTimeZone={isValidIanaTimeZone(timeZone) ? timeZone : undefined}
+            />
+          </View>
+          <View className="gap-1.5">
+            <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+              {gt`Time zone`}
+            </Text>
+            <View className="flex-row flex-wrap gap-2">
+              {timeZoneOptions.map((option) => (
+                <BotPill
+                  key={option.value}
+                  label={option.label}
+                  selected={!customTimeZoneOpen && timeZone === option.value}
+                  disabled={busy !== null}
+                  onPress={() => {
+                    setTimeZone(option.value);
+                    setCustomTimeZoneOpen(false);
+                  }}
+                />
+              ))}
+              <BotPill
+                label={gt`Custom`}
+                selected={customTimeZoneOpen}
+                disabled={busy !== null}
+                onPress={() => setCustomTimeZoneOpen(true)}
+              />
+            </View>
+            {customTimeZoneOpen ? (
+              <View className="gap-1">
+                <AppTextInput
+                  accessibilityLabel={gt`Automation custom time zone`}
+                  placeholder={gt`Europe/Berlin`}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  value={timeZone}
+                  onChangeText={setTimeZone}
+                />
+                {timeZone.trim().length === 0 || isValidIanaTimeZone(timeZone) ? null : (
+                  <Text className="text-xs text-danger-foreground">
+                    {gt`Enter a valid IANA time zone, such as UTC.`}
+                  </Text>
+                )}
+              </View>
+            ) : null}
+            {timeZone.trim().length === 0 ? null : (
+              <Text className="text-xs text-foreground-muted">
+                {gt`Schedules run in ${{ zone: localizedBotTimeZoneLabel(timeZone, locale) }}.`}
+              </Text>
+            )}
+          </View>
+          <View className="flex-row flex-wrap gap-2">
+            <Button
+              label={editingId === null ? gt`Create automation` : gt`Save automation`}
+              icon={editingId === null ? "plus" : undefined}
+              loading={busy === "upsert"}
+              disabled={busy !== null || props.botId === null}
+              onPress={() => void upsert()}
+            />
+            <Button
+              label={editingId === null ? gt`Cancel` : gt`Cancel edit`}
+              tone="secondary"
+              disabled={busy !== null}
+              onPress={closeEditor}
+            />
+          </View>
+        </View>
+      ) : (
+        <Button
+          label={gt`New automation`}
+          icon="plus"
+          tone="secondary"
+          disabled={busy !== null}
+          onPress={openNewEditor}
+        />
+      )}
       <View className="gap-2 rounded-xl border border-border-subtle p-3">
         <View className="flex-row items-center justify-between gap-2">
           <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-            {gt`Recent runs`}
+            {gt`Run history`}
           </Text>
-          {props.onLoadRuns === undefined ? null : (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={gt`Refresh automation runs`}
-              disabled={busy !== null}
-              onPress={() => void loadRuns()}
-              className="min-h-11 items-center justify-center rounded-full bg-subtle px-3 active:opacity-70"
-            >
-              <Text className="text-xs font-t3-medium text-foreground">{gt`Refresh`}</Text>
-            </Pressable>
-          )}
-        </View>
-        {props.runsError ? <Notice tone="danger" message={props.runsError} /> : null}
-        {props.runsLoading === true && (props.runs ?? []).length === 0 ? (
-          <Text className="text-sm text-foreground-muted">{gt`Loading runs…`}</Text>
-        ) : (props.runs ?? []).length === 0 ? (
-          <Text className="text-sm text-foreground-muted">{gt`No automation runs yet.`}</Text>
-        ) : (
-          <View className="gap-2">
-            {(props.runs ?? []).map((run) => {
-              const automation =
-                props.automations.find((row) => row.automationId === run.automationId) ?? null;
-              return (
-                <View key={run.runId} className="gap-1.5 rounded-xl bg-subtle px-3 py-2">
-                  <View className="flex-row items-center gap-2">
-                    <View className="min-w-0 flex-1">
-                      <Text numberOfLines={1} className="text-sm font-t3-medium text-foreground">
-                        {automation?.name ?? run.automationId}
-                      </Text>
-                      <Text selectable className="text-xs text-foreground-muted">
-                        {gt`${{ trigger: run.trigger }} · ${{ status: run.status }}`}
-                        {run.createdAt.length > 0
-                          ? ` · ${formatMoment(run.createdAt) ?? run.createdAt}`
-                          : ""}
-                      </Text>
-                    </View>
-                    {props.onCancelRun !== undefined && botAutomationRunCanCancel(run.status) ? (
-                      <Button
-                        label={gt`Cancel run`}
-                        tone="secondary"
-                        loading={busy === `cancel:${run.runId}`}
-                        disabled={busy !== null}
-                        onPress={() => void cancelRun(run.runId)}
-                      />
-                    ) : null}
-                  </View>
-                  {run.errorMessage ? (
-                    <Text selectable className="text-xs text-danger-foreground">
-                      {run.errorMessage}
-                    </Text>
-                  ) : null}
-                </View>
-              );
-            })}
-          </View>
-        )}
-      </View>
-      {error !== null ? <Notice tone="danger" message={error} /> : null}
-      {notice !== null ? <Notice message={notice} onDismiss={() => setNotice(null)} /> : null}
-      <View className="gap-2 rounded-xl bg-subtle p-3">
-        <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-          {editingId === null ? gt`New automation` : gt`Edit automation`}
-        </Text>
-        <AppTextInput
-          accessibilityLabel={gt`Automation title`}
-          placeholder={gt`Automation title`}
-          value={title}
-          onChangeText={setTitle}
-        />
-        <AppTextInput
-          accessibilityLabel={gt`Automation prompt`}
-          placeholder={gt`What should the bot do each run?`}
-          value={prompt}
-          onChangeText={setPrompt}
-          multiline
-          textAlignVertical="top"
-          className="min-h-20"
-        />
-        <View className="gap-1.5">
-          <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-            {gt`Schedule`}
-          </Text>
-          <SchedulePresetPicker
-            draft={scheduleDraft}
-            onChange={setScheduleDraft}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={historyOpen ? gt`Hide run history` : gt`Show run history`}
+            accessibilityState={{ expanded: historyOpen, disabled: busy !== null }}
             disabled={busy !== null}
-            previewTimeZone={isValidIanaTimeZone(timeZone) ? timeZone : undefined}
-          />
-        </View>
-        <View className="gap-1.5">
-          <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-            {gt`Time zone`}
-          </Text>
-          <View className="flex-row flex-wrap gap-2">
-            {timeZoneOptions.map((option) => (
-              <BotPill
-                key={option.value}
-                label={option.label}
-                selected={!customTimeZoneOpen && timeZone === option.value}
-                disabled={busy !== null}
-                onPress={() => {
-                  setTimeZone(option.value);
-                  setCustomTimeZoneOpen(false);
-                }}
-              />
-            ))}
-            <BotPill
-              label={gt`Custom`}
-              selected={customTimeZoneOpen}
-              disabled={busy !== null}
-              onPress={() => setCustomTimeZoneOpen(true)}
-            />
-          </View>
-          {customTimeZoneOpen ? (
-            <View className="gap-1">
-              <AppTextInput
-                accessibilityLabel={gt`Automation custom time zone`}
-                placeholder={gt`Europe/Berlin`}
-                autoCapitalize="none"
-                autoCorrect={false}
-                value={timeZone}
-                onChangeText={setTimeZone}
-              />
-              {timeZone.trim().length === 0 || isValidIanaTimeZone(timeZone) ? null : (
-                <Text className="text-xs text-danger-foreground">
-                  {gt`Enter a valid IANA time zone, such as UTC.`}
-                </Text>
-              )}
-            </View>
-          ) : null}
-          {timeZone.trim().length === 0 ? null : (
-            <Text className="text-xs text-foreground-muted">
-              {gt`Schedules run in ${{ zone: friendlyTimeZoneLabel(timeZone) }}.`}
+            onPress={toggleHistory}
+            className="min-h-11 items-center justify-center rounded-full bg-subtle px-3 active:opacity-70"
+          >
+            <Text className="text-xs font-t3-medium text-foreground">
+              {historyOpen ? gt`Hide` : gt`Show`}
             </Text>
-          )}
+          </Pressable>
         </View>
-        <View className="flex-row flex-wrap gap-2">
-          <Button
-            label={editingId === null ? gt`Create automation` : gt`Save automation`}
-            icon={editingId === null ? "plus" : undefined}
-            loading={busy === "upsert"}
-            disabled={busy !== null || props.botId === null}
-            onPress={() => void upsert()}
-          />
-          {editingId === null ? null : (
-            <Button
-              label={gt`Cancel edit`}
-              tone="secondary"
-              disabled={busy !== null}
-              onPress={resetForm}
-            />
-          )}
-        </View>
+        {historyOpen ? (
+          <>
+            {props.onLoadRuns === undefined ? null : (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={gt`Refresh automation runs`}
+                disabled={busy !== null}
+                onPress={() => void loadRuns()}
+                className="min-h-11 items-center justify-center self-start rounded-full bg-subtle px-3 active:opacity-70"
+              >
+                <Text className="text-xs font-t3-medium text-foreground">{gt`Refresh`}</Text>
+              </Pressable>
+            )}
+            {props.runsError ? <Notice tone="danger" message={props.runsError} /> : null}
+            {props.runsLoading === true && runs.length === 0 ? (
+              <Text className="text-sm text-foreground-muted">{gt`Loading runs…`}</Text>
+            ) : runs.length === 0 ? (
+              <Text className="text-sm text-foreground-muted">{gt`No automation runs yet.`}</Text>
+            ) : (
+              <View className="gap-2">
+                {runs.map((run) => {
+                  const automation =
+                    props.automations.find((row) => row.automationId === run.automationId) ?? null;
+                  return (
+                    <View key={run.runId} className="gap-1.5 rounded-xl bg-subtle px-3 py-2">
+                      <View className="flex-row items-center gap-2">
+                        <View className="min-w-0 flex-1">
+                          <Text
+                            numberOfLines={1}
+                            className="text-sm font-t3-medium text-foreground"
+                          >
+                            {automation?.name ?? run.automationId}
+                          </Text>
+                          <Text selectable className="text-xs text-foreground-muted">
+                            {gt`${{ trigger: run.trigger }} · ${{ status: run.status }}`}
+                            {run.createdAt.length > 0
+                              ? ` · ${formatMoment(run.createdAt, locale) ?? run.createdAt}`
+                              : ""}
+                          </Text>
+                        </View>
+                        {props.onCancelRun !== undefined &&
+                        botAutomationRunCanCancel(run.status) ? (
+                          <Button
+                            label={gt`Cancel run`}
+                            tone="secondary"
+                            loading={busy === `cancel:${run.runId}`}
+                            disabled={busy !== null}
+                            onPress={() => void cancelRun(run.runId)}
+                          />
+                        ) : null}
+                      </View>
+                      {run.errorMessage ? (
+                        <Text selectable className="text-xs text-danger-foreground">
+                          {run.errorMessage}
+                        </Text>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+          </>
+        ) : (
+          <Text className="text-xs text-foreground-muted">
+            {gt`Open run history to see recent runs and cancel active ones.`}
+          </Text>
+        )}
       </View>
     </BotCard>
   );

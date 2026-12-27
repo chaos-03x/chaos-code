@@ -11,13 +11,16 @@ import { SymbolView } from "../../../components/ui/AppSymbol";
 import { Button } from "../../../components/ui/Button";
 import * as Dialog from "../../../components/ui/Dialog";
 import { Notice } from "../../../components/ui/Notice";
+import { cn } from "../../../lib/cn";
+import { BOT_APPS, type BotAppDefinition, type BotAppId } from "../botApps";
 import {
   botConnectorAccountCanDisconnect,
   botLarkWebhookUrl,
   type BotConnectorAccountSummary,
 } from "../botLogic";
+import { useReportBotDraftDirty } from "../botDraftGuard";
 import type { MobileBotHomeReturn } from "../useMobileBots";
-import { BotCard, BotPill, errorMessage } from "./botSectionPrimitives";
+import { BotCard, errorMessage } from "./botSectionPrimitives";
 
 function connectorPlatformLabel(
   platform: BotConnectorPlatform,
@@ -26,18 +29,27 @@ function connectorPlatformLabel(
   return platform === "telegram" ? gt`Telegram` : gt`Lark`;
 }
 
-const BOT_CONNECTOR_PLATFORMS: ReadonlyArray<BotConnectorPlatform> = ["telegram", "lark"];
+function appSummary(app: BotAppDefinition, gt: ReturnType<typeof useGT>): string {
+  switch (app.id) {
+    case "telegram":
+      return gt`Talk to this bot from Telegram`;
+    case "lark":
+      return gt`Talk to this bot from Lark`;
+  }
+}
 
-export function ConnectorsCard(props: {
+function ConnectorSetupPanel(props: {
+  readonly platform: BotConnectorPlatform;
   readonly botId: string | null;
   readonly environmentId: EnvironmentId | null;
   readonly serverBaseUrl: string | null;
   readonly accounts: ReadonlyArray<BotConnectorAccountSummary>;
   readonly onConnect: MobileBotHomeReturn["connectConnector"];
   readonly onDisconnect: MobileBotHomeReturn["disconnectConnector"];
+  readonly onDraftDirtyChange?: ((dirty: boolean) => void) | undefined;
 }) {
   const gt = useGT();
-  const [platform, setPlatform] = useState<BotConnectorPlatform>("telegram");
+  const { platform } = props;
   const [accountId, setAccountId] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [botToken, setBotToken] = useState("");
@@ -54,6 +66,18 @@ export function ConnectorsCard(props: {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const platformAccounts = props.accounts.filter((account) => account.platform === platform);
+  const dirty = [
+    accountId,
+    displayName,
+    botToken,
+    appId,
+    appSecret,
+    verificationToken,
+    signingSecret,
+    allowedSenderIds,
+    pairingCode,
+  ].some((value) => value.trim().length > 0);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- write-only secrets must not survive a bot, environment or platform change, or a closed screen
   useEffect(() => {
@@ -75,6 +99,8 @@ export function ConnectorsCard(props: {
       setCopiedWebhook(false);
     };
   }, [props.botId, props.environmentId, platform]);
+
+  useReportBotDraftDirty(dirty, props.onDraftDirtyChange);
 
   const larkWebhookUrl =
     platform === "lark" ? botLarkWebhookUrl(accountId, props.serverBaseUrl) : null;
@@ -111,7 +137,7 @@ export function ConnectorsCard(props: {
       .split(/[\s,]+/)
       .map((value) => value.trim())
       .filter((value) => value.length > 0);
-    const pending = props.onConnect({
+    const result = await props.onConnect({
       botId: props.botId,
       platform,
       accountId,
@@ -123,7 +149,6 @@ export function ConnectorsCard(props: {
           ? { botToken }
           : { appId, appSecret, verificationToken, signingSecret },
     });
-    const result = await pending;
     if (result !== null) {
       if (result.ok) {
         // Secrets are write-only: only clear after the server accepted them.
@@ -145,7 +170,7 @@ export function ConnectorsCard(props: {
 
   const disconnect = (account: BotConnectorAccountSummary) => {
     Dialog.confirm({
-      title: gt`Disconnect ${{ name: account.displayName }}?`,
+      title: gt`Disconnect ${{ name: account.displayName || account.externalAccountId }}?`,
       message: gt`This bot stops sending and receiving messages through this account.`,
       confirmText: gt`Disconnect`,
       destructive: true,
@@ -165,14 +190,14 @@ export function ConnectorsCard(props: {
   };
 
   return (
-    <BotCard title={gt`Connectors`} subtitle={gt`Telegram and Lark accounts linked to this bot`}>
-      {props.accounts.length === 0 ? (
+    <View className="gap-3">
+      {platformAccounts.length === 0 ? (
         <Text className="text-sm text-foreground-muted">
-          {gt`No connector accounts are linked to this bot yet.`}
+          {gt`No ${{ platform: connectorPlatformLabel(platform, gt) }} accounts are linked to this bot yet.`}
         </Text>
       ) : (
         <View className="gap-2">
-          {props.accounts.map((account) => (
+          {platformAccounts.map((account) => (
             <View
               key={`${account.platform}:${account.accountId}`}
               className="flex-row items-center gap-3 rounded-xl border border-border-subtle p-3"
@@ -190,7 +215,7 @@ export function ConnectorsCard(props: {
               {botConnectorAccountCanDisconnect(account.status) ? (
                 <Button
                   label={gt`Disconnect`}
-                  tone="secondary"
+                  tone="danger"
                   loading={busy === account.accountId}
                   disabled={busy !== null}
                   onPress={() => disconnect(account)}
@@ -203,22 +228,8 @@ export function ConnectorsCard(props: {
       {error !== null ? <Notice tone="danger" message={error} /> : null}
       <View className="gap-2 rounded-xl bg-subtle p-3">
         <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-          {gt`Connect account`}
+          {gt`Connect ${{ platform: connectorPlatformLabel(platform, gt) }}`}
         </Text>
-        <View className="flex-row flex-wrap gap-2">
-          {BOT_CONNECTOR_PLATFORMS.map((option) => (
-            <BotPill
-              key={option}
-              label={option === "telegram" ? gt`Telegram` : gt`Lark`}
-              selected={platform === option}
-              disabled={busy !== null}
-              onPress={() => {
-                setPlatform(option);
-                setVerificationError(null);
-              }}
-            />
-          ))}
-        </View>
         <View className="gap-1">
           <AppTextInput
             accessibilityLabel={gt`Connector account ID`}
@@ -387,6 +398,106 @@ export function ConnectorsCard(props: {
           loading={busy === "connect"}
           disabled={busy !== null || props.botId === null || accountId.trim().length === 0}
           onPress={() => void connect()}
+        />
+      </View>
+    </View>
+  );
+}
+
+export function ConnectorsCard(props: {
+  readonly botId: string | null;
+  readonly environmentId: EnvironmentId | null;
+  readonly serverBaseUrl: string | null;
+  readonly accounts: ReadonlyArray<BotConnectorAccountSummary>;
+  readonly onConnect: MobileBotHomeReturn["connectConnector"];
+  readonly onDisconnect: MobileBotHomeReturn["disconnectConnector"];
+  readonly onDraftDirtyChange?: ((dirty: boolean) => void) | undefined;
+}) {
+  const gt = useGT();
+  const [selectedAppId, setSelectedAppId] = useState<BotAppId>(BOT_APPS[0]!.id);
+  const [panelDirty, setPanelDirty] = useState(false);
+  const selectedApp = BOT_APPS.find((app) => app.id === selectedAppId) ?? BOT_APPS[0]!;
+
+  useReportBotDraftDirty(panelDirty, props.onDraftDirtyChange);
+
+  const statusForApp = (app: BotAppDefinition): string => {
+    const count = props.accounts.filter(
+      (account) => account.platform === app.connectorPlatform,
+    ).length;
+    return count > 0 ? gt`${{ count: String(count) }} connected` : gt`Not connected`;
+  };
+
+  return (
+    <BotCard title={gt`Connectors`} subtitle={gt`Apps this bot can use`}>
+      <View className="gap-2">
+        {BOT_APPS.map((app) => {
+          const selected = app.id === selectedApp.id;
+          return (
+            <Pressable
+              key={app.id}
+              accessibilityRole="button"
+              accessibilityLabel={app.name}
+              accessibilityState={{ selected }}
+              onPress={() => {
+                if (app.id === selectedAppId) return;
+                const switchApp = () => {
+                  setPanelDirty(false);
+                  setSelectedAppId(app.id);
+                };
+                if (!panelDirty) {
+                  switchApp();
+                  return;
+                }
+                Dialog.confirm({
+                  title: gt`Discard unsaved connector setup?`,
+                  message: gt`Your changes for ${{ app: selectedApp.name }} will be lost.`,
+                  confirmText: gt`Discard`,
+                  destructive: true,
+                  onConfirm: switchApp,
+                });
+              }}
+              className={cn(
+                "min-h-12 flex-row items-center gap-3 rounded-xl border px-3 py-2 active:opacity-75",
+                selected ? "border-primary bg-subtle" : "border-border-subtle bg-card",
+              )}
+            >
+              <View className="size-8 items-center justify-center rounded-lg bg-subtle">
+                <SymbolView
+                  name="bubble.left"
+                  size={16}
+                  tintColorClassName="accent-icon-muted"
+                  type="monochrome"
+                />
+              </View>
+              <View className="min-w-0 flex-1 gap-0.5">
+                <Text numberOfLines={1} className="text-sm font-t3-medium text-foreground">
+                  {app.name}
+                </Text>
+                <Text numberOfLines={1} className="text-xs text-foreground-muted">
+                  {appSummary(app, gt)}
+                </Text>
+              </View>
+              <Text numberOfLines={1} className="text-xs text-foreground-muted">
+                {statusForApp(app)}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      <View className="gap-3 rounded-xl border border-border-subtle p-3">
+        <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+          {selectedApp.name}
+        </Text>
+        <ConnectorSetupPanel
+          key={`${selectedApp.id}:${props.botId ?? ""}:${String(props.environmentId ?? "")}`}
+          platform={selectedApp.connectorPlatform}
+          botId={props.botId}
+          environmentId={props.environmentId}
+          serverBaseUrl={props.serverBaseUrl}
+          accounts={props.accounts}
+          onConnect={props.onConnect}
+          onDisconnect={props.onDisconnect}
+          onDraftDirtyChange={setPanelDirty}
         />
       </View>
     </BotCard>

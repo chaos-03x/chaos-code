@@ -6,7 +6,6 @@ import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   botActionStatusLabel,
   botConnectorStatusLabel,
-  botItemStatusLabel,
   botWaitKindLabel,
   friendlyTimeZoneLabel,
   humanizeBotSchedule,
@@ -69,6 +68,19 @@ const mocks = vi.hoisted(() => {
       readonly destructive?: boolean;
       readonly onConfirm: () => void;
     }>,
+    alertRequests: [] as Array<{
+      readonly title: string;
+      readonly message?: string;
+      readonly buttons?: ReadonlyArray<{
+        readonly text?: string;
+        readonly style?: string;
+        readonly onPress?: () => void;
+      }>;
+    }>,
+    preventRemove: null as null | {
+      readonly prevented: boolean;
+      readonly callback: (event: { readonly data: { readonly action: unknown } }) => void;
+    },
     promptRequests: [] as Array<{
       readonly title: string;
       readonly initialValue?: string;
@@ -287,6 +299,12 @@ vi.mock("./botMascotPlushAssets", () => ({
 
 vi.mock("@react-navigation/native", () => ({
   useIsFocused: () => true,
+  usePreventRemove: (
+    prevented: boolean,
+    callback: (event: { readonly data: { readonly action: unknown } }) => void,
+  ) => {
+    mocks.preventRemove = { prevented, callback };
+  },
   useNavigation: () => ({
     navigate: (name: string, params: unknown) => {
       mocks.navigations.push({ name, params });
@@ -418,7 +436,17 @@ vi.mock("../../components/ui/Dialog", () => ({
   }) => {
     mocks.confirmRequests.push(request);
   },
-  alert: () => {},
+  alert: (
+    title: string,
+    message?: string,
+    buttons?: ReadonlyArray<{
+      readonly text?: string;
+      readonly style?: string;
+      readonly onPress?: () => void;
+    }>,
+  ) => {
+    mocks.alertRequests.push({ title, message, buttons });
+  },
   choose: async () => {},
   prompt: (request: {
     readonly title: string;
@@ -766,6 +794,7 @@ vi.mock("./useMobileBots", async (importOriginal) => {
 
 import { BotCreateScreen } from "./BotCreateScreen";
 import { BotHomeScreen } from "./BotHomeScreen";
+import { BotSectionScreen, BotSettingsScreen } from "./BotSettingsScreen";
 import { BotStrip } from "./BotStrip";
 import { defaultAutomationTimeZone, deviceTimeZone } from "./botLogic";
 import {
@@ -1166,7 +1195,9 @@ async function changeInput(target: Element | null | undefined, value: string) {
 
 function allInteractive(root: ParentNode): HTMLElement[] {
   return [
-    ...root.querySelectorAll('button, [role="button"], [role="switch"], [role="radio"]'),
+    ...root.querySelectorAll(
+      'button, [role="button"], [role="switch"], [role="radio"], [role="tab"], [role="checkbox"]',
+    ),
   ] as HTMLElement[];
 }
 
@@ -1213,6 +1244,8 @@ afterEach(async () => {
   mocks.dispatches = [];
   mocks.threadOpens = [];
   mocks.confirmRequests = [];
+  mocks.alertRequests = [];
+  mocks.preventRemove = null;
   mocks.promptRequests = [];
   mocks.clipboardWrites = [];
   mocks.environments = [];
@@ -3424,8 +3457,8 @@ function subCardForText(root: ParentNode, text: string): HTMLElement {
   return ancestorWithClass(root, text, "rounded-xl border border-border-subtle p-3");
 }
 
-async function mountBotHome(options: { readonly openSettings?: boolean } = {}) {
-  const mounted = await mount(
+async function mountBotHome() {
+  return mount(
     createElement(BotHomeScreen, {
       route: {
         key: "BotHome",
@@ -3434,10 +3467,35 @@ async function mountBotHome(options: { readonly openSettings?: boolean } = {}) {
       },
     } as unknown as Parameters<typeof BotHomeScreen>[0]),
   );
-  if (options.openSettings !== false) {
-    await click(byLabel(mounted.host, "Settings & Diagnostics"));
-  }
-  return mounted;
+}
+
+async function mountBotSection(section: string, extra: Record<string, unknown> = {}) {
+  return mount(
+    createElement(BotSectionScreen, {
+      route: {
+        key: "BotSection",
+        name: "BotSection",
+        params: {
+          botId: String(BOT_ID),
+          environmentId: String(ENVIRONMENT_ID),
+          section,
+          ...extra,
+        },
+      },
+    } as unknown as Parameters<typeof BotSectionScreen>[0]),
+  );
+}
+
+async function mountBotSettings() {
+  return mount(
+    createElement(BotSettingsScreen, {
+      route: {
+        key: "BotSettings",
+        name: "BotSettings",
+        params: { botId: String(BOT_ID), environmentId: String(ENVIRONMENT_ID) },
+      },
+    } as unknown as Parameters<typeof BotSettingsScreen>[0]),
+  );
 }
 
 describe("mobile bots strip render behavior", () => {
@@ -3489,7 +3547,7 @@ describe("mobile bots strip render behavior", () => {
       { name: "BotHome", params: { botId: "bot-beta", environmentId: String(ENVIRONMENT_ID) } },
     ]);
 
-    await click(byLabel(mounted.host, "Bot info and settings for Alpha"));
+    await click(byLabel(mounted.host, "Open bot workspace for Alpha"));
     expect(mocks.navigations.at(-1)).toEqual({
       name: "BotHome",
       params: { botId: "bot-alpha", environmentId: String(ENVIRONMENT_ID) },
@@ -3513,7 +3571,7 @@ describe("mobile bots strip render behavior", () => {
     ).toBe(false);
     expect(byLabel(mounted.host, "Alpha").getAttribute("data-class")).toContain("min-h-11");
     expect(
-      byLabel(mounted.host, "Bot info and settings for Alpha").getAttribute("data-class"),
+      byLabel(mounted.host, "Open bot workspace for Alpha").getAttribute("data-class"),
     ).toContain("min-h-11");
 
     configureComponentMocks({ botList: { bots: [], folders: [] } });
@@ -3685,7 +3743,7 @@ describe("mobile bots strip render behavior", () => {
 });
 
 describe("BotCreateScreen render behavior", () => {
-  it("renders purpose, avatar, model, run on, and collapsed advanced focus projects without a time zone field", async () => {
+  it("starts blank and previews a categorized template before explicit Use without a time zone field", async () => {
     const createBot = vi.fn(async () => ({
       ok: true as const,
       value: {
@@ -3695,7 +3753,19 @@ describe("BotCreateScreen render behavior", () => {
     }));
     configureComponentMocks({
       botList: { createBot },
-      templates: [makeTemplate()],
+      templates: [
+        makeTemplate({
+          firstChat: "Asks which repos to cover, then reviews open pull requests.",
+          skills: ["dependency-upgrade", "pr-review"],
+          connectors: ["github", "linear"],
+          scheduleCount: 2,
+          schedules: [
+            { when: "Mondays at 9 AM", what: "Weekly dependency report" },
+            { when: "Fridays at 4 PM", what: "Friday release check" },
+          ],
+          needsSetup: "Connect GitHub before it can open pull requests.",
+        } as Partial<BotTemplateSummary>),
+      ],
     });
     const mounted = await mount(
       createElement(BotCreateScreen, {
@@ -3707,6 +3777,8 @@ describe("BotCreateScreen render behavior", () => {
       } as unknown as Parameters<typeof BotCreateScreen>[0]),
     );
 
+    // Blank is the default path and needs no template choice.
+    expect(byLabel(mounted.host, "Blank Bot").getAttribute("aria-selected")).toBe("true");
     expect(mounted.host.textContent).toContain("Purpose");
     expect(mounted.host.textContent).toContain(
       "What is this bot responsible for? You can change it later.",
@@ -3718,16 +3790,7 @@ describe("BotCreateScreen render behavior", () => {
     expect(mounted.host.textContent).toContain("Run on");
     expect(mounted.host.textContent).not.toContain("Focus projects (optional)");
     expect(mounted.host.textContent).not.toContain("Time zone");
-    expect(mounted.host.textContent).not.toContain("Who is this bot & what is it responsible for?");
-    expect(mounted.host.textContent).not.toContain("What should this bot look after?");
-
-    const inputs = [...mounted.host.querySelectorAll("input")];
-    const searchIndex = inputs.findIndex(
-      (input) => input.getAttribute("aria-label") === "Search templates",
-    );
-    const nameIndex = inputs.findIndex((input) => input.getAttribute("aria-label") === "Bot name");
-    expect(searchIndex).toBeGreaterThanOrEqual(0);
-    expect(nameIndex).toBeGreaterThan(searchIndex);
+    expect(inputByLabel(mounted.host, "Search templates")).toBeNull();
 
     const advanced = byLabel(mounted.host, "Advanced");
     expect(advanced.getAttribute("aria-expanded")).toBe("false");
@@ -3743,9 +3806,45 @@ describe("BotCreateScreen render behavior", () => {
     await changeInput(inputByLabel(mounted.host, "Bot name"), "Mine");
     expect(isDisabledControl(byText(mounted.host, "Create bot"))).toBe(false);
 
+    // Templates live behind their own tab with search, categories and a preview before Use.
+    await click(byLabel(mounted.host, "Templates"));
+    const searchInput = inputByLabel(mounted.host, "Search templates");
+    expect(searchInput).not.toBeNull();
+    expect(inputByLabel(mounted.host, "Bot name")).toBeNull();
+    expect(buttonsByText(mounted.host, "Create bot")).toHaveLength(0);
+    await changeInput(searchInput, "dependency");
+    expect(byLabel(mounted.host, "Dependency updates")).toBeDefined();
+    await changeInput(searchInput, "no-such-template");
+    expect(mounted.host.textContent).toContain("No templates match this search.");
+    await changeInput(searchInput, "");
+    await click(byLabel(mounted.host, "Coding"));
     await click(byLabel(mounted.host, "Dependency updates"));
+
+    const preview = mounted.host.querySelector(
+      '[data-testid="bot-template-preview"]',
+    ) as HTMLElement;
+    expect(preview).not.toBeNull();
+    expect(preview.textContent).toContain("Keeps dependencies current");
+    expect(preview.textContent).toContain(
+      "Asks which repos to cover, then reviews open pull requests.",
+    );
+    expect(preview.textContent).toContain(
+      "Setup needed: Connect GitHub before it can open pull requests.",
+    );
+    expect(preview.textContent).toContain("dependency-upgrade");
+    expect(preview.textContent).toContain("pr-review");
+    expect(preview.textContent).toContain("GitHub");
+    expect(preview.textContent).toContain("Linear");
+    expect(preview.textContent).toContain("Weekly dependency report");
+    expect(preview.textContent).toContain("Mondays at 9 AM");
+    expect(preview.textContent).toContain("Friday release check");
+    // Preview alone must not change the form or select the template.
+    expect(inputByLabel(mounted.host, "Bot name")).toBeNull();
+
+    await click(byLabel(preview, "Use Dependency updates template"));
     expect(inputByLabel(mounted.host, "Bot name")?.value).toBe("Mine");
     expect(inputByLabel(mounted.host, "Purpose")?.value).toBe("Keeps dependencies current");
+    expect(mounted.host.textContent).toContain("Using Dependency updates");
 
     await click(byText(mounted.host, "Create bot"));
     await mounted.flush();
@@ -3765,6 +3864,66 @@ describe("BotCreateScreen render behavior", () => {
       type: "replace",
       name: "Thread",
       params: { environmentId: String(ENVIRONMENT_ID), threadId: String(THREAD_ID) },
+    });
+  });
+
+  it("previews old-host templates without new optional fields and shows the paused schedule fallback", async () => {
+    configureComponentMocks({ templates: [makeTemplate()] });
+    const mounted = await mount(
+      createElement(BotCreateScreen, {
+        route: {
+          key: "BotCreate",
+          name: "BotCreate",
+          params: { environmentId: String(ENVIRONMENT_ID) },
+        },
+      } as unknown as Parameters<typeof BotCreateScreen>[0]),
+    );
+    await click(byLabel(mounted.host, "Templates"));
+    await click(byLabel(mounted.host, "Dependency updates"));
+    const preview = mounted.host.querySelector(
+      '[data-testid="bot-template-preview"]',
+    ) as HTMLElement;
+    expect(preview.textContent).toContain(
+      "1 paused schedules (preview unavailable on this server)",
+    );
+    expect(preview.textContent).toContain("dependency-upgrade");
+    expect(preview.textContent).toContain("GitHub");
+    expect(preview.textContent).not.toContain("Setup needed:");
+    expect(preview.textContent).not.toContain("First chat");
+  });
+
+  it("creates only once and lands on Bot Home when the new chat is still warming", async () => {
+    const createBot = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        bot: workspaceSnapshot(ENVIRONMENT_ID).bot,
+        homeChat: makeChat(ENVIRONMENT_ID, {
+          environmentId: null,
+          threadId: null,
+          locationState: "preparing",
+        }),
+      },
+    }));
+    configureComponentMocks({ botList: { createBot } });
+    const mounted = await mount(
+      createElement(BotCreateScreen, {
+        route: {
+          key: "BotCreate",
+          name: "BotCreate",
+          params: { environmentId: String(ENVIRONMENT_ID) },
+        },
+      } as unknown as Parameters<typeof BotCreateScreen>[0]),
+    );
+    await changeInput(inputByLabel(mounted.host, "Bot name"), "Warm bot");
+    const createButton = byText(mounted.host, "Create bot");
+    await click(createButton);
+    await click(createButton);
+    await mounted.flush();
+    expect(createBot).toHaveBeenCalledTimes(1);
+    expect(mocks.dispatches.at(-1)).toEqual({
+      type: "replace",
+      name: "BotHome",
+      params: { botId: String(BOT_ID), environmentId: String(ENVIRONMENT_ID) },
     });
   });
 
@@ -4030,10 +4189,10 @@ describe("BotHomeScreen render behavior", () => {
         },
       },
     });
-    const mounted = await mountBotHome({ openSettings: false });
+    const mounted = await mountBotHome();
     expect(mounted.host.textContent).toContain("Needs you");
-    expect(mounted.host.textContent).toContain("Chats");
-    expect(byLabel(mounted.host, "Settings & Diagnostics")).toBeDefined();
+    expect(mounted.host.textContent).toContain("Chats & rooms");
+    expect(byLabel(mounted.host, "Bot settings")).toBeDefined();
     expect(byLabel(mounted.host, "Run on: Studio Mac")).toBeDefined();
 
     const approvalRow = rowForText(mounted.host, "Approve deploy?", { minButtons: 1 });
@@ -4091,7 +4250,7 @@ describe("BotHomeScreen render behavior", () => {
         }),
       },
     });
-    const recovering = await mountBotHome({ openSettings: false });
+    const recovering = await mountBotHome();
     expect(recovering.host.textContent).toContain("Studio Mac");
     expect(recovering.host.textContent).toContain(
       "Confirm this bot on Studio Mac before replies resume.",
@@ -4121,7 +4280,7 @@ describe("BotHomeScreen render behavior", () => {
         }),
       },
     });
-    const paused = await mountBotHome({ openSettings: false });
+    const paused = await mountBotHome();
     expect(paused.host.textContent).toContain(
       "A machine move is paused. Cancel it to keep using this bot.",
     );
@@ -4152,7 +4311,7 @@ describe("BotHomeScreen render behavior", () => {
         }),
       },
     });
-    const active = await mountBotHome({ openSettings: false });
+    const active = await mountBotHome();
     expect(active.host.textContent).not.toContain(
       "1 active workers may be interrupted when you move this bot.",
     );
@@ -4208,7 +4367,7 @@ describe("BotHomeScreen render behavior", () => {
         importPlan: importPlanView(),
       },
     });
-    const mounted = await mountBotHome();
+    const mounted = await mountBotSection("backup");
 
     expect(mounted.host.textContent).toContain("Restore backup (maintenance mode)");
     expect(mounted.host.textContent).toContain(
@@ -4217,11 +4376,29 @@ describe("BotHomeScreen render behavior", () => {
     const restoreInput = inputByLabel(mounted.host, "Backup directory to restore");
     expect(isDisabledControl(byText(mounted.host, "Restore backup"))).toBe(true);
     await changeInput(restoreInput, "/backups/one");
+    expect(isDisabledControl(byText(mounted.host, "Restore backup"))).toBe(false);
     await click(byText(mounted.host, "Restore backup"));
+    expect(verifyBackup).toHaveBeenCalledWith("/backups/one");
     expect(restoreBackup).not.toHaveBeenCalled();
-    expect(mounted.host.textContent).toContain("Confirm maintenance restore");
-    await click(byText(mounted.host, "Confirm maintenance restore"));
+    expect(mocks.confirmRequests.at(-1)?.title).toBe("Restore backup from this folder?");
+    expect(mocks.confirmRequests.at(-1)?.message).toContain("/backups/one");
+    expect(mocks.confirmRequests.at(-1)?.destructive).toBe(true);
+    await act(async () => {
+      mocks.confirmRequests.at(-1)?.onConfirm();
+    });
+    await flushMicrotasks();
     expect(restoreBackup).toHaveBeenCalledWith("/backups/one", true);
+
+    await changeInput(restoreInput, "/backups/two");
+    await click(byText(mounted.host, "Verify backup folder"));
+    expect(verifyBackup).toHaveBeenLastCalledWith("/backups/two");
+    expect(mounted.host.textContent).toContain("Verified backup");
+    await changeInput(restoreInput, "/backups/one");
+    expect(mounted.host.textContent).toContain("Verify this exact folder before restoring it.");
+    await click(byText(mounted.host, "Restore backup"));
+    expect(verifyBackup).toHaveBeenLastCalledWith("/backups/one");
+    expect(mocks.confirmRequests).toHaveLength(2);
+    expect(mocks.confirmRequests.at(-1)?.message).toContain("/backups/one");
 
     await changeInput(inputByLabel(mounted.host, "Backup output directory"), "/backups/one");
     await click(byText(mounted.host, "Create backup"));
@@ -4264,7 +4441,7 @@ describe("BotHomeScreen render behavior", () => {
         homeChat: makeChat(ENVIRONMENT_ID),
       },
     });
-    const mounted = await mountBotHome({ openSettings: false });
+    const mounted = await mountBotHome();
     expect(mounted.host.textContent).toContain("Suggestions");
     expect(mounted.host.textContent).toContain("Inspect failing build");
     expect(mounted.host.textContent).toContain("The last CI run failed");
@@ -4330,7 +4507,7 @@ describe("BotHomeScreen render behavior", () => {
         lastTidyRevisionId: 7,
       },
     });
-    const mounted = await mountBotHome();
+    const mounted = await mountBotSection("automations");
     const proactiveCard = cardForText(mounted.host, "Look Around & Memory Upkeep");
     expect(proactiveCard.textContent).toContain("Look Around");
     expect(proactiveCard.textContent).toContain("Memory Upkeep");
@@ -4411,21 +4588,18 @@ describe("BotHomeScreen render behavior", () => {
       },
       preparedConnection: { _tag: "Some", value: { httpBaseUrl: "https://host.test" } },
     });
-    const mounted = await mountBotHome();
+    const mounted = await mountBotSection("connectors");
+    expect(mounted.host.textContent).not.toContain("GitHub PR Watch");
+    await click(byLabel(mounted.host, "Telegram"));
     const connectorCard = cardForText(mounted.host, "Connectors");
     expect(connectorCard.textContent).toContain("Release bot");
-    expect(connectorCard.textContent).toContain("lark-42");
     expect(connectorCard.textContent).toContain("Telegram · Connected");
+    expect(connectorCard.textContent).not.toContain("lark-42");
 
     const pairedRow = rowForText(connectorCard, "Release bot", {
       mustContain: "Telegram · Connected",
     });
-    const revokedRow = rowForText(connectorCard, "lark-42", {
-      minButtons: 0,
-      mustContain: "Lark · Removed",
-    });
     expect(buttonsByText(pairedRow, "Disconnect")).toHaveLength(1);
-    expect(buttonsByText(revokedRow, "Disconnect")).toHaveLength(0);
     expect(
       Number.parseFloat((byText(connectorCard, "Connect") as HTMLElement).style.minHeight),
     ).toBeGreaterThanOrEqual(44);
@@ -4467,7 +4641,15 @@ describe("BotHomeScreen render behavior", () => {
     expect(inputByLabel(connectorCard, "Connector account ID")?.value).toBe("");
 
     await click(byLabel(connectorCard, "Lark"));
-    expect(inputByLabel(connectorCard, "Lark App ID")?.type).toBe("text");
+    const larkCard = cardForText(mounted.host, "Connectors");
+    expect(larkCard.textContent).toContain("lark-42");
+    expect(larkCard.textContent).toContain("Lark · Removed");
+    const revokedRow = rowForText(larkCard, "lark-42", {
+      minButtons: 0,
+      mustContain: "Lark · Removed",
+    });
+    expect(buttonsByText(revokedRow, "Disconnect")).toHaveLength(0);
+    expect(inputByLabel(larkCard, "Lark App ID")?.type).toBe("text");
     expect(inputByLabel(connectorCard, "Lark App secret")?.type).toBe("password");
     expect(inputByLabel(connectorCard, "Lark verification token")?.type).toBe("password");
     expect(inputByLabel(connectorCard, "Lark App ID")?.placeholder).toBe("App ID (required)");
@@ -4530,7 +4712,7 @@ describe("BotHomeScreen render behavior", () => {
         coordinatorStatus: coordinatorState({ recordedHomeMachineId: "machine-recorded" }),
       },
     });
-    const mounted = await mountBotHome();
+    const mounted = await mountBotSection("advanced");
     const authorityCard = cardForText(mounted.host, "Home authority");
     expect(authorityCard.textContent).toContain(mismatch);
     expect(inputByLabel(authorityCard, "Recorded Home machine id")?.value).toBe("machine-recorded");
@@ -4549,7 +4731,7 @@ describe("BotHomeScreen render behavior", () => {
       canOperate: false,
       home: { error: mismatch },
     });
-    const readOnly = await mountBotHome();
+    const readOnly = await mountBotSection("advanced");
     expect(readOnly.host.textContent).toContain(
       "Re-binding a Home needs permission to operate this environment.",
     );
@@ -4597,9 +4779,7 @@ describe("BotHomeScreen render behavior", () => {
       },
       botList: { bots: [makeBotSummary()] },
     });
-    const mounted = await mountBotHome({ openSettings: false });
-    expect(mounted.host.textContent).not.toContain("Group chats");
-    await click(byLabel(mounted.host, "Groups"));
+    const mounted = await mountBotSection("groups");
     const groupCard = cardForText(mounted.host, "Group chats");
     expect(groupCard.textContent).toContain("Release room");
     expect(groupCard.textContent).toContain("Ship it");
@@ -4673,7 +4853,7 @@ describe("BotHomeScreen render behavior", () => {
     configureComponentMocks({
       home: { automations: [automation, onceAutomation] },
     });
-    const mounted = await mountBotHome();
+    const mounted = await mountBotSection("automations");
     const automationsCard = cardForText(mounted.host, "Automations");
     const digestRow = rowForText(automationsCard, "Morning digest", { minButtons: 3 });
     expect(digestRow.textContent).toContain("Every day at 9:00 AM");
@@ -4717,7 +4897,7 @@ describe("BotHomeScreen render behavior", () => {
         deleteFolder,
       },
     });
-    const mounted = await mountBotHome();
+    const mounted = await mountBotSection("organization");
     const foldersCard = cardForText(mounted.host, "Folders & pinning");
     expect(foldersCard.textContent).toContain("Pin this bot");
     expect(foldersCard.textContent).toContain("No folder");
@@ -4807,31 +4987,34 @@ describe("BotHomeScreen render behavior", () => {
         },
       },
     });
-    const mounted = await mountBotHome();
-    expect(mounted.host.textContent).toContain(botItemStatusLabel("working"));
-    expect(mounted.host.textContent).toContain(botConnectorStatusLabel("paired"));
+    const home = await mountBotHome();
+    expect(home.host.textContent).toContain(botWaitKindLabel("approval"));
+    const mounted = await mountBotSection("advanced");
     expect(mounted.host.textContent).toContain(botActionStatusLabel("frozen_unknown"));
-    expect(mounted.host.textContent).toContain(botWaitKindLabel("approval"));
     const recheck = byText(mounted.host, "Recheck");
     await click(recheck);
     expect(recheckAction).toHaveBeenCalledWith("action-1");
+    const connectors = await mountBotSection("connectors");
+    await click(byLabel(connectors.host, "Telegram"));
+    expect(connectors.host.textContent).toContain(botConnectorStatusLabel("paired"));
   });
 
   it("declutters the header, auto-hides empty sections, and keeps the idle cue calm", async () => {
     configureComponentMocks({ home: { homeChat: null, groups: [] } });
-    const mounted = await mountBotHome({ openSettings: false });
+    const mounted = await mountBotHome();
     expect(mounted.host.textContent).toContain("Alpha");
     expect(mounted.host.textContent).toContain("Studio Mac");
     expect(mounted.host.textContent).toContain("Idle");
     expect(byLabel(mounted.host, "Run on: Studio Mac")).toBeDefined();
-    expect(byLabel(mounted.host, "Settings & Diagnostics")).toBeDefined();
+    expect(byLabel(mounted.host, "Bot settings")).toBeDefined();
     expect(byLabel(mounted.host, "More actions")).toBeDefined();
     expect(mounted.host.textContent).not.toContain("Needs you");
     expect(mounted.host.textContent).not.toContain("In progress");
     expect(mounted.host.textContent).not.toContain("Waiting");
     expect(mounted.host.textContent).not.toContain("Suggestions");
     expect(mounted.host.textContent).toContain("All quiet right now.");
-    expect(mounted.host.textContent).toContain("Chats");
+    expect(mounted.host.textContent).toContain("Chats & rooms");
+    expect(mounted.host.textContent).toContain("Manage");
     expect(
       allInteractive(mounted.host).some(
         (element) => element.getAttribute("aria-label") === "Groups",
@@ -4854,7 +5037,7 @@ describe("BotHomeScreen render behavior", () => {
         },
       },
     });
-    const mounted = await mountBotHome({ openSettings: false });
+    const mounted = await mountBotHome();
     expect(mounted.host.textContent).toContain("Needs you");
     expect(mounted.host.textContent).toContain("Pick rollout");
     expect(mounted.host.textContent).toContain(botWaitKindLabel("decision"));
@@ -4922,7 +5105,7 @@ describe("BotHomeScreen render behavior", () => {
         },
       },
     });
-    const mounted = await mountBotHome({ openSettings: false });
+    const mounted = await mountBotHome();
     expect(mounted.host.textContent).toContain("2 in progress");
     expect(mounted.host.textContent).toContain("Fix login regression");
     expect(mounted.host.textContent).toContain("Check payment timeout");
@@ -5001,12 +5184,30 @@ describe("BotHomeScreen render behavior", () => {
         groups: [groupView()],
       },
     });
-    const mounted = await mountBotHome({ openSettings: false });
-    expect(mounted.host.textContent).toContain("Chats");
+    const mounted = await mountBotHome();
+    expect(mounted.host.textContent).toContain("Chats & rooms");
     expect(mounted.host.textContent).toContain("Release notes");
+    expect(mounted.host.textContent).toContain("Release room");
     expect(mounted.host.textContent).not.toContain("Group chats");
-    await click(byLabel(mounted.host, "Groups"));
-    expect(mounted.host.textContent).toContain("Group chats");
+    await click(byLabel(mounted.host, "Open room Release room"));
+    expect(mocks.navigations.at(-1)).toEqual({
+      name: "BotSection",
+      params: {
+        botId: String(BOT_ID),
+        environmentId: String(ENVIRONMENT_ID),
+        section: "groups",
+        groupId: "group-1",
+      },
+    });
+    await click(byLabel(mounted.host, "Group rooms"));
+    expect(mocks.navigations.at(-1)).toEqual({
+      name: "BotSection",
+      params: {
+        botId: String(BOT_ID),
+        environmentId: String(ENVIRONMENT_ID),
+        section: "groups",
+      },
+    });
 
     await click(byLabel(mounted.host, "Chat options"));
     expect(mounted.host.querySelector('[aria-label="Chat options"]')).not.toBeNull();
@@ -5035,7 +5236,7 @@ describe("BotHomeScreen render behavior", () => {
   it("keeps the Add item flow available from the calm idle cue", async () => {
     const createItem = vi.fn(async () => ({ ok: true as const, value: { item: {} } }));
     configureComponentMocks({ home: { createItem } });
-    const mounted = await mountBotHome({ openSettings: false });
+    const mounted = await mountBotHome();
     await click(byText(mounted.host, "Add item"));
     const sheet = mounted.host.querySelector('[aria-label="New item"]');
     expect(sheet).not.toBeNull();
@@ -5050,6 +5251,354 @@ describe("BotHomeScreen render behavior", () => {
       title: "Ship v2.4.1",
       doneMeans: "Notes published",
     });
+  });
+});
+
+describe("batch 2 native mobile bot UX", () => {
+  it("renders operational Bot Home, native directory and dedicated section navigation", async () => {
+    configureComponentMocks({
+      home: {
+        homeChat: makeChat(ENVIRONMENT_ID),
+        groups: [groupView()],
+        connectorAccounts: [
+          {
+            accountId: "telegram-1",
+            botId: BOT_ID,
+            platform: "telegram",
+            externalAccountId: "tg-42",
+            displayName: "Release bot",
+            status: "paired",
+            updatedAt: SNAPSHOT_TIMESTAMP,
+          },
+        ],
+      },
+      botList: { bots: [makeBotSummary()] },
+    });
+    const home = await mountBotHome();
+    expect(home.host.textContent).toContain("Alpha");
+    expect(home.host.textContent).toContain("Studio Mac");
+    expect(home.host.textContent).toContain("Chats & rooms");
+    expect(home.host.textContent).toContain("Release room");
+    expect(home.host.textContent).toContain("Manage");
+    expect(home.host.textContent).toContain("1 connected");
+    expect(home.host.querySelector('[aria-label="Settings & Diagnostics"]')).toBeNull();
+
+    await click(byLabel(home.host, "Bot settings"));
+    expect(mocks.navigations.at(-1)).toEqual({
+      name: "BotSettings",
+      params: { botId: String(BOT_ID), environmentId: String(ENVIRONMENT_ID) },
+    });
+    await click(byLabel(home.host, "Connectors"));
+    expect(mocks.navigations.at(-1)).toEqual({
+      name: "BotSection",
+      params: {
+        botId: String(BOT_ID),
+        environmentId: String(ENVIRONMENT_ID),
+        section: "connectors",
+      },
+    });
+
+    const directory = await mountBotSettings();
+    for (const label of [
+      "General",
+      "Organization",
+      "Machine",
+      "Memory & SOUL",
+      "Automations",
+      "Connectors",
+      "Groups",
+      "Backup & Templates",
+      "Advanced",
+    ]) {
+      expect(byLabel(directory.host, label)).toBeDefined();
+    }
+    await click(byLabel(directory.host, "Advanced"));
+    expect(mocks.navigations.at(-1)).toEqual({
+      name: "BotSection",
+      params: {
+        botId: String(BOT_ID),
+        environmentId: String(ENVIRONMENT_ID),
+        section: "advanced",
+      },
+    });
+  });
+
+  it("shows human-readable machines and moves without exposing raw machine ids", async () => {
+    const moveBot = vi.fn(async () => null);
+    configureComponentMocks({
+      home: {
+        moveBot,
+        coordinatorStatus: coordinatorState({
+          activeMachineId: String(ENVIRONMENT_ID),
+          activeEpoch: 2,
+          status: "active",
+        }),
+      },
+    });
+    const mounted = await mountBotSection("machine");
+    expect(mounted.host.textContent).toContain("Current machine");
+    expect(mounted.host.textContent).toContain("Studio Mac");
+    expect(mounted.host.textContent).not.toContain(String(ENVIRONMENT_ID));
+    await click(byLabel(mounted.host, "Laptop"));
+    expect(moveBot).toHaveBeenCalledWith({
+      targetEnvironmentId: String(OTHER_ENVIRONMENT_ID),
+      expectedEpoch: 2,
+    });
+  });
+
+  it("asks before switching connector apps with a dirty setup", async () => {
+    configureComponentMocks();
+    const mounted = await mountBotSection("connectors");
+    const card = cardForText(mounted.host, "Connectors");
+    await changeInput(inputByLabel(card, "Connector account ID"), "draft-account");
+    await click(byLabel(card, "Lark"));
+    expect(mocks.confirmRequests.at(-1)?.title).toBe("Discard unsaved connector setup?");
+    expect(mocks.confirmRequests.at(-1)?.destructive).toBe(true);
+    expect(mocks.confirmRequests.at(-1)?.message).toContain("Telegram");
+    await act(async () => {
+      mocks.confirmRequests.at(-1)?.onConfirm();
+    });
+    await flushMicrotasks();
+    expect(inputByLabel(card, "Lark App ID")).not.toBeNull();
+    expect(inputByLabel(card, "Connector account ID")?.value).toBe("");
+  });
+
+  it("saves avatar, name and purpose together and keeps a purpose conflict draft", async () => {
+    const updateBotProfile = vi.fn(async () => ({
+      ok: true as const,
+      value: { bot: { ...botHomeFixture().bot, name: "Beta" } },
+    }));
+    const save = vi.fn(async () => ({
+      ok: false as const,
+      error: {
+        message: "Version conflict",
+        disabled: false,
+        conflict: {
+          code: "version_conflict",
+          expectedVersion: 3,
+          actualVersion: 4,
+          message: "Version conflict",
+        },
+      },
+    }));
+    const refresh = vi.fn();
+    configureComponentMocks({
+      home: { updateBotProfile },
+      botMemory: {
+        file: {
+          botId: BOT_ID,
+          path: "SOUL.md",
+          revision: 3,
+          content: "# Soul\n\n## Goal\nOld purpose",
+          updatedAt: SNAPSHOT_TIMESTAMP,
+        },
+        draft: "# Soul\n\n## Goal\nOld purpose",
+        save,
+        refresh,
+      },
+    });
+    const mounted = await mountBotSection("general");
+    const card = cardForText(mounted.host, "Profile");
+    expect(inputByLabel(card, "Purpose")?.value).toBe("Old purpose");
+    await changeInput(inputByLabel(card, "Name"), "Beta");
+    await changeInput(inputByLabel(card, "Purpose"), "New purpose");
+    await click(byText(card, "Save changes"));
+    await mounted.flush();
+    expect(updateBotProfile).toHaveBeenCalledWith({ name: "Beta", mascot: null });
+    expect(save).toHaveBeenCalledWith("# Soul\n\n## Goal\nNew purpose");
+    expect(mounted.host.textContent).toContain("Profile saved, but the purpose was not");
+    expect(mounted.host.textContent).toContain("Version conflict");
+    expect(inputByLabel(card, "Purpose")?.value).toBe("New purpose");
+    await click(byText(mounted.host, "Reload latest"));
+    expect(refresh).toHaveBeenCalled();
+  });
+
+  it("shows automation summaries first and opens the editor and run history on demand", async () => {
+    const automation = {
+      automationId: "automation-1",
+      botId: String(BOT_ID),
+      name: "Morning digest",
+      description: null,
+      schedule: "0 9 * * *",
+      timeZone: "UTC",
+      enabled: true,
+      status: "active",
+      config: { prompt: "Summarize" },
+      nextRunAt: SNAPSHOT_TIMESTAMP,
+      lastRunAt: null,
+    };
+    const run = {
+      runId: "run-1",
+      automationId: "automation-1",
+      botId: BOT_ID,
+      trigger: "manual",
+      status: "dispatched",
+      createdAt: SNAPSHOT_TIMESTAMP,
+      errorMessage: null,
+    };
+    const loadAutomationRuns = vi.fn(async () => ({ ok: true as const, value: { runs: [run] } }));
+    configureComponentMocks({
+      home: { automations: [automation], automationRuns: [run], loadAutomationRuns },
+    });
+    const mounted = await mountBotSection("automations");
+    expect(mounted.host.textContent).toContain("Morning digest");
+    expect(inputByLabel(mounted.host, "Automation title")).toBeNull();
+    expect(mounted.host.textContent).not.toContain("dispatched");
+
+    await click(byLabel(mounted.host, "Show run history"));
+    expect(loadAutomationRuns).toHaveBeenCalledWith({});
+    expect(mounted.host.textContent).toContain("dispatched");
+
+    await click(byText(mounted.host, "New automation"));
+    expect(inputByLabel(mounted.host, "Automation title")).not.toBeNull();
+    await click(byText(mounted.host, "Cancel"));
+    expect(inputByLabel(mounted.host, "Automation title")).toBeNull();
+    await click(byText(mounted.host, "Edit"));
+    expect(inputByLabel(mounted.host, "Automation title")?.value).toBe("Morning digest");
+  });
+
+  it("adds and removes GitHub PR watches from Automations", async () => {
+    const existingWatch = {
+      automationId: "auto-pr",
+      botId: String(BOT_ID),
+      name: "PR watch: existing/repo",
+      description: null,
+      schedule: "event:github",
+      eventSource: "github",
+      timeZone: "UTC",
+      enabled: true,
+      status: "active",
+      config: { prompt: "Watch existing/repo" },
+      nextRunAt: null,
+      lastRunAt: null,
+    };
+    const upsertAutomation = vi.fn(async () => ({
+      ok: true as const,
+      value: { automation: existingWatch },
+    }));
+    const deleteAutomation = vi.fn(async () => ({
+      ok: true as const,
+      value: { automationId: "auto-pr", deleted: true },
+    }));
+    configureComponentMocks({
+      home: {
+        automations: [existingWatch],
+        upsertAutomation,
+        deleteAutomation,
+        coordinatorStatus: coordinatorState({ activeEpoch: 3 }),
+      },
+    });
+    const mounted = await mountBotSection("automations");
+    expect(mounted.host.textContent).toContain("GitHub PR Watch");
+    await click(byLabel(mounted.host, "Show GitHub PR watch"));
+    expect(mounted.host.textContent).toContain("PR watch: existing/repo");
+
+    await changeInput(inputByLabel(mounted.host, "Repository"), "owner/repo");
+    await changeInput(inputByLabel(mounted.host, "Branch or baseline (optional)"), "main");
+    await click(byLabel(mounted.host, "PR approved"));
+    await click(byText(mounted.host, "Add PR watch"));
+    await mounted.flush();
+    expect(upsertAutomation).toHaveBeenCalledWith({
+      botId: String(BOT_ID),
+      title: "PR watch: owner/repo",
+      prompt: "Watch owner/repo on main for pr.approved and report when something needs attention.",
+      schedule: "event:github",
+      timeZone: defaultAutomationTimeZone(),
+      status: "active",
+    });
+
+    await click(byText(mounted.host, "Remove"));
+    expect(mocks.confirmRequests.at(-1)?.title).toBe("Remove PR watch: existing/repo?");
+    expect(mocks.confirmRequests.at(-1)?.destructive).toBe(true);
+    await act(async () => {
+      mocks.confirmRequests.at(-1)?.onConfirm();
+    });
+    await flushMicrotasks();
+    expect(deleteAutomation).toHaveBeenCalledWith("auto-pr", 3);
+  });
+
+  it("guards dirty Bot create and section drafts against back navigation", async () => {
+    configureComponentMocks();
+    const mounted = await mount(
+      createElement(BotCreateScreen, {
+        route: {
+          key: "BotCreate",
+          name: "BotCreate",
+          params: { environmentId: String(ENVIRONMENT_ID) },
+        },
+      } as unknown as Parameters<typeof BotCreateScreen>[0]),
+    );
+    expect(mocks.preventRemove?.prevented).toBe(false);
+    await changeInput(inputByLabel(mounted.host, "Bot name"), "Draft bot");
+    expect(mocks.preventRemove?.prevented).toBe(true);
+    await click(byLabel(mounted.host, "Templates"));
+    expect(mocks.preventRemove?.prevented).toBe(true);
+    const action = { type: "GO_BACK" };
+    await act(async () => {
+      mocks.preventRemove?.callback({ data: { action } });
+    });
+    expect(mocks.alertRequests.at(-1)?.title).toBe("Discard changes?");
+    const discard = mocks.alertRequests
+      .at(-1)
+      ?.buttons?.find((button) => button.text === "Discard changes");
+    expect(discard?.style).toBe("destructive");
+    await act(async () => {
+      discard?.onPress?.();
+    });
+    expect(mocks.dispatches).toContainEqual(action);
+  });
+
+  it("guards unsaved section drafts across profile, organization, memory, automations, connectors, groups and backup", async () => {
+    configureComponentMocks();
+    const profile = await mountBotSection("general");
+    expect(mocks.preventRemove?.prevented).toBe(false);
+    await changeInput(inputByLabel(profile.host, "Name"), "Draft name");
+    expect(mocks.preventRemove?.prevented).toBe(true);
+
+    const organization = await mountBotSection("organization");
+    expect(mocks.preventRemove?.prevented).toBe(false);
+    await changeInput(inputByLabel(organization.host, "New folder name"), "Draft folder");
+    expect(mocks.preventRemove?.prevented).toBe(true);
+
+    mocks.botMemory = botMemoryFixture({
+      file: {
+        botId: BOT_ID,
+        path: "SOUL.md",
+        revision: 1,
+        content: "Saved soul",
+        updatedAt: SNAPSHOT_TIMESTAMP,
+      },
+      draft: "Unsaved soul",
+    });
+    await mountBotSection("memory");
+    expect(mocks.preventRemove?.prevented).toBe(true);
+
+    const automations = await mountBotSection("automations");
+    expect(mocks.preventRemove?.prevented).toBe(false);
+    await click(byText(automations.host, "New automation"));
+    await changeInput(inputByLabel(automations.host, "Automation title"), "Draft automation");
+    expect(mocks.preventRemove?.prevented).toBe(true);
+
+    const connectors = await mountBotSection("connectors");
+    expect(mocks.preventRemove?.prevented).toBe(false);
+    await click(byLabel(connectors.host, "Telegram"));
+    await changeInput(inputByLabel(connectors.host, "Connector account ID"), "draft-account");
+    expect(mocks.preventRemove?.prevented).toBe(true);
+
+    const groups = await mountBotSection("groups");
+    expect(mocks.preventRemove?.prevented).toBe(false);
+    await click(byText(groups.host, "New group"));
+    await changeInput(inputByLabel(groups.host, "Group room name"), "Draft room");
+    expect(mocks.preventRemove?.prevented).toBe(true);
+
+    const backup = await mountBotSection("backup");
+    expect(mocks.preventRemove?.prevented).toBe(false);
+    await changeInput(inputByLabel(backup.host, "Template name"), "Draft template");
+    expect(mocks.preventRemove?.prevented).toBe(true);
+    await changeInput(inputByLabel(backup.host, "Template name"), "");
+    expect(mocks.preventRemove?.prevented).toBe(false);
+    await changeInput(inputByLabel(backup.host, "Backup directory to restore"), "/backups/draft");
+    expect(mocks.preventRemove?.prevented).toBe(true);
   });
 });
 
@@ -5365,8 +5914,11 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
       } as unknown as Parameters<typeof BotCreateScreen>[0]),
     );
     expect(mounted.host.textContent).toContain("Mascot material");
-    expect(mounted.host.textContent).toContain("Release checklist");
     expect(byLabel(mounted.host, "Ceramic").getAttribute("aria-selected")).toBe("true");
+    await click(byLabel(mounted.host, "Templates"));
+    expect(mounted.host.textContent).toContain("Release checklist");
+    await click(byLabel(mounted.host, "Release checklist"));
+    await click(byLabel(mounted.host, "Use Release checklist template"));
     const plush = byLabel(mounted.host, "Plush");
     expect(plush.getAttribute("data-class")).toContain("min-h-11");
     expect(plush.getAttribute("data-class")).toContain("min-w-11");
@@ -5380,7 +5932,7 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
     await click(byText(mounted.host, "Create bot"));
     await mounted.flush();
     expect(createBot).toHaveBeenCalledWith(
-      expect.objectContaining({ mascot: "plush:cloud:celadon" }),
+      expect.objectContaining({ templateId: "tpl-custom-1", mascot: "plush:cloud:celadon" }),
     );
     const shapeTarget = byLabel(mounted.host, "Cloud Pebble");
     expect(shapeTarget.getAttribute("data-class")).toContain("min-h-11");
@@ -5407,18 +5959,36 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
         },
       } as unknown as Parameters<typeof BotCreateScreen>[0]),
     );
+    await click(byLabel(mounted.host, "Templates"));
     await click(byLabel(mounted.host, "Dependency updates"));
+    await click(byLabel(mounted.host, "Use Dependency updates template"));
     await changeInput(inputByLabel(mounted.host, "Bot name"), "Emoji bot");
     await click(byText(mounted.host, "Create bot"));
     await mounted.flush();
     expect(createBot).toHaveBeenLastCalledWith(expect.objectContaining({ mascot: "🦊" }));
 
     createBot.mockClear();
-    await click(byLabel(mounted.host, "Plush"));
-    await click(byLabel(mounted.host, "Cloud Pebble"));
-    await click(byLabel(mounted.host, "Mint Celadon"));
-    await click(byText(mounted.host, "Create bot"));
-    await mounted.flush();
+    configureComponentMocks({
+      botList: { createBot },
+      templates: [makeTemplate({ mascot: "🦊" })],
+    });
+    const edited = await mount(
+      createElement(BotCreateScreen, {
+        route: {
+          key: "BotCreate",
+          name: "BotCreate",
+          params: { environmentId: String(ENVIRONMENT_ID) },
+        },
+      } as unknown as Parameters<typeof BotCreateScreen>[0]),
+    );
+    await click(byLabel(edited.host, "Templates"));
+    await click(byLabel(edited.host, "Dependency updates"));
+    await click(byLabel(edited.host, "Use Dependency updates template"));
+    await click(byLabel(edited.host, "Plush"));
+    await click(byLabel(edited.host, "Cloud Pebble"));
+    await click(byLabel(edited.host, "Mint Celadon"));
+    await click(byText(edited.host, "Create bot"));
+    await edited.flush();
     expect(createBot).toHaveBeenLastCalledWith(
       expect.objectContaining({ mascot: "plush:cloud:celadon" }),
     );
@@ -5430,6 +6000,8 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
     installDefaultHomeHandlers(environmentId);
     configureComponentMocks({ canOperate: true });
     mocks.useRealHooks = true;
+    setHandler("bots.summaries.list", () => ({ summaries: [] }));
+    setHandler("bots.folders.list", () => ({ folders: [] }));
     setHandler("bots.summaries.list", () => ({ summaries: [] }));
     setHandler("bots.folders.list", () => ({ folders: [] }));
     setHandler("bots.templates.list", () => ({ templates: [] }));
@@ -5454,21 +6026,24 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
       };
     });
     const mounted = await mount(
-      createElement(BotHomeScreen, {
+      createElement(BotSectionScreen, {
         route: {
-          key: "BotHome",
-          name: "BotHome",
-          params: { botId: String(BOT_ID), environmentId: String(environmentId) },
+          key: "BotSection",
+          name: "BotSection",
+          params: {
+            botId: String(BOT_ID),
+            environmentId: String(environmentId),
+            section: "general",
+          },
         },
-      } as unknown as Parameters<typeof BotHomeScreen>[0]),
+      } as unknown as Parameters<typeof BotSectionScreen>[0]),
     );
     await mounted.flush();
-    await click(byLabel(mounted.host, "Settings & Diagnostics"));
-    const card = cardForText(mounted.host, "Profile & Appearance");
+    const card = cardForText(mounted.host, "Profile");
     const starC = card.querySelector('[data-testid="bot-settings-mascot-star-c"]');
     expect(starC).not.toBeNull();
     await click(starC);
-    const save = buttonsByText(card, "Save")[0];
+    const save = buttonsByText(card, "Save changes")[0];
     expect(save).toBeDefined();
     await click(save);
     await mounted.flush();
@@ -5489,7 +6064,7 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
       ...(mocks.botTemplates as Record<string, unknown>),
       saveTemplate,
     };
-    const mounted = await mountBotHome();
+    const mounted = await mountBotSection("backup");
     expect(mounted.host.textContent).toContain("Personal templates");
     await changeInput(inputByLabel(mounted.host, "Template name"), "My bot");
     await click(byLabel(mounted.host, "Save personal template"));

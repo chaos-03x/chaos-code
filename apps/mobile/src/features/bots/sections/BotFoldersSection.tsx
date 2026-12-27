@@ -6,6 +6,7 @@ import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import * as Dialog from "../../../components/ui/Dialog";
 import { Notice } from "../../../components/ui/Notice";
+import { useReportBotDraftDirty } from "../botDraftGuard";
 import type {
   BotCallResult,
   BotFolderView,
@@ -28,6 +29,7 @@ export function FoldersCard(props: {
   ) => Promise<BotCallResult<unknown> | null>;
   readonly onUpsertFolder: MobileBotsReturn["upsertFolder"];
   readonly onDeleteFolder: MobileBotsReturn["deleteFolder"];
+  readonly onDraftDirtyChange?: ((dirty: boolean) => void) | undefined;
 }) {
   const gt = useGT();
   const [newFolderName, setNewFolderName] = useState("");
@@ -37,6 +39,8 @@ export function FoldersCard(props: {
   const pinned = props.bot.pinned === true;
   const botFolderId = props.bot.folderId ?? null;
   const disabled = busy !== null;
+
+  useReportBotDraftDirty(newFolderName.trim().length > 0, props.onDraftDirtyChange);
 
   const updateProfile = async (
     key: string,
@@ -198,7 +202,8 @@ export function FoldersCard(props: {
               />
               <Button
                 label={gt`Delete`}
-                tone="secondary"
+                accessibilityLabel={gt`Delete folder ${{ name: folder.name }}`}
+                tone="danger"
                 disabled={disabled}
                 onPress={() => removeFolder(folder)}
               />

@@ -16,6 +16,7 @@ import * as Dialog from "../../../components/ui/Dialog";
 import { Notice } from "../../../components/ui/Notice";
 import type { BotProactiveSettingsView, MobileBotHomeReturn } from "../useMobileBots";
 import type { BotProactiveLookAroundDraft, BotProactiveTidyUpDraft } from "../botLogic";
+import { useReportBotDraftDirty } from "../botDraftGuard";
 import { SchedulePresetPicker } from "./BotAutomationsSection";
 import { BotCard, ToggleRow, errorMessage } from "./botSectionPrimitives";
 
@@ -27,6 +28,7 @@ export function ProactiveSettingsCard(props: {
   readonly onSave: MobileBotHomeReturn["saveProactive"];
   readonly onRunNow: MobileBotHomeReturn["runProactiveNow"];
   readonly onUndoTidy: MobileBotHomeReturn["undoLastTidy"];
+  readonly onDraftDirtyChange?: ((dirty: boolean) => void) | undefined;
 }) {
   const gt = useGT();
   if (props.botId === null) return null;
@@ -57,6 +59,7 @@ export function ProactiveSettingsCard(props: {
       onSave={props.onSave}
       onRunNow={props.onRunNow}
       onUndoTidy={props.onUndoTidy}
+      onDraftDirtyChange={props.onDraftDirtyChange}
     />
   );
 }
@@ -68,6 +71,7 @@ export function ProactiveSettingsContent(props: {
   readonly onSave: MobileBotHomeReturn["saveProactive"];
   readonly onRunNow: MobileBotHomeReturn["runProactiveNow"];
   readonly onUndoTidy: MobileBotHomeReturn["undoLastTidy"];
+  readonly onDraftDirtyChange?: ((dirty: boolean) => void) | undefined;
 }) {
   const gt = useGT();
   const [lookAroundEnabled, setLookAroundEnabled] = useState(props.proactive.lookAround.enabled);
@@ -91,6 +95,8 @@ export function ProactiveSettingsContent(props: {
   const tidyUpDirty =
     tidyUpEnabled !== props.proactive.tidyUp.enabled ||
     botScheduleDraftDirty(tidyUpSchedule, props.proactive.tidyUp.schedule);
+
+  useReportBotDraftDirty(lookAroundDirty || tidyUpDirty, props.onDraftDirtyChange);
 
   const persistLookAround = async (): Promise<boolean> => {
     const expression = botScheduleDraftToExpression(lookAroundSchedule);

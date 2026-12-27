@@ -22,18 +22,42 @@ import {
   botQueryKeys,
   botSoulSeed,
   buildBotCreateDraft,
-  friendlyTimeZoneLabel,
-  humanizeBotSchedule,
+  humanizeBotScheduleLocalized,
   isBotWorkerActiveRunStatus,
+  localizedBotTimeZoneLabel,
   parseScheduleToPreset,
   schedulePresetToCron,
   sortBotsForHeader,
   type BotCreateDraft,
   type BotCreateDraftInput,
 } from "@t3tools/client-runtime/bots";
-import { msg, mSource } from "gt-react-native";
+import { msg, mSource, type M } from "gt-react-native";
 
 export { botSoulSeed } from "@t3tools/client-runtime/bots";
+
+/** Reads the `## Goal` section of SOUL.md; the profile form edits this as Purpose. */
+export function botSoulGoal(content: string | null | undefined): string {
+  if (content === null || content === undefined || content.length === 0) return "";
+  return /(?:^|\n)## Goal\n([\s\S]*?)(?=\n## |$)/.exec(content)?.[1]?.trim() ?? "";
+}
+
+/** Rewrites only `## Goal` in SOUL.md, preserving every other section and spacing. */
+export function withBotSoulGoal(existing: string | null | undefined, goal: string): string {
+  const trimmed = goal.trim();
+  const base = existing ?? "";
+  const pattern = /(^|\n)## Goal\n[\s\S]*?(?=\n\n## |\n## |$)/;
+  if (pattern.test(base)) {
+    const replaced =
+      trimmed.length === 0
+        ? base.replace(pattern, "$1").trim()
+        : base.replace(pattern, (_m, prefix: string) => `${prefix}## Goal\n${trimmed}`);
+    return replaced.replace(/\n{3,}/g, "\n\n").trim();
+  }
+  if (trimmed.length === 0) return base.trim();
+  return base.trimEnd().length === 0
+    ? `## Goal\n${trimmed}`
+    : `${base.trimEnd()}\n\n## Goal\n${trimmed}`;
+}
 
 const BOT_REQUEST_FAILED = msg("The bot request failed.");
 const BOT_AUTOMATION_TITLE_REQUIRED = msg("Enter an automation title.");
@@ -251,6 +275,55 @@ export function normalizeBotCreateRouteParams(params: unknown): BotCreateRoutePa
   const record = isRecord(params) ? params : {};
   const environmentId = paramString(record.environmentId);
   return { environmentId: environmentId === null ? null : EnvironmentId.make(environmentId) };
+}
+
+/** The directory and the dedicated pages it opens, matching desktop's Bot settings sections. */
+export const BOT_SECTION_KEYS = [
+  "general",
+  "organization",
+  "machine",
+  "memory",
+  "automations",
+  "connectors",
+  "groups",
+  "backup",
+  "advanced",
+] as const;
+export type BotSectionKey = (typeof BOT_SECTION_KEYS)[number];
+
+const BOT_SECTION_KEY_SET: ReadonlySet<string> = new Set(BOT_SECTION_KEYS);
+
+export interface NormalizedBotSettingsRoute {
+  readonly botId: BotId | null;
+  readonly environmentId: EnvironmentId | null;
+}
+
+export interface NormalizedBotSectionRoute extends NormalizedBotSettingsRoute {
+  readonly section: BotSectionKey | null;
+  readonly groupId: string | null;
+}
+
+export function normalizeBotSettingsRouteParams(params: unknown): NormalizedBotSettingsRoute {
+  const record = isRecord(params) ? params : {};
+  const botId = paramString(record.botId);
+  const environmentId = paramString(record.environmentId);
+  return {
+    botId: botId === null ? null : BotId.make(botId),
+    environmentId: environmentId === null ? null : EnvironmentId.make(environmentId),
+  };
+}
+
+export function normalizeBotSectionRouteParams(params: unknown): NormalizedBotSectionRoute {
+  const base = normalizeBotSettingsRouteParams(params);
+  const record = isRecord(params) ? params : {};
+  const section = paramString(record.section);
+  const groupId = paramString(record.groupId);
+  return {
+    ...base,
+    section:
+      section !== null && BOT_SECTION_KEY_SET.has(section) ? (section as BotSectionKey) : null,
+    groupId,
+  };
 }
 
 export function resolveBotEnvironmentId(input: {
@@ -1269,13 +1342,14 @@ export interface BotTimeZoneOption {
 /** The device's detected zone first, then common zones, deduped and labeled for display. */
 export function botTimeZoneOptions(
   detectedTimeZone: string = defaultAutomationTimeZone(),
+  locale?: string,
 ): BotTimeZoneOption[] {
   const detected = trimmedOrNull(detectedTimeZone);
   const values: string[] =
     detected === null
       ? [...BOT_COMMON_TIME_ZONES]
       : [detected, ...BOT_COMMON_TIME_ZONES.filter((zone) => zone !== detected)];
-  return values.map((value) => ({ value, label: friendlyTimeZoneLabel(value) }));
+  return values.map((value) => ({ value, label: localizedBotTimeZoneLabel(value, locale) }));
 }
 
 export function botAutomationSummaryFromView(view: BotAutomationViewLike): BotAutomationSummary {
@@ -1859,6 +1933,117 @@ export interface BotSwitchGateState {
   readonly switch: BotCoordinatorSwitchLike | null;
 }
 
+export interface BotTemplateSchedulePreview {
+  readonly when: string;
+  readonly what: string;
+}
+
+/** Older hosts omit these fields; keep them optional so previews still work against them. */
+export type BotTemplateSummaryWithPreview = BotTemplateSummary & {
+  readonly firstChat?: string;
+  readonly schedules?: ReadonlyArray<BotTemplateSchedulePreview>;
+  readonly needsSetup?: string;
+};
+
+export const BOT_CONNECTOR_NAMES: Readonly<Record<string, string>> = {
+  github: "GitHub",
+  slack: "Slack",
+  linear: "Linear",
+  google: "Google",
+  composio: "Apps",
+  telegram: "Telegram",
+  lark: "Lark",
+  pr: "GitHub PRs",
+};
+
+export function botConnectorDisplayName(connector: string): string {
+  const trimmed = connector.trim();
+  if (trimmed.length === 0) return connector;
+  return BOT_CONNECTOR_NAMES[trimmed.toLowerCase()] ?? trimmed;
+}
+
+export interface BotTemplatePreviewDetails {
+  readonly firstChat: string | null;
+  readonly skills: ReadonlyArray<string>;
+  readonly integrations: ReadonlyArray<string>;
+  readonly schedules: ReadonlyArray<BotTemplateSchedulePreview>;
+  readonly scheduleFallbackCount: number;
+  readonly needsSetup: string | null;
+}
+
+export function botTemplatePreview(
+  template: BotTemplateSummaryWithPreview,
+): BotTemplatePreviewDetails {
+  const schedules = Array.isArray(template.schedules)
+    ? template.schedules.filter(
+        (entry) =>
+          typeof entry.when === "string" &&
+          typeof entry.what === "string" &&
+          (entry.when.trim().length > 0 || entry.what.trim().length > 0),
+      )
+    : [];
+  const firstChat = trimmedOrNull(template.firstChat);
+  const needsSetup = trimmedOrNull(template.needsSetup);
+  return {
+    firstChat,
+    skills: template.skills.map((skill) => skill.trim()).filter((skill) => skill.length > 0),
+    integrations: template.connectors
+      .map((connector) => botConnectorDisplayName(connector))
+      .filter((connector) => connector.length > 0),
+    schedules,
+    scheduleFallbackCount:
+      schedules.length === 0 && template.scheduleCount > 0 ? template.scheduleCount : 0,
+    needsSetup,
+  };
+}
+
+export const BOT_PR_WATCH_EVENT_IDS = ["pr.changed", "pr.approved", "ci.failed"] as const;
+export type BotPrWatchEventId = (typeof BOT_PR_WATCH_EVENT_IDS)[number];
+
+export function isBotPrWatchAutomation(automation: {
+  readonly schedule?: string | null;
+  readonly eventSource?: string | null;
+}): boolean {
+  const source = automation.eventSource?.trim().toLowerCase() ?? "";
+  const schedule = automation.schedule?.trim().toLowerCase() ?? "";
+  return source === "github" || schedule === "event:github";
+}
+
+export interface BotPrWatchDraft {
+  readonly title: string;
+  readonly prompt: string;
+  readonly schedule: string;
+  readonly timeZone: string;
+  readonly status: "active";
+}
+
+/** Mirrors web's GitHub PR Watch: a plain automation listening on `event:github`. */
+export function buildBotPrWatchDraft(input: {
+  readonly repo: string;
+  readonly branch?: string | null;
+  readonly event?: string | null;
+}): BotFormValidation<BotPrWatchDraft> {
+  const repository = input.repo.trim();
+  if (repository.length === 0) {
+    return { ok: false, message: mSource(msg("Enter a repository, such as owner/repo.")) };
+  }
+  const branch = trimmedOrNull(input.branch);
+  const event = trimmedOrNull(input.event) ?? "pr.changed";
+  const prefix = branch === null ? "" : ` on ${branch}`;
+  return {
+    ok: true,
+    value: {
+      title: mSource(msg`PR watch: ${{ repository }}`),
+      prompt: mSource(
+        msg`Watch ${{ repository }}${{ prefix }} for ${{ event }} and report when something needs attention.`,
+      ),
+      schedule: "event:github",
+      timeZone: defaultAutomationTimeZone(),
+      status: "active",
+    },
+  };
+}
+
 export interface BotTemplatePrefillSource {
   readonly name: string;
   readonly mascot: string;
@@ -1909,6 +2094,15 @@ export function botCustomTemplateSummary(view: BotCustomTemplateView): BotTempla
   const categoryValue: BotTemplateCategory = BOT_TEMPLATE_CATEGORY_SET.has(category)
     ? (category as BotTemplateCategory)
     : "personal";
+  const rawTemplate = isRecord(view.template) ? view.template : {};
+  const rawSchedules = Array.isArray(rawTemplate.schedules) ? rawTemplate.schedules : [];
+  const schedules = rawSchedules.flatMap((entry) => {
+    if (!isRecord(entry)) return [];
+    const when = typeof entry.when === "string" ? entry.when.trim() : "";
+    const what = typeof entry.what === "string" ? entry.what.trim() : "";
+    return when.length === 0 && what.length === 0 ? [] : [{ when, what }];
+  });
+  const rawSoul = typeof rawTemplate.soul === "string" ? rawTemplate.soul.trim() : "";
   return {
     id: view.templateId,
     category: categoryValue,
@@ -1918,6 +2112,8 @@ export function botCustomTemplateSummary(view: BotCustomTemplateView): BotTempla
     skills: customTemplateSkillNames(view.template),
     connectors: [],
     scheduleCount: customTemplateScheduleCount(view.template),
+    ...(rawSoul.length === 0 ? {} : { firstChat: rawSoul }),
+    ...(schedules.length === 0 ? {} : { schedules }),
   };
 }
 
@@ -2734,10 +2930,17 @@ export function botScheduleDraftDirty(draft: BotScheduleDraft, savedSchedule: st
 }
 
 /** Human preview of the current visual draft, or null while the draft is incomplete. */
-export function botScheduleDraftPreview(draft: BotScheduleDraft, timeZone?: string): string | null {
+export function botScheduleDraftPreview(
+  draft: BotScheduleDraft,
+  timeZone?: string,
+  options?: { readonly resolve?: M | undefined; readonly locale?: string | undefined },
+): string | null {
   const expression = botScheduleDraftToExpression(draft);
   if (!expression.ok) return null;
-  return humanizeBotSchedule(expression.value, timeZone);
+  return humanizeBotScheduleLocalized(expression.value, timeZone, {
+    ...(options?.resolve === undefined ? {} : { resolve: options.resolve }),
+    ...(options?.locale === undefined ? {} : { locale: options.locale }),
+  });
 }
 
 export interface BotProactiveLookAroundDraft {

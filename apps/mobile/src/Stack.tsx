@@ -1,6 +1,7 @@
 import { isDraftThreadRoute } from "./features/threads/thread-route-state";
 import { BotCreateScreen } from "./features/bots/BotCreateScreen";
 import { BotHomeScreen } from "./features/bots/BotHomeScreen";
+import { BotSectionScreen, BotSettingsScreen } from "./features/bots/BotSettingsScreen";
 import { ComponentCatalogScreen } from "./features/development/ComponentCatalogScreen";
 import { PullRequestGuideStopScreen } from "./features/pull-requests/guide/PullRequestGuideScreen";
 import { PullRequestInlineCommentScreen } from "./features/pull-requests/PullRequestInlineCommentScreen";
@@ -253,6 +254,8 @@ const ROUTE_TITLES: Readonly<Record<string, string | Msg>> = {
   ComponentCatalog: msg("UI components"),
   BotCreate: msg("New bot"),
   BotHome: msg("Bot"),
+  BotSettings: msg("Bot settings"),
+  BotSection: msg("Bot"),
   NewTaskProject: msg("Choose project"),
   NewTaskEnvironment: msg("Environment"),
   NewTaskBranch: msg("Branch"),
@@ -707,6 +710,14 @@ const RootStackConfig = createWorkspaceStackNavigator({
     BotHome: createNativeStackScreen({
       screen: BotHomeScreen,
       options: pageRoute(),
+    }),
+    BotSettings: createNativeStackScreen({
+      screen: BotSettingsScreen,
+      options: pageRoute({ itemStyle: "standard" }),
+    }),
+    BotSection: createNativeStackScreen({
+      screen: BotSectionScreen,
+      options: pageRoute({ itemStyle: "standard" }),
     }),
     PullRequest: createNativeStackScreen({
       screen: PullRequestRouteScreen,

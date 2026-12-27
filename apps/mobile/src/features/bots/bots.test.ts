@@ -118,6 +118,7 @@ vi.mock("../../state/use-thread-detail", () => ({
   useQuietVisibleTurnItems: () => [],
 }));
 
+import { BOT_APPS, findBotApp } from "./botApps";
 import {
   BOT_PROACTIVE_TIME_ZONE,
   BOT_RECURRING_SCHEDULE_PRESET_KINDS,
@@ -169,8 +170,14 @@ import {
   botSwitchInitiateBlockedReason,
   botSwitchMovesAllowed,
   botSwitchPreflightSatisfied,
+  botTemplatePreview,
   botTemplatePrefill,
   botTimeZoneOptions,
+  botSoulGoal,
+  withBotSoulGoal,
+  buildBotPrWatchDraft,
+  isBotPrWatchAutomation,
+  normalizeBotSectionRouteParams,
   botVersionConflict,
   botWaitAnswerIntentKey,
   botWaitAnswerNotice,
@@ -1035,6 +1042,25 @@ describe("bot navigation param normalization", () => {
       environmentId: ENVIRONMENT_ID,
     });
     expect(normalizeBotCreateRouteParams({})).toEqual({ environmentId: null });
+    expect(
+      normalizeBotSectionRouteParams({
+        botId: [" bot-1 "],
+        environmentId: " environment:test ",
+        section: "machine",
+        groupId: " group-1 ",
+      }),
+    ).toEqual({
+      botId: BotId.make("bot-1"),
+      environmentId: EnvironmentId.make("environment:test"),
+      section: "machine",
+      groupId: "group-1",
+    });
+    expect(normalizeBotSectionRouteParams({ botId: "bot-1", section: "unknown" })).toEqual({
+      botId: BotId.make("bot-1"),
+      environmentId: null,
+      section: null,
+      groupId: null,
+    });
   });
 
   it("resolves the selected environment, falling back to a connected enabled one", () => {
@@ -3169,6 +3195,87 @@ describe("mobile known Bot thread cache storage", () => {
     expect(mobileKnownBotThreadStorage.getItem(key)).toBe("{}");
     mobileKnownBotThreadStorage.removeItem?.(key);
     expect(mobileKnownBotThreadStorage.getItem(key)).toBeNull();
+  });
+});
+
+describe("bot profile purpose, template preview and PR watch helpers", () => {
+  it("reads and rewrites only the SOUL goal while preserving other sections", () => {
+    expect(botSoulGoal(null)).toBe("");
+    expect(botSoulGoal("# Soul\n\n## Goal\nWatch releases\n\n## Rules\nBe calm")).toBe(
+      "Watch releases",
+    );
+    expect(withBotSoulGoal("# Soul\n\n## Goal\nOld goal\n\n## Rules\nBe calm", "New goal")).toBe(
+      "# Soul\n\n## Goal\nNew goal\n\n## Rules\nBe calm",
+    );
+    expect(withBotSoulGoal("# Soul\n\n## Rules\nBe calm", "New goal")).toBe(
+      "# Soul\n\n## Rules\nBe calm\n\n## Goal\nNew goal",
+    );
+    expect(withBotSoulGoal("## Goal\nOld goal", "  ")).toBe("");
+  });
+
+  it("projects template preview fields and falls back for old hosts", () => {
+    const base: BotTemplateSummary = {
+      id: "pr-review",
+      category: "coding",
+      name: "Pull request review",
+      line: "Reviews pull requests",
+      mascot: "fox",
+      skills: ["pr-review"],
+      connectors: ["github", "linear"],
+      scheduleCount: 2,
+    };
+    expect(botTemplatePreview(base)).toEqual({
+      firstChat: null,
+      skills: ["pr-review"],
+      integrations: ["GitHub", "Linear"],
+      schedules: [],
+      scheduleFallbackCount: 2,
+      needsSetup: null,
+    });
+    expect(
+      botTemplatePreview({
+        ...base,
+        firstChat: "Asks which repos to cover.",
+        schedules: [{ when: "Mondays at 9 AM", what: "Weekly report" }],
+        needsSetup: "Connect GitHub first.",
+      } as BotTemplateSummary),
+    ).toEqual({
+      firstChat: "Asks which repos to cover.",
+      skills: ["pr-review"],
+      integrations: ["GitHub", "Linear"],
+      schedules: [{ when: "Mondays at 9 AM", what: "Weekly report" }],
+      scheduleFallbackCount: 0,
+      needsSetup: "Connect GitHub first.",
+    });
+  });
+
+  it("keeps the mobile connector app catalog scoped to Telegram and Lark", () => {
+    expect(BOT_APPS.map((app) => app.id)).toEqual(["telegram", "lark"]);
+    expect(BOT_APPS.map((app) => app.connectorPlatform)).toEqual(["telegram", "lark"]);
+    expect(BOT_APPS.some((app) => String(app.id) === "github")).toBe(false);
+    expect(findBotApp("telegram").name).toBe("Telegram");
+    expect(findBotApp("lark").name).toBe("Lark");
+  });
+
+  it("builds web-compatible GitHub PR watch automations and recognizes existing watches", () => {
+    const draft = buildBotPrWatchDraft({
+      repo: " owner/repo ",
+      branch: " main",
+      event: "ci.failed",
+    });
+    expect(draft.ok).toBe(true);
+    if (!draft.ok) return;
+    expect(draft.value).toEqual({
+      title: "PR watch: owner/repo",
+      prompt: "Watch owner/repo on main for ci.failed and report when something needs attention.",
+      schedule: "event:github",
+      timeZone: defaultAutomationTimeZone(),
+      status: "active",
+    });
+    expect(buildBotPrWatchDraft({ repo: "  " })).toMatchObject({ ok: false });
+    expect(isBotPrWatchAutomation({ schedule: "event:github", eventSource: null })).toBe(true);
+    expect(isBotPrWatchAutomation({ schedule: null, eventSource: "github" })).toBe(true);
+    expect(isBotPrWatchAutomation({ schedule: "0 9 * * *", eventSource: null })).toBe(false);
   });
 });
 

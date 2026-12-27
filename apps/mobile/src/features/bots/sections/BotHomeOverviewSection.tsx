@@ -263,7 +263,7 @@ export function TopSummaryCard(props: {
         </View>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={gt`Settings & Diagnostics`}
+          accessibilityLabel={gt`Bot settings`}
           onPress={props.onOpenSettings}
           className="min-h-11 min-w-11 items-center justify-center rounded-xl active:opacity-70"
         >

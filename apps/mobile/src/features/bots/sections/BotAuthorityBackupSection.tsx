@@ -8,6 +8,7 @@ import { Button } from "../../../components/ui/Button";
 import { Chip } from "../../../components/ui/Chip";
 import * as Dialog from "../../../components/ui/Dialog";
 import { Notice } from "../../../components/ui/Notice";
+import { useReportBotDraftDirty } from "../botDraftGuard";
 import {
   botBackupSummary,
   botBackupVerificationSummary,
@@ -33,6 +34,7 @@ export function BackupAndImportCard(props: {
   readonly onVerify: MobileBotHomeReturn["verifyBackup"];
   readonly onPlan: MobileBotHomeReturn["planImport"];
   readonly onApply: MobileBotHomeReturn["applyImport"];
+  readonly onDraftDirtyChange?: ((dirty: boolean) => void) | undefined;
 }) {
   const gt = useGT();
   const [outputDir, setOutputDir] = useState("");
@@ -46,6 +48,10 @@ export function BackupAndImportCard(props: {
   const selectedIds = planItems
     .filter((item) => !deselectedIds.includes(item.id))
     .map((item) => item.id);
+  const dirty =
+    outputDir.trim().length > 0 || verifyDir.trim().length > 0 || sourceDir.trim().length > 0;
+
+  useReportBotDraftDirty(dirty, props.onDraftDirtyChange);
 
   const toggleImportItem = (itemId: string) => {
     setDeselectedIds((current) =>
@@ -282,30 +288,88 @@ export function BackupAndImportCard(props: {
 }
 
 export function MaintenanceRestoreCard(props: {
+  readonly onVerify: MobileBotHomeReturn["verifyBackup"];
   readonly onRestore: MobileBotHomeReturn["restoreBackup"];
+  readonly onDraftDirtyChange?: ((dirty: boolean) => void) | undefined;
 }) {
   const gt = useGT();
   const [backupDir, setBackupDir] = useState("");
-  const [armed, setArmed] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [verified, setVerified] = useState<{
+    readonly path: string;
+    readonly digest: string;
+    readonly blobs: number;
+    readonly schemaVersion: number;
+  } | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const trimmedDir = backupDir.trim();
+  const verifiedCurrent = verified !== null && verified.path === trimmedDir;
 
-  const restore = async () => {
-    setBusy(true);
+  useReportBotDraftDirty(trimmedDir.length > 0, props.onDraftDirtyChange);
+
+  const verifyPath = async (): Promise<string | null> => {
+    if (trimmedDir.length === 0 || busy !== null) return null;
+    setBusy("verify");
     setError(null);
     setNotice(null);
-    const result = await props.onRestore(backupDir.trim(), true);
-    setBusy(false);
+    setVerified(null);
+    const result = await props.onVerify(trimmedDir);
+    setBusy(null);
+    if (result === null) return null;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return null;
+    }
+    const summary = botBackupVerificationSummary(result.value);
+    setVerified({
+      path: trimmedDir,
+      digest: summary.manifestDigest,
+      blobs: summary.blobCount,
+      schemaVersion: summary.schemaVersion,
+    });
+    setNotice(gt`Backup verified for ${{ path: trimmedDir }}.`);
+    return trimmedDir;
+  };
+
+  const restore = async (path: string) => {
+    setBusy("restore");
+    setError(null);
+    setNotice(null);
+    const result = await props.onRestore(path, true);
+    setBusy(null);
     if (result === null) return;
     if (!result.ok) {
       setError(errorMessage(result));
       return;
     }
-    setArmed(false);
+    setVerified(null);
     setNotice(
       gt`Restored ${{ backup: result.value.backupId }} · ${{ frozen: result.value.frozenOutboxCount }} frozen outbound actions · rollback at ${{ rollback: result.value.rollbackBackupDir }}`,
     );
+  };
+
+  const confirmRestore = (path: string) => {
+    if (busy !== null) return;
+    Dialog.confirm({
+      title: gt`Restore backup from this folder?`,
+      message: gt`${{ path }} will replace this server's live bot data. Background ticks pause, a rollback copy is saved, and restored pending outbound actions stay frozen for review. This cannot be undone without the rollback copy.`,
+      confirmText: gt`Restore backup`,
+      destructive: true,
+      onConfirm: () => {
+        void restore(path);
+      },
+    });
+  };
+
+  const restorePressed = async () => {
+    if (busy !== null || trimmedDir.length === 0) return;
+    if (verifiedCurrent && verified !== null) {
+      confirmRestore(verified.path);
+      return;
+    }
+    const verifiedPath = await verifyPath();
+    if (verifiedPath !== null) confirmRestore(verifiedPath);
   };
 
   return (
@@ -319,33 +383,52 @@ export function MaintenanceRestoreCard(props: {
       <AppTextInput
         accessibilityLabel={gt`Backup directory to restore`}
         placeholder={gt`Backup directory`}
+        autoCapitalize="none"
+        autoCorrect={false}
+        editable={busy === null}
         value={backupDir}
         onChangeText={(value) => {
           setBackupDir(value);
-          setArmed(false);
+          setVerified(null);
+          setError(null);
+          setNotice(null);
         }}
       />
-      {armed ? (
+      {verifiedCurrent && verified !== null ? (
+        <View className="gap-1 rounded-xl border border-border-subtle bg-subtle p-3">
+          <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+            {gt`Verified backup`}
+          </Text>
+          <Text selectable className="text-xs text-foreground">
+            {gt`${{ path: verified.path }} · ${{ digest: verified.digest.slice(0, 12) }} · ${{ blobs: String(verified.blobs) }} blobs · schema v${{ schema: String(verified.schemaVersion) }}`}
+          </Text>
+        </View>
+      ) : (
         <Text className="text-xs text-foreground-muted">
-          {gt`Confirming replaces live bot data and requires coordinator reconfirmation before delivery resumes.`}
+          {gt`Verify this exact folder before restoring it.`}
         </Text>
-      ) : null}
+      )}
       {error !== null ? <Notice tone="danger" message={error} /> : null}
       {notice !== null ? <Notice message={notice} onDismiss={() => setNotice(null)} /> : null}
-      <Button
-        label={armed ? gt`Confirm maintenance restore` : gt`Restore backup`}
-        tone={armed ? "danger" : "secondary"}
-        loading={busy}
-        disabled={busy || backupDir.trim().length === 0}
-        onPress={() => {
-          if (!armed) {
-            setArmed(true);
-            setError(null);
-            return;
-          }
-          void restore();
-        }}
-      />
+      <View className="flex-row flex-wrap gap-2">
+        <Button
+          label={gt`Verify backup folder`}
+          accessibilityLabel={gt`Verify backup folder to restore`}
+          tone="secondary"
+          loading={busy === "verify"}
+          disabled={busy !== null || trimmedDir.length === 0}
+          onPress={() => void verifyPath()}
+        />
+        <Button
+          label={gt`Restore backup`}
+          tone="danger"
+          loading={busy === "restore" || busy === "verify"}
+          disabled={busy !== null || trimmedDir.length === 0}
+          onPress={() => {
+            void restorePressed();
+          }}
+        />
+      </View>
     </BotCard>
   );
 }
@@ -363,6 +446,7 @@ export function PersonalTemplatesCard(props: {
     | undefined;
   readonly onDelete?: ((templateId: string) => Promise<BotCallResult<unknown> | null>) | undefined;
   readonly onRefresh?: (() => void) | undefined;
+  readonly onDraftDirtyChange?: ((dirty: boolean) => void) | undefined;
 }) {
   const gt = useGT();
   const [templateName, setTemplateName] = useState("");
@@ -372,6 +456,11 @@ export function PersonalTemplatesCard(props: {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const categories = ["personal", "ops", "coding", "releases", "support", "planning"] as const;
+
+  useReportBotDraftDirty(
+    templateName.trim().length > 0 || templateDescription.trim().length > 0,
+    props.onDraftDirtyChange,
+  );
 
   const saveTemplate = async () => {
     if (props.onSave === undefined) return;

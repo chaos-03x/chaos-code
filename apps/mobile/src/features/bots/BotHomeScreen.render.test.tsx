@@ -23,7 +23,10 @@ const mocks = vi.hoisted(() => ({
   canOperate: true,
   home: null as unknown,
   botList: null as unknown,
+  botTemplates: null as unknown,
   memory: null as unknown,
+  environments: [] as ReadonlyArray<unknown>,
+  preparedConnection: { _tag: "None" } as unknown,
   threadBotHandoff: {
     bots: [] as ReadonlyArray<unknown>,
     handOffThread: async () => null,
@@ -36,6 +39,7 @@ const mocks = vi.hoisted(() => ({
     readonly onConfirm: () => void;
   }>,
   navigations: [] as Array<{ readonly name: string; readonly params: unknown }>,
+  preventRemove: { prevented: false },
   turnItemsByThreadKey: {} as Record<string, ReadonlyArray<unknown>>,
 }));
 
@@ -230,11 +234,19 @@ vi.mock("../../components/ui/useControlTheme", () => ({
 
 vi.mock("@react-navigation/native", () => ({
   useIsFocused: () => true,
+  usePreventRemove: (enabled: boolean) => {
+    mocks.preventRemove.prevented = enabled;
+  },
   useNavigation: () => ({
     navigate: (name: string, params: unknown) => {
       mocks.navigations.push({ name, params });
     },
+    dispatch: () => {},
+    goBack: () => {},
   }),
+  StackActions: {
+    replace: (name: string, params: unknown) => ({ type: "replace", name, params }),
+  },
 }));
 
 vi.mock("@effect/atom-react", async (importOriginal) => ({
@@ -406,7 +418,7 @@ vi.mock("../../state/session", () => ({
   useEnvironmentScope: () => mocks.canOperate,
   useEnvironmentScopeDenied: () => false,
   readEnvironmentScope: () => mocks.canOperate,
-  usePreparedConnection: () => ({ _tag: "None" }),
+  usePreparedConnection: () => mocks.preparedConnection,
 }));
 
 vi.mock("../../state/entities", () => ({
@@ -419,7 +431,7 @@ vi.mock("../../state/entities", () => ({
 }));
 
 vi.mock("../../state/workspace", () => ({
-  useWorkspaceEnvironments: () => [],
+  useWorkspaceEnvironments: () => mocks.environments,
 }));
 
 vi.mock("../../state/use-thread-detail", () => ({
@@ -489,17 +501,29 @@ vi.mock("../settings/components/SettingsScreen", async () => {
 
 vi.mock("./useMobileBots", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./useMobileBots")>();
+  const emptyTemplates = {
+    templates: [],
+    customTemplates: [],
+    loading: false,
+    error: null,
+    disabled: false,
+    refresh: () => {},
+    saveTemplate: async () => null,
+    deleteTemplate: async () => null,
+  };
   return {
     ...actual,
     useBotHome: () => mocks.home,
     useMobileBots: () => mocks.botList,
     useBotMemory: () => mocks.memory,
+    useBotTemplates: () => mocks.botTemplates ?? emptyTemplates,
     useThreadBotHomeTarget: () => null,
     useThreadBotHandoff: () => mocks.threadBotHandoff,
   };
 });
 
 import { BotHomeScreen } from "./BotHomeScreen";
+import { BotSectionScreen } from "./BotSettingsScreen";
 import { ThreadHeader } from "../threads/ThreadHeader";
 
 function writeIntent(overrides: Partial<BotHomeWriteIntentView> = {}): BotHomeWriteIntentView {
@@ -681,6 +705,7 @@ function configureBotHomeMocks(input: {
   mocks.canOperate = input.canOperate;
   mocks.confirmRequests = [];
   mocks.navigations = [];
+  mocks.preventRemove.prevented = false;
   mocks.turnItemsByThreadKey = {};
   mocks.home = botHomeFixture({
     homeWriteIntents: input.intents ?? [],
@@ -693,6 +718,31 @@ function configureBotHomeMocks(input: {
     upsertFolder: async () => null,
     deleteFolder: async () => null,
   };
+  mocks.botTemplates = {
+    templates: [],
+    customTemplates: [],
+    loading: false,
+    error: null,
+    disabled: false,
+    refresh: () => {},
+    saveTemplate: async () => null,
+    deleteTemplate: async () => null,
+  };
+  mocks.environments = [
+    {
+      environmentId: ENVIRONMENT_ID,
+      environmentLabel: "Studio Mac",
+      isEnabled: true,
+      connectionState: "connected",
+    },
+    {
+      environmentId: OTHER_ENVIRONMENT_ID,
+      environmentLabel: "Laptop",
+      isEnabled: true,
+      connectionState: "connected",
+    },
+  ];
+  mocks.preparedConnection = { _tag: "None" };
   mocks.memory = {
     file: null,
     draft: "",
@@ -713,7 +763,7 @@ function configureBotHomeMocks(input: {
   };
 }
 
-async function mountBotHome() {
+async function mountScreen(create: () => ReturnType<typeof createElement>) {
   const reactGlobal = globalThis as typeof globalThis & {
     IS_REACT_ACT_ENVIRONMENT?: boolean;
   };
@@ -732,15 +782,7 @@ async function mountBotHome() {
   };
   const renderScreen = async () => {
     await act(async () => {
-      root.render(
-        createElement(BotHomeScreen, {
-          route: {
-            key: "BotHome",
-            name: "BotHome",
-            params: { botId: String(BOT_ID), environmentId: String(ENVIRONMENT_ID) },
-          },
-        } as unknown as Parameters<typeof BotHomeScreen>[0]),
-      );
+      root.render(create());
       await Promise.resolve();
     });
     await act(async () => {
@@ -749,20 +791,7 @@ async function mountBotHome() {
   };
   try {
     await act(async () => {
-      root.render(
-        createElement(BotHomeScreen, {
-          route: {
-            key: "BotHome",
-            name: "BotHome",
-            params: { botId: String(BOT_ID), environmentId: String(ENVIRONMENT_ID) },
-          },
-        } as unknown as Parameters<typeof BotHomeScreen>[0]),
-      );
-    });
-    const settingsToggle = host.querySelector('[aria-label="Settings & Diagnostics"]');
-    expect(settingsToggle).not.toBeNull();
-    await act(async () => {
-      (settingsToggle as HTMLElement).click();
+      root.render(create());
     });
     await act(async () => {
       await Promise.resolve();
@@ -772,6 +801,35 @@ async function mountBotHome() {
     await cleanup();
     throw error;
   }
+}
+
+async function mountBotHome() {
+  return mountScreen(() =>
+    createElement(BotHomeScreen, {
+      route: {
+        key: "BotHome",
+        name: "BotHome",
+        params: { botId: String(BOT_ID), environmentId: String(ENVIRONMENT_ID) },
+      },
+    } as unknown as Parameters<typeof BotHomeScreen>[0]),
+  );
+}
+
+async function mountBotSection(section: string, extra: Record<string, unknown> = {}) {
+  return mountScreen(() =>
+    createElement(BotSectionScreen, {
+      route: {
+        key: "BotSection",
+        name: "BotSection",
+        params: {
+          botId: String(BOT_ID),
+          environmentId: String(ENVIRONMENT_ID),
+          section,
+          ...extra,
+        },
+      },
+    } as unknown as Parameters<typeof BotSectionScreen>[0]),
+  );
 }
 
 function homeWriteIntentsCard(host: HTMLElement): HTMLElement {
@@ -806,7 +864,7 @@ function buttonsWithText(root: ParentNode, label: string): HTMLButtonElement[] {
 
 function profileAppearanceCard(host: HTMLElement): HTMLElement {
   const heading = [...host.querySelectorAll("span")].find(
-    (element) => element.textContent === "Profile & Appearance",
+    (element) => element.textContent === "Profile",
   );
   expect(heading).toBeDefined();
   const card = heading!.parentElement?.parentElement;
@@ -868,7 +926,7 @@ describe("mobile Bot Home write intents render", () => {
         }),
       ],
     });
-    const mounted = await mountBotHome();
+    const mounted = await mountBotSection("advanced");
     try {
       const card = homeWriteIntentsCard(mounted.host);
       expect(card.textContent).toContain("Pending Home writes");
@@ -957,7 +1015,7 @@ describe("mobile Bot Home write intents render", () => {
         }),
       ],
     });
-    const mounted = await mountBotHome();
+    const mounted = await mountBotSection("advanced");
     try {
       const card = homeWriteIntentsCard(mounted.host);
       expect(card.textContent).toContain("Pending Home writes");
@@ -1120,7 +1178,7 @@ describe("mobile worker stop and Home authority render", () => {
         },
       ],
     });
-    const mounted = await mountBotHome();
+    const mounted = await mountBotSection("advanced");
     try {
       const stopButton = mounted.host.querySelector('button[aria-label="Stop"]');
       expect(stopButton).not.toBeNull();
@@ -1187,24 +1245,31 @@ describe("mobile worker stop and Home authority render", () => {
       expect(main?.getAttribute("data-activity")).toBe("dispatching");
       expect(main?.getAttribute("data-blush")).toBe("false");
 
-      const worker = running.host.querySelector(`[data-testid="bot-worker-mascot-${THREAD_ID}"]`);
+      const worker = running.host.querySelector(
+        `[data-testid="bot-home-worker-mascot-${THREAD_ID}"]`,
+      );
       expect(worker?.getAttribute("data-state")).toBe("working");
       expect(worker?.getAttribute("data-activity")).toBe("focus");
       expect(worker?.getAttribute("data-blush")).toBe("false");
+    } finally {
+      await running.cleanup();
+    }
 
-      const takenOver = running.host.querySelector(
+    const advanced = await mountBotSection("advanced");
+    try {
+      const takenOver = advanced.host.querySelector(
         `[data-testid="bot-worker-mascot-${unknownThread}"]`,
       );
       expect(takenOver?.getAttribute("data-state")).toBe("paused");
       expect(takenOver?.getAttribute("data-blush")).toBe("false");
 
-      const takenOverFailed = running.host.querySelector(
+      const takenOverFailed = advanced.host.querySelector(
         `[data-testid="bot-worker-mascot-${takenOverFailedThread}"]`,
       );
       expect(takenOverFailed?.getAttribute("data-state")).toBe("paused");
       expect(takenOverFailed?.getAttribute("data-blush")).toBe("false");
     } finally {
-      await running.cleanup();
+      await advanced.cleanup();
     }
 
     configureBotHomeMocks({ canOperate: true });
@@ -1228,12 +1293,19 @@ describe("mobile worker stop and Home authority render", () => {
       expect(main?.getAttribute("data-state")).toBe("failed");
       expect(main?.getAttribute("data-activity")).toBe("focus");
       expect(main?.getAttribute("data-blush")).toBe("false");
-      const worker = failed.host.querySelector(`[data-testid="bot-worker-mascot-${THREAD_ID}"]`);
+    } finally {
+      await failed.cleanup();
+    }
+    const failedAdvanced = await mountBotSection("advanced");
+    try {
+      const worker = failedAdvanced.host.querySelector(
+        `[data-testid="bot-worker-mascot-${THREAD_ID}"]`,
+      );
       expect(worker?.getAttribute("data-state")).toBe("failed");
       expect(worker?.getAttribute("data-activity")).toBe("focus");
       expect(worker?.getAttribute("data-blush")).toBe("false");
     } finally {
-      await failed.cleanup();
+      await failedAdvanced.cleanup();
     }
   });
 
@@ -1252,7 +1324,7 @@ describe("mobile worker stop and Home authority render", () => {
       error:
         "Bot bot-1 is homed on machine-old; bot.homeFile.write may only rewrite its Home on machine-old.",
     });
-    const mounted = await mountBotHome();
+    const mounted = await mountBotSection("advanced");
     try {
       const input = mounted.host.querySelector(
         'input[aria-label="Recorded Home machine id"]',
@@ -1273,10 +1345,10 @@ describe("mobile Bot Home profile and appearance render", () => {
       bot: { ...botHomeFixture().bot, name: "Alpha", mascot: "brand:star-c" },
       updateBotProfile,
     });
-    const mounted = await mountBotHome();
+    const mounted = await mountBotSection("general");
     try {
       const card = profileAppearanceCard(mounted.host);
-      expect(card.textContent).toContain("Profile & Appearance");
+      expect(card.textContent).toContain("Profile");
       const starC = card.querySelector('[data-testid="bot-settings-mascot-star-c"]');
       expect(starC).not.toBeNull();
       expect(starC?.getAttribute("aria-label")).toBe("Chaos · Star-C");
@@ -1288,7 +1360,7 @@ describe("mobile Bot Home profile and appearance render", () => {
       expect(nameInput).not.toBeNull();
       expect((nameInput as HTMLInputElement).value).toBe("Alpha");
       await changeInput(nameInput, "Alpha Renamed");
-      const save = buttonsWithText(card, "Save")[0];
+      const save = buttonsWithText(card, "Save changes")[0];
       expect(save).toBeDefined();
       await clickElement(save);
       expect(updateBotProfile).toHaveBeenLastCalledWith({
@@ -1307,11 +1379,11 @@ describe("mobile Bot Home profile and appearance render", () => {
       bot: { ...botHomeFixture().bot, name: "Alpha", mascot: "🦊" },
       updateBotProfile,
     });
-    const mounted = await mountBotHome();
+    const mounted = await mountBotSection("general");
     try {
       const card = profileAppearanceCard(mounted.host);
       await changeInput(card.querySelector('input[aria-label="Name"]'), "Fox");
-      await clickElement(buttonsWithText(card, "Save")[0]);
+      await clickElement(buttonsWithText(card, "Save changes")[0]);
       expect(updateBotProfile).toHaveBeenLastCalledWith({ name: "Fox", mascot: "🦊" });
     } finally {
       await mounted.cleanup();
@@ -1325,7 +1397,7 @@ describe("mobile Bot Home profile and appearance render", () => {
       bot: { ...botHomeFixture().bot, name: "Alpha", mascot: "brand:star-c" },
       updateBotProfile,
     });
-    const mounted = await mountBotHome();
+    const mounted = await mountBotSection("general");
     try {
       const card = profileAppearanceCard(mounted.host);
       const starC = () => card.querySelector('[data-testid="bot-settings-mascot-star-c"]');
@@ -1335,7 +1407,7 @@ describe("mobile Bot Home profile and appearance render", () => {
       await clickElement(ceramic());
       expect(starC()?.getAttribute("aria-selected")).toBe("false");
       expect(ceramic()?.getAttribute("aria-selected")).toBe("true");
-      await clickElement(buttonsWithText(card, "Save")[0]);
+      await clickElement(buttonsWithText(card, "Save changes")[0]);
       expect(updateBotProfile).toHaveBeenLastCalledWith({
         name: "Alpha",
         mascot: expect.stringMatching(/^ceramic:/),
@@ -1344,7 +1416,7 @@ describe("mobile Bot Home profile and appearance render", () => {
       await clickElement(starC());
       expect(starC()?.getAttribute("aria-selected")).toBe("true");
       expect(ceramic()?.getAttribute("aria-selected")).toBe("false");
-      await clickElement(buttonsWithText(card, "Save")[0]);
+      await clickElement(buttonsWithText(card, "Save changes")[0]);
       expect(updateBotProfile).toHaveBeenLastCalledWith({
         name: "Alpha",
         mascot: "brand:star-c",
@@ -1616,6 +1688,129 @@ describe("mobile Bot Home coordinator and turn activity wiring", () => {
       );
       expect(avatar?.getAttribute("data-state")).toBe("done");
       expect(avatar?.getAttribute("data-state")).not.toBe("working");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+});
+
+describe("mobile Bot connectors and GitHub PR watch placement", () => {
+  it("renders only Telegram and Lark connectors without a pseudo GitHub app", async () => {
+    configureBotHomeMocks({ canOperate: true });
+    const mounted = await mountBotSection("connectors");
+    try {
+      expect(mounted.host.textContent).toContain("Connectors");
+      expect(mounted.host.querySelector('[aria-label="Telegram"]')).not.toBeNull();
+      expect(mounted.host.querySelector('[aria-label="Lark"]')).not.toBeNull();
+      expect(mounted.host.querySelector('[aria-label="GitHub"]')).toBeNull();
+      expect(mounted.host.textContent).not.toContain("GitHub PR Watch");
+      expect(mounted.host.textContent).not.toContain("PR watch");
+      expect(mounted.host.querySelector('input[aria-label="Telegram bot token"]')).not.toBeNull();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("rehomes the PR watch list and editor behind an on-demand Automations trigger without double listing", async () => {
+    configureBotHomeMocks({ canOperate: true });
+    const existingWatch = {
+      automationId: "auto-pr",
+      botId: String(BOT_ID),
+      name: "PR watch: existing/repo",
+      description: null,
+      schedule: "event:github",
+      eventSource: "github",
+      timeZone: "UTC",
+      enabled: true,
+      status: "active",
+      config: { prompt: "Watch existing/repo" },
+      nextRunAt: null,
+      lastRunAt: null,
+    };
+    const morningDigest = {
+      automationId: "automation-1",
+      botId: String(BOT_ID),
+      name: "Morning digest",
+      description: null,
+      schedule: "0 9 * * *",
+      eventSource: null,
+      timeZone: "UTC",
+      enabled: true,
+      status: "active",
+      config: { prompt: "Summarize" },
+      nextRunAt: null,
+      lastRunAt: null,
+    };
+    const upsertAutomation = vi.fn(async () => ({
+      ok: true as const,
+      value: { automation: existingWatch },
+    }));
+    const deleteAutomation = vi.fn(async () => ({
+      ok: true as const,
+      value: { automationId: "auto-pr", deleted: true },
+    }));
+    mocks.home = botHomeFixture({
+      automations: [morningDigest, existingWatch],
+      upsertAutomation,
+      deleteAutomation,
+      coordinatorStatus: { activeEpoch: 3 },
+    });
+    const mounted = await mountBotSection("automations");
+    try {
+      expect(mounted.host.textContent).toContain("Morning digest");
+      expect(mounted.host.textContent).not.toContain("PR watch: existing/repo");
+      const showTrigger = mounted.host.querySelector('[aria-label="Show GitHub PR watch"]');
+      expect(showTrigger).not.toBeNull();
+      expect(showTrigger?.getAttribute("aria-expanded")).toBe("false");
+
+      await clickElement(showTrigger);
+      const hideTrigger = mounted.host.querySelector('[aria-label="Hide GitHub PR watch"]');
+      expect(hideTrigger).not.toBeNull();
+      expect(hideTrigger?.getAttribute("aria-expanded")).toBe("true");
+      expect(mounted.host.textContent).toContain("PR watch: existing/repo");
+      expect(mounted.host.textContent?.split("PR watch: existing/repo")).toHaveLength(2);
+
+      await changeInput(mounted.host.querySelector('input[aria-label="Repository"]'), "owner/repo");
+      await changeInput(
+        mounted.host.querySelector('input[aria-label="Branch or baseline (optional)"]'),
+        "main",
+      );
+      await clickElement(mounted.host.querySelector('[aria-label="PR approved"]'));
+      await clickElement(buttonsWithText(mounted.host, "Add PR watch")[0]);
+      expect(upsertAutomation).toHaveBeenCalledWith({
+        botId: String(BOT_ID),
+        title: "PR watch: owner/repo",
+        prompt:
+          "Watch owner/repo on main for pr.approved and report when something needs attention.",
+        schedule: "event:github",
+        timeZone: expect.any(String),
+        status: "active",
+      });
+
+      await clickElement(buttonsWithText(mounted.host, "Remove")[0]);
+      expect(mocks.confirmRequests.at(-1)?.title).toBe("Remove PR watch: existing/repo?");
+      expect(mocks.confirmRequests.at(-1)?.destructive).toBe(true);
+      await act(async () => {
+        mocks.confirmRequests.at(-1)?.onConfirm();
+        await Promise.resolve();
+      });
+      expect(deleteAutomation).toHaveBeenCalledWith("auto-pr", 3);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("guards unsaved GitHub PR watch drafts under Automations", async () => {
+    configureBotHomeMocks({ canOperate: true });
+    const mounted = await mountBotSection("automations");
+    try {
+      expect(mocks.preventRemove.prevented).toBe(false);
+      await clickElement(mounted.host.querySelector('[aria-label="Show GitHub PR watch"]'));
+      expect(mocks.preventRemove.prevented).toBe(false);
+      await changeInput(mounted.host.querySelector('input[aria-label="Repository"]'), "owner/repo");
+      expect(mocks.preventRemove.prevented).toBe(true);
+      await clickElement(mounted.host.querySelector('[aria-label="Hide GitHub PR watch"]'));
+      expect(mocks.preventRemove.prevented).toBe(false);
     } finally {
       await mounted.cleanup();
     }

@@ -10,6 +10,7 @@ import { Notice } from "../../../components/ui/Notice";
 import { botGroupDrafts } from "@t3tools/client-runtime/bots";
 import type { BotSummary } from "@t3tools/contracts/bots";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { useReportBotDraftDirty } from "../botDraftGuard";
 import { BotMascot } from "../BotMascot";
 import type {
   BotGroupMemberView,
@@ -50,6 +51,7 @@ export function GroupsCard(props: {
   readonly onStop: MobileBotHomeReturn["stopGroupRun"];
   readonly onLoadMoreThreads: MobileBotHomeReturn["loadMoreGroupThreads"];
   readonly onLoadEarlier: MobileBotHomeReturn["loadEarlierGroupMessages"];
+  readonly onDraftDirtyChange?: ((dirty: boolean) => void) | undefined;
 }) {
   const gt = useGT();
   const [showNewGroup, setShowNewGroup] = useState(false);
@@ -77,6 +79,15 @@ export function GroupsCard(props: {
     () => botGroupDrafts.get(draftScope),
     () => "",
   );
+  const draftDirty =
+    name.trim().length > 0 ||
+    memberIds.length > 0 ||
+    memberBotId.trim().length > 0 ||
+    memberMachineId.trim().length > 0 ||
+    memberHandle.trim().length > 0 ||
+    threadTitle.trim().length > 0;
+
+  useReportBotDraftDirty(draftDirty, props.onDraftDirtyChange);
 
   const toggleMember = (botId: string) => {
     setMemberIds((current) =>

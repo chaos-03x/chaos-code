@@ -1,5 +1,4 @@
-import type { ReactNode } from "react";
-import { useGT } from "gt-react-native";
+import { useGT, useLocale } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 
@@ -13,7 +12,12 @@ import { Sheet } from "../../../components/ui/Sheet";
 import { SheetScrollView } from "../../../components/ui/SheetScrollView";
 import { useOpenThread } from "../../threads/thread-inspector-navigation";
 import { botChatThreadState } from "../botLogic";
-import type { BotChatHistorySegmentView, BotChatView, MobileBotHomeReturn } from "../useMobileBots";
+import type {
+  BotChatHistorySegmentView,
+  BotChatView,
+  BotGroupView,
+  MobileBotHomeReturn,
+} from "../useMobileBots";
 import { OrcaSection, errorMessage, formatMoment } from "./botSectionPrimitives";
 
 function SideChatRow(props: {
@@ -124,16 +128,16 @@ export function ChatsSection(props: {
   readonly onOpenSideChat: MobileBotHomeReturn["openSideChat"];
   readonly onCloseSideChat: MobileBotHomeReturn["closeSideChat"];
   readonly onEnsureReady: MobileBotHomeReturn["ensureChatReady"];
-  readonly groups?:
+  readonly rooms?:
     | {
-        readonly count: number;
-        readonly open: boolean;
-        readonly onToggle: () => void;
-        readonly children: ReactNode;
+        readonly groups: ReadonlyArray<BotGroupView>;
+        readonly onOpenRoom: (groupId: string) => void;
+        readonly onOpenRooms: () => void;
       }
     | undefined;
 }) {
   const gt = useGT();
+  const locale = useLocale();
   const openThread = useOpenThread();
   const [homeBusy, setHomeBusy] = useState<"open" | "reset" | "history" | null>(null);
   const [homeError, setHomeError] = useState<string | null>(null);
@@ -269,7 +273,7 @@ export function ChatsSection(props: {
 
   return (
     <OrcaSection
-      title={gt`Chats`}
+      title={gt`Chats & rooms`}
       trailing={
         <View className="ml-auto flex-row items-center gap-0.5">
           <Pressable
@@ -354,13 +358,56 @@ export function ChatsSection(props: {
             onRetry={(chatId) => void retrySide(chatId)}
           />
         ))}
-        {props.groups !== undefined && props.groups.count > 0 ? (
+        {props.rooms === undefined ? null : (
           <View className="gap-1 pt-1">
+            <View className="min-h-8 flex-row items-center gap-2 px-1">
+              <SymbolView
+                name="person.2"
+                size={14}
+                tintColorClassName="accent-icon-muted"
+                type="monochrome"
+              />
+              <Text className="text-xs font-t3-bold text-foreground-muted">{gt`Rooms`}</Text>
+              {props.rooms.groups.length > 0 ? (
+                <Text className="text-xs text-foreground-muted">
+                  {String(props.rooms.groups.length)}
+                </Text>
+              ) : null}
+            </View>
+            {props.rooms.groups.map((group) => (
+              <Pressable
+                key={group.id}
+                accessibilityRole="button"
+                accessibilityLabel={gt`Open room ${{ name: group.name }}`}
+                onPress={() => props.rooms?.onOpenRoom(group.id)}
+                className="min-h-11 flex-row items-center gap-2 rounded-xl px-1 active:opacity-70"
+              >
+                <SymbolView
+                  name="person.2"
+                  size={14}
+                  tintColorClassName="accent-icon-muted"
+                  type="monochrome"
+                />
+                <View className="min-w-0 flex-1 gap-0.5 py-1">
+                  <Text numberOfLines={1} className="text-sm font-t3-medium text-foreground">
+                    {group.name}
+                  </Text>
+                  <Text numberOfLines={1} className="text-xs text-foreground-muted">
+                    {gt`Group room`}
+                  </Text>
+                </View>
+                <SymbolView
+                  name="chevron.right"
+                  size={12}
+                  tintColorClassName="accent-chevron"
+                  type="monochrome"
+                />
+              </Pressable>
+            ))}
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={gt`Groups`}
-              accessibilityState={{ expanded: props.groups.open }}
-              onPress={props.groups.onToggle}
+              accessibilityLabel={gt`Group rooms`}
+              onPress={props.rooms.onOpenRooms}
               className="min-h-11 flex-row items-center gap-2 rounded-xl px-1 active:opacity-70"
             >
               <SymbolView
@@ -369,19 +416,18 @@ export function ChatsSection(props: {
                 tintColorClassName="accent-icon-muted"
                 type="monochrome"
               />
-              <Text className="text-xs font-t3-medium text-foreground-muted">{gt`Groups`}</Text>
-              <Text className="text-xs text-foreground-muted">{String(props.groups.count)}</Text>
-              <View className="flex-1" />
+              <Text className="min-w-0 flex-1 text-sm font-t3-medium text-foreground">
+                {props.rooms.groups.length === 0 ? gt`Create a group room` : gt`Manage rooms`}
+              </Text>
               <SymbolView
-                name={props.groups.open ? "chevron.up" : "chevron.down"}
+                name="chevron.right"
                 size={12}
-                tintColorClassName="accent-icon-muted"
+                tintColorClassName="accent-chevron"
                 type="monochrome"
               />
             </Pressable>
-            {props.groups.open ? props.groups.children : null}
           </View>
-        ) : null}
+        )}
       </View>
       {!moreOpen && !newChatOpen && !historyOpen && homeError !== null ? (
         <Notice tone="danger" message={homeError} />
@@ -475,7 +521,7 @@ export function ChatsSection(props: {
                   <Text className="text-xs font-t3-medium text-foreground-muted">
                     {gt`${{ role: segment.role }} · ${{ source: segment.source ?? "home" }}`}
                     {segment.occurredAt.length > 0
-                      ? ` · ${formatMoment(segment.occurredAt) ?? segment.occurredAt}`
+                      ? ` · ${formatMoment(segment.occurredAt, locale) ?? segment.occurredAt}`
                       : ""}
                   </Text>
                   <Text selectable className="text-sm text-foreground">

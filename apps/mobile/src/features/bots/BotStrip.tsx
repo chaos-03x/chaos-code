@@ -114,13 +114,7 @@ function BotChip(props: {
       ? gt`${{ name: props.bot.name }}, ${{ count: String(props.bot.needsYou) }} need you`
       : props.bot.name;
   const statusLabel =
-    props.bot.status === "paused"
-      ? gt`Paused`
-      : props.bot.working > 0
-        ? gt`Working`
-        : props.bot.pinned === true
-          ? gt`Pinned`
-          : gt`Bot`;
+    props.bot.status === "paused" ? gt`Paused` : props.bot.working > 0 ? gt`Working` : gt`Active`;
   return (
     <View className="flex-row items-center rounded-2xl border border-border bg-card pr-1 active:opacity-80">
       <Pressable
@@ -167,7 +161,7 @@ function BotChip(props: {
       </Pressable>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={gt`Bot info and settings for ${{ name: props.bot.name }}`}
+        accessibilityLabel={gt`Open bot workspace for ${{ name: props.bot.name }}`}
         hitSlop={8}
         onPress={props.onOpenInfo}
         className="min-h-11 min-w-11 items-center justify-center rounded-xl active:opacity-70"
@@ -244,9 +238,10 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
           accessibilityLabel={gt`New bot`}
           hitSlop={8}
           onPress={openCreate}
-          className="min-h-11 min-w-11 flex-row items-center justify-center rounded-full bg-subtle px-2 active:opacity-70"
+          className="min-h-11 flex-row items-center justify-center gap-1 rounded-full bg-subtle px-3 active:opacity-70"
         >
-          <SymbolView name="plus" size={15} tintColorClassName="accent-icon" />
+          <SymbolView name="plus" size={14} tintColorClassName="accent-icon" />
+          <Text className="text-xs font-t3-medium text-foreground">{gt`New bot`}</Text>
         </Pressable>
       </View>
 

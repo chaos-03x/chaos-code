@@ -23,7 +23,7 @@ import {
   botUndeliveredResultBody,
   botUndeliveredResultStateLabel,
 } from "@t3tools/client-runtime/bots";
-import { useGT, useMessages } from "gt-react-native";
+import { useGT, useLocale, useMessages } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 
@@ -43,9 +43,16 @@ function memoryRevisionKindLabel(kind: "write" | "undo", gt: ReturnType<typeof u
   return kind === "undo" ? gt`Undo` : gt`Saved`;
 }
 
-function formatRevisionTime(iso: string): string {
+function formatRevisionTime(iso: string, locale: string): string {
   const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
+  if (Number.isNaN(date.getTime())) return iso;
+  try {
+    return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(
+      date,
+    );
+  } catch {
+    return iso;
+  }
 }
 
 export function MemoryCard(props: {
@@ -54,6 +61,7 @@ export function MemoryCard(props: {
   readonly memory: MobileBotMemoryReturn;
 }) {
   const gt = useGT();
+  const locale = useLocale();
   const { memory } = props;
   const conflict = memory.conflict;
   return (
@@ -139,7 +147,7 @@ export function MemoryCard(props: {
                   {gt`v${{ revision: String(revision.revision) }} · ${{ kind: memoryRevisionKindLabel(revision.kind, gt) }}`}
                 </Text>
                 <Text className="text-xs text-foreground-muted">
-                  {formatRevisionTime(revision.createdAt)}
+                  {formatRevisionTime(revision.createdAt, locale)}
                 </Text>
                 {revision.revertedFromRevision !== null ? (
                   <Text className="text-xs text-foreground-muted">
@@ -172,6 +180,7 @@ export function HomeWriteIntentsCard(props: {
   readonly onRefresh: () => void;
 }) {
   const gt = useGT();
+  const locale = useLocale();
   const resolve = useMessages();
   const canOperate = useEnvironmentScope(props.localEnvironmentId, AuthOrchestrationOperateScope);
   const [busyIntentId, setBusyIntentId] = useState<string | null>(null);
@@ -419,7 +428,7 @@ export function HomeWriteIntentsCard(props: {
                   ) : null}
                   {unverified !== null ? <Notice tone="danger" message={unverified} /> : null}
                   <Text selectable className="text-xs text-foreground-muted">
-                    {gt`Updated: ${{ time: new Date(intent.updatedAt).toLocaleString() }}`}
+                    {gt`Updated: ${{ time: formatMoment(intent.updatedAt, locale) ?? intent.updatedAt }}`}
                   </Text>
                 </View>
               );
@@ -439,6 +448,7 @@ export function UndeliveredResultsCard(props: {
   readonly results: ReadonlyArray<BotUndeliveredResultView>;
 }) {
   const gt = useGT();
+  const locale = useLocale();
   return (
     <BotCard
       title={gt`Results that never arrived`}
@@ -466,7 +476,7 @@ export function UndeliveredResultsCard(props: {
                   <Chip size="small" label={botUndeliveredResultStateLabel(result.resultState)} />
                 </View>
                 <Text selectable className="text-xs text-foreground-muted">
-                  {formatMoment(result.updatedAt) ?? result.updatedAt}
+                  {formatMoment(result.updatedAt, locale) ?? result.updatedAt}
                 </Text>
                 {body === null ? (
                   <Text className="text-sm text-foreground-muted">
@@ -496,6 +506,7 @@ export function ActionsCard(props: {
   readonly onRecheck: MobileBotHomeReturn["recheckAction"];
 }) {
   const gt = useGT();
+  const locale = useLocale();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -548,7 +559,7 @@ export function ActionsCard(props: {
               </View>
               <Text selectable className="text-xs text-foreground-muted">
                 {gt`Attempt ${{ attempt: String(action.attemptNumber) }}`}
-                {` · ${formatMoment(action.updatedAt) ?? action.updatedAt}`}
+                {` · ${formatMoment(action.updatedAt, locale) ?? action.updatedAt}`}
               </Text>
               {action.lastError === null ? null : (
                 <Notice tone="danger" message={action.lastError} />

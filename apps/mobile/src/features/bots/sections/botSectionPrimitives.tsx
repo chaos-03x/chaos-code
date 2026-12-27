@@ -127,8 +127,15 @@ export function ToggleRow(props: {
   );
 }
 
-export function formatMoment(iso: string | null): string | null {
+export function formatMoment(iso: string | null, locale?: string): string | null {
   if (iso === null) return null;
   const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
+  if (Number.isNaN(date.getTime())) return iso;
+  try {
+    return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(
+      date,
+    );
+  } catch {
+    return date.toLocaleString();
+  }
 }
