@@ -29,6 +29,10 @@ const mocks = vi.hoisted(() => {
     useRealHooks: false,
     home: null as unknown,
     botList: null as unknown,
+    aggregatedBotList: null as unknown,
+    mobileBotsEnvironmentIds: [] as Array<EnvironmentId | null>,
+    botTemplatesEnvironmentIds: [] as Array<EnvironmentId | null>,
+    serverConfigByEnvironment: {} as Record<string, unknown>,
     botMemory: null as unknown,
     botTemplates: null as unknown,
     threadHandoff: {
@@ -77,6 +81,7 @@ const mocks = vi.hoisted(() => {
       readonly environmentId: string;
     }>,
     handlers: new Map<string, Handler>(),
+    turnItemsByThreadKey: {} as Record<string, ReadonlyArray<unknown>>,
     openThread: (target: unknown) => {
       state.threadOpens.push(target);
     },
@@ -99,13 +104,21 @@ function callsFor(method: string) {
 
 vi.mock("react-native", async () => {
   const React = await import("react");
-  const Slot = ({
-    children,
-    className,
-  }: {
-    readonly children?: ReactNode;
-    readonly className?: string;
-  }) => React.createElement("div", { "data-class": className }, children);
+  const Slot = React.forwardRef(
+    (
+      props: {
+        readonly children?: ReactNode;
+        readonly className?: string;
+        readonly testID?: string;
+      },
+      ref: React.Ref<unknown>,
+    ) =>
+      React.createElement(
+        "div",
+        { ref, "data-class": props.className, "data-testid": props.testID },
+        props.children,
+      ),
+  );
   const Pressable = ({
     children,
     accessibilityLabel,
@@ -115,6 +128,7 @@ vi.mock("react-native", async () => {
     onPress,
     className,
     style,
+    testID,
   }: {
     readonly children?: ReactNode;
     readonly accessibilityLabel?: string;
@@ -129,6 +143,7 @@ vi.mock("react-native", async () => {
     readonly onPress?: () => void;
     readonly className?: string;
     readonly style?: unknown;
+    readonly testID?: string;
   }) =>
     React.createElement(
       "div",
@@ -136,6 +151,7 @@ vi.mock("react-native", async () => {
         role: accessibilityRole ?? "button",
         tabIndex: 0,
         "aria-label": accessibilityLabel,
+        "data-testid": testID,
         "aria-expanded":
           accessibilityState?.expanded === undefined
             ? undefined
@@ -166,8 +182,12 @@ vi.mock("react-native", async () => {
           this.value = next;
         }
         stopAnimation() {}
+        interpolate() {
+          return 0;
+        }
       },
       View: Slot,
+      timing: () => ({ start: () => {}, stop: () => {} }),
       spring: () => ({ start: () => {} }),
     },
     Image: (props: { readonly testID?: string; readonly source?: unknown }) =>
@@ -555,13 +575,32 @@ vi.mock("../../state/workspace", () => ({
   useWorkspaceEnvironments: () => mocks.environments,
 }));
 
+vi.mock("../../state/use-thread-detail", () => ({
+  useQuietVisibleTurnItems: (
+    ref: { readonly environmentId?: unknown; readonly threadId?: unknown } | null,
+  ) =>
+    ref === null || ref === undefined
+      ? []
+      : (mocks.turnItemsByThreadKey[`${String(ref.environmentId)}:${String(ref.threadId)}`] ?? []),
+}));
+
 vi.mock("../../state/entities", () => ({
   useProjects: () => mocks.projects,
-  useEnvironmentServerConfig: () => mocks.serverConfig,
+  useEnvironmentServerConfig: (environmentId: EnvironmentId | null) => {
+    if (environmentId === null) return null;
+    const override = mocks.serverConfigByEnvironment[String(environmentId)];
+    return override === undefined ? mocks.serverConfig : override;
+  },
   useServerConfigs: () =>
     new Map(
-      (mocks.environments as ReadonlyArray<{ readonly environmentId: EnvironmentId }>).map(
-        (environment) => [environment.environmentId, mocks.serverConfig] as const,
+      (mocks.environments as ReadonlyArray<{ readonly environmentId: EnvironmentId }>).flatMap(
+        (environment) => {
+          const override = mocks.serverConfigByEnvironment[String(environment.environmentId)];
+          const config = override === undefined ? mocks.serverConfig : override;
+          return config === null || config === undefined
+            ? []
+            : [[environment.environmentId, config] as const];
+        },
       ),
     ),
 }));
@@ -686,12 +725,18 @@ vi.mock("./useMobileBots", async (importOriginal) => {
     ...actual,
     useBotHome: (...args: Parameters<typeof actual.useBotHome>) =>
       mocks.useRealHooks ? actual.useBotHome(...args) : mocks.home,
-    useMobileBots: (...args: Parameters<typeof actual.useMobileBots>) =>
-      mocks.useRealHooks ? actual.useMobileBots(...args) : mocks.botList,
+    useMobileBots: (...args: Parameters<typeof actual.useMobileBots>) => {
+      mocks.mobileBotsEnvironmentIds.push(args[0] ?? null);
+      return mocks.useRealHooks ? actual.useMobileBots(...args) : mocks.botList;
+    },
+    useMobileAggregatedBots: (...args: Parameters<typeof actual.useMobileAggregatedBots>) =>
+      mocks.useRealHooks ? actual.useMobileAggregatedBots(...args) : mocks.aggregatedBotList,
     useBotMemory: (...args: Parameters<typeof actual.useBotMemory>) =>
       mocks.useRealHooks ? actual.useBotMemory(...args) : mocks.botMemory,
-    useBotTemplates: (...args: Parameters<typeof actual.useBotTemplates>) =>
-      mocks.useRealHooks ? actual.useBotTemplates(...args) : mocks.botTemplates,
+    useBotTemplates: (...args: Parameters<typeof actual.useBotTemplates>) => {
+      mocks.botTemplatesEnvironmentIds.push(args[0] ?? null);
+      return mocks.useRealHooks ? actual.useBotTemplates(...args) : mocks.botTemplates;
+    },
     useThreadBotHandoff: (...args: Parameters<typeof actual.useThreadBotHandoff>) =>
       mocks.useRealHooks ? actual.useThreadBotHandoff(...args) : mocks.threadHandoff,
     resolveBotHomeThreadTarget: (...args: Parameters<typeof actual.resolveBotHomeThreadTarget>) =>
@@ -1139,6 +1184,10 @@ afterEach(async () => {
   mocks.canOperate = true;
   mocks.home = null;
   mocks.botList = null;
+  mocks.aggregatedBotList = null;
+  mocks.mobileBotsEnvironmentIds = [];
+  mocks.botTemplatesEnvironmentIds = [];
+  mocks.serverConfigByEnvironment = {};
   mocks.botMemory = null;
   mocks.botTemplates = null;
   mocks.resolveHomeTarget = async () => ({ ok: true as const, value: null });
@@ -1249,7 +1298,13 @@ describe("useBotHome RPC behavior", () => {
       title: "Side",
       threadId: ThreadId.make("thread-side"),
     });
-    const action = actionTrace(environmentId);
+    const action = actionTrace(environmentId, {
+      itemId: "item-1",
+      workerId: "worker-1",
+      delegationId: "delegation-1",
+      reportKind: "completed",
+      reportConfirmed: true,
+    });
     const wait = {
       waitId: "wait-1",
       botId: BOT_ID,
@@ -1350,6 +1405,13 @@ describe("useBotHome RPC behavior", () => {
     expect(latestHome?.bot?.name).toBe("Alpha");
     expect(latestHome?.sideChats.map((chat) => chat.chatId)).toEqual(["chat-side"]);
     expect(latestHome?.actions.map((row) => row.actionId)).toEqual(["action-1"]);
+    expect(latestHome?.actions[0]).toMatchObject({
+      itemId: "item-1",
+      workerId: "worker-1",
+      delegationId: "delegation-1",
+      reportKind: "completed",
+      reportConfirmed: true,
+    });
     expect(latestHome?.workers).toHaveLength(1);
     expect(latestHome?.workers[0]).toMatchObject({
       status: "running",
@@ -2906,6 +2968,14 @@ describe("folder, profile, connector and automation RPC behavior", () => {
     });
     expect(latestHome?.bot).toMatchObject({ pinned: true, folderId: "f-old", position: 2 });
 
+    await latestHome!.updateBotProfile({ name: "Alpha", mascot: "brand:star-c" });
+    await flushMicrotasks();
+    expect(callsFor("bots.update")[1]?.payload).toEqual({
+      botId: BOT_ID,
+      name: "Alpha",
+      mascot: "brand:star-c",
+    });
+
     await latestHome!.connectConnector({
       botId: String(BOT_ID),
       platform: " Telegram ",
@@ -2973,6 +3043,26 @@ function makeBotSummary(overrides: Partial<BotSummary> = {}): BotSummary {
     createdAt: SNAPSHOT_TIMESTAMP,
     updatedAt: SNAPSHOT_TIMESTAMP,
     ...overrides,
+  };
+}
+
+function makeSummaryView(bot: BotSummary) {
+  return {
+    bot: {
+      botId: String(bot.id),
+      name: bot.name,
+      status: bot.status,
+      templateId: bot.templateId ?? null,
+      mascot: bot.mascot ?? null,
+      createdAt: bot.createdAt,
+      updatedAt: bot.updatedAt,
+    },
+    now: {
+      needsYou: bot.needsYou,
+      working: bot.working,
+      needs: [],
+      passiveWaits: [],
+    },
   };
 }
 
@@ -3168,15 +3258,72 @@ function defaultEnvironments() {
   ];
 }
 
+function buildAggregatedBotListFixture(input: {
+  readonly botList?: Record<string, unknown>;
+  readonly environments: ReadonlyArray<unknown>;
+}) {
+  const botList = input.botList ?? {};
+  const environments = input.environments as ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly environmentLabel: string;
+    readonly isEnabled?: boolean;
+    readonly connectionState: string;
+  }>;
+  const target =
+    environments.find((environment) => environment.environmentId === ENVIRONMENT_ID) ??
+    environments[0];
+  const targetConfig =
+    target === undefined
+      ? mocks.serverConfig
+      : (mocks.serverConfigByEnvironment[String(target.environmentId)] ?? mocks.serverConfig);
+  const capabilities =
+    targetConfig === null || typeof targetConfig !== "object"
+      ? undefined
+      : (
+          targetConfig as {
+            readonly environment?: {
+              readonly capabilities?: { readonly bots?: boolean };
+            };
+          }
+        ).environment?.capabilities;
+  const supported =
+    target !== undefined && target.isEnabled !== false && capabilities?.bots === true;
+  const bots = (botList.bots as ReadonlyArray<BotSummary> | undefined) ?? [];
+  const entries =
+    supported && target !== undefined
+      ? bots.map((bot) => ({
+          environmentId: target.environmentId,
+          machineLabel: target.environmentLabel,
+          connected: target.connectionState === "connected",
+          bot,
+        }))
+      : [];
+  return {
+    supported,
+    entries,
+    bots: supported ? bots : [],
+    folders: botList.folders ?? [],
+    loading: botList.loading ?? false,
+    error: botList.error ?? null,
+    disabled: botList.disabled ?? false,
+    refresh: botList.refresh ?? (() => {}),
+    targetEnvironmentIds: supported && target !== undefined ? [target.environmentId] : [],
+    defaultCreateEnvironmentId: supported && target !== undefined ? target.environmentId : null,
+  };
+}
+
 function configureComponentMocks(
   input: {
     readonly home?: Record<string, unknown>;
     readonly botList?: Record<string, unknown>;
+    readonly aggregatedBotList?: Record<string, unknown>;
     readonly botMemory?: Record<string, unknown>;
     readonly templates?: ReadonlyArray<BotTemplateSummary>;
     readonly canOperate?: boolean;
     readonly environments?: ReadonlyArray<unknown>;
     readonly preparedConnection?: unknown;
+    readonly serverConfig?: unknown;
+    readonly serverConfigByEnvironment?: Record<string, unknown>;
   } = {},
 ) {
   mocks.useRealHooks = false;
@@ -3188,9 +3335,19 @@ function configureComponentMocks(
   mocks.environments = input.environments ?? defaultEnvironments();
   mocks.preparedConnection = input.preparedConnection ?? { _tag: "None" };
   mocks.projects = [];
-  mocks.serverConfig = {
+  mocks.serverConfig = input.serverConfig ?? {
     providers: [],
     environment: { capabilities: { bots: true } },
+  };
+  mocks.serverConfigByEnvironment = input.serverConfigByEnvironment ?? {};
+  mocks.mobileBotsEnvironmentIds = [];
+  mocks.botTemplatesEnvironmentIds = [];
+  mocks.aggregatedBotList = {
+    ...buildAggregatedBotListFixture({
+      botList: input.botList,
+      environments: mocks.environments,
+    }),
+    ...input.aggregatedBotList,
   };
 }
 
@@ -3348,10 +3505,169 @@ describe("mobile bots strip render behavior", () => {
     );
     expect(empty.host.querySelector('[data-testid="chaos-brand-mascot-empty"]')).not.toBeNull();
   });
+
+  it("aggregates bots across all Bot-capable Chaos environments and opens each on its own environment", async () => {
+    mocks.useRealHooks = true;
+    const envA = nextEnvironmentId();
+    const envB = nextEnvironmentId();
+    const officialEnv = nextEnvironmentId();
+    mocks.environments = [
+      {
+        environmentId: envA,
+        environmentLabel: "Studio Mac",
+        isEnabled: true,
+        connectionState: "connected",
+      },
+      {
+        environmentId: officialEnv,
+        environmentLabel: "Official Server",
+        isEnabled: true,
+        connectionState: "connected",
+      },
+      {
+        environmentId: envB,
+        environmentLabel: "Laptop",
+        isEnabled: true,
+        connectionState: "connected",
+      },
+    ];
+    mocks.serverConfigByEnvironment = {
+      [String(envA)]: { providers: [], environment: { capabilities: { bots: true } } },
+      [String(officialEnv)]: { providers: [], environment: { capabilities: {} } },
+      [String(envB)]: { providers: [], environment: { capabilities: { bots: true } } },
+    };
+    setHandler("bots.summaries.list", (_payload, environmentId) => {
+      if (environmentId === String(envA)) {
+        return {
+          summaries: [
+            makeSummaryView(makeBotSummary({ id: BotId.make("bot-alpha"), name: "Alpha" })),
+            makeSummaryView(
+              makeBotSummary({
+                id: BotId.make("bot-shared"),
+                name: "Shared",
+                updatedAt: "2026-12-20T00:00:00.000Z",
+              }),
+            ),
+          ],
+        };
+      }
+      if (environmentId === String(envB)) {
+        return {
+          summaries: [
+            makeSummaryView(makeBotSummary({ id: BotId.make("bot-beta"), name: "Beta" })),
+            makeSummaryView(
+              makeBotSummary({
+                id: BotId.make("bot-shared"),
+                name: "Shared",
+                updatedAt: "2026-12-25T00:00:00.000Z",
+              }),
+            ),
+          ],
+        };
+      }
+      throw new Error(`Unexpected bot summaries read for ${environmentId}`);
+    });
+    setHandler("bots.folders.list", () => ({ folders: [] }));
+    setHandler("bots.changes.list", () => ({
+      latestSeq: 0,
+      changes: [],
+      resetRequired: false,
+    }));
+    setHandler("bots.get", (payload, environmentId) => {
+      const botId = (payload as { readonly botId: BotId }).botId;
+      const envId = EnvironmentId.make(environmentId);
+      if (String(botId) === "bot-beta") {
+        return {
+          homeChat: makeChat(envId, {
+            botId,
+            environmentId: null,
+            threadId: null,
+            locationState: "preparing",
+          }),
+        };
+      }
+      return {
+        homeChat: makeChat(envId, {
+          botId,
+          threadId: ThreadId.make(`thread-${String(botId)}`),
+        }),
+      };
+    });
+
+    const mounted = await mount(createElement(BotStrip, { environmentId: null }));
+    await mounted.flush();
+    const summaryCalls = callsFor("bots.summaries.list");
+    expect(summaryCalls.map((call) => call.environmentId).sort()).toEqual(
+      [String(envA), String(envB)].sort(),
+    );
+    expect(summaryCalls.some((call) => call.environmentId === String(officialEnv))).toBe(false);
+    expect(mounted.host.textContent).toContain("Alpha");
+    expect(mounted.host.textContent).toContain("Beta");
+    expect(mounted.host.textContent).toContain("Shared");
+    expect(mounted.host.textContent).not.toContain("Official Server");
+    expect(mounted.host.textContent).toContain("Studio Mac");
+    expect(mounted.host.textContent).toContain("Laptop");
+    expect(
+      allInteractive(mounted.host).filter(
+        (element) => element.getAttribute("aria-label") === "Shared",
+      ),
+    ).toHaveLength(1);
+
+    await click(byLabel(mounted.host, "Alpha"));
+    expect(mocks.threadOpens.at(-1)).toEqual({
+      environmentId: String(envA),
+      threadId: "thread-bot-alpha",
+    });
+    await click(byLabel(mounted.host, "Beta"));
+    expect(mocks.navigations.at(-1)).toEqual({
+      name: "BotHome",
+      params: { botId: "bot-beta", environmentId: String(envB) },
+    });
+    await click(byLabel(mounted.host, "Shared"));
+    expect(mocks.threadOpens.at(-1)).toEqual({
+      environmentId: String(envB),
+      threadId: "thread-bot-shared",
+    });
+    await click(byLabel(mounted.host, "New bot"));
+    expect(mocks.navigations.at(-1)).toEqual({
+      name: "BotCreate",
+      params: { environmentId: String(envA) },
+    });
+  });
+
+  it("keeps single-machine BotStrip chips clean without a machine label", async () => {
+    mocks.useRealHooks = true;
+    const envA = nextEnvironmentId();
+    mocks.environments = [
+      {
+        environmentId: envA,
+        environmentLabel: "Studio Mac",
+        isEnabled: true,
+        connectionState: "connected",
+      },
+    ];
+    mocks.serverConfigByEnvironment = {
+      [String(envA)]: { providers: [], environment: { capabilities: { bots: true } } },
+    };
+    setHandler("bots.summaries.list", () => ({
+      summaries: [makeSummaryView(makeBotSummary({ id: BotId.make("bot-alpha"), name: "Alpha" }))],
+    }));
+    setHandler("bots.folders.list", () => ({ folders: [] }));
+    setHandler("bots.changes.list", () => ({
+      latestSeq: 0,
+      changes: [],
+      resetRequired: false,
+    }));
+
+    const mounted = await mount(createElement(BotStrip, { environmentId: null }));
+    await mounted.flush();
+    expect(mounted.host.textContent).toContain("Alpha");
+    expect(mounted.host.textContent).not.toContain("Studio Mac");
+  });
 });
 
 describe("BotCreateScreen render behavior", () => {
-  it("renders purpose, avatar, model, run on, project and collapsed advanced time zone", async () => {
+  it("renders purpose, avatar, model, run on, and collapsed advanced focus projects without a time zone field", async () => {
     const createBot = vi.fn(async () => ({
       ok: true as const,
       value: {
@@ -3382,7 +3698,8 @@ describe("BotCreateScreen render behavior", () => {
     );
     expect(mounted.host.textContent).toContain("Model");
     expect(mounted.host.textContent).toContain("Run on");
-    expect(mounted.host.textContent).toContain("Project");
+    expect(mounted.host.textContent).not.toContain("Focus projects (optional)");
+    expect(mounted.host.textContent).not.toContain("Time zone");
     expect(mounted.host.textContent).not.toContain("Who is this bot & what is it responsible for?");
     expect(mounted.host.textContent).not.toContain("What should this bot look after?");
 
@@ -3399,7 +3716,9 @@ describe("BotCreateScreen render behavior", () => {
     expect(inputByLabel(mounted.host, "Bot time zone")).toBeNull();
     await click(advanced);
     expect(byLabel(mounted.host, "Advanced").getAttribute("aria-expanded")).toBe("true");
-    expect(inputByLabel(mounted.host, "Bot time zone")?.value).toBe(deviceTimeZone());
+    expect(mounted.host.textContent).toContain("Focus projects (optional)");
+    expect(mounted.host.textContent).not.toContain("Time zone");
+    expect(inputByLabel(mounted.host, "Bot time zone")).toBeNull();
 
     const createButton = byText(mounted.host, "Create bot");
     expect(isDisabledControl(createButton)).toBe(true);
@@ -3429,6 +3748,219 @@ describe("BotCreateScreen render behavior", () => {
       name: "Thread",
       params: { environmentId: String(ENVIRONMENT_ID), threadId: String(THREAD_ID) },
     });
+  });
+
+  it("submits brand:star-c from the pinned Chaos · Star-C preset without a time zone input", async () => {
+    const createBot = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        bot: workspaceSnapshot(ENVIRONMENT_ID).bot,
+        homeChat: makeChat(ENVIRONMENT_ID),
+      },
+    }));
+    configureComponentMocks({ botList: { createBot } });
+    const mounted = await mount(
+      createElement(BotCreateScreen, {
+        route: {
+          key: "BotCreate",
+          name: "BotCreate",
+          params: { environmentId: String(ENVIRONMENT_ID) },
+        },
+      } as unknown as Parameters<typeof BotCreateScreen>[0]),
+    );
+
+    const preset = byLabel(mounted.host, "Chaos · Star-C");
+    expect(preset.getAttribute("role")).toBe("radio");
+    expect(preset.getAttribute("data-testid")).toBe("bot-create-mascot-star-c");
+    expect(preset.getAttribute("aria-selected")).toBe("false");
+    expect(preset.getAttribute("data-class")).toContain("min-h-11");
+    expect(preset.getAttribute("data-class")).toContain("min-w-11");
+    const ceramic = byLabel(mounted.host, "Ceramic");
+    expect(
+      Boolean(preset.compareDocumentPosition(ceramic) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+
+    await click(preset);
+    expect(byLabel(mounted.host, "Chaos · Star-C").getAttribute("aria-selected")).toBe("true");
+    expect(byLabel(mounted.host, "Ceramic").getAttribute("aria-selected")).toBe("false");
+
+    await click(byLabel(mounted.host, "Plush"));
+    expect(byLabel(mounted.host, "Chaos · Star-C").getAttribute("aria-selected")).toBe("false");
+    expect(byLabel(mounted.host, "Plush").getAttribute("aria-selected")).toBe("true");
+
+    await click(byLabel(mounted.host, "Chaos · Star-C"));
+    await click(byLabel(mounted.host, "Cloud Pebble"));
+    expect(byLabel(mounted.host, "Chaos · Star-C").getAttribute("aria-selected")).toBe("false");
+    expect(byLabel(mounted.host, "Ceramic").getAttribute("aria-selected")).toBe("true");
+
+    await click(byLabel(mounted.host, "Chaos · Star-C"));
+    await click(byLabel(mounted.host, "Mint Celadon"));
+    expect(byLabel(mounted.host, "Chaos · Star-C").getAttribute("aria-selected")).toBe("false");
+
+    await click(byLabel(mounted.host, "Chaos · Star-C"));
+    expect(byLabel(mounted.host, "Chaos · Star-C").getAttribute("aria-selected")).toBe("true");
+
+    await changeInput(inputByLabel(mounted.host, "Bot name"), "Star bot");
+    await click(byLabel(mounted.host, "Advanced"));
+    expect(mounted.host.textContent).toContain("Focus projects (optional)");
+    expect(mounted.host.textContent).not.toContain("Time zone");
+    expect(inputByLabel(mounted.host, "Bot time zone")).toBeNull();
+
+    await click(byText(mounted.host, "Create bot"));
+    await mounted.flush();
+    expect(createBot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "Star bot",
+        mascot: "brand:star-c",
+        timeZone: deviceTimeZone(),
+      }),
+    );
+  });
+
+  it("filters machine choices to Bot-capable servers and targets the selected machine", async () => {
+    const createBot = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        bot: workspaceSnapshot(ENVIRONMENT_ID).bot,
+        homeChat: makeChat(ENVIRONMENT_ID),
+      },
+    }));
+    const officialEnv = EnvironmentId.make("environment:official");
+    const disabledEnv = EnvironmentId.make("environment:disabled-bots");
+    configureComponentMocks({
+      botList: { createBot },
+      environments: [
+        {
+          environmentId: ENVIRONMENT_ID,
+          environmentLabel: "Studio Mac",
+          isEnabled: true,
+          connectionState: "connected",
+        },
+        {
+          environmentId: officialEnv,
+          environmentLabel: "Official Server",
+          isEnabled: true,
+          connectionState: "connected",
+        },
+        {
+          environmentId: OTHER_ENVIRONMENT_ID,
+          environmentLabel: "Laptop",
+          isEnabled: true,
+          connectionState: "disconnected",
+        },
+        {
+          environmentId: disabledEnv,
+          environmentLabel: "Disabled Mac",
+          isEnabled: false,
+          connectionState: "connected",
+        },
+      ],
+      serverConfigByEnvironment: {
+        [String(ENVIRONMENT_ID)]: {
+          providers: [],
+          environment: { capabilities: { bots: true } },
+        },
+        [String(officialEnv)]: { providers: [], environment: { capabilities: {} } },
+        [String(OTHER_ENVIRONMENT_ID)]: {
+          providers: [],
+          environment: { capabilities: { bots: true } },
+        },
+        [String(disabledEnv)]: {
+          providers: [],
+          environment: { capabilities: { bots: true } },
+        },
+      },
+    });
+    const mounted = await mount(
+      createElement(BotCreateScreen, {
+        route: {
+          key: "BotCreate",
+          name: "BotCreate",
+          params: { environmentId: String(ENVIRONMENT_ID) },
+        },
+      } as unknown as Parameters<typeof BotCreateScreen>[0]),
+    );
+
+    expect(rowForText(mounted.host, "Run on", { mustContain: "Studio Mac" })).toBeDefined();
+    expect(mounted.host.textContent).toContain("Laptop");
+    expect(mounted.host.textContent).not.toContain("Official Server");
+    expect(mounted.host.textContent).not.toContain("Disabled Mac");
+    expect(mocks.mobileBotsEnvironmentIds.at(-1)).toBe(ENVIRONMENT_ID);
+    expect(mocks.botTemplatesEnvironmentIds.at(-1)).toBe(ENVIRONMENT_ID);
+
+    await click(byText(mounted.host, "Laptop"));
+    expect(rowForText(mounted.host, "Run on", { mustContain: "Laptop" })).toBeDefined();
+    expect(mocks.mobileBotsEnvironmentIds.at(-1)).toBe(OTHER_ENVIRONMENT_ID);
+    expect(mocks.botTemplatesEnvironmentIds.at(-1)).toBe(OTHER_ENVIRONMENT_ID);
+
+    await changeInput(inputByLabel(mounted.host, "Bot name"), "Remote bot");
+    await click(byText(mounted.host, "Create bot"));
+    await mounted.flush();
+    expect(createBot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "Remote bot",
+        defaultMachine: String(OTHER_ENVIRONMENT_ID),
+      }),
+    );
+  });
+
+  it("hides the machine row when only one Bot-capable environment exists", async () => {
+    const createBot = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        bot: workspaceSnapshot(ENVIRONMENT_ID).bot,
+        homeChat: makeChat(ENVIRONMENT_ID),
+      },
+    }));
+    const officialEnv = EnvironmentId.make("environment:official");
+    configureComponentMocks({
+      botList: { createBot },
+      environments: [
+        {
+          environmentId: ENVIRONMENT_ID,
+          environmentLabel: "Studio Mac",
+          isEnabled: true,
+          connectionState: "connected",
+        },
+        {
+          environmentId: officialEnv,
+          environmentLabel: "Official Server",
+          isEnabled: true,
+          connectionState: "connected",
+        },
+      ],
+      serverConfigByEnvironment: {
+        [String(ENVIRONMENT_ID)]: {
+          providers: [],
+          environment: { capabilities: { bots: true } },
+        },
+        [String(officialEnv)]: { providers: [], environment: { capabilities: {} } },
+      },
+    });
+    const mounted = await mount(
+      createElement(BotCreateScreen, {
+        route: {
+          key: "BotCreate",
+          name: "BotCreate",
+          params: { environmentId: String(ENVIRONMENT_ID) },
+        },
+      } as unknown as Parameters<typeof BotCreateScreen>[0]),
+    );
+
+    expect(mounted.host.textContent).not.toContain("Run on");
+    expect(mounted.host.textContent).not.toContain("Official Server");
+    expect(mocks.mobileBotsEnvironmentIds.at(-1)).toBe(ENVIRONMENT_ID);
+    expect(mocks.botTemplatesEnvironmentIds.at(-1)).toBe(ENVIRONMENT_ID);
+
+    await changeInput(inputByLabel(mounted.host, "Bot name"), "Local bot");
+    await click(byText(mounted.host, "Create bot"));
+    await mounted.flush();
+    expect(createBot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "Local bot",
+        defaultMachine: String(ENVIRONMENT_ID),
+      }),
+    );
   });
 });
 
@@ -4765,8 +5297,8 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
   it("hides the bots strip and skips bot queries when capabilities.bots is false", async () => {
     configureComponentMocks({
       botList: { bots: [makeBotSummary()], folders: [] },
+      serverConfig: { environment: { capabilities: { bots: false } } },
     });
-    mocks.serverConfig = { environment: { capabilities: { bots: false } } };
     const mounted = await mount(createElement(BotStrip, { environmentId: ENVIRONMENT_ID }));
     expect(mounted.host.textContent ?? "").not.toContain("Bots");
     expect(mounted.host.textContent ?? "").not.toContain("Alpha");
@@ -4872,6 +5404,61 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
     expect(createBot).toHaveBeenLastCalledWith(
       expect.objectContaining({ mascot: "plush:cloud:celadon" }),
     );
+  });
+
+  it("saves brand:star-c from Settings through bots.update", async () => {
+    resetRpc();
+    const environmentId = nextEnvironmentId();
+    installDefaultHomeHandlers(environmentId);
+    configureComponentMocks({ canOperate: true });
+    mocks.useRealHooks = true;
+    setHandler("bots.summaries.list", () => ({ summaries: [] }));
+    setHandler("bots.folders.list", () => ({ folders: [] }));
+    setHandler("bots.templates.list", () => ({ templates: [] }));
+    setHandler("bots.templates.listCustom", () => ({ templates: [] }));
+    setHandler("bots.homeFile.read", (payload) => ({
+      botId: BOT_ID,
+      path: (payload as { readonly path: string }).path,
+      revision: 1,
+      content: "",
+      updatedAt: SNAPSHOT_TIMESTAMP,
+    }));
+    setHandler("bots.memoryRevisions.list", () => ({ revisions: [] }));
+    setHandler("bots.automations.listRuns", () => ({ runs: [] }));
+    setHandler("bots.update", (payload) => {
+      const input = payload as { readonly botId: BotId; readonly mascot?: string | null };
+      return {
+        bot: {
+          ...workspaceSnapshot(environmentId).bot,
+          botId: String(input.botId),
+          mascot: input.mascot ?? null,
+        },
+      };
+    });
+    const mounted = await mount(
+      createElement(BotHomeScreen, {
+        route: {
+          key: "BotHome",
+          name: "BotHome",
+          params: { botId: String(BOT_ID), environmentId: String(environmentId) },
+        },
+      } as unknown as Parameters<typeof BotHomeScreen>[0]),
+    );
+    await mounted.flush();
+    await click(byLabel(mounted.host, "Settings & Diagnostics"));
+    const card = cardForText(mounted.host, "Profile & Appearance");
+    const starC = card.querySelector('[data-testid="bot-settings-mascot-star-c"]');
+    expect(starC).not.toBeNull();
+    await click(starC);
+    const save = buttonsByText(card, "Save")[0];
+    expect(save).toBeDefined();
+    await click(save);
+    await mounted.flush();
+    expect(callsFor("bots.update")[0]?.payload).toEqual({
+      botId: BOT_ID,
+      name: "Alpha",
+      mascot: "brand:star-c",
+    });
   });
 
   it("renders personal template saving in Bot Home settings", async () => {

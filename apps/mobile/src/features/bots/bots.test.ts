@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts/rpc";
 import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import {
   BotMascotEventCoordinator,
   applyBotSnapshotUpdate,
@@ -43,6 +44,27 @@ import {
   suggestionLinkLabel,
   type BotShellState,
 } from "@t3tools/client-runtime/bots";
+import { it as effectIt } from "@effect/vitest";
+import { RemoteEnvironmentAuthorization } from "@t3tools/client-runtime/authorization";
+import {
+  BearerConnectionProfile,
+  BearerConnectionTarget,
+  ConnectionTransientError,
+  CredentialStore,
+  EnvironmentRegistry,
+  EnvironmentSupervisor,
+  RelayConnectionTarget,
+  SshConnectionTarget,
+  type ConnectionCatalogEntry,
+  type ConnectionRoute,
+  type ConnectionTarget,
+  type PreparedConnection,
+} from "@t3tools/client-runtime/connection";
+import { ClientCapabilities } from "@t3tools/client-runtime/platform";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 vi.hoisted(() => {
@@ -72,6 +94,10 @@ vi.mock("../../state/entities", () => ({
     environment: { capabilities: { bots: true } },
   }),
   useServerConfigs: () => new Map(),
+}));
+
+vi.mock("../../state/use-thread-detail", () => ({
+  useQuietVisibleTurnItems: () => [],
 }));
 
 import {
@@ -214,9 +240,12 @@ import {
   completeBotMoveIfCurrent,
   createBotRpcClientPool,
   createThreadBotProbeCache,
+  freshBotSocketAuthorization,
   loadBotHomeSnapshot,
   normalizeBotRpcSocketUrl,
+  orderBotConnectionRoutes,
   preferredRecordedHomeMachineId,
+  resolveBotCapableEnvironments,
   resolveBotHomeThreadTarget,
   resolveBotThreadHomeTarget,
 } from "./useMobileBots";
@@ -1132,6 +1161,88 @@ describe("bot environment resolution with mixed official and Chaos servers", () 
   });
 });
 
+describe("bot-capable environment resolution for aggregated bots", () => {
+  const OFFICIAL_ENVIRONMENT_ID = EnvironmentId.make("environment:official");
+  const DISABLED_ENVIRONMENT_ID = EnvironmentId.make("environment:disabled");
+  const configFor = (bots?: boolean) =>
+    ({
+      environment: { capabilities: bots === undefined ? {} : { bots } },
+    }) as unknown as ServerConfig;
+  const environments = [
+    {
+      environmentId: ENVIRONMENT_ID,
+      environmentLabel: "Studio Mac",
+      connectionState: "connected",
+      isEnabled: true,
+    },
+    {
+      environmentId: OFFICIAL_ENVIRONMENT_ID,
+      environmentLabel: "Official Server",
+      connectionState: "connected",
+      isEnabled: true,
+    },
+    {
+      environmentId: OTHER_ENVIRONMENT_ID,
+      environmentLabel: "Laptop",
+      connectionState: "disconnected",
+      isEnabled: true,
+    },
+    {
+      environmentId: DISABLED_ENVIRONMENT_ID,
+      environmentLabel: "Disabled Mac",
+      connectionState: "connected",
+      isEnabled: false,
+    },
+  ];
+  const serverConfigs = new Map<EnvironmentId, ServerConfig>([
+    [ENVIRONMENT_ID, configFor(true)],
+    [OFFICIAL_ENVIRONMENT_ID, configFor(undefined)],
+    [OTHER_ENVIRONMENT_ID, configFor(true)],
+    [DISABLED_ENVIRONMENT_ID, configFor(true)],
+  ]);
+
+  it("returns every enabled Bot-capable environment for all-environments selection", () => {
+    expect(
+      resolveBotCapableEnvironments({
+        selectedEnvironmentId: null,
+        environments,
+        serverConfigs,
+      }).map((environment) => String(environment.environmentId)),
+    ).toEqual([String(ENVIRONMENT_ID), String(OTHER_ENVIRONMENT_ID)]);
+  });
+
+  it("keeps an explicit selection scoped to that enabled Bot-capable environment", () => {
+    expect(
+      resolveBotCapableEnvironments({
+        selectedEnvironmentId: OTHER_ENVIRONMENT_ID,
+        environments,
+        serverConfigs,
+      }).map((environment) => String(environment.environmentId)),
+    ).toEqual([String(OTHER_ENVIRONMENT_ID)]);
+    expect(
+      resolveBotCapableEnvironments({
+        selectedEnvironmentId: OFFICIAL_ENVIRONMENT_ID,
+        environments,
+        serverConfigs,
+      }),
+    ).toEqual([]);
+    expect(
+      resolveBotCapableEnvironments({
+        selectedEnvironmentId: DISABLED_ENVIRONMENT_ID,
+        environments,
+        serverConfigs,
+      }),
+    ).toEqual([]);
+    expect(
+      resolveBotCapableEnvironments({
+        selectedEnvironmentId: EnvironmentId.make("environment:unknown"),
+        environments,
+        serverConfigs,
+      }),
+    ).toEqual([]);
+  });
+});
+
 describe("bot native chat thread binding", () => {
   it("reads the real thread binding, or the state it is stuck in", () => {
     expect(
@@ -1927,6 +2038,247 @@ describe("pooled mobile bot RPC transport", () => {
       ),
     );
   });
+});
+
+const LAN_HTTP_BASE_URL = "http://10.1.0.4:3773/";
+const LAN_WS_BASE_URL = "ws://10.1.0.4:3773/ws";
+
+type RemoteAuthorizer = Partial<
+  Pick<
+    RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"],
+    "authorizeBearer" | "authorizeDpop" | "authorizeDirectDpop"
+  >
+>;
+
+const authorizationLayer = Effect.fn("TestBotAuthorization.layer")(function* (input: {
+  readonly entry: ConnectionCatalogEntry;
+  readonly preparedTarget?: ConnectionTarget;
+  readonly remote?: RemoteAuthorizer;
+}) {
+  const entries = yield* SubscriptionRef.make<ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>>(
+    new Map([[ENVIRONMENT_ID, input.entry]]),
+  );
+  const prepared = yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(
+    input.preparedTarget === undefined
+      ? Option.none()
+      : Option.some({
+          environmentId: ENVIRONMENT_ID,
+          label: input.preparedTarget.label,
+          httpBaseUrl: LAN_HTTP_BASE_URL,
+          socketUrl: LAN_WS_BASE_URL,
+          httpAuthorization: null,
+          target: input.preparedTarget,
+        }),
+  );
+  const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+    target: input.entry.target,
+    prepared,
+  } as EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+  const registry = {
+    entries,
+    run: <A, E, R>(_environmentId: EnvironmentId, effect: Effect.Effect<A, E, R>) =>
+      Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+  } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"];
+  const unexpected = () =>
+    Effect.fail(
+      new ConnectionTransientError({
+        reason: "transport",
+        detail: "Unexpected authorization call.",
+      }),
+    );
+  const remote = {
+    authorizeBearer: unexpected,
+    authorizeDpop: unexpected,
+    authorizeDirectDpop: unexpected,
+    ...input.remote,
+  } as unknown as RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"];
+  return Layer.mergeAll(
+    Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry),
+    Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, remote),
+    Layer.succeed(
+      ClientCapabilities.PrimaryEnvironmentAuth,
+      ClientCapabilities.PrimaryEnvironmentAuth.of({
+        bearerToken: Effect.succeedNone,
+      }),
+    ),
+    Layer.succeed(
+      ClientCapabilities.ClientPresentation,
+      {} as unknown as ClientCapabilities.ClientPresentation["Service"],
+    ),
+    Layer.succeed(
+      CredentialStore.ConnectionCredentialStore,
+      CredentialStore.ConnectionCredentialStore.of({
+        get: () => Effect.succeedNone,
+        put: () => Effect.void,
+        remove: () => Effect.void,
+      }),
+    ),
+  );
+});
+
+describe("mobile bot connection route selection", () => {
+  const lanTarget = new BearerConnectionTarget({
+    environmentId: ENVIRONMENT_ID,
+    label: "tx-dev",
+    connectionId: "connection-lan",
+  });
+  const lanProfile = new BearerConnectionProfile({
+    connectionId: "connection-lan",
+    environmentId: ENVIRONMENT_ID,
+    label: "tx-dev",
+    httpBaseUrl: LAN_HTTP_BASE_URL,
+    wsBaseUrl: LAN_WS_BASE_URL,
+    authorization: "t3-connect",
+  });
+  const lanRoute: ConnectionRoute = { target: lanTarget, profile: Option.some(lanProfile) };
+  const relayTarget = new RelayConnectionTarget({
+    environmentId: ENVIRONMENT_ID,
+    label: "tx-dev",
+  });
+  const relayRoute: ConnectionRoute = { target: relayTarget, profile: Option.none() };
+  const sshTarget = new SshConnectionTarget({
+    environmentId: ENVIRONMENT_ID,
+    label: "tx-dev",
+    connectionId: "connection-ssh",
+  });
+  const lanEntry: ConnectionCatalogEntry = {
+    target: lanTarget,
+    profile: Option.some(lanProfile),
+    alternateRoutes: [relayRoute],
+    enabled: true,
+  };
+  const relayAuthorization = {
+    environmentId: ENVIRONMENT_ID,
+    label: "tx-dev",
+    httpBaseUrl: "https://relay.example.test/",
+    socketUrl: "wss://relay.example.test/ws?wsTicket=relay-ticket",
+    socketHeaders: { authorization: "Bearer relay-token" },
+    httpAuthorization: {
+      _tag: "Dpop" as const,
+      accessToken: "relay-access-token",
+      expiresAtEpochMs: 1,
+    },
+  };
+
+  it("orders the prepared Relay route ahead of an unreachable LAN target", () => {
+    const ordered = orderBotConnectionRoutes(lanEntry, relayTarget);
+    expect(ordered.map((route) => route.target._tag)).toEqual([
+      "RelayConnectionTarget",
+      "BearerConnectionTarget",
+    ]);
+    expect(ordered[0]?.target).toBe(relayTarget);
+    expect(ordered[1]?.target).toBe(lanTarget);
+    expect(orderBotConnectionRoutes(lanEntry, lanTarget)).toEqual([lanRoute, relayRoute]);
+    expect(orderBotConnectionRoutes(lanEntry, undefined)).toEqual([lanRoute, relayRoute]);
+
+    const tailnetTarget = new BearerConnectionTarget({
+      environmentId: ENVIRONMENT_ID,
+      label: "tx-dev",
+      connectionId: "connection-tailnet",
+    });
+    const tailnetRoute: ConnectionRoute = { target: tailnetTarget, profile: Option.none() };
+    const threeRoutes: ConnectionCatalogEntry = {
+      ...lanEntry,
+      alternateRoutes: [relayRoute, tailnetRoute],
+    };
+    expect(
+      orderBotConnectionRoutes(threeRoutes, tailnetTarget).map((route) => route.target),
+    ).toEqual([tailnetTarget, lanTarget, relayTarget]);
+  });
+
+  effectIt.effect("authorizes the active prepared route before entry.target", () =>
+    Effect.gen(function* () {
+      const calls: Array<unknown> = [];
+      const layer = yield* authorizationLayer({
+        entry: lanEntry,
+        preparedTarget: relayTarget,
+        remote: {
+          authorizeDpop: (input) => {
+            calls.push(input);
+            return Effect.succeed(relayAuthorization);
+          },
+        },
+      });
+      const authorized = yield* freshBotSocketAuthorization(ENVIRONMENT_ID).pipe(
+        Effect.provide(layer),
+      );
+      expect(calls).toEqual([{ expectedEnvironmentId: ENVIRONMENT_ID }]);
+      expect(authorized.socketUrl.startsWith("wss://relay.example.test/ws?")).toBe(true);
+      expect(authorized.socketUrl).toContain("wsTicket=relay-ticket");
+      expect(authorized.socketHeaders).toEqual({ authorization: "Bearer relay-token" });
+    }),
+  );
+
+  effectIt.effect("falls back to the alternate Relay route when the LAN target times out", () =>
+    Effect.gen(function* () {
+      const calls: Array<{
+        readonly expectedEnvironmentId: EnvironmentId;
+        readonly directEndpoint?: {
+          readonly httpBaseUrl: string;
+          readonly wsBaseUrl: string;
+        };
+      }> = [];
+      const layer = yield* authorizationLayer({
+        entry: lanEntry,
+        remote: {
+          authorizeDpop: (input) => {
+            calls.push(input);
+            if (input.directEndpoint !== undefined) {
+              return Effect.fail(
+                new ConnectionTransientError({
+                  reason: "timeout",
+                  detail: "http://10.1.0.4:3773/.well-known/t3/environment timed out after 3000ms",
+                }),
+              );
+            }
+            return Effect.succeed(relayAuthorization);
+          },
+        },
+      });
+      const authorized = yield* freshBotSocketAuthorization(ENVIRONMENT_ID).pipe(
+        Effect.provide(layer),
+      );
+      expect(calls).toEqual([
+        {
+          expectedEnvironmentId: ENVIRONMENT_ID,
+          directEndpoint: {
+            httpBaseUrl: LAN_HTTP_BASE_URL,
+            wsBaseUrl: LAN_WS_BASE_URL,
+          },
+        },
+        { expectedEnvironmentId: ENVIRONMENT_ID },
+      ]);
+      expect(authorized.socketUrl.startsWith("wss://relay.example.test/ws?")).toBe(true);
+      expect(authorized.socketUrl).toContain("wsTicket=relay-ticket");
+      expect(authorized.socketUrl).toContain("orchestrationProtocol=");
+      expect(authorized.socketHeaders).toEqual({ authorization: "Bearer relay-token" });
+    }),
+  );
+
+  effectIt.effect("reports a transport failure instead of an SSH-unsupported route error", () =>
+    Effect.gen(function* () {
+      const relayFailure = new ConnectionTransientError({
+        reason: "timeout",
+        detail: "The Relay route timed out.",
+      });
+      const layer = yield* authorizationLayer({
+        entry: {
+          target: sshTarget,
+          profile: Option.none(),
+          alternateRoutes: [relayRoute],
+          enabled: true,
+        },
+        remote: {
+          authorizeDpop: () => Effect.fail(relayFailure),
+        },
+      });
+      const failure = yield* freshBotSocketAuthorization(ENVIRONMENT_ID).pipe(
+        Effect.provide(layer),
+        Effect.flip,
+      );
+      expect(failure).toBe(relayFailure);
+    }),
+  );
 });
 
 function actionTrace(overrides: Partial<BotActionTraceView> = {}): BotActionTraceView {
@@ -3494,6 +3846,35 @@ describe("R4 visual schedules, proactive upkeep, write-only credentials and fold
     expect(buildBotProfileUpdatePayload({ botId: "bot-1", position: -1 })).toMatchObject({
       ok: false,
     });
+  });
+
+  it("forwards mascot tokens verbatim and omits an undefined mascot from bot profile updates", () => {
+    const starC = buildBotProfileUpdatePayload({ botId: "bot-1", mascot: "brand:star-c" });
+    expect(starC).toEqual({
+      ok: true,
+      value: { botId: BOT_ID, mascot: "brand:star-c" },
+    });
+    const ceramic = buildBotProfileUpdatePayload({ botId: "bot-1", mascot: "ceramic:cube:ivory" });
+    expect(ceramic).toEqual({
+      ok: true,
+      value: { botId: BOT_ID, mascot: "ceramic:cube:ivory" },
+    });
+    const plush = buildBotProfileUpdatePayload({ botId: "bot-1", mascot: "plush:bear:sky" });
+    expect(plush).toEqual({
+      ok: true,
+      value: { botId: BOT_ID, mascot: "plush:bear:sky" },
+    });
+    const emoji = buildBotProfileUpdatePayload({ botId: "bot-1", mascot: "🦊" });
+    expect(emoji).toEqual({ ok: true, value: { botId: BOT_ID, mascot: "🦊" } });
+    const cleared = buildBotProfileUpdatePayload({ botId: "bot-1", mascot: null });
+    expect(cleared).toEqual({ ok: true, value: { botId: BOT_ID, mascot: null } });
+
+    const omitted = buildBotProfileUpdatePayload({ botId: "bot-1", name: "Alpha" });
+    expect(omitted.ok).toBe(true);
+    if (omitted.ok) {
+      expect(omitted.value).toEqual({ botId: BOT_ID, name: "Alpha" });
+      expect("mascot" in omitted.value).toBe(false);
+    }
   });
 });
 

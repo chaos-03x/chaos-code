@@ -36,36 +36,57 @@ const mocks = vi.hoisted(() => ({
     readonly onConfirm: () => void;
   }>,
   navigations: [] as Array<{ readonly name: string; readonly params: unknown }>,
+  turnItemsByThreadKey: {} as Record<string, ReadonlyArray<unknown>>,
 }));
 
 vi.mock("react-native", async () => {
   const React = await import("react");
-  const Slot = ({ children }: { readonly children?: ReactNode }) =>
-    React.createElement("div", null, children);
+  const Slot = React.forwardRef(
+    (props: { readonly children?: ReactNode; readonly testID?: string }, ref: React.Ref<unknown>) =>
+      React.createElement("div", { ref, "data-testid": props.testID }, props.children),
+  );
   const Pressable = ({
     children,
     accessibilityLabel,
     accessibilityRole,
     accessibilityState,
+    className,
     disabled,
     onPress,
+    testID,
   }: {
     readonly children?: ReactNode;
     readonly accessibilityLabel?: string;
     readonly accessibilityRole?: string;
-    readonly accessibilityState?: { readonly expanded?: boolean };
+    readonly accessibilityState?: {
+      readonly expanded?: boolean;
+      readonly selected?: boolean;
+      readonly checked?: boolean;
+    };
+    readonly className?: string;
     readonly disabled?: boolean;
     readonly onPress?: () => void;
+    readonly testID?: string;
   }) =>
     React.createElement(
       "div",
       {
         role: accessibilityRole ?? "button",
         "aria-label": accessibilityLabel,
+        "data-class": className,
+        "data-testid": testID,
         "aria-expanded":
           accessibilityState?.expanded === undefined
             ? undefined
             : String(accessibilityState.expanded),
+        "aria-selected":
+          accessibilityState?.selected === undefined
+            ? undefined
+            : String(accessibilityState.selected),
+        "aria-checked":
+          accessibilityState?.checked === undefined
+            ? undefined
+            : String(accessibilityState.checked),
         "aria-disabled": disabled ? "true" : undefined,
         onClick: disabled ? undefined : onPress,
       },
@@ -84,8 +105,12 @@ vi.mock("react-native", async () => {
           this.value = next;
         }
         stopAnimation() {}
+        interpolate() {
+          return 0;
+        }
       },
       View: Slot,
+      timing: () => ({ start: () => {}, stop: () => {} }),
       spring: () => ({ start: () => {} }),
     },
     Image: (props: { readonly testID?: string }) =>
@@ -143,20 +168,42 @@ vi.mock("./botMascotPlushAssets", () => ({
 vi.mock("./BotMascot", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./BotMascot")>();
   const React = await import("react");
+  const BotMascotMock = (props: {
+    readonly testID?: string;
+    readonly botId?: string | null;
+    readonly avatarId?: string | null;
+    readonly state?: string;
+    readonly activity?: string;
+    readonly allowBlush?: boolean;
+  }) => {
+    const lookup = React.useContext(actual.BotMascotCoordinatorContext);
+    const avatarId = props.avatarId ?? props.botId ?? "";
+    const snapshot = lookup?.snapshot ?? null;
+    const environmentId = lookup?.environmentId ?? null;
+    const coordinatorBot =
+      environmentId !== null && snapshot !== null && avatarId.length > 0
+        ? (snapshot.bots[`${environmentId}:${avatarId}`] ?? null)
+        : null;
+    const transfer = snapshot?.starTransfer ?? null;
+    const celebration = coordinatorBot?.celebration ?? null;
+    const handoff = coordinatorBot?.handoff ?? null;
+    return React.createElement("div", {
+      "data-testid": props.testID ?? "bot-mascot",
+      "data-avatar-id": avatarId,
+      "data-state": props.state,
+      "data-activity": props.activity ?? "focus",
+      "data-blush": props.allowBlush === true || celebration !== null ? "true" : "false",
+      "data-transfer": transfer === null ? "" : `${transfer.fromBotId}->${transfer.toBotId}`,
+      "data-transfer-direction": transfer?.direction ?? "",
+      "data-celebration": celebration?.refId ?? "",
+      "data-handoff-mode": handoff?.mode ?? "",
+      "data-handoff-direction": handoff?.direction ?? "",
+      "data-handoff-role": handoff?.role ?? "",
+    });
+  };
   return {
     ...actual,
-    BotMascot: (props: {
-      readonly testID?: string;
-      readonly state?: string;
-      readonly activity?: string;
-      readonly allowBlush?: boolean;
-    }) =>
-      React.createElement("div", {
-        "data-testid": props.testID ?? "bot-mascot",
-        "data-state": props.state,
-        "data-activity": props.activity ?? "focus",
-        "data-blush": props.allowBlush === true ? "true" : "false",
-      }),
+    BotMascot: BotMascotMock,
   };
 });
 
@@ -356,6 +403,15 @@ vi.mock("../../state/entities", () => ({
 
 vi.mock("../../state/workspace", () => ({
   useWorkspaceEnvironments: () => [],
+}));
+
+vi.mock("../../state/use-thread-detail", () => ({
+  useQuietVisibleTurnItems: (
+    ref: { readonly environmentId?: unknown; readonly threadId?: unknown } | null,
+  ) =>
+    ref === null || ref === undefined
+      ? []
+      : (mocks.turnItemsByThreadKey[`${String(ref.environmentId)}:${String(ref.threadId)}`] ?? []),
 }));
 
 vi.mock("../../state/server", () => ({
@@ -562,6 +618,44 @@ function botHomeFixture(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function botActionFixture(overrides: Record<string, unknown> = {}) {
+  return {
+    actionId: "action-1",
+    operationId: "operation-1",
+    stepKey: "deliver",
+    commandType: "worker.dispatch",
+    commandId: "command-1",
+    runId: null,
+    targetEnvironmentId: String(ENVIRONMENT_ID),
+    targetThreadId: String(THREAD_ID),
+    status: "accepted",
+    attemptNumber: 1,
+    lastError: null,
+    createdAt: "2026-12-22T00:00:01.000Z",
+    updatedAt: "2026-12-22T00:00:01.000Z",
+    ...overrides,
+  };
+}
+
+function botChatFixture() {
+  return {
+    chatId: "chat-home",
+    botId: String(BOT_ID),
+    kind: "home",
+    title: "Home",
+    status: "open",
+    parentChatId: null,
+    createdEpoch: 1,
+    environmentId: ENVIRONMENT_ID,
+    threadId: THREAD_ID,
+    locationState: "ready",
+    createdAt: "2026-12-22T00:00:00.000Z",
+    updatedAt: "2026-12-22T00:00:00.000Z",
+    archivedAt: null,
+    closedAt: null,
+  };
+}
+
 function configureBotHomeMocks(input: {
   readonly canOperate: boolean;
   readonly intents?: ReadonlyArray<BotHomeWriteIntentView>;
@@ -570,6 +664,7 @@ function configureBotHomeMocks(input: {
   mocks.canOperate = input.canOperate;
   mocks.confirmRequests = [];
   mocks.navigations = [];
+  mocks.turnItemsByThreadKey = {};
   mocks.home = botHomeFixture({
     homeWriteIntents: input.intents ?? [],
     closedHomeWriteIntents: input.closedIntents ?? [],
@@ -618,6 +713,23 @@ async function mountBotHome() {
       reactGlobal.IS_REACT_ACT_ENVIRONMENT = previousAct;
     }
   };
+  const renderScreen = async () => {
+    await act(async () => {
+      root.render(
+        createElement(BotHomeScreen, {
+          route: {
+            key: "BotHome",
+            name: "BotHome",
+            params: { botId: String(BOT_ID), environmentId: String(ENVIRONMENT_ID) },
+          },
+        } as unknown as Parameters<typeof BotHomeScreen>[0]),
+      );
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+  };
   try {
     await act(async () => {
       root.render(
@@ -635,7 +747,10 @@ async function mountBotHome() {
     await act(async () => {
       (settingsToggle as HTMLElement).click();
     });
-    return { host, cleanup };
+    await act(async () => {
+      await Promise.resolve();
+    });
+    return { host, cleanup, rerender: renderScreen };
   } catch (error) {
     await cleanup();
     throw error;
@@ -670,6 +785,34 @@ function buttonsWithText(root: ParentNode, label: string): HTMLButtonElement[] {
   return [...root.querySelectorAll("button")].filter(
     (button) => button.textContent === label,
   ) as HTMLButtonElement[];
+}
+
+function profileAppearanceCard(host: HTMLElement): HTMLElement {
+  const heading = [...host.querySelectorAll("span")].find(
+    (element) => element.textContent === "Profile & Appearance",
+  );
+  expect(heading).toBeDefined();
+  const card = heading!.parentElement?.parentElement;
+  expect(card).not.toBeNull();
+  return card!;
+}
+
+async function changeInput(target: Element | null | undefined, value: string) {
+  expect(target).toBeDefined();
+  const input = target as HTMLInputElement;
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+  await act(async () => {
+    setter?.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+async function clickElement(target: Element | null | undefined) {
+  expect(target).toBeDefined();
+  await act(async () => {
+    (target as HTMLElement).click();
+    for (let index = 0; index < 6; index += 1) await Promise.resolve();
+  });
 }
 
 function expectNoUndoPromise(copy: string) {
@@ -1099,6 +1242,363 @@ describe("mobile worker stop and Home authority render", () => {
       ) as HTMLInputElement | null;
       expect(input).not.toBeNull();
       expect(input!.value).toBe("machine-recorded");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+});
+
+describe("mobile Bot Home profile and appearance render", () => {
+  it("renders the Profile & Appearance card and preserves brand:star-c when only the name changes", async () => {
+    const updateBotProfile = vi.fn(async () => ({ ok: true as const, value: {} }));
+    configureBotHomeMocks({ canOperate: true });
+    mocks.home = botHomeFixture({
+      bot: { ...botHomeFixture().bot, name: "Alpha", mascot: "brand:star-c" },
+      updateBotProfile,
+    });
+    const mounted = await mountBotHome();
+    try {
+      const card = profileAppearanceCard(mounted.host);
+      expect(card.textContent).toContain("Profile & Appearance");
+      const starC = card.querySelector('[data-testid="bot-settings-mascot-star-c"]');
+      expect(starC).not.toBeNull();
+      expect(starC?.getAttribute("aria-label")).toBe("Chaos · Star-C");
+      expect(starC?.getAttribute("aria-selected")).toBe("true");
+      expect(starC?.getAttribute("data-class")).toContain("min-h-11");
+      expect(starC?.getAttribute("data-class")).toContain("min-w-11");
+
+      const nameInput = card.querySelector('input[aria-label="Name"]');
+      expect(nameInput).not.toBeNull();
+      expect((nameInput as HTMLInputElement).value).toBe("Alpha");
+      await changeInput(nameInput, "Alpha Renamed");
+      const save = buttonsWithText(card, "Save")[0];
+      expect(save).toBeDefined();
+      await clickElement(save);
+      expect(updateBotProfile).toHaveBeenLastCalledWith({
+        name: "Alpha Renamed",
+        mascot: "brand:star-c",
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("preserves custom emoji mascots when only the name is edited", async () => {
+    const updateBotProfile = vi.fn(async () => ({ ok: true as const, value: {} }));
+    configureBotHomeMocks({ canOperate: true });
+    mocks.home = botHomeFixture({
+      bot: { ...botHomeFixture().bot, name: "Alpha", mascot: "🦊" },
+      updateBotProfile,
+    });
+    const mounted = await mountBotHome();
+    try {
+      const card = profileAppearanceCard(mounted.host);
+      await changeInput(card.querySelector('input[aria-label="Name"]'), "Fox");
+      await clickElement(buttonsWithText(card, "Save")[0]);
+      expect(updateBotProfile).toHaveBeenLastCalledWith({ name: "Fox", mascot: "🦊" });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("round-trips Star-C -> Ceramic -> Star-C cleanly in Settings", async () => {
+    const updateBotProfile = vi.fn(async () => ({ ok: true as const, value: {} }));
+    configureBotHomeMocks({ canOperate: true });
+    mocks.home = botHomeFixture({
+      bot: { ...botHomeFixture().bot, name: "Alpha", mascot: "brand:star-c" },
+      updateBotProfile,
+    });
+    const mounted = await mountBotHome();
+    try {
+      const card = profileAppearanceCard(mounted.host);
+      const starC = () => card.querySelector('[data-testid="bot-settings-mascot-star-c"]');
+      const ceramic = () =>
+        card.querySelector('[data-testid="bot-settings-mascot-material-ceramic"]');
+      expect(starC()?.getAttribute("aria-selected")).toBe("true");
+      await clickElement(ceramic());
+      expect(starC()?.getAttribute("aria-selected")).toBe("false");
+      expect(ceramic()?.getAttribute("aria-selected")).toBe("true");
+      await clickElement(buttonsWithText(card, "Save")[0]);
+      expect(updateBotProfile).toHaveBeenLastCalledWith({
+        name: "Alpha",
+        mascot: expect.stringMatching(/^ceramic:/),
+      });
+
+      await clickElement(starC());
+      expect(starC()?.getAttribute("aria-selected")).toBe("true");
+      expect(ceramic()?.getAttribute("aria-selected")).toBe("false");
+      await clickElement(buttonsWithText(card, "Save")[0]);
+      expect(updateBotProfile).toHaveBeenLastCalledWith({
+        name: "Alpha",
+        mascot: "brand:star-c",
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+});
+
+describe("mobile Bot Home coordinator and turn activity wiring", () => {
+  it("attributes concurrent Worker A/B out-of-order reports strictly without cross-attribution", async () => {
+    configureBotHomeMocks({ canOperate: true });
+    const threadB = ThreadId.make("thread-b");
+    const workerA = {
+      botId: BOT_ID,
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+      title: "Worker A",
+      controlState: "bot_managed",
+      controlVersion: 1,
+      status: "running",
+      latestRunId: "run-a",
+    };
+    const workerB = {
+      botId: BOT_ID,
+      environmentId: ENVIRONMENT_ID,
+      threadId: threadB,
+      title: "Worker B",
+      controlState: "bot_managed",
+      controlVersion: 1,
+      status: "running",
+      latestRunId: "run-b",
+    };
+    const workerIds = {
+      [`${String(ENVIRONMENT_ID)}:${String(THREAD_ID)}`]: "worker-a",
+      [`${String(ENVIRONMENT_ID)}:${String(threadB)}`]: "worker-b",
+    };
+    const dispatchA = botActionFixture({
+      actionId: "dispatch-a",
+      workerId: "worker-a",
+      delegationId: "delegation-a",
+      itemId: "item-a",
+      updatedAt: "2026-12-22T00:00:01.000Z",
+    });
+    const dispatchB = botActionFixture({
+      actionId: "dispatch-b",
+      workerId: "worker-b",
+      delegationId: "delegation-b",
+      itemId: "item-b",
+      updatedAt: "2026-12-22T00:00:02.000Z",
+    });
+    const baseHome = botHomeFixture({
+      workers: [workerA, workerB],
+      workerIds,
+      actions: [dispatchA, dispatchB],
+      now: { needsYou: 0, working: 2, needs: [], passiveWaits: [] },
+    });
+    mocks.home = baseHome;
+    const mounted = await mountBotHome();
+    try {
+      expect(
+        mounted.host
+          .querySelector('[data-testid="bot-home-mascot"]')
+          ?.getAttribute("data-transfer"),
+      ).toBe("");
+
+      const reportB = botActionFixture({
+        actionId: "report-b",
+        commandType: "worker.report",
+        status: "accepted",
+        workerId: "worker-b",
+        delegationId: "delegation-b",
+        itemId: "item-b",
+        reportKind: "completed",
+        reportConfirmed: true,
+        updatedAt: "2026-12-22T00:00:04.000Z",
+      });
+      const reportA = botActionFixture({
+        actionId: "report-a",
+        commandType: "worker.report",
+        status: "accepted",
+        workerId: "worker-a",
+        delegationId: "delegation-a",
+        itemId: "item-a",
+        reportKind: "completed",
+        reportConfirmed: true,
+        updatedAt: "2026-12-22T00:00:03.000Z",
+      });
+      mocks.home = { ...baseHome, actions: [dispatchA, dispatchB, reportB, reportA] };
+      await mounted.rerender();
+
+      const main = mounted.host.querySelector('[data-testid="bot-home-mascot"]');
+      expect(main?.getAttribute("data-transfer")).toBe("worker:worker-b->bot-1");
+      expect(main?.getAttribute("data-transfer-direction")).toBe("to-main");
+      expect(main?.getAttribute("data-celebration")).toBe("delegation:delegation-b");
+      expect(main?.getAttribute("data-handoff-mode")).toBe("transfer");
+      expect(main?.getAttribute("data-handoff-role")).toBe("receiver");
+
+      const workerBAvatar = mounted.host.querySelector(
+        `[data-testid="bot-home-worker-mascot-${String(threadB)}"]`,
+      );
+      const workerAAvatar = mounted.host.querySelector(
+        `[data-testid="bot-home-worker-mascot-${String(THREAD_ID)}"]`,
+      );
+      expect(workerBAvatar?.getAttribute("data-handoff-mode")).toBe("transfer");
+      expect(workerBAvatar?.getAttribute("data-handoff-role")).toBe("sender");
+      expect(workerBAvatar?.getAttribute("data-handoff-direction")).toBe("to-main");
+      expect(workerAAvatar?.getAttribute("data-handoff-mode")).toBe("");
+      expect(workerAAvatar?.getAttribute("data-handoff-role")).toBe("");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("maps real subscribed turn items to searching, editing, running and reading with needs-you and paused preemption", async () => {
+    configureBotHomeMocks({ canOperate: true });
+    const threadSearch = ThreadId.make("thread-search");
+    const threadEdit = ThreadId.make("thread-edit");
+    const threadRun = ThreadId.make("thread-run");
+    const threadRead = ThreadId.make("thread-read");
+    const workers = [
+      { threadId: threadSearch, title: "Search worker" },
+      { threadId: threadEdit, title: "Edit worker" },
+      { threadId: threadRun, title: "Run worker" },
+      { threadId: threadRead, title: "Read worker" },
+    ].map((entry) => ({
+      botId: BOT_ID,
+      environmentId: ENVIRONMENT_ID,
+      threadId: entry.threadId,
+      title: entry.title,
+      controlState: "bot_managed",
+      controlVersion: 1,
+      status: "running",
+      latestRunId: "run-1",
+    }));
+    const workerIds = Object.fromEntries(
+      workers.map((worker) => [
+        `${String(ENVIRONMENT_ID)}:${String(worker.threadId)}`,
+        `worker-${String(worker.threadId)}`,
+      ]),
+    );
+    mocks.turnItemsByThreadKey[`${String(ENVIRONMENT_ID)}:${String(THREAD_ID)}`] = [
+      { item: { type: "file_change", status: "running", runId: "run-main" } },
+    ];
+    mocks.turnItemsByThreadKey[`${String(ENVIRONMENT_ID)}:${String(threadSearch)}`] = [
+      { item: { type: "file_search", status: "running", runId: "run-1" } },
+    ];
+    mocks.turnItemsByThreadKey[`${String(ENVIRONMENT_ID)}:${String(threadEdit)}`] = [
+      { item: { type: "file_change", status: "pending", runId: "run-1" } },
+    ];
+    mocks.turnItemsByThreadKey[`${String(ENVIRONMENT_ID)}:${String(threadRun)}`] = [
+      { item: { type: "command_execution", status: "running", runId: "run-1" } },
+    ];
+    mocks.turnItemsByThreadKey[`${String(ENVIRONMENT_ID)}:${String(threadRead)}`] = [
+      { item: { type: "dynamic_tool", toolName: "Read", status: "waiting", runId: "run-1" } },
+    ];
+    const workingHome = botHomeFixture({
+      homeChat: botChatFixture(),
+      workers,
+      workerIds,
+      now: { needsYou: 0, working: 1, needs: [], passiveWaits: [] },
+    });
+    mocks.home = workingHome;
+    const mounted = await mountBotHome();
+    try {
+      expect(
+        mounted.host
+          .querySelector('[data-testid="bot-home-mascot"]')
+          ?.getAttribute("data-activity"),
+      ).toBe("editing");
+      expect(
+        mounted.host
+          .querySelector(`[data-testid="bot-home-worker-mascot-${String(threadSearch)}"]`)
+          ?.getAttribute("data-activity"),
+      ).toBe("searching");
+      expect(
+        mounted.host
+          .querySelector(`[data-testid="bot-home-worker-mascot-${String(threadEdit)}"]`)
+          ?.getAttribute("data-activity"),
+      ).toBe("editing");
+      expect(
+        mounted.host
+          .querySelector(`[data-testid="bot-home-worker-mascot-${String(threadRun)}"]`)
+          ?.getAttribute("data-activity"),
+      ).toBe("running");
+      expect(
+        mounted.host
+          .querySelector(`[data-testid="bot-home-worker-mascot-${String(threadRead)}"]`)
+          ?.getAttribute("data-activity"),
+      ).toBe("reading");
+    } finally {
+      await mounted.cleanup();
+    }
+
+    mocks.home = { ...workingHome, needsYou: 1 };
+    const needsYou = await mountBotHome();
+    try {
+      const main = needsYou.host.querySelector('[data-testid="bot-home-mascot"]');
+      expect(main?.getAttribute("data-state")).toBe("needs-you");
+      expect(main?.getAttribute("data-activity")).toBe("focus");
+    } finally {
+      await needsYou.cleanup();
+    }
+
+    mocks.home = {
+      ...workingHome,
+      bot: { ...workingHome.bot, status: "paused" },
+    };
+    const paused = await mountBotHome();
+    try {
+      const main = paused.host.querySelector('[data-testid="bot-home-mascot"]');
+      expect(main?.getAttribute("data-state")).toBe("paused");
+      expect(main?.getAttribute("data-activity")).toBe("focus");
+    } finally {
+      await paused.cleanup();
+    }
+  });
+
+  it("renders quiet completed or reported worker rows from confirmed reports, never as running", async () => {
+    configureBotHomeMocks({ canOperate: true });
+    const workerIds = {
+      [`${String(ENVIRONMENT_ID)}:${String(THREAD_ID)}`]: "worker-a",
+    };
+    const worker = {
+      botId: BOT_ID,
+      environmentId: ENVIRONMENT_ID,
+      threadId: THREAD_ID,
+      title: "Reported worker",
+      controlState: "bot_managed",
+      controlVersion: 1,
+      status: "completed",
+      latestRunId: "run-a",
+    };
+    const dispatch = botActionFixture({
+      actionId: "dispatch-a",
+      workerId: "worker-a",
+      delegationId: "delegation-a",
+      itemId: "item-a",
+      updatedAt: "2026-12-22T00:00:01.000Z",
+    });
+    const report = botActionFixture({
+      actionId: "report-a",
+      commandType: "worker.report",
+      status: "accepted",
+      workerId: "worker-a",
+      delegationId: "delegation-a",
+      itemId: "item-a",
+      reportKind: "completed",
+      reportConfirmed: true,
+      updatedAt: "2026-12-22T00:00:03.000Z",
+    });
+    mocks.home = botHomeFixture({
+      workers: [worker],
+      workerIds,
+      actions: [dispatch, report],
+      now: { needsYou: 0, working: 0, needs: [], passiveWaits: [] },
+    });
+    const mounted = await mountBotHome();
+    try {
+      expect(mounted.host.textContent).toContain("Recent reports");
+      const row = mounted.host.querySelector(
+        `[data-testid="bot-home-recent-report-${String(THREAD_ID)}"]`,
+      );
+      expect(row).not.toBeNull();
+      expect(row?.textContent).toContain("Completed");
+      const avatar = mounted.host.querySelector(
+        `[data-testid="bot-home-recent-report-mascot-${String(THREAD_ID)}"]`,
+      );
+      expect(avatar?.getAttribute("data-state")).toBe("done");
+      expect(avatar?.getAttribute("data-state")).not.toBe("working");
     } finally {
       await mounted.cleanup();
     }

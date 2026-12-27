@@ -2,10 +2,7 @@ import { useIsFocused, useNavigation } from "@react-navigation/native";
 import { useGT } from "gt-react-native";
 import { useEffect, useState } from "react";
 import { AppState, Pressable, ScrollView, View } from "react-native";
-import {
-  resolveBotMascotActivityFromTurnItem,
-  resolveBotMascotState,
-} from "@t3tools/client-runtime/bots";
+import { resolveBotMascotState, type AggregatedBotEntry } from "@t3tools/client-runtime/bots";
 import type { BotSummary } from "@t3tools/contracts/bots";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
@@ -14,14 +11,13 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { cn } from "../../lib/cn";
 import { useOpenThread } from "../threads/thread-inspector-navigation";
-import { botHomeRouteTarget, mobileBotsForFolderView } from "./botLogic";
+import { botHomeRouteTarget } from "./botLogic";
 import { BotMascot, useBotMascotLive } from "./BotMascot";
 import { ChaosBrandMascot } from "./ChaosBrandMascot";
 import {
   resolveBotHomeThreadTarget,
-  useEnvironmentSupportsBots,
-  useMobileBots,
-  useResolvedBotEnvironmentId,
+  useBotMascotTurnItemActivity,
+  useMobileAggregatedBots,
 } from "./useMobileBots";
 
 function useFocusAndForeground(): boolean {
@@ -81,6 +77,7 @@ function FolderPill(props: {
 function BotChip(props: {
   readonly bot: BotSummary;
   readonly environmentId: string;
+  readonly machineLabel: string | null;
   readonly opening: boolean;
   readonly onPress: () => void;
   readonly onOpenInfo: () => void;
@@ -93,7 +90,10 @@ function BotChip(props: {
     needsYou: props.bot.needsYou > 0,
     working: props.bot.working > 0,
   });
-  const preciseActivity = resolveBotMascotActivityFromTurnItem(null);
+  const preciseActivity = useBotMascotTurnItemActivity({
+    environmentId: props.environmentId,
+    threadId: null,
+  });
   const activity =
     state !== "working"
       ? "focus"
@@ -157,6 +157,11 @@ function BotChip(props: {
           <Text numberOfLines={1} className="text-xs text-foreground-muted">
             {statusLabel}
           </Text>
+          {props.machineLabel !== null && props.machineLabel.length > 0 ? (
+            <Text numberOfLines={1} className="text-[10px] text-foreground-muted">
+              {props.machineLabel}
+            </Text>
+          ) : null}
         </View>
         <NeedsYouBadge count={props.bot.needsYou} />
       </Pressable>
@@ -177,40 +182,46 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
   const gt = useGT();
   const navigation = useNavigation();
   const openThread = useOpenThread();
-  const environmentId = useResolvedBotEnvironmentId(props.environmentId);
   const active = useFocusAndForeground();
-  const supported = useEnvironmentSupportsBots(environmentId);
-  const { bots, folders, loading, error, disabled, refresh } = useMobileBots(environmentId, active);
-  const [openingBotId, setOpeningBotId] = useState<string | null>(null);
+  const {
+    supported,
+    entries,
+    folders,
+    loading,
+    error,
+    disabled,
+    defaultCreateEnvironmentId,
+    refresh,
+  } = useMobileAggregatedBots(props.environmentId, active);
+  const [openingBotKey, setOpeningBotKey] = useState<string | null>(null);
   const [folderFilter, setFolderFilter] = useState<string | null>(null);
-  if (environmentId === null || !supported) return null;
+  if (!supported) return null;
   const activeFolderFilter =
     folderFilter !== null && folders.some((folder) => folder.folderId === folderFilter)
       ? folderFilter
       : null;
-  const visibleBots = mobileBotsForFolderView(bots, folders, activeFolderFilter);
+  const visibleEntries =
+    activeFolderFilter === null
+      ? entries
+      : entries.filter((entry) => (entry.bot.folderId ?? null) === activeFolderFilter);
+  const distinctMachineCount = new Set(entries.map((entry) => String(entry.environmentId))).size;
+  const showMachineLabel = distinctMachineCount > 1;
 
   const openCreate = () => {
-    navigation.navigate(
-      "BotCreate",
-      environmentId === null ? undefined : { environmentId: String(environmentId) },
-    );
+    if (defaultCreateEnvironmentId === null) return;
+    navigation.navigate("BotCreate", { environmentId: String(defaultCreateEnvironmentId) });
   };
 
-  const openBotHome = (bot: BotSummary) => {
-    const target = botHomeRouteTarget(bot.id, environmentId);
+  const openBotHome = (entry: AggregatedBotEntry) => {
+    const target = botHomeRouteTarget(entry.bot.id, entry.environmentId);
     if (target !== null) navigation.navigate("BotHome", target);
   };
 
-  const openBot = async (bot: BotSummary) => {
-    if (environmentId === null) {
-      openBotHome(bot);
-      return;
-    }
-    const botKey = String(bot.id);
-    setOpeningBotId(botKey);
-    const result = await resolveBotHomeThreadTarget(environmentId, bot.id);
-    setOpeningBotId((current) => (current === botKey ? null : current));
+  const openBot = async (entry: AggregatedBotEntry) => {
+    const botKey = `${String(entry.environmentId)}:${String(entry.bot.id)}`;
+    setOpeningBotKey(botKey);
+    const result = await resolveBotHomeThreadTarget(entry.environmentId, entry.bot.id);
+    setOpeningBotKey((current) => (current === botKey ? null : current));
     // A null result means a newer tap superseded this read; that tap owns navigation.
     if (result === null) return;
     if (result.ok && result.value !== null) {
@@ -221,7 +232,7 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
       return;
     }
     // The Home chat is not bound yet, so the BotHome screen finishes preparing it.
-    openBotHome(bot);
+    openBotHome(entry);
   };
 
   return (
@@ -256,11 +267,11 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
           </Text>
           <SymbolView name="arrow.clockwise" size={12} tintColorClassName="accent-icon-muted" />
         </Pressable>
-      ) : loading && bots.length === 0 ? (
+      ) : loading && entries.length === 0 ? (
         <View className="h-11 justify-center self-start px-1">
           <AppActivityIndicator colorClassName="accent-icon-muted" />
         </View>
-      ) : bots.length === 0 ? (
+      ) : entries.length === 0 ? (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={gt`Create your first bot`}
@@ -293,7 +304,7 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
               ))}
             </ScrollView>
           ) : null}
-          {visibleBots.length === 0 ? (
+          {visibleEntries.length === 0 ? (
             <Text className="px-1 text-sm text-foreground-muted">
               {gt`No bots in this folder yet.`}
             </Text>
@@ -303,16 +314,20 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
               showsHorizontalScrollIndicator={false}
               contentContainerStyle={{ gap: 8 }}
             >
-              {visibleBots.map((bot) => (
-                <BotChip
-                  key={String(bot.id)}
-                  bot={bot}
-                  environmentId={String(environmentId)}
-                  opening={openingBotId === String(bot.id)}
-                  onPress={() => void openBot(bot)}
-                  onOpenInfo={() => openBotHome(bot)}
-                />
-              ))}
+              {visibleEntries.map((entry) => {
+                const botKey = `${String(entry.environmentId)}:${String(entry.bot.id)}`;
+                return (
+                  <BotChip
+                    key={botKey}
+                    bot={entry.bot}
+                    environmentId={String(entry.environmentId)}
+                    machineLabel={showMachineLabel ? entry.machineLabel : null}
+                    opening={openingBotKey === botKey}
+                    onPress={() => void openBot(entry)}
+                    onOpenInfo={() => openBotHome(entry)}
+                  />
+                );
+              })}
             </ScrollView>
           )}
         </View>

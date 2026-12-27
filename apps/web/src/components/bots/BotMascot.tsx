@@ -1,8 +1,10 @@
 /* oxlint-disable shadcn/no-unknown-classes -- mascot classes are defined in BotMascot.css. */
 import {
+  CHAOS_BRAND_MASCOT_SPARK,
   DEFAULT_BOT_MASCOT_PITCH,
   DEFAULT_BOT_MASCOT_YAW,
   botMascotAvatarKey,
+  isBrandStarCMascot,
   parseBotMascot,
   resolveBotMascotActivityFromTurnItem,
   resolveBotMascotFrame,
@@ -11,7 +13,6 @@ import {
   type BotMascotActivity,
   type BotMascotAppearance,
   type BotMascotBadgeTone,
-  type BotMascotDispatchStatus,
   type BotMascotEvent,
   type BotMascotEventCoordinatorOptions,
   type BotMascotEventSnapshot,
@@ -20,10 +21,10 @@ import {
   type BotMascotGlazeId,
   type BotMascotHandoffHint,
   type BotMascotMaterial,
-  type BotMascotPreemptReason,
-  type BotMascotReportOutcome,
+  type BotMascotObservedAction,
   type BotMascotShape,
   type BotMascotShapeId,
+  type BotMascotStarTransfer,
   type BotMascotState,
   type BotMascotStateInput,
   type BotMascotTurnItemSignal,
@@ -41,12 +42,25 @@ import {
   useSyncExternalStore,
   type CSSProperties,
   type ReactElement,
+  type ReactNode,
 } from "react";
 
 import { useOwnerWindow } from "~/lib/ownerWindow";
 import { getBotMascotPlushAssetUrl } from "./botMascotPlushAssets";
+import { ChaosBrandMascot, type ChaosBrandMascotEyeMood } from "./ChaosBrandMascot";
 
 import "./BotMascot.css";
+
+export {
+  buildBotMascotObservedEvents,
+  type BotMascotObservedAction,
+  type BotMascotObservedComment,
+  type BotMascotObservedEventsInput,
+  type BotMascotObservedItem,
+  type BotMascotObservedWait,
+  type BotMascotObservedWorker,
+  type BuildBotMascotObservedEventsInput,
+} from "@t3tools/client-runtime/bots";
 
 export const DEFAULT_BOT_MASCOT_SIZE = 32;
 
@@ -64,6 +78,8 @@ export function botMascotShapeLabel(gt: ReturnType<typeof useGT>, shape: BotMasc
       return gt`Chubby Onigiri`;
     case "bear":
       return gt`Bear-Ear Pebble`;
+    case "poop":
+      return gt`Swirl Poop`;
   }
 }
 
@@ -103,6 +119,8 @@ export function botMascotMaterialLabel(
 
 export interface BotMascotProps {
   readonly botId?: string | undefined;
+  /** Coordinator avatar id for this instance; defaults to botId. Workers pass `worker:<workerId>`. */
+  readonly avatarId?: string | undefined;
   readonly mascot?: string | null | undefined;
   readonly appearance?: BotMascotAppearance | undefined;
   readonly name?: string | undefined;
@@ -211,318 +229,45 @@ export function resolveBotMascotActivityFromTurnItems(
   return "focus";
 }
 
-export interface BotMascotObservedWorker {
-  readonly avatarId: string;
-  readonly workerId?: string | null | undefined;
-  readonly environmentId: string;
-  readonly threadId: string;
-  readonly controlState?: string | null | undefined;
-  readonly status?: string | null | undefined;
-  readonly runStatus?: string | null | undefined;
-  readonly latestRunId?: string | null | undefined;
-}
-
-export interface BotMascotObservedAction {
-  readonly actionId: string;
-  readonly commandType: string;
-  readonly status: string;
-  readonly targetThreadId?: string | null | undefined;
-  readonly createdAt?: string | null | undefined;
-  readonly updatedAt?: string | null | undefined;
-}
-
-export interface BotMascotObservedComment {
-  readonly commentId: string;
-  readonly itemId: string;
-  readonly authorKind: string;
-  readonly authorId?: string | null | undefined;
-  readonly createdAt?: string | null | undefined;
-}
-
-export interface BotMascotObservedItem {
-  readonly id: string;
-  readonly status: string;
-  readonly updatedAt?: string | null | undefined;
-  readonly closedAt?: string | null | undefined;
-}
-
-export interface BotMascotObservedWait {
-  readonly waitId: string;
-  readonly status?: string | null | undefined;
-}
-
-export interface BuildBotMascotObservedEventsInput {
-  readonly environmentId: string;
-  readonly botId: string;
-  readonly botStatus?: string | null | undefined;
-  readonly workers?: ReadonlyArray<BotMascotObservedWorker> | null | undefined;
-  readonly actions?: ReadonlyArray<BotMascotObservedAction> | null | undefined;
-  readonly comments?: ReadonlyArray<BotMascotObservedComment> | null | undefined;
-  readonly items?: ReadonlyArray<BotMascotObservedItem> | null | undefined;
-  readonly waits?: ReadonlyArray<BotMascotObservedWait> | null | undefined;
-  readonly workerIdByThreadKey?: Readonly<Record<string, string>> | null | undefined;
-}
-
-function normalizedToken(value: string | null | undefined): string {
-  return value?.trim().toLowerCase() ?? "";
-}
-
-function dispatchStatusFromActionStatus(status: string): BotMascotDispatchStatus {
-  switch (normalizedToken(status)) {
-    case "accepted":
-      return "accepted";
-    case "launched":
-      return "launched";
-    case "completed":
-      return "accepted";
-    case "failed":
-      return "failed";
-    case "blocked":
-      return "blocked";
-    case "cancelled":
-    case "canceled":
-      return "cancelled";
-    case "rejected":
-      return "rejected";
-    case "user_taken_over":
-    case "taken-over":
-    case "taken_over":
-      return "user_taken_over";
-    case "planned":
-    case "claimed":
-    case "pending":
-      return "planned";
-    case "dispatched_unknown":
-    case "frozen_unknown":
-    case "unknown_outcome":
-    case "unknown":
-    default:
-      return "unknown_outcome";
-  }
-}
-
-function preemptKindForDispatchStatus(
-  status: BotMascotDispatchStatus,
-): BotMascotPreemptReason | null {
-  switch (status) {
-    case "cancelled":
-    case "rejected":
-      return "cancelled";
-    case "failed":
-    case "blocked":
-      return "failed";
-    case "user_taken_over":
-    case "taken-over":
-      return "taken-over";
-    case "dispatched_unknown":
-    case "frozen_unknown":
-    case "unknown_outcome":
-      return "unknown-outcome";
-    default:
-      return null;
-  }
+export interface BotMascotWorkerActionCorrelation {
+  readonly itemId: string | null;
+  readonly delegationId: string | null;
+  readonly dispatchRefId: string | null;
 }
 
 /**
- * Derives mascot events only from real observed records: accepted dispatch actions or active
- * bot-managed worker runs, delivered report wakes paired with a worker comment on an open item,
- * and invalid/cancelled/taken-over outcomes as preemptions. Initial snapshots are hydrated as
- * history by the coordinator hook, so existing records never replay as animations.
+ * Correlates worker action traces by workerId so observed worker rows carry the stable delegation
+ * and dispatch ids their reports are attributed to.
  */
-export function buildBotMascotObservedEvents(
-  input: BuildBotMascotObservedEventsInput,
-): BotMascotEvent[] {
-  const environmentId = input.environmentId.trim();
-  const botId = input.botId.trim();
-  if (environmentId.length === 0 || botId.length === 0) return [];
-  const events: BotMascotEvent[] = [];
-  const workers = input.workers ?? [];
-  const workerIdByAvatar = new Map<string, string>();
-  for (const worker of workers) {
-    const workerId =
-      worker.workerId?.trim() ||
-      input.workerIdByThreadKey?.[`${worker.environmentId}:${worker.threadId}`]?.trim() ||
-      "";
-    if (workerId.length > 0) workerIdByAvatar.set(worker.avatarId, workerId);
+export function botMascotWorkerActionCorrelation(
+  actions: ReadonlyArray<BotMascotObservedAction> | null | undefined,
+): ReadonlyMap<string, BotMascotWorkerActionCorrelation> {
+  const ordered = [...(actions ?? [])]
+    .map((action, index) => ({ action, index, time: actionTimeMs(action) }))
+    .sort((left, right) => left.time - right.time || left.index - right.index);
+  const byWorker = new Map<string, BotMascotWorkerActionCorrelation>();
+  for (const { action } of ordered) {
+    const workerId = action.workerId?.trim() ?? "";
+    if (workerId.length === 0) continue;
+    const command = action.commandType.trim().toLowerCase();
+    const isDispatch = command === "worker.dispatch" || command === "bot.worker.dispatch";
+    const isReport = command === "worker.report" || command === "bot.worker.report";
+    if (!isDispatch && !isReport) continue;
+    const previous = byWorker.get(workerId);
+    const delegationId = action.delegationId?.trim() || previous?.delegationId || null;
+    const dispatchRefId = isDispatch
+      ? action.actionId.trim() || previous?.dispatchRefId || null
+      : (previous?.dispatchRefId ?? null);
+    const itemId = action.itemId?.trim() || previous?.itemId || null;
+    byWorker.set(workerId, { itemId, delegationId, dispatchRefId });
   }
-  const workerForThread = (threadId: string | null | undefined) => {
-    const id = threadId?.trim() ?? "";
-    if (id.length === 0) return undefined;
-    return workers.find((worker) => worker.threadId === id);
-  };
-  const workerForId = (workerId: string | null | undefined) => {
-    const id = workerId?.trim() ?? "";
-    if (id.length === 0) return undefined;
-    return workers.find(
-      (worker) => worker.workerId?.trim() === id || workerIdByAvatar.get(worker.avatarId) === id,
-    );
-  };
-  const isTakenOver = (worker: BotMascotObservedWorker): boolean =>
-    normalizedToken(worker.controlState) === "user_taken_over";
-  const isBotManaged = (worker: BotMascotObservedWorker): boolean => {
-    const state = normalizedToken(worker.controlState);
-    return state.length === 0 || state === "bot_managed";
-  };
+  return byWorker;
+}
 
-  const botStatus = normalizedToken(input.botStatus);
-  if (botStatus === "paused" || botStatus === "archived") {
-    events.push({
-      kind: "paused",
-      environmentId,
-      botId,
-      refId: `bot-status:${botStatus}`,
-      atMs: 0,
-    });
-  }
-  for (const wait of input.waits ?? []) {
-    if (normalizedToken(wait.status ?? "active") !== "active") continue;
-    events.push({
-      kind: "needs-you",
-      environmentId,
-      botId,
-      refId: `wait:${wait.waitId}:needs-you`,
-      atMs: 0,
-    });
-  }
-
-  const dispatchHandledAvatars = new Set<string>();
-  for (const action of input.actions ?? []) {
-    if (normalizedToken(action.commandType) !== "bot.worker.dispatch") continue;
-    const worker = workerForThread(action.targetThreadId);
-    const refId = `dispatch:${action.actionId}`;
-    const mapped = dispatchStatusFromActionStatus(action.status);
-    if (mapped === "planned") continue;
-    if (worker !== undefined) dispatchHandledAvatars.add(worker.avatarId);
-    if (worker !== undefined && isTakenOver(worker)) {
-      events.push({ kind: "taken-over", environmentId, botId, refId, atMs: 0 });
-      continue;
-    }
-    if (mapped === "accepted" || mapped === "launched") {
-      events.push({
-        kind: "dispatch",
-        environmentId,
-        botId,
-        refId,
-        status: mapped,
-        partnerBotId: worker?.avatarId ?? null,
-        atMs: 0,
-      });
-      continue;
-    }
-    const preemptKind = preemptKindForDispatchStatus(mapped);
-    if (preemptKind !== null) {
-      events.push({ kind: preemptKind, environmentId, botId, refId, atMs: 0 });
-    }
-  }
-
-  for (const worker of workers) {
-    if (dispatchHandledAvatars.has(worker.avatarId)) continue;
-    if (isTakenOver(worker)) {
-      events.push({
-        kind: "taken-over",
-        environmentId,
-        botId,
-        refId: `worker-dispatch:${worker.avatarId}`,
-        atMs: 0,
-      });
-      continue;
-    }
-    if (!isBotManaged(worker)) continue;
-    const status = normalizedToken(worker.status);
-    const runStatus = normalizedToken(worker.runStatus);
-    if (status === "failed" || status === "cancelled" || status === "completed") continue;
-    if (
-      runStatus === "failed" ||
-      runStatus === "completed" ||
-      runStatus === "idle" ||
-      runStatus === "unknown"
-    ) {
-      continue;
-    }
-    const accepted =
-      runStatus === "running" ||
-      (runStatus.length === 0 &&
-        (status === "running" || status === "waiting" || status === "needs_you"));
-    if (!accepted) continue;
-    events.push({
-      kind: "dispatch",
-      environmentId,
-      botId,
-      refId: `worker-dispatch:${worker.avatarId}`,
-      status: "accepted",
-      partnerBotId: worker.avatarId,
-      atMs: 0,
-    });
-  }
-
-  const itemById = new Map((input.items ?? []).map((item) => [item.id, item] as const));
-  const workerComments = (input.comments ?? []).filter(
-    (comment) => normalizedToken(comment.authorKind) === "worker",
-  );
-  for (const action of input.actions ?? []) {
-    if (normalizedToken(action.commandType) !== "worker.report") continue;
-    const refId = `report:${action.actionId}`;
-    const status = normalizedToken(action.status);
-    if (status === "cancelled" || status === "rejected") {
-      events.push({ kind: "cancelled", environmentId, botId, refId, atMs: 0 });
-      continue;
-    }
-    if (
-      status === "dispatched_unknown" ||
-      status === "frozen_unknown" ||
-      status === "unknown" ||
-      status === "unknown_outcome"
-    ) {
-      events.push({ kind: "unknown-outcome", environmentId, botId, refId, atMs: 0 });
-      continue;
-    }
-    if (status === "failed") {
-      events.push({ kind: "failed", environmentId, botId, refId, atMs: 0 });
-      continue;
-    }
-    if (status !== "accepted" && status !== "completed" && status !== "launched") continue;
-    let matched: {
-      readonly comment: BotMascotObservedComment;
-      readonly worker: BotMascotObservedWorker;
-      readonly item: BotMascotObservedItem;
-    } | null = null;
-    for (let index = workerComments.length - 1; index >= 0; index -= 1) {
-      const comment = workerComments[index]!;
-      const worker = workerForId(comment.authorId);
-      if (worker === undefined || !isBotManaged(worker) || isTakenOver(worker)) continue;
-      const item = itemById.get(comment.itemId);
-      if (item === undefined) continue;
-      const itemStatus = normalizedToken(item.status);
-      if (itemStatus === "canceled" || itemStatus === "cancelled") continue;
-      matched = { comment, worker, item };
-      break;
-    }
-    if (matched === null) continue;
-    const outcome: BotMascotReportOutcome =
-      normalizedToken(matched.item.status) === "done" ? "success" : "quiet";
-    const delegationRefId = `report-delegation:${action.actionId}:${matched.worker.avatarId}`;
-    events.push({
-      kind: "dispatch",
-      environmentId,
-      botId,
-      refId: delegationRefId,
-      status: "accepted",
-      partnerBotId: matched.worker.avatarId,
-      atMs: 0,
-    });
-    events.push({
-      kind: "report",
-      environmentId,
-      botId,
-      refId: delegationRefId,
-      outcome,
-      confirmed: true,
-      partnerBotId: matched.worker.avatarId,
-      atMs: 0,
-    });
-  }
-
-  return events;
+function actionTimeMs(action: BotMascotObservedAction): number {
+  const raw = action.updatedAt ?? action.createdAt ?? "";
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 export interface BotMascotCoordinatorBotFeed {
@@ -705,6 +450,17 @@ export function useBotMascotEventCoordinator(
     }
     coordinator.setReducedMotion(feed.reducedMotion === true);
     coordinator.setVisibleAvatars(feed.visibleAvatars ?? null);
+    const feedEnvironmentId = feed.environmentId?.trim() ?? "";
+    coordinator.syncBots(
+      (feed.bots ?? []).map((bot) => ({
+        environmentId: bot.environmentId?.trim() || feedEnvironmentId,
+        botId: bot.botId,
+        state: bot.state ?? "idle",
+        activity: bot.activity ?? "focus",
+        ...(bot.visible === undefined ? {} : { visible: bot.visible }),
+      })),
+      now,
+    );
     for (const event of feed.events ?? []) {
       coordinator.dispatch({ ...event, atMs: Math.max(event.atMs, now) });
     }
@@ -807,6 +563,692 @@ export function useBotMascotReducedMotion(): boolean {
   const ownerWindow = useOwnerWindow();
   const store = reducedMotionStoreFor(ownerWindow);
   return useSyncExternalStore(store.subscribe, store.getSnapshot, getServerReducedMotionSnapshot);
+}
+
+export type BotMascotTransferPhase = "gaze" | "anticipation" | "flight" | "catch";
+
+export interface BotMascotTransferGaze {
+  readonly yaw: number;
+  readonly pitch: number;
+}
+
+export interface BotMascotTransferFlightView {
+  readonly id: string;
+  readonly direction: "to-worker" | "to-main";
+  readonly fromBotId: string;
+  readonly toBotId: string;
+  readonly phase: BotMascotTransferPhase;
+  readonly senderGaze: BotMascotTransferGaze;
+  readonly receiverGaze: BotMascotTransferGaze;
+}
+
+export interface BotMascotTransferLocalHint {
+  readonly avatarId: string;
+  readonly direction: "to-worker" | "to-main";
+  readonly refId: string;
+  readonly startedAtMs: number;
+  readonly durationMs: number;
+  readonly progress: number;
+}
+
+interface BotMascotTransferFlight extends BotMascotTransferFlightView {
+  readonly startX: number;
+  readonly startY: number;
+  readonly endX: number;
+  readonly endY: number;
+  readonly controlX: number;
+  readonly controlY: number;
+  readonly durationMs: number;
+}
+
+interface BotMascotTransferRegistration {
+  readonly element: HTMLElement;
+  readonly ownerWindow: Window | null;
+  readonly avatarId: string;
+  readonly isBrandStarC: boolean;
+  readonly anchorRatio: { readonly x: number; readonly y: number } | null;
+}
+
+interface BotMascotTransferRegistry {
+  readonly register: (entry: BotMascotTransferRegistration) => () => void;
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly list: () => ReadonlyArray<BotMascotTransferRegistration>;
+}
+
+interface BotMascotTransferContextValue {
+  readonly registry: BotMascotTransferRegistry;
+  readonly transfer: {
+    readonly id: string;
+    readonly direction: "to-worker" | "to-main";
+    readonly fromBotId: string;
+    readonly toBotId: string;
+  } | null;
+  readonly flight: BotMascotTransferFlightView | null;
+  readonly localHint: BotMascotTransferLocalHint | null;
+}
+
+const BotMascotTransferContext = createContext<BotMascotTransferContextValue | null>(null);
+
+const BOT_MASCOT_STAR_C_ANCHOR_RATIO = {
+  x: CHAOS_BRAND_MASCOT_SPARK.x / 100,
+  y: CHAOS_BRAND_MASCOT_SPARK.y / 100,
+} as const;
+
+const BOT_MASCOT_TRANSFER_GAZE_END_MS = 120;
+const BOT_MASCOT_TRANSFER_ANTICIPATION_END_MS = 240;
+const BOT_MASCOT_TRANSFER_FLIGHT_END_MS = 720;
+const BOT_MASCOT_TRANSFER_TOTAL_MS = 900;
+
+function createBotMascotTransferRegistry(): BotMascotTransferRegistry {
+  const entries = new Set<BotMascotTransferRegistration>();
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    for (const listener of listeners) listener();
+  };
+  return {
+    register(entry) {
+      entries.add(entry);
+      notify();
+      return () => {
+        if (entries.delete(entry)) notify();
+      };
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    list() {
+      return [...entries];
+    },
+  };
+}
+
+interface RectBounds {
+  readonly left: number;
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+}
+
+function hasRectArea(rect: { readonly width: number; readonly height: number }): boolean {
+  return (
+    Number.isFinite(rect.width) && Number.isFinite(rect.height) && rect.width > 0 && rect.height > 0
+  );
+}
+
+function intersectBounds(left: RectBounds, right: RectBounds): RectBounds | null {
+  const nextLeft = Math.max(left.left, right.left);
+  const nextTop = Math.max(left.top, right.top);
+  const nextRight = Math.min(left.right, right.right);
+  const nextBottom = Math.min(left.bottom, right.bottom);
+  if (!(nextRight > nextLeft && nextBottom > nextTop)) return null;
+  return { left: nextLeft, top: nextTop, right: nextRight, bottom: nextBottom };
+}
+
+function visibleRectInContainer(
+  entry: BotMascotTransferRegistration,
+  container: HTMLElement,
+  containerRect: DOMRect,
+  viewportRect: RectBounds,
+): DOMRect | null {
+  const element = entry.element;
+  if (!element.isConnected) return null;
+  if (entry.ownerWindow !== container.ownerDocument.defaultView) return null;
+  if (!container.contains(element)) return null;
+  const rect = element.getBoundingClientRect();
+  if (!hasRectArea(rect)) return null;
+  const containerClip = intersectBounds(containerRect, viewportRect);
+  if (containerClip === null) return null;
+  let clip = containerClip;
+  let ancestor = element.parentElement;
+  while (ancestor !== null && ancestor !== container) {
+    const style = ancestor.ownerDocument.defaultView?.getComputedStyle(ancestor);
+    const overflow = `${style?.overflow ?? ""} ${style?.overflowX ?? ""} ${style?.overflowY ?? ""}`;
+    if (/(auto|scroll|hidden|clip)/.test(overflow)) {
+      const ancestorRect = ancestor.getBoundingClientRect();
+      if (!hasRectArea(ancestorRect)) return null;
+      const next = intersectBounds(clip, ancestorRect);
+      if (next === null) return null;
+      clip = next;
+    }
+    ancestor = ancestor.parentElement;
+  }
+  return intersectBounds(clip, rect) === null ? null : rect;
+}
+
+function anchorPointInContainer(
+  entry: BotMascotTransferRegistration,
+  ownRect: DOMRect,
+  partnerRect: DOMRect,
+  containerRect: DOMRect,
+): { readonly x: number; readonly y: number } {
+  let ratioX = entry.anchorRatio?.x ?? 0.5;
+  let ratioY = entry.anchorRatio?.y ?? 0.5;
+  if (entry.anchorRatio === null) {
+    const ownCenterX = ownRect.left + ownRect.width / 2;
+    const ownCenterY = ownRect.top + ownRect.height / 2;
+    const partnerCenterX = partnerRect.left + partnerRect.width / 2;
+    const partnerCenterY = partnerRect.top + partnerRect.height / 2;
+    const deltaX = partnerCenterX - ownCenterX;
+    const deltaY = partnerCenterY - ownCenterY;
+    const length = Math.hypot(deltaX, deltaY);
+    if (length > 0) {
+      ratioX = 0.5 + (deltaX / length) * 0.42;
+      ratioY = 0.5 + (deltaY / length) * 0.42;
+    }
+  }
+  return {
+    x: ownRect.left - containerRect.left + ownRect.width * ratioX,
+    y: ownRect.top - containerRect.top + ownRect.height * ratioY,
+  };
+}
+
+interface BotMascotTransferGeometry {
+  readonly sender: BotMascotTransferRegistration;
+  readonly receiver: BotMascotTransferRegistration;
+  readonly senderRect: DOMRect;
+  readonly receiverRect: DOMRect;
+  readonly startX: number;
+  readonly startY: number;
+  readonly endX: number;
+  readonly endY: number;
+  readonly controlX: number;
+  readonly controlY: number;
+  readonly senderGaze: BotMascotTransferGaze;
+  readonly receiverGaze: BotMascotTransferGaze;
+}
+
+interface BotMascotTransferVisibility {
+  readonly geometry: BotMascotTransferGeometry | null;
+  readonly sender: BotMascotTransferRegistration | null;
+  readonly receiver: BotMascotTransferRegistration | null;
+}
+
+function resolveTransferVisibility(
+  container: HTMLElement,
+  registry: BotMascotTransferRegistry,
+  fromBotId: string,
+  toBotId: string,
+): BotMascotTransferVisibility {
+  const empty: BotMascotTransferVisibility = { geometry: null, sender: null, receiver: null };
+  if (fromBotId === toBotId) return empty;
+  const doc = container.ownerDocument;
+  const win = doc.defaultView;
+  if (win === null) return empty;
+  if (doc.visibilityState === "hidden" || doc.hidden === true) return empty;
+  const containerRect = container.getBoundingClientRect();
+  if (!hasRectArea(containerRect)) return empty;
+  const viewportRect: RectBounds = {
+    left: 0,
+    top: 0,
+    right: win.innerWidth > 0 ? win.innerWidth : containerRect.right,
+    bottom: win.innerHeight > 0 ? win.innerHeight : containerRect.bottom,
+  };
+  const senderCandidates: Array<{
+    readonly entry: BotMascotTransferRegistration;
+    readonly rect: DOMRect;
+  }> = [];
+  const receiverCandidates: Array<{
+    readonly entry: BotMascotTransferRegistration;
+    readonly rect: DOMRect;
+  }> = [];
+  for (const entry of registry.list()) {
+    if (entry.avatarId !== fromBotId && entry.avatarId !== toBotId) continue;
+    const rect = visibleRectInContainer(entry, container, containerRect, viewportRect);
+    if (rect === null) continue;
+    if (entry.avatarId === fromBotId) senderCandidates.push({ entry, rect });
+    if (entry.avatarId === toBotId) receiverCandidates.push({ entry, rect });
+  }
+  let best: {
+    readonly sender: BotMascotTransferRegistration;
+    readonly senderRect: DOMRect;
+    readonly receiver: BotMascotTransferRegistration;
+    readonly receiverRect: DOMRect;
+  } | null = null;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const sender of senderCandidates) {
+    for (const receiver of receiverCandidates) {
+      if (sender.entry.element === receiver.entry.element) continue;
+      const senderCenterX = sender.rect.left + sender.rect.width / 2;
+      const senderCenterY = sender.rect.top + sender.rect.height / 2;
+      const receiverCenterX = receiver.rect.left + receiver.rect.width / 2;
+      const receiverCenterY = receiver.rect.top + receiver.rect.height / 2;
+      const distance = Math.hypot(receiverCenterX - senderCenterX, receiverCenterY - senderCenterY);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = {
+          sender: sender.entry,
+          senderRect: sender.rect,
+          receiver: receiver.entry,
+          receiverRect: receiver.rect,
+        };
+      }
+    }
+  }
+  if (best === null) {
+    return {
+      geometry: null,
+      sender: senderCandidates[0]?.entry ?? null,
+      receiver: receiverCandidates[0]?.entry ?? null,
+    };
+  }
+  const start = anchorPointInContainer(
+    best.sender,
+    best.senderRect,
+    best.receiverRect,
+    containerRect,
+  );
+  const end = anchorPointInContainer(
+    best.receiver,
+    best.receiverRect,
+    best.senderRect,
+    containerRect,
+  );
+  const deltaX = end.x - start.x;
+  const deltaY = end.y - start.y;
+  const distance = Math.hypot(deltaX, deltaY);
+  const personality = resolveBotMascotPersonality(fromBotId);
+  const deflection =
+    Math.max(4, Math.min(16, personality.starDeflectionOffsetPx * 4)) *
+    personality.starDeflectionSign;
+  const curve = Math.max(10, Math.min(42, distance * 0.18));
+  const normalX = distance > 0 ? -deltaY / distance : 0;
+  const normalY = distance > 0 ? deltaX / distance : -1;
+  const controlX = start.x + deltaX * 0.5 + normalX * (curve + deflection);
+  const controlY = start.y + deltaY * 0.5 + normalY * (curve + deflection);
+  const senderCenterX = best.senderRect.left + best.senderRect.width / 2;
+  const senderCenterY = best.senderRect.top + best.senderRect.height / 2;
+  const receiverCenterX = best.receiverRect.left + best.receiverRect.width / 2;
+  const receiverCenterY = best.receiverRect.top + best.receiverRect.height / 2;
+  const gazeLength =
+    Math.hypot(receiverCenterX - senderCenterX, receiverCenterY - senderCenterY) || 1;
+  const gazeX = (receiverCenterX - senderCenterX) / gazeLength;
+  const gazeY = (receiverCenterY - senderCenterY) / gazeLength;
+  return {
+    geometry: {
+      sender: best.sender,
+      receiver: best.receiver,
+      senderRect: best.senderRect,
+      receiverRect: best.receiverRect,
+      startX: start.x,
+      startY: start.y,
+      endX: end.x,
+      endY: end.y,
+      controlX,
+      controlY,
+      senderGaze: { yaw: clampUnit(gazeX * 0.7), pitch: clampUnit(gazeY * 0.5) },
+      receiverGaze: { yaw: clampUnit(-gazeX * 0.7), pitch: clampUnit(-gazeY * 0.5) },
+    },
+    sender: best.sender,
+    receiver: best.receiver,
+  };
+}
+
+function formatTransferCoordinate(value: number): string {
+  return Number.isFinite(value) ? value.toFixed(2) : "0.00";
+}
+
+function BotMascotTransferLayer({
+  flight,
+}: {
+  readonly flight: BotMascotTransferFlight | null;
+}): ReactElement | null {
+  if (flight === null) return null;
+  const deltaX = flight.endX - flight.startX;
+  const deltaY = flight.endY - flight.startY;
+  const curveX = flight.controlX - (flight.startX + flight.endX) / 2;
+  const curveY = flight.controlY - (flight.startY + flight.endY) / 2;
+  const style = {
+    "--bm-star-start-x": `${flight.startX}px`,
+    "--bm-star-start-y": `${flight.startY}px`,
+    "--bm-star-end-x": `${flight.endX}px`,
+    "--bm-star-end-y": `${flight.endY}px`,
+    "--bm-star-control-x": `${flight.controlX}px`,
+    "--bm-star-control-y": `${flight.controlY}px`,
+    "--bm-star-dx": `${deltaX}px`,
+    "--bm-star-dy": `${deltaY}px`,
+    "--bm-star-curve-x": `${curveX}px`,
+    "--bm-star-curve-y": `${curveY}px`,
+    "--bm-transfer-duration": `${flight.durationMs}ms`,
+  } as CSSProperties;
+  return (
+    <span className="bm-transfer-layer" aria-hidden="true" data-bot-mascot-transfer-layer="">
+      <span
+        key={flight.id}
+        className="bm-transfer-flight"
+        data-bot-star-transfer-flight=""
+        data-direction={flight.direction}
+        data-from={flight.fromBotId}
+        data-to={flight.toBotId}
+        data-phase={flight.phase}
+        data-start-x={formatTransferCoordinate(flight.startX)}
+        data-start-y={formatTransferCoordinate(flight.startY)}
+        data-end-x={formatTransferCoordinate(flight.endX)}
+        data-end-y={formatTransferCoordinate(flight.endY)}
+        style={style}
+      >
+        <svg viewBox="-12 -12 24 24" aria-hidden="true" focusable="false">
+          <path d={CHAOS_BRAND_MASCOT_SPARK.path} fill={CHAOS_BRAND_MASCOT_SPARK.color} />
+        </svg>
+      </span>
+    </span>
+  );
+}
+
+export interface BotMascotTransferHostProps {
+  readonly children?: ReactNode;
+  readonly snapshot?: BotMascotEventSnapshot | null | undefined;
+  readonly reducedMotion?: boolean | undefined;
+  readonly environmentId?: string | null | undefined;
+  /** Changes when the Bot's machine or workspace authority changes; aborts any in-flight star. */
+  readonly resetKey?: string | null | undefined;
+  readonly className?: string | undefined;
+  readonly style?: CSSProperties | undefined;
+}
+
+export function BotMascotTransferHost({
+  children,
+  snapshot,
+  reducedMotion = false,
+  environmentId,
+  resetKey,
+  className,
+  style,
+}: BotMascotTransferHostProps): ReactElement {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [registry] = useState(createBotMascotTransferRegistry);
+  const [flight, setFlight] = useState<BotMascotTransferFlight | null>(null);
+  const [localHint, setLocalHint] = useState<BotMascotTransferLocalHint | null>(null);
+  const flightRef = useRef<BotMascotTransferFlight | null>(null);
+  const localHintRef = useRef<BotMascotTransferLocalHint | null>(null);
+  const timersRef = useRef<number[]>([]);
+  const cleanupListenersRef = useRef<(() => void) | null>(null);
+  const settledTransferIdRef = useRef<string | null>(null);
+  const resolvedResetKey = resetKey ?? "";
+  const resetKeyRef = useRef(resolvedResetKey);
+  const starTransfer = snapshot?.starTransfer ?? null;
+  const isReducedMotion = reducedMotion || snapshot?.reducedMotion === true;
+  const transferId = starTransfer?.id ?? null;
+  const transferDirection = starTransfer?.direction ?? null;
+  const transferFromBotId = starTransfer?.fromBotId ?? null;
+  const transferToBotId = starTransfer?.toBotId ?? null;
+  const transferEnvironmentId = starTransfer?.environmentId ?? null;
+  const transferStartedAtMs = starTransfer?.startedAtMs ?? 0;
+  const transferDurationMs = starTransfer?.durationMs ?? BOT_MASCOT_TRANSFER_TOTAL_MS;
+  const transferProgress = starTransfer?.progress ?? 0;
+
+  /* oxlint-disable t3code/no-unreasoned-state-sync -- synchronizes the workspace-scoped DOM flight with the coordinator's live star transfer and its abort events */
+  useEffect(() => {
+    const container = containerRef.current;
+    if (container === null) return;
+    const win = container.ownerDocument.defaultView;
+    if (win === null) return;
+    const clearTimers = () => {
+      for (const timer of timersRef.current) {
+        if (typeof win.clearTimeout === "function") win.clearTimeout(timer);
+      }
+      timersRef.current = [];
+    };
+    const detachListeners = () => {
+      cleanupListenersRef.current?.();
+      cleanupListenersRef.current = null;
+    };
+    const abortActive = (markTransferId: string | null) => {
+      if (markTransferId !== null) settledTransferIdRef.current = markTransferId;
+      clearTimers();
+      detachListeners();
+      if (flightRef.current !== null) {
+        flightRef.current = null;
+        setFlight(null);
+      }
+      if (localHintRef.current !== null) {
+        localHintRef.current = null;
+        setLocalHint(null);
+      }
+    };
+    const schedule = (delayMs: number, action: () => void) => {
+      if (typeof win.setTimeout !== "function") return;
+      const timer = win.setTimeout(() => {
+        timersRef.current = timersRef.current.filter((entry) => entry !== timer);
+        action();
+      }, delayMs);
+      timersRef.current.push(timer);
+    };
+    if (resetKeyRef.current !== resolvedResetKey) {
+      resetKeyRef.current = resolvedResetKey;
+      if (flightRef.current !== null || localHintRef.current !== null) {
+        abortActive(flightRef.current?.id ?? localHintRef.current?.refId ?? null);
+      }
+    }
+    if (
+      isReducedMotion ||
+      transferId === null ||
+      transferDirection === null ||
+      transferFromBotId === null ||
+      transferToBotId === null
+    ) {
+      if (flightRef.current !== null || localHintRef.current !== null) abortActive(null);
+      return;
+    }
+    const flightKey = `${transferId}|${transferDirection}|${transferFromBotId}|${transferToBotId}|${transferStartedAtMs}`;
+    if (
+      environmentId !== undefined &&
+      environmentId !== null &&
+      environmentId.length > 0 &&
+      transferEnvironmentId !== null &&
+      transferEnvironmentId.length > 0 &&
+      transferEnvironmentId !== environmentId
+    ) {
+      if (flightRef.current !== null || localHintRef.current !== null) abortActive(flightKey);
+      return;
+    }
+    if (settledTransferIdRef.current === flightKey) return;
+    if (flightRef.current?.id === flightKey || localHintRef.current?.refId === flightKey) return;
+    abortActive(null);
+    settledTransferIdRef.current = flightKey;
+    const totalMs = Math.min(
+      1100,
+      Math.max(
+        700,
+        Number.isFinite(transferDurationMs) ? transferDurationMs : BOT_MASCOT_TRANSFER_TOTAL_MS,
+      ),
+    );
+    const scale = totalMs / BOT_MASCOT_TRANSFER_TOTAL_MS;
+    const visibility = resolveTransferVisibility(
+      container,
+      registry,
+      transferFromBotId,
+      transferToBotId,
+    );
+    const attachAbortListeners = (onAbort: () => void, activeAvatarIds: ReadonlyArray<string>) => {
+      const doc = container.ownerDocument;
+      container.addEventListener("scroll", onAbort, { passive: true, capture: true });
+      if (typeof win.addEventListener === "function") {
+        win.addEventListener("resize", onAbort);
+        win.addEventListener("scroll", onAbort, { passive: true, capture: true });
+      }
+      if (typeof doc.addEventListener === "function") {
+        doc.addEventListener("visibilitychange", onAbort);
+      }
+      const unsubscribeRegistry = registry.subscribe(() => {
+        const containerElement = containerRef.current;
+        if (containerElement === null) {
+          onAbort();
+          return;
+        }
+        const entries = registry.list();
+        const endpointMissing = activeAvatarIds.some(
+          (avatarId) =>
+            !entries.some(
+              (entry) => entry.avatarId === avatarId && containerElement.contains(entry.element),
+            ),
+        );
+        if (endpointMissing) onAbort();
+      });
+      cleanupListenersRef.current = () => {
+        container.removeEventListener("scroll", onAbort, true);
+        if (typeof win.removeEventListener === "function") {
+          win.removeEventListener("resize", onAbort);
+          win.removeEventListener("scroll", onAbort, true);
+        }
+        if (typeof doc.removeEventListener === "function") {
+          doc.removeEventListener("visibilitychange", onAbort);
+        }
+        unsubscribeRegistry();
+      };
+    };
+    if (visibility.geometry !== null) {
+      const geometry = visibility.geometry;
+      const baseFlight: BotMascotTransferFlight = {
+        id: flightKey,
+        direction: transferDirection,
+        fromBotId: transferFromBotId,
+        toBotId: transferToBotId,
+        phase: "gaze",
+        senderGaze: geometry.senderGaze,
+        receiverGaze: geometry.receiverGaze,
+        startX: geometry.startX,
+        startY: geometry.startY,
+        endX: geometry.endX,
+        endY: geometry.endY,
+        controlX: geometry.controlX,
+        controlY: geometry.controlY,
+        durationMs: totalMs,
+      };
+      flightRef.current = baseFlight;
+      setFlight(baseFlight);
+      const abortFlight = () => {
+        if (flightRef.current?.id !== flightKey) return;
+        abortActive(flightKey);
+      };
+      attachAbortListeners(abortFlight, [transferFromBotId, transferToBotId]);
+      const updatePhase = (phase: BotMascotTransferPhase) => {
+        const current = flightRef.current;
+        if (current === null || current.id !== flightKey) return;
+        const next = { ...current, phase };
+        flightRef.current = next;
+        setFlight(next);
+      };
+      schedule(Math.round(BOT_MASCOT_TRANSFER_GAZE_END_MS * scale), () => {
+        updatePhase("anticipation");
+      });
+      schedule(Math.round(BOT_MASCOT_TRANSFER_ANTICIPATION_END_MS * scale), () => {
+        updatePhase("flight");
+      });
+      schedule(Math.round(BOT_MASCOT_TRANSFER_FLIGHT_END_MS * scale), () => {
+        updatePhase("catch");
+      });
+      schedule(Math.round(BOT_MASCOT_TRANSFER_TOTAL_MS * scale), () => {
+        abortActive(flightKey);
+      });
+      return;
+    }
+    const visibleEndpoint = visibility.sender ?? visibility.receiver;
+    if (visibleEndpoint === null) return;
+    const hint: BotMascotTransferLocalHint = {
+      avatarId: visibleEndpoint.avatarId,
+      direction: transferDirection,
+      refId: flightKey,
+      startedAtMs: transferStartedAtMs,
+      durationMs: totalMs,
+      progress: Math.max(0, Math.min(1, transferProgress)),
+    };
+    localHintRef.current = hint;
+    setLocalHint(hint);
+    const abortHint = () => {
+      if (localHintRef.current?.refId !== flightKey) return;
+      abortActive(flightKey);
+    };
+    attachAbortListeners(abortHint, [visibleEndpoint.avatarId]);
+    schedule(Math.round(BOT_MASCOT_TRANSFER_TOTAL_MS * scale), () => {
+      abortActive(flightKey);
+    });
+  }, [
+    environmentId,
+    isReducedMotion,
+    registry,
+    resolvedResetKey,
+    transferDirection,
+    transferDurationMs,
+    transferEnvironmentId,
+    transferFromBotId,
+    transferId,
+    transferProgress,
+    transferStartedAtMs,
+    transferToBotId,
+  ]);
+
+  useEffect(
+    () => () => {
+      const win = containerRef.current?.ownerDocument.defaultView;
+      for (const timer of timersRef.current) {
+        if (typeof win?.clearTimeout === "function") win.clearTimeout(timer);
+      }
+      timersRef.current = [];
+      cleanupListenersRef.current?.();
+      cleanupListenersRef.current = null;
+      flightRef.current = null;
+      localHintRef.current = null;
+    },
+    [],
+  );
+  /* oxlint-enable t3code/no-unreasoned-state-sync */
+
+  const contextValue: BotMascotTransferContextValue = {
+    registry,
+    transfer:
+      isReducedMotion ||
+      starTransfer === null ||
+      starTransfer.fromBotId.length === 0 ||
+      starTransfer.toBotId.length === 0
+        ? null
+        : {
+            id: starTransfer.id,
+            direction: starTransfer.direction,
+            fromBotId: starTransfer.fromBotId,
+            toBotId: starTransfer.toBotId,
+          },
+    flight,
+    localHint,
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      className={["bm-transfer-host", className ?? ""]
+        .filter((entry) => entry.length > 0)
+        .join(" ")}
+      style={style}
+      data-bot-mascot-transfer-host=""
+    >
+      <BotMascotTransferContext.Provider value={contextValue}>
+        {children}
+        <BotMascotTransferLayer flight={flight} />
+      </BotMascotTransferContext.Provider>
+    </div>
+  );
+}
+
+function brandEyeMoodFor(eyeKind: BotMascotEyeKind): ChaosBrandMascotEyeMood {
+  switch (eyeKind) {
+    case "capsule":
+      return "normal";
+    case "arc-up":
+    case "caret":
+      return "happy";
+    case "focused":
+      return "squint";
+    case "half-lid":
+      return "sleepy";
+    case "alert-round":
+      return "wide";
+    case "chevron-x":
+      return "sad";
+    case "dash":
+      return "paused";
+  }
 }
 
 function clampUnit(value: number): number {
@@ -992,6 +1434,7 @@ function renderPip(shape: BotMascotShape, state: BotMascotState): ReactElement |
 
 export function BotMascot({
   botId,
+  avatarId,
   mascot,
   appearance,
   name,
@@ -1020,6 +1463,8 @@ export function BotMascot({
   const ownerWindow = useOwnerWindow();
   const rootRef = useRef<HTMLSpanElement | null>(null);
   const coordinatorLookup = use(BotMascotCoordinatorContext);
+  const transferContext = use(BotMascotTransferContext);
+  const resolvedAvatarId = avatarId ?? botId;
   const reducedMotionStore = reducedMotionStoreFor(ownerWindow);
   const systemReducedMotion = useSyncExternalStore(
     reducedMotionStore.subscribe,
@@ -1059,8 +1504,45 @@ export function BotMascot({
       ? (coordinatorLookup.snapshot.bots[botMascotAvatarKey(coordinatorEnvironmentId, botId)] ??
         null)
       : null;
+  const hostedLocalHint =
+    transferContext?.localHint !== null &&
+    transferContext?.localHint !== undefined &&
+    resolvedAvatarId !== undefined &&
+    transferContext.localHint.avatarId === resolvedAvatarId
+      ? transferContext.localHint
+      : null;
+  const hostedFlight =
+    transferContext?.flight !== null &&
+    transferContext?.flight !== undefined &&
+    resolvedAvatarId !== undefined &&
+    (transferContext.flight.fromBotId === resolvedAvatarId ||
+      transferContext.flight.toBotId === resolvedAvatarId)
+      ? transferContext.flight
+      : null;
+  const hostedFlightRole: "sender" | "receiver" | null =
+    hostedFlight === null || resolvedAvatarId === undefined
+      ? null
+      : hostedFlight.fromBotId === resolvedAvatarId
+        ? "sender"
+        : "receiver";
+  const hostedLocalHandoffHint: BotMascotHandoffHint | null =
+    hostedLocalHint === null
+      ? null
+      : {
+          refId: hostedLocalHint.refId,
+          mode: "local-hint",
+          direction: hostedLocalHint.direction,
+          role: "local",
+          startedAtMs: hostedLocalHint.startedAtMs,
+          durationMs: hostedLocalHint.durationMs,
+          progress: hostedLocalHint.progress,
+          partnerVisible: false,
+          starVisible: false,
+          reactionDelayMs: 0,
+        };
   const resolvedHandoffHint: BotMascotHandoffHint | null =
-    handoffHint !== undefined ? handoffHint : (coordinatorBot?.handoff ?? null);
+    hostedLocalHandoffHint ??
+    (handoffHint !== undefined ? handoffHint : (coordinatorBot?.handoff ?? null));
   const resolvedCelebrating: boolean =
     celebrating !== undefined
       ? celebrating
@@ -1071,6 +1553,47 @@ export function BotMascot({
       : coordinatorBot !== null
         ? botMascotStarTransferringFromStar(coordinatorBot.star)
         : null;
+  const isBrandStarC =
+    isBrandStarCMascot(resolvedAppearance) && resolvedAppearance.customEmoji === undefined;
+  const coordinatorStarTransfer =
+    resolvedStarTransferring !== null ? (coordinatorLookup?.snapshot?.starTransfer ?? null) : null;
+  const hostedTransferMatchesAvatar =
+    transferContext?.transfer !== null &&
+    transferContext?.transfer !== undefined &&
+    resolvedAvatarId !== undefined &&
+    (transferContext.transfer.fromBotId === resolvedAvatarId ||
+      transferContext.transfer.toBotId === resolvedAvatarId);
+  const resolvedStarTransfer: BotMascotStarTransfer | null =
+    coordinatorStarTransfer !== null
+      ? coordinatorStarTransfer
+      : resolvedHandoffHint?.mode === "transfer" &&
+          resolvedHandoffHint.starVisible &&
+          resolvedHandoffHint.progress < 1 &&
+          resolvedStarTransferring !== null
+        ? {
+            id: resolvedHandoffHint.refId,
+            environmentId: coordinatorEnvironmentId ?? "",
+            fromBotId: resolvedHandoffHint.role === "sender" ? (resolvedAvatarId ?? "") : "",
+            toBotId: resolvedHandoffHint.role === "receiver" ? (resolvedAvatarId ?? "") : "",
+            direction: resolvedHandoffHint.direction,
+            startedAtMs: resolvedHandoffHint.startedAtMs,
+            durationMs: resolvedHandoffHint.durationMs,
+            progress: resolvedHandoffHint.progress,
+          }
+        : resolvedStarTransferring !== null &&
+            resolvedAvatarId !== undefined &&
+            resolvedAvatarId.length > 0
+          ? {
+              id: resolvedHandoffHint?.refId ?? `star-transfer:${resolvedAvatarId}`,
+              environmentId: coordinatorEnvironmentId ?? "",
+              fromBotId: resolvedStarTransferring === "outbound" ? resolvedAvatarId : "",
+              toBotId: resolvedStarTransferring === "inbound" ? resolvedAvatarId : "",
+              direction: resolvedStarTransferring === "outbound" ? "to-worker" : "to-main",
+              startedAtMs: 0,
+              durationMs: 900,
+              progress: 0.5,
+            }
+          : null;
   const transferActivity: BotMascotActivity | null =
     resolvedHandoffHint !== null
       ? resolvedHandoffHint.direction === "to-worker"
@@ -1096,25 +1619,41 @@ export function BotMascot({
       ? "working"
       : resolvedState;
   const localHintActive = resolvedHandoffHint?.mode === "local-hint";
+  const spatialGaze =
+    hostedFlight !== null &&
+    hostedFlightRole !== null &&
+    (hostedFlight.phase === "gaze" || hostedFlight.phase === "anticipation")
+      ? hostedFlightRole === "sender"
+        ? hostedFlight.senderGaze
+        : hostedFlight.receiverGaze
+      : null;
   const effectiveYaw = clampUnit(
     gaze.yaw +
-      (localHintActive ? (resolvedHandoffHint.direction === "to-worker" ? 0.55 : -0.55) : 0),
+      (localHintActive ? (resolvedHandoffHint.direction === "to-worker" ? 0.55 : -0.55) : 0) +
+      (spatialGaze?.yaw ?? 0),
   );
+  const effectivePitch = clampUnit(gaze.pitch + (spatialGaze?.pitch ?? 0));
   const personality = resolveBotMascotPersonality(botId);
   const frame = resolveBotMascotFrame({
     appearance: resolvedAppearance,
     state: displayState,
     size: resolvedSize,
     yaw: effectiveYaw,
-    pitch: gaze.pitch,
+    pitch: effectivePitch,
     reducedMotion: isReducedMotion,
     activity: resolvedActivity,
     botId,
     material: resolvedAppearance.kind,
     allowBlush: true,
+    handoff: resolvedHandoffHint,
+    starTransfer: resolvedStarTransfer,
   });
+  const hideInPlaceStar = hostedTransferMatchesAvatar
+    ? hostedFlight !== null && hostedFlight.phase === "flight"
+    : frame.hideInPlaceStar;
   const shape = frame.shape;
   const glaze = frame.glaze;
+  const material = isBrandStarC ? "brand" : frame.material;
   const isPlush = frame.material === "plush" && resolvedAppearance.customEmoji === undefined;
   const plushSrc = isPlush ? getBotMascotPlushAssetUrl(shape.id, glaze.id) : null;
   const bodyGradientId = `bm-body-${generatedId}`;
@@ -1128,6 +1667,15 @@ export function BotMascot({
       ? 0
       : -Math.max(0, Math.min(1, resolvedHandoffHint.progress)) * resolvedHandoffHint.durationMs +
         resolvedHandoffHint.reactionDelayMs;
+  const brandViewboxScale = 100 / 128;
+  const brandEyeOffsetX = (frame.nearEye.x - (64 - shape.eyeGap)) * brandViewboxScale;
+  const brandEyeOffsetY = (frame.nearEye.y - shape.eyeY) * brandViewboxScale;
+  const brandBlinking = blinking && ambientActive && frame.allowBlink && frame.allowMotion;
+  const brandEyeMood = brandEyeMoodFor(frame.eyeKind);
+  const brandStarDeflectionX =
+    isBrandStarC && !isReducedMotion && frame.state !== "idle" && frame.state !== "paused"
+      ? frame.starDeflectionOffsetPx * frame.starDeflectionSign
+      : 0;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps pointer gaze in step with the owner window's pointermove while mounted and visible
   useEffect(() => {
@@ -1258,18 +1806,45 @@ export function BotMascot({
     personality.blinkIntervalMs,
   ]);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers this mounted avatar with its workspace transfer host so spatial flights use live DOM rects
+  useEffect(() => {
+    const transferRegistry = transferContext?.registry ?? null;
+    if (
+      transferRegistry === null ||
+      resolvedAvatarId === undefined ||
+      resolvedAvatarId.length === 0
+    ) {
+      return;
+    }
+    const element = rootRef.current;
+    if (element === null) return;
+    return transferRegistry.register({
+      element,
+      ownerWindow: element.ownerDocument.defaultView,
+      avatarId: resolvedAvatarId,
+      isBrandStarC,
+      anchorRatio: isBrandStarC ? BOT_MASCOT_STAR_C_ANCHOR_RATIO : null,
+    });
+  }, [isBrandStarC, resolvedAvatarId, transferContext?.registry]);
+
+  const showLocalStarTransfer =
+    resolvedStarTransferring !== null && !isReducedMotion && !hostedTransferMatchesAvatar;
   const tone: BotMascotBadgeTone = badgeTone ?? frame.badgeTone;
   const showBadge = badge && tone !== "none";
+  const poseScale = isBrandStarC ? brandViewboxScale : 1;
   const style = {
     "--bm-size": `${frame.size}px`,
-    "--bm-pose-x": `${frame.bodyOffsetX}px`,
-    "--bm-pose-y": `${frame.bodyOffsetY}px`,
+    "--bm-pose-x": `${frame.bodyOffsetX * poseScale}px`,
+    "--bm-pose-y": `${frame.bodyOffsetY * poseScale}px`,
     "--bm-pose-r": `${frame.bodyTiltDeg}deg`,
     "--bm-pose-x-pct": `${(frame.bodyOffsetX / 128) * 100}%`,
     "--bm-pose-y-pct": `${(frame.bodyOffsetY / 128) * 100}%`,
-    "--bm-face-x": `${frame.faceOffsetX}px`,
-    "--bm-face-y": `${frame.faceOffsetY}px`,
+    "--bm-face-x": `${frame.faceOffsetX * poseScale}px`,
+    "--bm-face-y": `${frame.faceOffsetY * poseScale}px`,
     "--bm-face-r": `${frame.faceTiltDeg}deg`,
+    "--bm-gaze-lead": `${frame.gazeLeadMs}ms`,
+    "--bm-catch-scale": frame.catchBounceScale,
+    "--bm-catch-squash": 2 - frame.catchBounceScale,
     "--bm-near": frame.nearScaleX,
     "--bm-far": frame.farScaleX,
     "--bm-handoff-duration": `${handoffDurationMs}ms`,
@@ -1287,8 +1862,9 @@ export function BotMascot({
   } as CSSProperties;
   const classes = [
     "bm-mascot",
-    `bm-mascot--material-${frame.material}`,
+    `bm-mascot--material-${material}`,
     frame.material === "plush" ? "bm-mascot--plush" : "",
+    isBrandStarC ? "bm-mascot--brand-star-c" : "",
     `bm-mascot--state-${frame.state}`,
     frame.size >= 60 ? "bm-mascot--lg" : frame.size >= 30 ? "bm-mascot--md" : "bm-mascot--sm",
     frame.size <= 24 ? "bm-mascot--compact" : "",
@@ -1300,6 +1876,10 @@ export function BotMascot({
     resolvedCelebrating ? "bm-mascot--celebrating" : "",
     resolvedHandoffHint !== null ? `bm-mascot--handoff-${resolvedHandoffHint.mode}` : "",
     resolvedStarTransferring !== null ? `bm-mascot--star-${resolvedStarTransferring}` : "",
+    hostedFlight !== null ? `bm-mascot--spatial-${hostedFlight.phase}` : "",
+    hostedFlight !== null && hostedFlightRole === "receiver" && hostedFlight.phase === "catch"
+      ? "bm-mascot--spatial-catch"
+      : "",
     pointerGazeActive ? "bm-mascot--live" : "",
     className ?? "",
   ]
@@ -1315,10 +1895,14 @@ export function BotMascot({
       aria-label={label}
       aria-hidden={label === undefined ? true : undefined}
       data-bot-mascot-state={frame.state}
-      data-bot-mascot-material={frame.material}
+      data-bot-mascot-avatar={resolvedAvatarId}
+      data-bot-mascot-material={material}
+      data-bot-mascot-brand={isBrandStarC ? "star-c" : undefined}
       data-bot-mascot-activity={frame.activity}
       data-bot-mascot-handoff={resolvedHandoffHint?.mode}
       data-bot-mascot-star={resolvedStarTransferring ?? undefined}
+      data-bot-mascot-spatial={hostedFlightRole ?? undefined}
+      data-bot-mascot-spatial-phase={hostedFlight?.phase}
       data-bot-mascot-celebrating={resolvedCelebrating ? "true" : undefined}
       data-bot-mascot-shape={shape.id}
       data-bot-mascot-glaze={glaze.id}
@@ -1330,6 +1914,20 @@ export function BotMascot({
           <span className="bm-mascot__emoji" aria-hidden="true">
             {resolvedAppearance.customEmoji}
           </span>
+        ) : isBrandStarC ? (
+          <ChaosBrandMascot
+            size={frame.size}
+            starAway={hideInPlaceStar}
+            reducedMotion={isReducedMotion}
+            eyeOffsetX={brandEyeOffsetX}
+            eyeOffsetY={brandEyeOffsetY}
+            eyeScaleY={brandBlinking ? 0.12 : 1}
+            eyeMood={brandEyeMood}
+            blushOpacity={frame.blushOpacity}
+            starOffsetX={brandStarDeflectionX}
+            starOffsetY={0}
+            className="bm-mascot__brand"
+          />
         ) : isPlush && plushSrc !== null ? (
           <>
             <svg
@@ -1469,7 +2067,7 @@ export function BotMascot({
             </g>
           </svg>
         )}
-        {resolvedStarTransferring !== null && !isReducedMotion ? (
+        {showLocalStarTransfer ? (
           <span
             className="bm-mascot__star-transfer"
             data-direction={resolvedStarTransferring}

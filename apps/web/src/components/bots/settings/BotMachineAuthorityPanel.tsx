@@ -7,10 +7,12 @@ import {
   BOT_MASCOT_GLAZES,
   BOT_MASCOT_MATERIALS,
   BOT_MASCOT_SHAPES,
+  BOT_MASCOT_STAR_C_TOKEN,
   botActionStatusLabel,
   botUndeliveredDeliveryLabel,
   botUndeliveredResultBody,
   isBotHomeAuthorityMismatchText,
+  isBrandStarCMascot,
   parseBotMascot,
   recordedHomeMachineIdFromText,
   serializeBotMascot,
@@ -20,6 +22,7 @@ import {
 } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react";
 import {
+  CheckIcon,
   ChevronDownIcon,
   CircleAlertIcon,
   FolderIcon,
@@ -57,6 +60,7 @@ import {
   botMascotMaterialLabel,
   botMascotShapeLabel,
 } from "../BotMascot";
+import { ChaosBrandMascot } from "../ChaosBrandMascot";
 import {
   makeDefaultBotRpcInvoker,
   useBotsSelector,
@@ -130,19 +134,28 @@ function MascotPicker({
 }) {
   const gt = useGT();
   const appearance = parseBotMascot(mascot, "bot");
+  const isBrandStarC = isBrandStarCMascot(appearance);
+  const shapePickerKind = appearance.kind === "brand" ? "ceramic" : appearance.kind;
   const chooseMaterial = (material: BotMascotMaterial) =>
     onSelect(
       serializeBotMascot({ kind: material, shape: appearance.shape, glaze: appearance.glaze }),
     );
   const chooseShape = (shape: BotMascotShapeId) =>
-    onSelect(serializeBotMascot({ kind: appearance.kind, shape, glaze: appearance.glaze }));
+    onSelect(serializeBotMascot({ kind: shapePickerKind, shape, glaze: appearance.glaze }));
   const chooseGlaze = (glaze: BotMascotGlazeId) =>
-    onSelect(serializeBotMascot({ kind: appearance.kind, shape: appearance.shape, glaze }));
+    onSelect(serializeBotMascot({ kind: shapePickerKind, shape: appearance.shape, glaze }));
   return (
     // prettier-ignore
     <div className="flex flex-wrap items-start gap-3">
       <div className="flex size-16 items-center justify-center rounded-xl bg-muted/40"><BotMascot mascot={mascot} size={52} /></div>
       <div className="flex min-w-0 flex-1 flex-col gap-2">
+        <div className="flex flex-wrap gap-1" role="group" aria-label={gt`Official mascot`}>
+          <button type="button" disabled={disabled} aria-pressed={isBrandStarC} data-testid="bot-general-mascot-preset-star-c" onClick={() => onSelect(BOT_MASCOT_STAR_C_TOKEN)} className={cn("flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2 text-xs", isBrandStarC ? "border-foreground/40 bg-foreground/[0.08] font-medium" : "border-border/70 text-muted-foreground hover:bg-accent hover:text-foreground")}>
+            <ChaosBrandMascot size={22} className="shrink-0" />
+            <span>{gt`Chaos · Star-C`}</span>
+            {isBrandStarC ? <CheckIcon aria-hidden className="size-3 shrink-0 text-success" /> : null}
+          </button>
+        </div>
         <div className="flex flex-wrap gap-1" role="group" aria-label={gt`Mascot material`}>
           {BOT_MASCOT_MATERIALS.map((material) => (
             <button key={material} type="button" disabled={disabled} aria-pressed={appearance.kind === material} data-testid={`bot-general-mascot-material-${material}`} onClick={() => chooseMaterial(material)} className={cn("h-6 cursor-pointer rounded-md border px-2 text-xs", appearance.kind === material ? "border-foreground/40 bg-foreground/[0.08] font-medium" : "border-transparent text-muted-foreground hover:bg-accent hover:text-foreground")}>{botMascotMaterialLabel(gt, material)}</button>
@@ -150,14 +163,14 @@ function MascotPicker({
         </div>
         <div className="flex flex-wrap gap-1" role="group" aria-label={gt`Mascot shape`}>
           {BOT_MASCOT_SHAPES.map((shape) => (
-            <button key={shape.id} type="button" disabled={disabled} aria-pressed={appearance.shape === shape.id} aria-label={botMascotShapeLabel(gt, shape.id)} data-testid={`bot-general-mascot-shape-${shape.id}`} onClick={() => chooseShape(shape.id)} className={cn("flex size-8 cursor-pointer items-center justify-center rounded-lg border", appearance.shape === shape.id ? "border-foreground/40 bg-foreground/[0.08]" : "border-transparent hover:bg-accent")}>
-              <BotMascot appearance={{ kind: appearance.kind, shape: shape.id, glaze: appearance.glaze }} size={24} />
+            <button key={shape.id} type="button" disabled={disabled} aria-pressed={!isBrandStarC && appearance.shape === shape.id} aria-label={botMascotShapeLabel(gt, shape.id)} data-testid={`bot-general-mascot-shape-${shape.id}`} onClick={() => chooseShape(shape.id)} className={cn("flex size-8 cursor-pointer items-center justify-center rounded-lg border", !isBrandStarC && appearance.shape === shape.id ? "border-foreground/40 bg-foreground/[0.08]" : "border-transparent hover:bg-accent")}>
+              <BotMascot appearance={{ kind: shapePickerKind, shape: shape.id, glaze: appearance.glaze }} size={24} />
             </button>
           ))}
         </div>
         <div className="flex flex-wrap gap-1.5" role="group" aria-label={gt`Mascot glaze`}>
           {BOT_MASCOT_GLAZES.map((glaze) => (
-            <button key={glaze.id} type="button" disabled={disabled} aria-pressed={appearance.glaze === glaze.id} data-testid={`bot-general-mascot-glaze-${glaze.id}`} onClick={() => chooseGlaze(glaze.id)} className={cn("size-5 cursor-pointer rounded-full border-2", appearance.glaze === glaze.id ? "border-foreground" : "border-transparent")} style={{ backgroundColor: glaze.hex }} aria-label={botMascotGlazeLabel(gt, glaze.id)}>
+            <button key={glaze.id} type="button" disabled={disabled} aria-pressed={!isBrandStarC && appearance.glaze === glaze.id} data-testid={`bot-general-mascot-glaze-${glaze.id}`} onClick={() => chooseGlaze(glaze.id)} className={cn("size-5 cursor-pointer rounded-full border-2", !isBrandStarC && appearance.glaze === glaze.id ? "border-foreground" : "border-transparent")} style={{ backgroundColor: glaze.hex }} aria-label={botMascotGlazeLabel(gt, glaze.id)}>
               <span aria-hidden className="mx-auto block size-1.5 rounded-full" style={{ backgroundColor: glaze.eye }} />
             </button>
           ))}

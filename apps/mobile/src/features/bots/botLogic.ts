@@ -2963,6 +2963,7 @@ export interface BotProfileUpdateDraftInput {
   readonly botId: string;
   readonly name?: string | undefined;
   readonly status?: BotStatus | undefined;
+  readonly mascot?: string | null | undefined;
   readonly position?: number | null | undefined;
   readonly pinned?: boolean | null | undefined;
   readonly folderId?: string | null | undefined;
@@ -2972,6 +2973,7 @@ export interface BotProfileUpdatePayload {
   readonly botId: BotId;
   readonly name?: string | undefined;
   readonly status?: BotStatus | undefined;
+  readonly mascot?: string | null | undefined;
   readonly position?: number | null | undefined;
   readonly pinned?: boolean | null | undefined;
   readonly folderId?: BotFolderId | null | undefined;
@@ -3015,11 +3017,136 @@ export function buildBotProfileUpdatePayload(
       botId: BotId.make(botId),
       ...(name === undefined ? {} : { name }),
       ...(input.status === undefined ? {} : { status: input.status }),
+      ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
       ...(position === undefined ? {} : { position }),
       ...(input.pinned === undefined ? {} : { pinned: input.pinned }),
       ...(folderId === undefined ? {} : { folderId }),
     },
   };
+}
+
+export interface BotMascotWorkerActionCorrelation {
+  readonly itemId: string | null;
+  readonly delegationId: string | null;
+  readonly dispatchRefId: string | null;
+}
+
+function botActionTraceTimeMs(action: BotActionTraceView): number {
+  const raw = action.updatedAt ?? action.createdAt ?? "";
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/**
+ * Correlates worker action traces by workerId so observed worker rows carry the stable delegation
+ * and dispatch ids their reports are attributed to.
+ */
+export function botMascotWorkerActionCorrelation(
+  actions: ReadonlyArray<BotActionTraceView> | null | undefined,
+): ReadonlyMap<string, BotMascotWorkerActionCorrelation> {
+  const ordered = [...(actions ?? [])]
+    .map((action, index) => ({ action, index, time: botActionTraceTimeMs(action) }))
+    .sort((left, right) => left.time - right.time || left.index - right.index);
+  const byWorker = new Map<string, BotMascotWorkerActionCorrelation>();
+  for (const { action } of ordered) {
+    const workerId = action.workerId?.trim() ?? "";
+    if (workerId.length === 0) continue;
+    const command = action.commandType.trim().toLowerCase();
+    const isDispatch = command === "worker.dispatch" || command === "bot.worker.dispatch";
+    const isReport = command === "worker.report" || command === "bot.worker.report";
+    if (!isDispatch && !isReport) continue;
+    const previous = byWorker.get(workerId);
+    const delegationId = action.delegationId?.trim() || previous?.delegationId || null;
+    const dispatchRefId = isDispatch
+      ? action.actionId.trim() || previous?.dispatchRefId || null
+      : (previous?.dispatchRefId ?? null);
+    const itemId = action.itemId?.trim() || previous?.itemId || null;
+    byWorker.set(workerId, { itemId, delegationId, dispatchRefId });
+  }
+  return byWorker;
+}
+
+export function latestConfirmedReportAction(
+  actions: ReadonlyArray<BotActionTraceView>,
+  workerId: string | null,
+): BotActionTraceView | null {
+  const id = workerId?.trim() ?? "";
+  if (id.length === 0) return null;
+  let latest: BotActionTraceView | null = null;
+  let latestTime = Number.NEGATIVE_INFINITY;
+  for (const action of actions) {
+    const command = action.commandType.trim().toLowerCase();
+    if (command !== "worker.report" && command !== "bot.worker.report") continue;
+    if ((action.workerId ?? "").trim() !== id) continue;
+    if (action.reportConfirmed !== true) continue;
+    if (
+      action.reportKind !== "completed" &&
+      action.reportKind !== "progress" &&
+      action.reportKind !== "needs_input"
+    ) {
+      continue;
+    }
+    const status = action.status.trim().toLowerCase();
+    if (status !== "accepted" && status !== "completed" && status !== "launched") continue;
+    const time = botActionTraceTimeMs(action);
+    if (time >= latestTime) {
+      latest = action;
+      latestTime = time;
+    }
+  }
+  return latest;
+}
+
+export function botMascotWorkerAvatarId(
+  environmentId: string,
+  threadId: string,
+  workerId?: string | null,
+): string {
+  const id = workerId?.trim() ?? "";
+  return id.length > 0 ? `worker:${id}` : `worker:${environmentId}:${threadId}`;
+}
+
+export interface MobileBotRecentReportEntry {
+  readonly worker: MobileBotWorkerSummary;
+  readonly workerId: string | null;
+  readonly avatarId: string;
+  readonly key: string;
+  readonly report: BotActionTraceView;
+}
+
+/** Quiet recent-report rows from real workers with a confirmed report; never faked as running. */
+export function botMascotRecentReportWorkers(
+  workers: ReadonlyArray<MobileBotWorkerSummary>,
+  workerIds: Readonly<Record<string, string>>,
+  actions: ReadonlyArray<BotActionTraceView>,
+): MobileBotRecentReportEntry[] {
+  const entries: MobileBotRecentReportEntry[] = [];
+  for (const worker of workers) {
+    if (worker.controlState === "user_taken_over") continue;
+    if (
+      worker.status === "running" ||
+      worker.status === "waiting" ||
+      isBotWorkerActiveRunStatus(worker.status)
+    ) {
+      continue;
+    }
+    const key = botWorkerKey(String(worker.environmentId), String(worker.threadId));
+    const workerId = workerIds[key] ?? null;
+    const report = latestConfirmedReportAction(actions, workerId);
+    if (report === null) continue;
+    entries.push({
+      worker,
+      workerId,
+      avatarId: botMascotWorkerAvatarId(
+        String(worker.environmentId),
+        String(worker.threadId),
+        workerId,
+      ),
+      key,
+      report,
+    });
+  }
+  return entries;
 }
 
 export type { BotFolderView };

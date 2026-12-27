@@ -25,13 +25,17 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   BOT_MASCOT_ACTIVITIES,
+  BOT_MASCOT_STAR_C_TOKEN,
   CHAOS_BRAND_MASCOT_GLAZE_GRADIENT,
   CHAOS_BRAND_MASCOT_SMALL,
   BotMascotEventCoordinator,
+  type AggregatedBotEntry,
+  type BotMascotEventSnapshot,
   botHomeWriteIntentAbandonCopy,
   botHomeWriteIntentConflictReasonBody,
   botHomeWriteIntentUnverifiedCommitNotice,
   botMascotAvatarKey,
+  brandStarCMascotAppearance,
   buildBotCreateDraft,
   botGroupMessageIntentKey,
   botGroupMessageSendPayload,
@@ -58,6 +62,7 @@ import { BotCreateDialog, type BotCreateSubmitInput } from "./BotCreateDialog";
 import { BotHomePanel, botHomeSelectionTarget, safeSuggestionLink } from "./BotHomePanel";
 import {
   BotMascot,
+  BotMascotTransferHost,
   buildBotMascotObservedEvents,
   resolveBotMascotActivityFromTurnItems,
 } from "./BotMascot";
@@ -1106,7 +1111,6 @@ describe("desktop Bot UI render invariants", () => {
         error: null,
         busy: false,
         activeThreadLabel: "Fix login regression",
-        onSelectEnvironment: noop,
         onSelectBot: noop,
         onCreateBot: noop,
         onHandToBot: noop,
@@ -1120,9 +1124,8 @@ describe("desktop Bot UI render invariants", () => {
     expect(html).toContain('data-testid="hand-to-bot-trigger"');
     expect(html).toContain("Alpha");
     expect(html).toContain("Beta");
-    expect(html).toContain('data-testid="bots-machine-selector"');
-    expect(html).toContain('aria-label="Environment"');
-    expect(html).not.toContain("Environment:");
+    expect(html).not.toContain('data-testid="bots-machine-selector"');
+    expect(html).not.toContain('aria-label="Environment"');
     expect(html).toContain("<ul");
     expect(html).not.toContain('role="listitem"');
     expect(html).toContain('data-testid="bots-collapse-toggle"');
@@ -1168,7 +1171,6 @@ describe("desktop Bot UI render invariants", () => {
         disabled: true,
         error: "Bots are unavailable on this environment.",
         busy: false,
-        onSelectEnvironment: noop,
         onSelectBot: noop,
         onCreateBot: noop,
         onRetry: noop,
@@ -4495,6 +4497,41 @@ describe("desktop Bot R3 race and calmness regressions", () => {
     expect(loadedHtml).not.toContain('data-testid="bot-home-loading"');
   });
 
+  it("does not revert a Bot chip switch while the bound Bot home stays mounted", () => {
+    const baseController: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+    };
+    const syncedBoundKey = `${String(ENVIRONMENT_ID)}:${String(BOT_ID)}`;
+    const switchedToOther: BotsControllerState = {
+      ...baseController,
+      selectedBotId: OTHER_BOT_ID,
+      selectedBot: botRecord({ botId: OTHER_BOT_ID, name: "Beta" }),
+    };
+    expect(botHomeSelectionTarget(switchedToOther, BOT_ID, syncedBoundKey)).toBeNull();
+    expect(botHomeSelectionTarget(switchedToOther, BOT_ID, null)).toBe(BOT_ID);
+    expect(
+      botHomeSelectionTarget(
+        { ...baseController, selectedBotId: BOT_ID, selectedBot: botRecord() },
+        BOT_ID,
+        syncedBoundKey,
+      ),
+    ).toBeNull();
+
+    const selectedBound: BotsControllerState = {
+      ...baseController,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+    };
+    expect(botHomeSelectionTarget(selectedBound, OTHER_BOT_ID, syncedBoundKey)).toBe(OTHER_BOT_ID);
+    const noSelection: BotsControllerState = {
+      ...baseController,
+      selectedBotId: null,
+      selectedBot: null,
+    };
+    expect(botHomeSelectionTarget(noSelection, BOT_ID, syncedBoundKey)).toBe(BOT_ID);
+  });
+
   it("gives sibling workspace panels distinct keys and renders one General or Memory panel", () => {
     const keys = botWorkspacePanelKeys(BOT_ID);
     const values = Object.values(keys);
@@ -5948,7 +5985,6 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
       disabled: false,
       error: null,
       busy: false,
-      onSelectEnvironment: noop,
       onSelectBot: noop,
       onCreateBot: noop,
       onRetry: noop,
@@ -6509,7 +6545,7 @@ describe("desktop Bot settings drawer and modular panels", () => {
     expect(machineHtml).toContain('data-testid="bot-machine-panel"');
     expect(machineHtml).toContain('data-testid="bot-home-authority-panel"');
     expect(machineHtml).toContain('data-testid="bot-diagnostics"');
-    expect(machineHtml.match(/data-testid="bot-general-mascot-shape-/g) ?? []).toHaveLength(6);
+    expect(machineHtml.match(/data-testid="bot-general-mascot-shape-/g) ?? []).toHaveLength(7);
     expect(machineHtml.match(/data-testid="bot-general-mascot-glaze-/g) ?? []).toHaveLength(8);
 
     useBotsStore.setState((state) => ({
@@ -6733,7 +6769,7 @@ describe("desktop Bot settings drawer and modular panels", () => {
     expect(html).toContain('data-testid="bot-recovering-cancel"');
     expect(html).toContain('data-testid="bot-recovering-rebind"');
     expect(html).toContain("Recovering: confirm before this Bot continues");
-    expect(html.match(/data-testid="bot-general-mascot-shape-/g) ?? []).toHaveLength(6);
+    expect(html.match(/data-testid="bot-general-mascot-shape-/g) ?? []).toHaveLength(7);
     expect(html.match(/data-testid="bot-general-mascot-glaze-/g) ?? []).toHaveLength(8);
     expect(html).toContain('data-testid="bot-diagnostics"');
   });
@@ -7641,6 +7677,51 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     return element!;
   };
 
+  const setInputValue = async (input: HTMLInputElement, value: string): Promise<void> => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+
+  const domRect = (left: number, top: number, width: number, height: number): DOMRect =>
+    ({
+      left,
+      top,
+      width,
+      height,
+      right: left + width,
+      bottom: top + height,
+      x: left,
+      y: top,
+      toJSON: () => ({}),
+    }) as DOMRect;
+
+  const mockAvatarRects = (hostRect: DOMRect, rects: Readonly<Record<string, DOMRect>>): void => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.hasAttribute("data-bot-mascot-transfer-host")) return hostRect;
+      const avatarId = this.getAttribute("data-bot-mascot-avatar");
+      if (avatarId !== null && rects[avatarId] !== undefined) return rects[avatarId]!;
+      return domRect(0, 0, 0, 0);
+    });
+  };
+
+  const transferSnapshot = (
+    transfer: BotMascotEventSnapshot["starTransfer"],
+    overrides: Partial<BotMascotEventSnapshot> = {},
+  ): BotMascotEventSnapshot => ({
+    atMs: 0,
+    initialized: true,
+    static: transfer === null,
+    reducedMotion: false,
+    starTransfer: transfer,
+    bots: {},
+    ...overrides,
+  });
+
   beforeEach(() => {
     globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   });
@@ -7687,6 +7768,416 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     expect(away).toContain('data-reduced-motion="true"');
     expect(away).toContain("chaos-brand-mascot--still");
     expect(away).not.toContain("chaos-brand-mascot__spark");
+
+    const liveLayers = renderToStaticMarkup(
+      createElement(ChaosBrandMascot, {
+        size: 64,
+        eyeOffsetX: 1.5,
+        eyeOffsetY: -0.5,
+        eyeScaleY: 0.12,
+        eyeMood: "happy",
+        blushOpacity: 0.14,
+        starOffsetX: 1.2,
+        starOffsetY: -0.4,
+      }),
+    );
+    expect(liveLayers).toContain("chaos-brand-mascot--live");
+    expect(liveLayers).toContain('data-live="true"');
+    expect(liveLayers).toContain('data-eye-mood="happy"');
+    expect(liveLayers).toContain("--cbm-eye-scale-y:0.12");
+    expect(liveLayers).toContain('data-testid="bot-mascot-blush"');
+    expect(liveLayers).toContain('data-star-offset-x="1.2"');
+    expect(liveLayers).toContain('data-star-offset-y="-0.4"');
+    expect(liveLayers).toContain("chaos-brand-mascot__pose");
+    expect(liveLayers).toContain("chaos-brand-mascot__face");
+  });
+
+  it("renders live layered Star-C inside BotMascot across states, optical small mode, starAway and reducedMotion", () => {
+    const brand = brandStarCMascotAppearance("bot-brand");
+    const idle = renderToStaticMarkup(
+      createElement(BotMascot, {
+        botId: "bot-brand",
+        appearance: brand,
+        state: "idle",
+        size: 64,
+      }),
+    );
+    expect(idle).toContain('data-bot-mascot-material="brand"');
+    expect(idle).toContain('data-bot-mascot-brand="star-c"');
+    expect(idle).toContain("bm-mascot--brand-star-c");
+    expect(idle).toContain("data-chaos-brand-mascot");
+    expect(idle).toContain("chaos-brand-mascot--live");
+    expect(idle).toContain("chaos-brand-mascot--full");
+    expect(idle).toContain('data-eye-mood="normal"');
+    expect(idle).toContain('data-star-away="false"');
+    expect(idle).toContain('data-star-offset-x="0"');
+    expect(idle).not.toContain("bot-mascot-blush");
+
+    const stateMoods = [
+      ["idle", "normal"],
+      ["greeting", "happy"],
+      ["working", "squint"],
+      ["waiting", "sleepy"],
+      ["needs-you", "wide"],
+      ["done", "happy"],
+      ["failed", "sad"],
+      ["paused", "paused"],
+    ] as const;
+    for (const [state, mood] of stateMoods) {
+      const html = renderToStaticMarkup(
+        createElement(BotMascot, {
+          botId: "bot-brand",
+          appearance: brand,
+          state,
+          size: 64,
+        }),
+      );
+      expect(html).toContain(`data-bot-mascot-state="${state}"`);
+      expect(html).toContain(`data-eye-mood="${mood}"`);
+    }
+
+    const priority = renderToStaticMarkup(
+      createElement(BotMascot, {
+        botId: "bot-brand",
+        appearance: brand,
+        stateInput: {
+          paused: true,
+          failed: true,
+          needsYou: true,
+          working: true,
+          waiting: true,
+          done: true,
+          greeting: true,
+        },
+        size: 64,
+      }),
+    );
+    expect(priority).toContain('data-bot-mascot-state="paused"');
+
+    for (const state of ["done", "greeting"] as const) {
+      const blushing = renderToStaticMarkup(
+        createElement(BotMascot, { botId: "bot-brand", appearance: brand, state, size: 64 }),
+      );
+      expect(blushing).toContain('data-testid="bot-mascot-blush"');
+    }
+    const working = renderToStaticMarkup(
+      createElement(BotMascot, {
+        botId: "bot-brand",
+        appearance: brand,
+        state: "working",
+        size: 64,
+        badge: true,
+      }),
+    );
+    expect(working).not.toContain("bot-mascot-blush");
+    expect(working).toContain('data-testid="bot-mascot-badge"');
+    expect(working.indexOf("data-chaos-brand-mascot")).toBeLessThan(
+      working.indexOf('data-testid="bot-mascot-badge"'),
+    );
+    const workingStarOffset = /data-star-offset-x="([^"]+)"/.exec(working)?.[1];
+    expect(Number(workingStarOffset)).not.toBe(0);
+    const workingAgain = renderToStaticMarkup(
+      createElement(BotMascot, {
+        botId: "bot-brand",
+        appearance: brand,
+        state: "working",
+        size: 64,
+      }),
+    );
+    expect(workingAgain).toContain(`data-star-offset-x="${workingStarOffset}"`);
+    const paused = renderToStaticMarkup(
+      createElement(BotMascot, {
+        botId: "bot-brand",
+        appearance: brand,
+        state: "paused",
+        size: 64,
+      }),
+    );
+    expect(paused).toContain('data-star-offset-x="0"');
+
+    for (const size of [24, 32] as const) {
+      const small = renderToStaticMarkup(
+        createElement(BotMascot, { botId: "bot-brand", appearance: brand, state: "idle", size }),
+      );
+      expect(small).toContain('data-mode="small"');
+      expect(small).toContain(CHAOS_BRAND_MASCOT_SMALL.fill);
+      expect(small).not.toContain("radialGradient");
+      expect(small).not.toContain("<ellipse");
+    }
+
+    const transferring = renderToStaticMarkup(
+      createElement(BotMascot, {
+        botId: "bot-brand",
+        appearance: brand,
+        state: "working",
+        size: 64,
+        handoffHint: {
+          refId: "delegation:brand",
+          mode: "transfer",
+          direction: "to-worker",
+          role: "sender",
+          startedAtMs: 0,
+          durationMs: 900,
+          progress: 0.3,
+          partnerVisible: true,
+          starVisible: true,
+          reactionDelayMs: 0,
+        },
+        starTransferring: "outbound",
+      }),
+    );
+    expect(transferring).toContain('data-star-away="true"');
+    expect(transferring).not.toContain("chaos-brand-mascot__spark");
+    expect(transferring).toContain("bm-mascot__star-transfer");
+
+    const reduced = renderToStaticMarkup(
+      createElement(BotMascot, {
+        botId: "bot-brand",
+        appearance: brand,
+        state: "working",
+        size: 64,
+        reducedMotion: true,
+      }),
+    );
+    expect(reduced).toContain("chaos-brand-mascot--still");
+    expect(reduced).toContain('data-reduced-motion="true"');
+    expect(reduced).toContain("bm-mascot--still");
+    expect(reduced).toContain('data-star-offset-x="0"');
+    expect(reduced).toContain("--bm-catch-scale:1");
+  });
+
+  it("pins Chaos · Star-C in the create dialog and round-trips brand:star-c through Ceramic and Plush", async () => {
+    const submissions: BotCreateSubmitInput[] = [];
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotCreateDialog, {
+          open: true,
+          templates: [
+            template({ id: "tpl-plush", name: "Plush template", mascot: "ceramic:cube:ivory" }),
+          ],
+          machines: [],
+          onOpenChange: noop,
+          onSubmit: async (input) => {
+            submissions.push(input);
+            return { ok: true };
+          },
+        }),
+      ),
+    );
+    await clickSelector('[data-testid="bot-create-template-tpl-plush"]');
+    await clickSelector('[data-testid="bot-create-mascot-toggle"]');
+    const preset = document.querySelector<HTMLButtonElement>(
+      '[data-testid="bot-mascot-preset-star-c"]',
+    );
+    expect(preset).not.toBeNull();
+    expect(preset?.getAttribute("aria-pressed")).toBe("false");
+    expect(preset?.querySelector("[data-chaos-brand-mascot]")).not.toBeNull();
+    expect(preset?.textContent).toContain("Chaos · Star-C");
+    const pickerHtml =
+      document.querySelector('[data-testid="bot-create-mascot-picker"]')?.innerHTML ?? "";
+    expect(pickerHtml.indexOf('data-testid="bot-mascot-preset-star-c"')).toBeGreaterThan(-1);
+    expect(pickerHtml.indexOf('data-testid="bot-mascot-preset-star-c"')).toBeLessThan(
+      pickerHtml.indexOf('data-testid="bot-create-mascot-material-ceramic"'),
+    );
+
+    await clickSelector('[data-testid="bot-mascot-preset-star-c"]');
+    expect(
+      document
+        .querySelector('[data-testid="bot-mascot-preset-star-c"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(
+      document
+        .querySelector('[data-testid="bot-create-mascot-material-ceramic"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("false");
+    expect(
+      document.querySelector('[data-testid="bot-create-mascot-toggle"] [data-chaos-brand-mascot]'),
+    ).not.toBeNull();
+
+    await clickSelector('[data-testid="bot-create-mascot-material-plush"]');
+    expect(
+      document
+        .querySelector('[data-testid="bot-mascot-preset-star-c"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("false");
+    await clickSelector('[data-testid="bot-create-mascot-shape-bear"]');
+    await clickSelector('[data-testid="bot-create-mascot-glaze-obsidian"]');
+    await clickSelector('[data-testid="bot-mascot-preset-star-c"]');
+    await clickSelector('[data-testid="bot-create-mascot-material-ceramic"]');
+    expect(
+      document
+        .querySelector('[data-testid="bot-mascot-preset-star-c"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("false");
+    await clickSelector('[data-testid="bot-mascot-preset-star-c"]');
+    expect(
+      document
+        .querySelector('[data-testid="bot-mascot-preset-star-c"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("true");
+    await clickSelector('[data-testid="bot-create-submit"]');
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(submissions.at(-1)?.mascot).toBe(BOT_MASCOT_STAR_C_TOKEN);
+  });
+
+  it("removes the Time zone field from Advanced while silently submitting the detected zone", async () => {
+    const submissions: BotCreateSubmitInput[] = [];
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotCreateDialog, {
+          open: true,
+          templates: [template({ id: "tpl-plain", name: "Plain" })],
+          machines: [],
+          onOpenChange: noop,
+          onSubmit: async (input) => {
+            submissions.push(input);
+            return { ok: true };
+          },
+        }),
+      ),
+    );
+    const advanced = document.querySelector('[data-testid="bot-create-advanced"]');
+    expect(advanced?.textContent).toContain("Focus projects (optional)");
+    expect(advanced?.textContent).not.toContain("Time zone");
+    expect(advanced?.querySelector("#bot-create-timezone")).toBeNull();
+    expect(document.querySelector("#bot-create-timezone")).toBeNull();
+    expect(document.querySelector('[data-testid="bot-create-timezone"]')).toBeNull();
+
+    await clickSelector('[data-testid="bot-create-template-tpl-plain"]');
+    await clickSelector('[data-testid="bot-create-submit"]');
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const expectedZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    expect(submissions.at(-1)?.timeZone).toBe(expectedZone);
+    expect(submissions.at(-1)?.timeZone?.length).toBeGreaterThan(0);
+  });
+
+  it("preserves brand:star-c when editing only the name and round-trips Star-C through Ceramic", async () => {
+    const updates: Array<{
+      readonly botId: BotId;
+      readonly name?: string | undefined;
+      readonly mascot?: string | null | undefined;
+    }> = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        homeFileRead: async (botId, path) => ({
+          ok: true,
+          value: {
+            botId,
+            path,
+            revision: 1,
+            content: "# Soul\n\n## Goal\nKeep releases calm",
+            updatedAt: T0,
+          },
+        }),
+        update: async (input) => {
+          updates.push({
+            botId: input.botId,
+            name: input.name,
+            mascot: input.mascot ?? null,
+          });
+          return {
+            ok: true,
+            value: {
+              bot: botRecord({
+                name: input.name ?? "Alpha",
+                mascot: input.mascot ?? null,
+              }),
+            },
+          };
+        },
+      }),
+    );
+    const base = createInitialBotsControllerState();
+    const selectedBot = botRecord({ mascot: BOT_MASCOT_STAR_C_TOKEN });
+    const controller: BotsControllerState = {
+      ...base,
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot,
+      shell: { ...base.shell, bots: [botSummary({ mascot: BOT_MASCOT_STAR_C_TOKEN })] },
+    };
+    useBotsStore.setState({
+      environmentId: ENVIRONMENT_ID,
+      botCapableEnvironmentIds: [ENVIRONMENT_ID],
+      controller,
+    });
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotMachineAuthorityPanel, {
+          controller,
+          bot: selectedBot,
+          environmentId: ENVIRONMENT_ID,
+          machines: [],
+          includeAuthority: false,
+          includeDiagnostics: false,
+          includeUndelivered: false,
+        }),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    const preset = document.querySelector('[data-testid="bot-general-mascot-preset-star-c"]');
+    expect(preset).not.toBeNull();
+    expect(preset?.getAttribute("aria-pressed")).toBe("true");
+    expect(preset?.querySelector("[data-chaos-brand-mascot]")).not.toBeNull();
+    const panelHtml = document.querySelector('[data-testid="bot-general-panel"]')?.innerHTML ?? "";
+    expect(panelHtml.indexOf('data-testid="bot-general-mascot-preset-star-c"')).toBeGreaterThan(-1);
+    expect(panelHtml.indexOf('data-testid="bot-general-mascot-preset-star-c"')).toBeLessThan(
+      panelHtml.indexOf('data-testid="bot-general-mascot-material-ceramic"'),
+    );
+
+    const nameInput = document.querySelector<HTMLInputElement>("#bot-general-name");
+    expect(nameInput).not.toBeNull();
+    await setInputValue(nameInput!, "Renamed Alpha");
+    await clickButtonWithText("Save details");
+    await act(async () => {
+      await drain();
+    });
+    expect(updates.at(-1)).toMatchObject({
+      botId: BOT_ID,
+      name: "Renamed Alpha",
+      mascot: BOT_MASCOT_STAR_C_TOKEN,
+    });
+
+    await clickSelector('[data-testid="bot-general-mascot-material-ceramic"]');
+    expect(
+      document
+        .querySelector('[data-testid="bot-general-mascot-preset-star-c"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("false");
+    expect(
+      document
+        .querySelector('[data-testid="bot-general-mascot-material-ceramic"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("true");
+    await clickSelector('[data-testid="bot-general-mascot-preset-star-c"]');
+    expect(
+      document
+        .querySelector('[data-testid="bot-general-mascot-preset-star-c"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(
+      document
+        .querySelector('[data-testid="bot-general-mascot-material-ceramic"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("false");
+    await clickButtonWithText("Save details");
+    await act(async () => {
+      await drain();
+    });
+    expect(updates.at(-1)?.mascot).toBe(BOT_MASCOT_STAR_C_TOKEN);
   });
 
   it("renders Honey Plush WebP beneath live eyes and cutout badge while keeping Ceramic blush transient", () => {
@@ -7959,6 +8450,68 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     expect(submissions.at(-1)?.mascot).toBe("ceramic:cloud:obsidian");
   });
 
+  it("toggles multiple focus projects inside Advanced and submits only the checked projects", async () => {
+    const submissions: BotCreateSubmitInput[] = [];
+    const projectOne = ProjectId.make("project-1");
+    const projectTwo = ProjectId.make("project-2");
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotCreateDialog, {
+          open: true,
+          templates: [template({ id: "tpl-plush", name: "Plush template" })],
+          machines: [],
+          projects: [
+            { projectId: projectOne, name: "Alpha" },
+            { projectId: projectTwo, name: "Beta" },
+          ],
+          onOpenChange: noop,
+          onSubmit: async (input) => {
+            submissions.push(input);
+            return { ok: true };
+          },
+        }),
+      ),
+    );
+    const advanced = document.querySelector('[data-testid="bot-create-advanced"]');
+    expect(advanced?.textContent).toContain("Focus projects (optional)");
+    expect(advanced?.textContent).toContain(
+      "Leave empty to work across all projects. Bound projects get priority context and set the default working folder.",
+    );
+    expect(advanced?.textContent).not.toContain("Time zone");
+    expect(advanced?.querySelector("#bot-create-timezone")).toBeNull();
+    expect(document.querySelector("#bot-create-timezone")).toBeNull();
+    expect(document.querySelector('[data-testid="bot-create-timezone"]')).toBeNull();
+    expect(
+      document.querySelector('[data-testid="bot-create-execution-bar"]')?.textContent,
+    ).not.toContain("Alpha");
+    await clickSelector('[data-testid="bot-create-template-tpl-plush"]');
+    await clickSelector('[data-testid="bot-create-project-project-1"]');
+    await clickSelector('[data-testid="bot-create-project-project-2"]');
+    expect(
+      document
+        .querySelector('[data-testid="bot-create-project-project-1"]')
+        ?.getAttribute("aria-checked"),
+    ).toBe("true");
+    expect(
+      document
+        .querySelector('[data-testid="bot-create-project-project-2"]')
+        ?.getAttribute("aria-checked"),
+    ).toBe("true");
+    await clickSelector('[data-testid="bot-create-project-project-1"]');
+    expect(
+      document
+        .querySelector('[data-testid="bot-create-project-project-1"]')
+        ?.getAttribute("aria-checked"),
+    ).toBe("false");
+    await clickSelector('[data-testid="bot-create-submit"]');
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(submissions.at(-1)?.projectIds).toEqual([projectTwo]);
+  });
+
   it("preserves Plush kind across shape/glaze edits in the General panel and keeps custom emoji compatible", async () => {
     const updates: Array<{ readonly botId: BotId; readonly mascot: string | null }> = [];
     setBotRpcInvokerFactoryForTest(() =>
@@ -8042,35 +8595,38 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     expect(emojiHtml).toContain('data-testid="bot-general-mascot-material-plush"');
   });
 
-  it("builds coordinator events only from real accepted dispatch and confirmed valid report records", () => {
+  it("builds coordinator events only from structured accepted dispatch and confirmed valid report records", () => {
     const environmentId = String(ENVIRONMENT_ID);
     const botId = String(BOT_ID);
     const workerObserved = {
       avatarId: "worker:worker-1",
       workerId: "worker-1",
+      botId,
       environmentId,
       threadId: String(WORKER_THREAD_ID),
       controlState: "bot_managed" as const,
       status: "running" as const,
       runStatus: "running" as const,
       latestRunId: "run-1",
+      delegationId: "delegation-1",
     };
     const dispatchAction = {
       actionId: "dispatch-1",
       commandType: "bot.worker.dispatch",
       status: "accepted",
+      workerId: "worker-1",
+      delegationId: "delegation-1",
       targetThreadId: String(WORKER_THREAD_ID),
     };
     const reportAction = {
       actionId: "report-1",
       commandType: "worker.report",
       status: "accepted",
-    };
-    const workerComment = {
-      commentId: "comment-1",
+      workerId: "worker-1",
+      delegationId: "delegation-1",
       itemId: "item-1",
-      authorKind: "worker",
-      authorId: "worker-1",
+      reportKind: "completed" as const,
+      reportConfirmed: true,
     };
 
     const acceptedDispatch = buildBotMascotObservedEvents({
@@ -8082,6 +8638,7 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     expect(acceptedDispatch).toEqual([
       expect.objectContaining({
         kind: "dispatch",
+        refId: "delegation:delegation-1",
         status: "accepted",
         partnerBotId: "worker:worker-1",
       }),
@@ -8112,8 +8669,6 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
       botId,
       workers: [{ ...workerObserved, controlState: "user_taken_over" }],
       actions: [dispatchAction, reportAction],
-      comments: [workerComment],
-      items: [{ id: "item-1", status: "done" }],
     });
     expect(takenOver.some((event) => event.kind === "dispatch")).toBe(false);
     expect(takenOver.some((event) => event.kind === "report")).toBe(false);
@@ -8125,13 +8680,17 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     });
     expect(unknownRun.some((event) => event.kind === "dispatch")).toBe(false);
 
+    const idleWorker = {
+      ...workerObserved,
+      status: "completed" as const,
+      runStatus: "completed" as const,
+      delegationId: undefined,
+    };
     const successReport = buildBotMascotObservedEvents({
       environmentId,
       botId,
-      workers: [workerObserved],
+      workers: [idleWorker],
       actions: [reportAction],
-      comments: [workerComment],
-      items: [{ id: "item-1", status: "done" }],
     });
     expect(successReport.filter((event) => event.kind === "report")).toEqual([
       expect.objectContaining({
@@ -8141,55 +8700,52 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
         partnerBotId: "worker:worker-1",
       }),
     ]);
+    expect(successReport.some((event) => event.kind === "dispatch")).toBe(false);
 
     const quietReport = buildBotMascotObservedEvents({
       environmentId,
       botId,
-      workers: [workerObserved],
-      actions: [reportAction],
-      comments: [workerComment],
-      items: [{ id: "item-1", status: "open" }],
+      workers: [idleWorker],
+      actions: [{ ...reportAction, reportKind: "progress" }],
     });
     expect(quietReport.filter((event) => event.kind === "report")).toEqual([
       expect.objectContaining({ kind: "report", outcome: "quiet", confirmed: true }),
     ]);
 
-    for (const status of ["pending", "cancelled", "frozen_unknown", "failed"] as const) {
+    const workerComment = {
+      commentId: "comment-1",
+      itemId: "item-1",
+      authorKind: "worker",
+      authorId: "worker-1",
+    };
+    for (const action of [
+      { ...reportAction, workerId: undefined },
+      { ...reportAction, delegationId: undefined },
+      { ...reportAction, reportKind: undefined },
+      { ...reportAction, reportConfirmed: false },
+      { ...reportAction, status: "pending" },
+      { ...reportAction, status: "cancelled" },
+      { ...reportAction, status: "frozen_unknown" },
+    ]) {
       const events = buildBotMascotObservedEvents({
         environmentId,
         botId,
-        workers: [workerObserved],
-        actions: [{ ...reportAction, status }],
+        workers: [idleWorker],
+        actions: [action],
         comments: [workerComment],
         items: [{ id: "item-1", status: "done" }],
       });
       expect(events.some((event) => event.kind === "report")).toBe(false);
     }
 
-    for (const input of [
-      {
-        comments: [workerComment],
-        items: [{ id: "item-1", status: "cancelled" }],
-      },
-      {
-        comments: [{ ...workerComment, authorKind: "bot" }],
-        items: [{ id: "item-1", status: "done" }],
-      },
-      {
-        comments: [{ ...workerComment, authorId: "other-worker" }],
-        items: [{ id: "item-1", status: "done" }],
-      },
-    ]) {
-      const events = buildBotMascotObservedEvents({
-        environmentId,
-        botId,
-        workers: [workerObserved],
-        actions: [reportAction],
-        comments: input.comments,
-        items: input.items,
-      });
-      expect(events.some((event) => event.kind === "report")).toBe(false);
-    }
+    const failedReport = buildBotMascotObservedEvents({
+      environmentId,
+      botId,
+      workers: [idleWorker],
+      actions: [{ ...reportAction, reportKind: "failed" }],
+    });
+    expect(failedReport.some((event) => event.kind === "report")).toBe(false);
+    expect(failedReport.some((event) => event.kind === "failed")).toBe(true);
 
     const reportEvent = successReport.find((event) => event.kind === "report")!;
     const coordinator = new BotMascotEventCoordinator();
@@ -8252,16 +8808,41 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     };
   };
 
+  const dispatchActionTrace = (
+    overrides: Partial<BotActionTraceView> = {},
+  ): BotActionTraceView => ({
+    ...actionTraceFixture(),
+    actionId: "dispatch-action-1",
+    commandType: "bot.worker.dispatch",
+    commandId: null,
+    runId: null,
+    targetEnvironmentId: String(ENVIRONMENT_ID),
+    targetThreadId: String(WORKER_THREAD_ID),
+    status: "accepted",
+    lastError: null,
+    itemId: "item-1",
+    workerId: "worker-1",
+    delegationId: "delegation-1",
+    reportKind: null,
+    reportConfirmed: false,
+    ...overrides,
+  });
+
   const reportActionTrace = (overrides: Partial<BotActionTraceView> = {}): BotActionTraceView => ({
     ...actionTraceFixture(),
     actionId: "report-action-1",
     commandType: "worker.report",
     commandId: null,
-    runId: null,
+    runId: "run-1",
     targetEnvironmentId: String(ENVIRONMENT_ID),
     targetThreadId: null,
     status: "accepted",
     lastError: null,
+    itemId: "item-1",
+    workerId: "worker-1",
+    delegationId: "delegation-1",
+    reportKind: "completed",
+    reportConfirmed: true,
     ...overrides,
   });
 
@@ -8368,21 +8949,21 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
       }),
     );
     const base = createInitialBotsControllerState();
-    const completedWorker = worker({
+    const waitingWorker = worker({
       threadId: WORKER_THREAD_ID,
-      title: "Finished task",
+      title: "Waiting task",
       environmentId: ENVIRONMENT_ID,
-      status: "completed",
+      status: "waiting",
     });
     const localBase = homeController({
       shell: {
         ...base.shell,
         bots: [botSummary({ mascot: "ceramic:cube:ivory" })],
-        workers: [completedWorker],
+        workers: [waitingWorker],
       },
       workerRuns: {
         [`${ENVIRONMENT_ID}:${WORKER_THREAD_ID}`]: {
-          runStatus: "completed",
+          runStatus: "waiting",
           latestRunId: null,
         },
       },
@@ -8408,7 +8989,7 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
         items: [botItemSummaryFromView(itemFixture({ itemId: "item-1", status: "done" }))],
       },
       workerRuns: localBase.workerRuns,
-      actions: [reportActionTrace()],
+      actions: [dispatchActionTrace(), reportActionTrace()],
       comments: [
         commentFixture({
           commentId: "comment-1",
@@ -8521,6 +9102,667 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     expect(takenOverContainer.querySelector(".bm-mascot--celebrating")).toBeNull();
     expect(takenOverContainer.querySelector(".bm-mascot__star-transfer")).toBeNull();
   });
+  it("flies one spatial star between Star-C and a worker with bay anchors and restores the static star", async () => {
+    vi.useFakeTimers();
+    mockAvatarRects(domRect(0, 0, 400, 300), {
+      "bot-brand": domRect(20, 20, 44, 44),
+      "worker:worker-a": domRect(240, 140, 22, 22),
+    });
+    const brand = brandStarCMascotAppearance("bot-brand");
+    const renderHost = (transfer: BotMascotEventSnapshot["starTransfer"]) =>
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(
+          BotMascotTransferHost,
+          {
+            snapshot: transferSnapshot(transfer),
+            reducedMotion: false,
+            environmentId: String(ENVIRONMENT_ID),
+          },
+          createElement(BotMascot, {
+            botId: "bot-brand",
+            appearance: brand,
+            state: "working",
+            size: 44,
+          }),
+          createElement(BotMascot, {
+            botId: "worker-a",
+            avatarId: "worker:worker-a",
+            state: "working",
+            size: 22,
+          }),
+        ),
+      );
+    const toWorker = {
+      id: "transfer-1",
+      environmentId: String(ENVIRONMENT_ID),
+      fromBotId: "bot-brand",
+      toBotId: "worker:worker-a",
+      direction: "to-worker" as const,
+      startedAtMs: 0,
+      durationMs: 900,
+      progress: 0.1,
+    };
+    const container = await mount(renderHost(toWorker));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const flights = container.querySelectorAll<HTMLElement>("[data-bot-star-transfer-flight]");
+    expect(flights).toHaveLength(1);
+    const flight = flights[0]!;
+    expect(flight.getAttribute("data-direction")).toBe("to-worker");
+    expect(flight.getAttribute("data-from")).toBe("bot-brand");
+    expect(flight.getAttribute("data-to")).toBe("worker:worker-a");
+    const startX = Number(flight.getAttribute("data-start-x"));
+    const startY = Number(flight.getAttribute("data-start-y"));
+    const endX = Number(flight.getAttribute("data-end-x"));
+    const endY = Number(flight.getAttribute("data-end-y"));
+    expect(startX).toBeCloseTo(20 + 44 * 0.665, 1);
+    expect(startY).toBeCloseTo(20 + 44 * 0.525, 1);
+    expect(endX).toBeGreaterThan(startX);
+    expect(endY).toBeGreaterThan(startY);
+    expect(endX).toBeGreaterThan(240);
+    expect(flight.style.getPropertyValue("--bm-star-start-x")).toContain("px");
+    expect(flight.style.getPropertyValue("--bm-star-end-x")).toContain("px");
+    expect(container.querySelector(".bm-transfer-layer")?.getAttribute("aria-hidden")).toBe("true");
+    const brandMascot = () =>
+      container.querySelector<HTMLElement>('[data-bot-mascot-avatar="bot-brand"]');
+    expect(brandMascot()?.querySelector('[data-star-away="false"]')).not.toBeNull();
+    expect(container.querySelector(".bm-mascot__star-transfer")).toBeNull();
+    await act(async () => {
+      vi.advanceTimersByTime(450);
+    });
+    expect(
+      container.querySelector("[data-bot-star-transfer-flight]")?.getAttribute("data-phase"),
+    ).toBe("flight");
+    expect(brandMascot()?.querySelector('[data-star-away="true"]')).not.toBeNull();
+    await act(async () => {
+      vi.advanceTimersByTime(700);
+    });
+    expect(container.querySelector("[data-bot-star-transfer-flight]")).toBeNull();
+    expect(brandMascot()?.querySelector('[data-star-away="false"]')).not.toBeNull();
+
+    const back = {
+      ...toWorker,
+      id: "transfer-2",
+      fromBotId: "worker:worker-a",
+      toBotId: "bot-brand",
+      direction: "to-main" as const,
+    };
+    await rerender(container, renderHost(back));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const reverse = container.querySelector<HTMLElement>("[data-bot-star-transfer-flight]");
+    expect(reverse).not.toBeNull();
+    expect(reverse?.getAttribute("data-direction")).toBe("to-main");
+    expect(reverse?.getAttribute("data-from")).toBe("worker:worker-a");
+    expect(reverse?.getAttribute("data-to")).toBe("bot-brand");
+    expect(Number(reverse?.getAttribute("data-end-x"))).toBeCloseTo(20 + 44 * 0.665, 1);
+    expect(Number(reverse?.getAttribute("data-end-y"))).toBeCloseTo(20 + 44 * 0.525, 1);
+    await act(async () => {
+      vi.advanceTimersByTime(450);
+    });
+    expect(brandMascot()?.querySelector('[data-star-away="true"]')).not.toBeNull();
+    await act(async () => {
+      vi.advanceTimersByTime(700);
+    });
+    expect(container.querySelector("[data-bot-star-transfer-flight]")).toBeNull();
+    expect(brandMascot()?.querySelector('[data-star-away="false"]')).not.toBeNull();
+  });
+
+  it("keeps flying stars out of offscreen, single-endpoint, scrolled and reduced-motion cases", async () => {
+    vi.useFakeTimers();
+    const hostRect = domRect(0, 0, 400, 300);
+    const rects: Record<string, DOMRect> = {
+      "bot-brand": domRect(20, 20, 44, 44),
+      "worker:worker-a": domRect(240, 140, 22, 22),
+    };
+    mockAvatarRects(hostRect, rects);
+    const brand = brandStarCMascotAppearance("bot-brand");
+    const transfer = {
+      id: "transfer-offscreen",
+      environmentId: String(ENVIRONMENT_ID),
+      fromBotId: "bot-brand",
+      toBotId: "worker:worker-a",
+      direction: "to-worker" as const,
+      startedAtMs: 0,
+      durationMs: 900,
+      progress: 0.1,
+    };
+    const renderHost = (
+      activeTransfer: BotMascotEventSnapshot["starTransfer"],
+      options?: {
+        readonly includeWorker?: boolean;
+        readonly reducedMotion?: boolean;
+        readonly resetKey?: string;
+      },
+    ) =>
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(
+          BotMascotTransferHost,
+          {
+            snapshot: transferSnapshot(activeTransfer, {
+              reducedMotion: options?.reducedMotion === true,
+            }),
+            reducedMotion: options?.reducedMotion === true,
+            environmentId: String(ENVIRONMENT_ID),
+            resetKey: options?.resetKey,
+          },
+          createElement(BotMascot, {
+            botId: "bot-brand",
+            appearance: brand,
+            state: "working",
+            size: 44,
+          }),
+          options?.includeWorker === false
+            ? null
+            : createElement(BotMascot, {
+                botId: "worker-a",
+                avatarId: "worker:worker-a",
+                state: "working",
+                size: 22,
+              }),
+        ),
+      );
+
+    const single = await mount(renderHost(transfer, { includeWorker: false }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(single.querySelector("[data-bot-star-transfer-flight]")).toBeNull();
+    expect(single.querySelector(".bm-mascot__star-transfer")).toBeNull();
+    const singleBrand = single.querySelector<HTMLElement>('[data-bot-mascot-avatar="bot-brand"]');
+    expect(singleBrand?.getAttribute("data-bot-mascot-handoff")).toBe("local-hint");
+    expect(singleBrand?.className).toContain("bm-mascot--handoff-local-hint");
+    expect(singleBrand?.querySelector('[data-star-away="false"]')).not.toBeNull();
+
+    rects["worker:worker-a"] = domRect(240, 500, 22, 22);
+    const offscreen = await mount(renderHost({ ...transfer, id: "transfer-offscreen-2" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(offscreen.querySelector("[data-bot-star-transfer-flight]")).toBeNull();
+    expect(
+      offscreen
+        .querySelector<HTMLElement>('[data-bot-mascot-avatar="bot-brand"]')
+        ?.getAttribute("data-bot-mascot-handoff"),
+    ).toBe("local-hint");
+
+    rects["worker:worker-a"] = domRect(240, 140, 0, 0);
+    const zero = await mount(renderHost({ ...transfer, id: "transfer-zero" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(zero.querySelector("[data-bot-star-transfer-flight]")).toBeNull();
+
+    rects["worker:worker-a"] = domRect(240, 140, 22, 22);
+    const reduced = await mount(
+      renderHost({ ...transfer, id: "transfer-reduced" }, { reducedMotion: true }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(reduced.querySelector("[data-bot-star-transfer-flight]")).toBeNull();
+    expect(reduced.querySelector(".bm-mascot__star-transfer")).toBeNull();
+    expect(
+      reduced.querySelector('[data-bot-mascot-avatar="bot-brand"] [data-star-away="false"]'),
+    ).not.toBeNull();
+    await act(async () => {
+      vi.advanceTimersByTime(1200);
+    });
+    expect(reduced.querySelector("[data-bot-star-transfer-flight]")).toBeNull();
+
+    const scrolled = await mount(renderHost({ ...transfer, id: "transfer-scroll" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(scrolled.querySelector("[data-bot-star-transfer-flight]")).not.toBeNull();
+    await act(async () => {
+      vi.advanceTimersByTime(450);
+    });
+    const scrolledBrand = scrolled.querySelector<HTMLElement>(
+      '[data-bot-mascot-avatar="bot-brand"]',
+    );
+    expect(scrolledBrand?.querySelector('[data-star-away="true"]')).not.toBeNull();
+    const scrollHost = scrolled.querySelector<HTMLElement>("[data-bot-mascot-transfer-host]")!;
+    await act(async () => {
+      scrollHost.dispatchEvent(new Event("scroll"));
+    });
+    expect(scrolled.querySelector("[data-bot-star-transfer-flight]")).toBeNull();
+    expect(scrolledBrand?.querySelector('[data-star-away="false"]')).not.toBeNull();
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(scrolled.querySelector("[data-bot-star-transfer-flight]")).toBeNull();
+
+    const unmounting = await mount(renderHost({ ...transfer, id: "transfer-unmount" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(unmounting.querySelector("[data-bot-star-transfer-flight]")).not.toBeNull();
+    await act(async () => {
+      vi.advanceTimersByTime(450);
+    });
+    await rerender(
+      unmounting,
+      renderHost({ ...transfer, id: "transfer-unmount" }, { includeWorker: false }),
+    );
+    expect(unmounting.querySelector("[data-bot-star-transfer-flight]")).toBeNull();
+    expect(
+      unmounting.querySelector('[data-bot-mascot-avatar="bot-brand"] [data-star-away="false"]'),
+    ).not.toBeNull();
+
+    const switching = await mount(
+      renderHost({ ...transfer, id: "transfer-machine" }, { resetKey: "machine-a" }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(switching.querySelector("[data-bot-star-transfer-flight]")).not.toBeNull();
+    await act(async () => {
+      vi.advanceTimersByTime(450);
+    });
+    await rerender(
+      switching,
+      renderHost({ ...transfer, id: "transfer-machine" }, { resetKey: "machine-b" }),
+    );
+    expect(switching.querySelector("[data-bot-star-transfer-flight]")).toBeNull();
+    expect(
+      switching.querySelector('[data-bot-mascot-avatar="bot-brand"] [data-star-away="false"]'),
+    ).not.toBeNull();
+
+    const hidden = await mount(renderHost({ ...transfer, id: "transfer-visibility" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(hidden.querySelector("[data-bot-star-transfer-flight]")).not.toBeNull();
+    await act(async () => {
+      vi.advanceTimersByTime(450);
+    });
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(hidden.querySelector("[data-bot-star-transfer-flight]")).toBeNull();
+    expect(
+      hidden.querySelector('[data-bot-mascot-avatar="bot-brand"] [data-star-away="false"]'),
+    ).not.toBeNull();
+  });
+
+  it("attributes concurrent out-of-order Worker B then A reports to their real worker rows through BotHomePanel", async () => {
+    vi.useFakeTimers();
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [] } }),
+        suggestionsList: async () => ({ ok: true, value: { suggestions: [] } }),
+      }),
+    );
+    const threadA = ThreadId.make("thread-worker-a");
+    const threadB = ThreadId.make("thread-worker-b");
+    mockAvatarRects(domRect(0, 0, 400, 400), {
+      "bot-1": domRect(20, 20, 44, 44),
+      "worker:worker-a": domRect(40, 140, 22, 22),
+      "worker:worker-b": domRect(220, 140, 22, 22),
+    });
+    const base = createInitialBotsControllerState();
+    const controllerFor = (actions: ReadonlyArray<BotActionTraceView>): BotsControllerState =>
+      homeController({
+        shell: {
+          ...base.shell,
+          bots: [botSummary({ mascot: "ceramic:cube:ivory", working: 2 })],
+          workers: [
+            worker({ threadId: threadA, title: "Worker A task", status: "running" }),
+            worker({ threadId: threadB, title: "Worker B task", status: "running" }),
+          ],
+        },
+        workerRuns: {
+          [`${ENVIRONMENT_ID}:${threadA}`]: { runStatus: "running", latestRunId: "run-a" },
+          [`${ENVIRONMENT_ID}:${threadB}`]: { runStatus: "running", latestRunId: "run-b" },
+        },
+        workerIds: {
+          [`${ENVIRONMENT_ID}:${threadA}`]: "worker-a",
+          [`${ENVIRONMENT_ID}:${threadB}`]: "worker-b",
+        },
+        actions,
+      });
+    const renderPanel = (controller: BotsControllerState) =>
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotHomePanel, {
+          threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+          controller,
+          machines: [],
+          onOpenThread: noop,
+        }),
+      );
+    const dispatchA = dispatchActionTrace({
+      actionId: "dispatch-a",
+      workerId: "worker-a",
+      delegationId: "delegation-a",
+      targetThreadId: String(threadA),
+      itemId: "item-a",
+    });
+    const dispatchB = dispatchActionTrace({
+      actionId: "dispatch-b",
+      workerId: "worker-b",
+      delegationId: "delegation-b",
+      targetThreadId: String(threadB),
+      itemId: "item-b",
+    });
+    const reportB = reportActionTrace({
+      actionId: "report-b",
+      workerId: "worker-b",
+      delegationId: "delegation-b",
+      itemId: "item-b",
+    });
+    const reportA = reportActionTrace({
+      actionId: "report-a",
+      workerId: "worker-a",
+      delegationId: "delegation-a",
+      itemId: "item-a",
+    });
+    const unrelatedComments = [
+      commentFixture({
+        commentId: "comment-b-a",
+        itemId: "item-a",
+        authorKind: "worker",
+        authorId: "worker-b",
+      }),
+      commentFixture({
+        commentId: "comment-a-b",
+        itemId: "item-b",
+        authorKind: "worker",
+        authorId: "worker-a",
+      }),
+    ];
+    const container = await mount(renderPanel(controllerFor([])));
+    await act(async () => {
+      await drain();
+    });
+    await rerender(container, renderPanel(controllerFor([dispatchA, dispatchB])));
+    await act(async () => {
+      await drain();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+    });
+
+    const withReportB = controllerFor([
+      dispatchA,
+      { ...dispatchA, status: "completed" as const },
+      dispatchB,
+      { ...dispatchB, status: "completed" as const },
+      reportB,
+      { ...reportB, status: "completed" as const },
+    ]);
+    await rerender(container, renderPanel({ ...withReportB, comments: unrelatedComments }));
+    await act(async () => {
+      await drain();
+    });
+    const firstFlights = container.querySelectorAll<HTMLElement>("[data-bot-star-transfer-flight]");
+    expect(firstFlights).toHaveLength(1);
+    expect(firstFlights[0]?.getAttribute("data-direction")).toBe("to-main");
+    expect(firstFlights[0]?.getAttribute("data-from")).toBe("worker:worker-b");
+    expect(firstFlights[0]?.getAttribute("data-to")).toBe("bot-1");
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+    });
+
+    const withReportA = controllerFor([
+      dispatchA,
+      dispatchB,
+      reportB,
+      reportA,
+      { ...reportA, status: "completed" as const },
+    ]);
+    await rerender(container, renderPanel({ ...withReportA, comments: unrelatedComments }));
+    await act(async () => {
+      await drain();
+    });
+    const secondFlights = container.querySelectorAll<HTMLElement>(
+      "[data-bot-star-transfer-flight]",
+    );
+    expect(secondFlights).toHaveLength(1);
+    expect(secondFlights[0]?.getAttribute("data-direction")).toBe("to-main");
+    expect(secondFlights[0]?.getAttribute("data-from")).toBe("worker:worker-a");
+    expect(secondFlights[0]?.getAttribute("data-to")).toBe("bot-1");
+    expect(container.querySelectorAll("[data-bot-star-transfer-flight]")).toHaveLength(1);
+  });
+
+  it("renders a quiet recent-report anchor for a completed worker and flies the return star from it", async () => {
+    vi.useFakeTimers();
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [] } }),
+        suggestionsList: async () => ({ ok: true, value: { suggestions: [] } }),
+      }),
+    );
+    mockAvatarRects(domRect(0, 0, 400, 400), {
+      "bot-1": domRect(20, 20, 44, 44),
+      "worker:worker-1": domRect(220, 160, 22, 22),
+    });
+    const base = createInitialBotsControllerState();
+    const renderPanel = (controller: BotsControllerState) =>
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotHomePanel, {
+          threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+          controller,
+          machines: [],
+          onOpenThread: noop,
+        }),
+      );
+    const container = await mount(renderPanel(homeController()));
+    await act(async () => {
+      await drain();
+    });
+    const dispatch = dispatchActionTrace();
+    await rerender(container, renderPanel(homeController({ actions: [dispatch] })));
+    await act(async () => {
+      await drain();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+    });
+    const completedWorker = worker({
+      threadId: WORKER_THREAD_ID,
+      title: "Finished task",
+      environmentId: ENVIRONMENT_ID,
+      status: "completed",
+    });
+    const reported = homeController({
+      shell: {
+        ...base.shell,
+        bots: [botSummary({ mascot: "ceramic:cube:ivory" })],
+        workers: [completedWorker],
+      },
+      workerRuns: {
+        [`${ENVIRONMENT_ID}:${WORKER_THREAD_ID}`]: {
+          runStatus: "completed",
+          latestRunId: "run-1",
+        },
+      },
+      actions: [dispatch, reportActionTrace()],
+    });
+    await rerender(container, renderPanel(reported));
+    await act(async () => {
+      await drain();
+    });
+    const recentRow = container.querySelector<HTMLElement>(
+      '[data-testid="bot-home-recent-report-thread-worker"]',
+    );
+    expect(recentRow).not.toBeNull();
+    expect(recentRow?.textContent).toContain("Completed");
+    expect(recentRow?.textContent).not.toContain("Running");
+    expect(container.querySelector('[data-testid="bot-home-worker-thread-worker"]')).toBeNull();
+    const flight = container.querySelector<HTMLElement>("[data-bot-star-transfer-flight]");
+    expect(flight).not.toBeNull();
+    expect(flight?.getAttribute("data-from")).toBe("worker:worker-1");
+    expect(flight?.getAttribute("data-to")).toBe("bot-1");
+    expect(flight?.getAttribute("data-direction")).toBe("to-main");
+  });
+
+  it("maps structured turn items to reading/searching/editing/running and preempts immediately", () => {
+    const active = (item: Record<string, unknown>) => ({
+      item: { status: "running", runId: "run-1", ...item },
+    });
+    expect(resolveBotMascotActivityFromTurnItems([active({ type: "file_search" })])).toBe(
+      "searching",
+    );
+    expect(resolveBotMascotActivityFromTurnItems([active({ type: "web_search" })])).toBe(
+      "searching",
+    );
+    expect(resolveBotMascotActivityFromTurnItems([active({ type: "image_view" })])).toBe("reading");
+    expect(
+      resolveBotMascotActivityFromTurnItems([active({ type: "dynamic_tool", toolName: "Read" })]),
+    ).toBe("reading");
+    expect(resolveBotMascotActivityFromTurnItems([active({ type: "file_change" })])).toBe(
+      "editing",
+    );
+    expect(resolveBotMascotActivityFromTurnItems([active({ type: "command_execution" })])).toBe(
+      "running",
+    );
+    expect(
+      resolveBotMascotActivityFromTurnItems([
+        active({ type: "command_execution", status: "completed" }),
+      ]),
+    ).toBe("focus");
+    expect(
+      resolveBotMascotActivityFromTurnItems([active({ type: "command_execution" })], {
+        runId: "run-2",
+      }),
+    ).toBe("focus");
+    expect(
+      resolveBotMascotActivityFromTurnItems([
+        active({ type: "file_search", runId: "run-old" }),
+        active({ type: "file_change", runId: "run-1" }),
+      ]),
+    ).toBe("editing");
+
+    for (const activity of ["reading", "searching", "editing", "running"] as const) {
+      const working = renderToStaticMarkup(
+        createElement(BotMascot, {
+          botId: "bot-activity",
+          state: "working",
+          activity,
+          size: 64,
+        }),
+      );
+      expect(working).toContain(`data-bot-mascot-activity="${activity}"`);
+      for (const preempt of ["needs-you", "paused"] as const) {
+        const preempted = renderToStaticMarkup(
+          createElement(BotMascot, {
+            botId: "bot-activity",
+            state: preempt,
+            activity,
+            size: 64,
+          }),
+        );
+        expect(preempted).toContain(`data-bot-mascot-state="${preempt}"`);
+        expect(preempted).toContain('data-bot-mascot-activity="focus"');
+      }
+    }
+  });
+
+  it("falls back to dispatching for the main Bot avatar while workers are active", async () => {
+    const threadRef = scopeThreadRef(ENVIRONMENT_ID, THREAD_ID);
+    const controller = homeController({
+      shell: {
+        ...homeController().shell,
+        bots: [botSummary({ mascot: "ceramic:cube:ivory", working: 1 })],
+      },
+      actions: [],
+    });
+    const panelHtml = renderToStaticMarkup(
+      createElement(BotHomePanel, {
+        threadRef,
+        controller,
+        machines: [],
+        onOpenThread: noop,
+      }),
+    );
+    const mainStart = panelHtml.indexOf('data-bot-mascot-avatar="bot-1"');
+    expect(mainStart).toBeGreaterThan(-1);
+    const mainTag = panelHtml.slice(
+      panelHtml.lastIndexOf("<span", mainStart),
+      panelHtml.indexOf(">", mainStart) + 1,
+    );
+    expect(mainTag).toContain('data-bot-mascot-activity="dispatching"');
+
+    useBotsStore.setState({
+      environmentId: ENVIRONMENT_ID,
+      botCapableEnvironmentIds: [ENVIRONMENT_ID],
+      controller: {
+        ...createInitialBotsControllerState(),
+        environmentId: ENVIRONMENT_ID,
+        selectedBotId: BOT_ID,
+        selectedBot: botRecord(),
+        selectedHomeChat: chatFixture({
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+          generation: 1,
+          locationState: "ready",
+        }),
+        shell: {
+          ...createInitialBotsControllerState().shell,
+          bots: [botSummary()],
+          workers: [
+            worker({ threadId: WORKER_THREAD_ID, title: "Worker task", status: "running" }),
+          ],
+        },
+        workerRuns: {
+          [`${ENVIRONMENT_ID}:${WORKER_THREAD_ID}`]: {
+            runStatus: "running",
+            latestRunId: "run-1",
+          },
+        },
+        workerIds: { [`${ENVIRONMENT_ID}:${WORKER_THREAD_ID}`]: "worker-1" },
+      },
+    });
+    const workerListContainer = await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotWorkerList, {
+          workers: [
+            worker({ threadId: WORKER_THREAD_ID, title: "Worker task", status: "running" }),
+          ],
+          controls: [],
+          runs: {
+            [`${ENVIRONMENT_ID}:${WORKER_THREAD_ID}`]: {
+              runStatus: "running",
+              latestRunId: "run-1",
+            },
+          },
+          bots: [botSummary()],
+          query: "",
+          status: "ready",
+          disabled: false,
+          error: null,
+          scanning: false,
+          workerError: null,
+          busy: false,
+          workerIds: { [`${ENVIRONMENT_ID}:${WORKER_THREAD_ID}`]: "worker-1" },
+          onQueryChange: noop,
+          onRetry: noop,
+          onScan: noop,
+          onTakeOver: noop,
+          onHandBack: noop,
+          onOpenThread: noop,
+        }),
+      ),
+    );
+    expect(
+      workerListContainer
+        .querySelector<HTMLElement>('[data-bot-mascot-avatar="bot-1"]')
+        ?.getAttribute("data-bot-mascot-activity"),
+    ).toBe("dispatching");
+  });
 });
 
 describe("desktop Bot helium visual audit fixes", () => {
@@ -8552,7 +9794,7 @@ describe("desktop Bot helium visual audit fixes", () => {
   const tagFor = (html: string, testId: string): string =>
     new RegExp(`<button[^>]*data-testid="${testId}"[^>]*>`).exec(html)?.[0] ?? "";
 
-  it("UX-P0-2: lets the environment selector shrink instead of overlapping Create Bot", () => {
+  it("UX-P0-2: removes the environment selector from the Bots card header", () => {
     const html = renderToStaticMarkup(
       createElement(BotTopBar, {
         bots: [botSummary({ name: "Alpha", needsYou: 2 })],
@@ -8571,16 +9813,14 @@ describe("desktop Bot helium visual audit fixes", () => {
         disabled: false,
         error: null,
         busy: false,
-        onSelectEnvironment: noop,
         onSelectBot: noop,
         onCreateBot: noop,
         onRetry: noop,
       }),
     );
-    const trigger = tagFor(html, "bots-machine-selector");
-    expect(trigger).toContain("min-w-0");
-    expect(trigger).not.toContain("min-w-28");
-    expect(html).toContain("min-w-0 flex-1 overflow-hidden");
+    expect(html).not.toContain('data-testid="bots-machine-selector"');
+    expect(html).not.toContain('aria-label="Environment"');
+    expect(html).toContain('data-testid="bots-create-button"');
   });
 
   it("UX-P1-2/3/6/7: aligns pills, keeps Needs you rows calm, and matches worker/task rows", () => {
@@ -8944,5 +10184,429 @@ describe("desktop Bot helium visual audit fixes", () => {
     });
     container.remove();
     globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+  });
+});
+
+describe("aggregated Bots across Chaos machines", () => {
+  const noop = () => {};
+  const TARGET_THREAD_ID = ThreadId.make("thread-target-home");
+  const SOURCE_MACHINE = {
+    environmentId: ENVIRONMENT_ID,
+    label: "Chaos One",
+    connected: true,
+    machine: "server" as const,
+  };
+  const TARGET_MACHINE = {
+    environmentId: TARGET_ENVIRONMENT_ID,
+    label: "Chaos Two",
+    connected: true,
+    machine: "mac-mini" as const,
+  };
+  const emptyNow = { needsYou: 0, working: 0, needs: [], passiveWaits: [] };
+
+  const roots: Array<ReturnType<typeof createRoot>> = [];
+  const containers: HTMLElement[] = [];
+  const unmountAll = async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    for (const container of containers.splice(0)) container.remove();
+    globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+  };
+  afterEach(async () => {
+    await unmountAll();
+  });
+  const mount = async (element: ReturnType<typeof createElement>): Promise<HTMLElement> => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    await act(async () => {
+      root.render(element);
+    });
+    return container;
+  };
+
+  it("renders aggregated Bots from multiple machines with quiet attribution and no environment selector", () => {
+    const entries: ReadonlyArray<AggregatedBotEntry> = [
+      {
+        environmentId: ENVIRONMENT_ID,
+        machineLabel: "Chaos One",
+        connected: true,
+        bot: botSummary({ id: BOT_ID, name: "Alpha" }),
+      },
+      {
+        environmentId: TARGET_ENVIRONMENT_ID,
+        machineLabel: "Chaos Two",
+        connected: true,
+        bot: botSummary({ id: OTHER_BOT_ID, name: "Beta" }),
+      },
+    ];
+    const html = renderToStaticMarkup(
+      createElement(BotTopBar, {
+        bots: [botSummary({ id: BOT_ID, name: "Alpha" })],
+        botEntries: entries,
+        activeBotId: BOT_ID,
+        globalNeedsYou: 0,
+        machines: [SOURCE_MACHINE, TARGET_MACHINE],
+        environmentId: ENVIRONMENT_ID,
+        status: "ready",
+        disabled: false,
+        error: null,
+        busy: false,
+        onSelectBot: noop,
+        onCreateBot: noop,
+        onRetry: noop,
+      }),
+    );
+    expect(html).not.toContain('data-testid="bots-machine-selector"');
+    expect(html).toContain("Alpha");
+    expect(html).toContain("Beta");
+    expect(html).toContain('data-testid="bot-chip-machine-bot-1"');
+    expect(html).toContain('data-testid="bot-chip-machine-bot-2"');
+    expect(html).toContain("Chaos One");
+    expect(html).toContain("Chaos Two");
+
+    const singleMachineHtml = renderToStaticMarkup(
+      createElement(BotTopBar, {
+        bots: [botSummary({ id: BOT_ID, name: "Alpha" })],
+        botEntries: [entries[0]!],
+        activeBotId: BOT_ID,
+        globalNeedsYou: 0,
+        machines: [SOURCE_MACHINE],
+        environmentId: ENVIRONMENT_ID,
+        status: "ready",
+        disabled: false,
+        error: null,
+        busy: false,
+        onSelectBot: noop,
+        onCreateBot: noop,
+        onRetry: noop,
+      }),
+    );
+    expect(singleMachineHtml).not.toContain('data-testid="bot-chip-machine-');
+    expect(singleMachineHtml).not.toContain("Chaos One");
+
+    const twoMachinesOneOwnerHtml = renderToStaticMarkup(
+      createElement(BotTopBar, {
+        bots: [botSummary({ id: BOT_ID, name: "Alpha" })],
+        botEntries: [entries[0]!],
+        activeBotId: BOT_ID,
+        globalNeedsYou: 0,
+        machines: [SOURCE_MACHINE, TARGET_MACHINE],
+        environmentId: ENVIRONMENT_ID,
+        status: "ready",
+        disabled: false,
+        error: null,
+        busy: false,
+        onSelectBot: noop,
+        onCreateBot: noop,
+        onRetry: noop,
+      }),
+    );
+    expect(twoMachinesOneOwnerHtml).not.toContain('data-testid="bot-chip-machine-');
+    expect(twoMachinesOneOwnerHtml).not.toContain("Chaos One");
+  });
+
+  it("passes the entry environment when a Bot chip is selected", async () => {
+    const selections: Array<[BotId, EnvironmentId | undefined]> = [];
+    const container = await mount(
+      createElement(BotTopBar, {
+        bots: [botSummary({ id: BOT_ID, name: "Alpha" })],
+        botEntries: [
+          {
+            environmentId: TARGET_ENVIRONMENT_ID,
+            machineLabel: "Chaos Two",
+            connected: true,
+            bot: botSummary({ id: BOT_ID, name: "Alpha" }),
+          },
+        ],
+        activeBotId: null,
+        globalNeedsYou: 0,
+        machines: [SOURCE_MACHINE, TARGET_MACHINE],
+        environmentId: ENVIRONMENT_ID,
+        status: "ready",
+        disabled: false,
+        error: null,
+        busy: false,
+        onSelectBot: (botId, environmentId) => {
+          selections.push([botId, environmentId]);
+        },
+        onCreateBot: noop,
+        onRetry: noop,
+      }),
+    );
+    const chip = container.querySelector<HTMLButtonElement>('[data-testid="bot-chip-bot-1"]');
+    expect(chip).not.toBeNull();
+    await act(async () => {
+      chip?.click();
+    });
+    expect(selections).toEqual([[BOT_ID, TARGET_ENVIRONMENT_ID]]);
+  });
+
+  it("hides the machine picker with one machine, shows it with two, and filters Focus projects by machine", async () => {
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotCreateDialog, {
+          open: true,
+          templates: [],
+          machines: [SOURCE_MACHINE],
+          defaultEnvironmentId: ENVIRONMENT_ID,
+          onOpenChange: noop,
+          onSubmit: async () => ({ ok: true }),
+        }),
+      ),
+    );
+    expect(document.querySelector('[data-testid="bot-create-machine"]')).toBeNull();
+    expect(document.querySelector("#bot-create-machine")).toBeNull();
+    expect(document.querySelector('[data-testid="bot-create-model"]')).not.toBeNull();
+    await unmountAll();
+
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotCreateDialog, {
+          open: true,
+          templates: [],
+          machines: [SOURCE_MACHINE, TARGET_MACHINE],
+          defaultEnvironmentId: TARGET_ENVIRONMENT_ID,
+          projects: [
+            {
+              projectId: ProjectId.make("project-one"),
+              name: "Source Project",
+              environmentId: ENVIRONMENT_ID,
+            },
+            {
+              projectId: ProjectId.make("project-two"),
+              name: "Target Project",
+              environmentId: TARGET_ENVIRONMENT_ID,
+            },
+          ],
+          onOpenChange: noop,
+          onSubmit: async () => ({ ok: true }),
+        }),
+      ),
+    );
+    expect(document.querySelector('[data-testid="bot-create-machine"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-create-project-project-one"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-create-project-project-two"]')).not.toBeNull();
+  });
+
+  it("aggregates Bots across connected Bot-capable machines and preserves cached entries on a transient failure", async () => {
+    let failTarget = false;
+    setBotRpcInvokerFactoryForTest((environmentId) =>
+      mockInvoker({
+        summariesList: async () => {
+          if (String(environmentId) === String(TARGET_ENVIRONMENT_ID)) {
+            if (failTarget) {
+              return {
+                ok: false,
+                error: { kind: "unavailable", message: "target unavailable" },
+              };
+            }
+            return {
+              ok: true,
+              value: {
+                summaries: [
+                  { bot: botRecord({ botId: BOT_ID, name: "Target Bot" }), now: emptyNow },
+                ],
+              },
+            };
+          }
+          return {
+            ok: true,
+            value: {
+              summaries: [
+                { bot: botRecord({ botId: OTHER_BOT_ID, name: "Source Bot" }), now: emptyNow },
+              ],
+            },
+          };
+        },
+      }),
+    );
+    resetBotsStoreForTest();
+    useBotsStore.setState({
+      botCapableEnvironmentIds: [ENVIRONMENT_ID, TARGET_ENVIRONMENT_ID],
+      machines: [SOURCE_MACHINE, TARGET_MACHINE],
+    });
+    await useBotsStore.getState().loadAggregatedBots();
+    expect(useBotsStore.getState().aggregatedLoading).toBe(false);
+    expect(
+      useBotsStore
+        .getState()
+        .aggregatedBots.map((entry) => [
+          String(entry.environmentId),
+          entry.machineLabel,
+          entry.bot.name,
+        ]),
+    ).toEqual([
+      [String(ENVIRONMENT_ID), "Chaos One", "Source Bot"],
+      [String(TARGET_ENVIRONMENT_ID), "Chaos Two", "Target Bot"],
+    ]);
+
+    failTarget = true;
+    await useBotsStore.getState().loadAggregatedBots();
+    expect(
+      useBotsStore
+        .getState()
+        .aggregatedBots.some(
+          (entry) =>
+            String(entry.environmentId) === String(TARGET_ENVIRONMENT_ID) &&
+            entry.bot.name === "Target Bot",
+        ),
+    ).toBe(true);
+  });
+
+  it("selectBotInEnvironment switches machines without clearing aggregatedBots", async () => {
+    const targetBot = botRecord({ botId: BOT_ID, name: "Target Bot" });
+    setBotRpcInvokerFactoryForTest((environmentId) =>
+      mockInvoker({
+        summariesList: async () => ({
+          ok: true,
+          value: {
+            summaries: [
+              {
+                bot:
+                  String(environmentId) === String(TARGET_ENVIRONMENT_ID)
+                    ? targetBot
+                    : botRecord({ botId: OTHER_BOT_ID, name: "Source Bot" }),
+                now: emptyNow,
+              },
+            ],
+          },
+        }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        workspaceGet: async () => ({
+          ok: true,
+          value: workspaceSnapshotFixture({
+            bot: targetBot,
+            homeChat: chatFixture({
+              environmentId: TARGET_ENVIRONMENT_ID,
+              threadId: TARGET_THREAD_ID,
+              generation: 1,
+              locationState: "ready",
+            }),
+            chats: [],
+          }),
+        }),
+      }),
+    );
+    resetBotsStoreForTest();
+    useBotsStore.setState({
+      botCapableEnvironmentIds: [ENVIRONMENT_ID, TARGET_ENVIRONMENT_ID],
+      machines: [SOURCE_MACHINE, TARGET_MACHINE],
+      environmentId: ENVIRONMENT_ID,
+      controller: reduceBotsControllerState(createInitialBotsControllerState(), {
+        type: "environment-selected",
+        environmentId: ENVIRONMENT_ID,
+      }),
+      aggregatedBots: [
+        {
+          environmentId: ENVIRONMENT_ID,
+          machineLabel: "Chaos One",
+          connected: true,
+          bot: botSummary({ id: OTHER_BOT_ID, name: "Source Bot" }),
+        },
+        {
+          environmentId: TARGET_ENVIRONMENT_ID,
+          machineLabel: "Chaos Two",
+          connected: true,
+          bot: botSummary({ id: BOT_ID, name: "Target Bot" }),
+        },
+      ],
+    });
+    const opened = await useBotsStore
+      .getState()
+      .selectBotInEnvironment(TARGET_ENVIRONMENT_ID, BOT_ID);
+    expect(opened).toEqual({
+      kind: "ready",
+      threadRef: { environmentId: TARGET_ENVIRONMENT_ID, threadId: TARGET_THREAD_ID },
+    });
+    expect(useBotsStore.getState().controller.environmentId).toBe(TARGET_ENVIRONMENT_ID);
+    expect(useBotsStore.getState().environmentId).toBe(TARGET_ENVIRONMENT_ID);
+    expect(
+      useBotsStore
+        .getState()
+        .aggregatedBots.some((entry) => String(entry.environmentId) === String(ENVIRONMENT_ID)),
+    ).toBe(true);
+    await drain();
+    expect(
+      useBotsStore
+        .getState()
+        .aggregatedBots.some((entry) => String(entry.environmentId) === String(ENVIRONMENT_ID)),
+    ).toBe(true);
+    const unsupported = await useBotsStore
+      .getState()
+      .selectBotInEnvironment(EnvironmentId.make("environment:official"), BOT_ID);
+    expect(unsupported.kind).toBe("error");
+  });
+
+  it("routes createBot to the machine named by defaultMachine and opens its Home there", async () => {
+    const created: Array<{
+      readonly env: string;
+      readonly defaultMachine: string | null | undefined;
+    }> = [];
+    const targetBot = botRecord({ botId: BOT_ID, name: "Target Bot" });
+    setBotRpcInvokerFactoryForTest((environmentId) =>
+      mockInvoker({
+        summariesList: async () => ({
+          ok: true,
+          value: { summaries: [{ bot: targetBot, now: emptyNow }] },
+        }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        create: async (input) => {
+          created.push({
+            env: String(environmentId),
+            defaultMachine: input.defaultMachine,
+          });
+          return {
+            ok: true,
+            value: {
+              bot: targetBot,
+              homeChat: chatFixture({
+                environmentId: TARGET_ENVIRONMENT_ID,
+                threadId: TARGET_THREAD_ID,
+                generation: 1,
+                locationState: "ready",
+              }),
+              skills: [],
+            },
+          };
+        },
+      }),
+    );
+    resetBotsStoreForTest();
+    useBotsStore.setState({
+      botCapableEnvironmentIds: [ENVIRONMENT_ID, TARGET_ENVIRONMENT_ID],
+      machines: [SOURCE_MACHINE, TARGET_MACHINE],
+      environmentId: ENVIRONMENT_ID,
+      controller: reduceBotsControllerState(createInitialBotsControllerState(), {
+        type: "environment-selected",
+        environmentId: ENVIRONMENT_ID,
+      }),
+    });
+    const result = await useBotsStore.getState().createBot({
+      name: "Target Bot",
+      defaultMachine: String(TARGET_ENVIRONMENT_ID),
+      clientRequestId: "route-create-1",
+    });
+    expect(result.ok).toBe(true);
+    expect(created).toEqual([
+      { env: String(TARGET_ENVIRONMENT_ID), defaultMachine: String(TARGET_ENVIRONMENT_ID) },
+    ]);
+    expect(useBotsStore.getState().controller.environmentId).toBe(TARGET_ENVIRONMENT_ID);
+    const opened = await useBotsStore.getState().openBotHomeThread(BOT_ID);
+    expect(opened).toEqual({
+      kind: "ready",
+      threadRef: { environmentId: TARGET_ENVIRONMENT_ID, threadId: TARGET_THREAD_ID },
+    });
+    await drain();
   });
 });

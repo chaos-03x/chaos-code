@@ -218,11 +218,19 @@
   animation: bmMascotJoyBounce 0.74s cubic-bezier(0.34, 1.56, 0.64, 1) 50ms 1;
 }
 
+.bm-mascot--state-greeting .chaos-brand-mascot__pose {
+  animation: bmMascotJoyBounce 0.74s cubic-bezier(0.34, 1.56, 0.64, 1) 50ms 1;
+}
+
 .bm-mascot--state-greeting .bm-mascot__plush-pose {
   animation: bmMascotPlushJoyBounce 0.74s cubic-bezier(0.34, 1.56, 0.64, 1) 50ms 1;
 }
 
 .bm-mascot--state-working.bm-mascot--ambient .bm-mascot__pose {
+  animation: bmMascotWorkingSettle 0.9s ease-in-out 50ms 1;
+}
+
+.bm-mascot--state-working.bm-mascot--ambient .chaos-brand-mascot__pose {
   animation: bmMascotWorkingSettle 0.9s ease-in-out 50ms 1;
 }
 
@@ -234,11 +242,19 @@
   animation: bmMascotEaseBack 0.82s cubic-bezier(0.22, 1.1, 0.36, 1) 50ms 1;
 }
 
+.bm-mascot--state-waiting .chaos-brand-mascot__pose {
+  animation: bmMascotEaseBack 0.82s cubic-bezier(0.22, 1.1, 0.36, 1) 50ms 1;
+}
+
 .bm-mascot--state-waiting .bm-mascot__plush-pose {
   animation: bmMascotPlushEaseBack 0.82s cubic-bezier(0.22, 1.1, 0.36, 1) 50ms 1;
 }
 
 .bm-mascot--state-needs-you .bm-mascot__pose {
+  animation: bmMascotCuriousTilt 0.96s cubic-bezier(0.3, 1.3, 0.4, 1) 50ms 1;
+}
+
+.bm-mascot--state-needs-you .chaos-brand-mascot__pose {
   animation: bmMascotCuriousTilt 0.96s cubic-bezier(0.3, 1.3, 0.4, 1) 50ms 1;
 }
 
@@ -250,6 +266,10 @@
   animation: bmMascotHappyNod 0.72s cubic-bezier(0.34, 1.4, 0.64, 1) 50ms 1;
 }
 
+.bm-mascot--state-done .chaos-brand-mascot__pose {
+  animation: bmMascotHappyNod 0.72s cubic-bezier(0.34, 1.4, 0.64, 1) 50ms 1;
+}
+
 .bm-mascot--state-done .bm-mascot__plush-pose {
   animation: bmMascotPlushCelebrate 0.82s cubic-bezier(0.34, 1.4, 0.64, 1) 50ms 1;
 }
@@ -258,7 +278,15 @@
   animation: bmMascotPlushCelebrate 0.9s cubic-bezier(0.34, 1.56, 0.64, 1) 1;
 }
 
+.bm-mascot--brand-star-c.bm-mascot--star-inbound .chaos-brand-mascot__pose {
+  animation: bmMascotBrandCatch 0.46s cubic-bezier(0.34, 1.56, 0.64, 1) 1;
+}
+
 .bm-mascot--state-failed .bm-mascot__pose {
+  animation: bmMascotMicroShake 0.54s ease-in-out 50ms 1;
+}
+
+.bm-mascot--state-failed .chaos-brand-mascot__pose {
   animation: bmMascotMicroShake 0.54s ease-in-out 50ms 1;
 }
 
@@ -267,6 +295,7 @@
 }
 
 .bm-mascot--state-paused .bm-mascot__pose,
+.bm-mascot--state-paused .chaos-brand-mascot__pose,
 .bm-mascot--state-paused .bm-mascot__plush-pose {
   animation: none !important;
   transition: none !important;
@@ -274,11 +303,15 @@
 }
 
 .bm-mascot--state-paused .bm-mascot__inner,
-.bm-mascot--state-paused .bm-mascot__eyes {
+.bm-mascot--state-paused .bm-mascot__eyes,
+.bm-mascot--state-paused .chaos-brand-mascot__eyes,
+.bm-mascot--state-paused .chaos-brand-mascot__eye-scale,
+.bm-mascot--state-paused .chaos-brand-mascot__blush {
   animation: none !important;
 }
 
-.bm-mascot--state-paused .bm-mascot__face {
+.bm-mascot--state-paused .bm-mascot__face,
+.bm-mascot--state-paused .chaos-brand-mascot__face {
   transform: none !important;
   transition: none !important;
 }
@@ -470,6 +503,21 @@
   }
 }
 
+@keyframes bmMascotBrandCatch {
+  0% {
+    transform: translate(var(--bm-pose-x, 0px), var(--bm-pose-y, 0px))
+      rotate(var(--bm-pose-r, 0deg)) scale(1, 1);
+  }
+  38% {
+    transform: translate(var(--bm-pose-x, 0px), calc(var(--bm-pose-y, 0px) + 1.4px))
+      rotate(var(--bm-pose-r, 0deg)) scale(var(--bm-catch-scale, 1), var(--bm-catch-squash, 1));
+  }
+  100% {
+    transform: translate(var(--bm-pose-x, 0px), var(--bm-pose-y, 0px))
+      rotate(var(--bm-pose-r, 0deg)) scale(1, 1);
+  }
+}
+
 @keyframes bmMascotMicroShake {
   0% {
     transform: translate(var(--bm-pose-x), var(--bm-pose-y)) rotate(var(--bm-pose-r)) scale(1, 1);
@@ -516,14 +564,29 @@
 
 /* Compact, reduced-motion and offscreen mascots stay crisp and still. */
 .bm-mascot--compact .bm-mascot__pose,
+.bm-mascot--compact .chaos-brand-mascot__pose,
+.bm-mascot--compact .chaos-brand-mascot__face,
+.bm-mascot--compact .chaos-brand-mascot__eyes,
+.bm-mascot--compact .chaos-brand-mascot__eye-scale,
+.bm-mascot--compact .chaos-brand-mascot__blush,
 .bm-mascot--compact .bm-mascot__plush-pose,
 .bm-mascot--compact .bm-mascot__eyes,
 .bm-mascot--compact .bm-mascot__inner,
 .bm-mascot--still .bm-mascot__pose,
+.bm-mascot--still .chaos-brand-mascot__pose,
+.bm-mascot--still .chaos-brand-mascot__face,
+.bm-mascot--still .chaos-brand-mascot__eyes,
+.bm-mascot--still .chaos-brand-mascot__eye-scale,
+.bm-mascot--still .chaos-brand-mascot__blush,
 .bm-mascot--still .bm-mascot__plush-pose,
 .bm-mascot--still .bm-mascot__eyes,
 .bm-mascot--still .bm-mascot__inner,
 .bm-mascot--inactive .bm-mascot__pose,
+.bm-mascot--inactive .chaos-brand-mascot__pose,
+.bm-mascot--inactive .chaos-brand-mascot__face,
+.bm-mascot--inactive .chaos-brand-mascot__eyes,
+.bm-mascot--inactive .chaos-brand-mascot__eye-scale,
+.bm-mascot--inactive .chaos-brand-mascot__blush,
 .bm-mascot--inactive .bm-mascot__plush-pose,
 .bm-mascot--inactive .bm-mascot__eyes,
 .bm-mascot--inactive .bm-mascot__inner {
@@ -531,16 +594,33 @@
 }
 
 .bm-mascot--compact .bm-mascot__pose,
+.bm-mascot--compact .chaos-brand-mascot__pose,
+.bm-mascot--compact .chaos-brand-mascot__face,
+.bm-mascot--compact .chaos-brand-mascot__eyes,
+.bm-mascot--compact .chaos-brand-mascot__eye-scale,
+.bm-mascot--compact .chaos-brand-mascot__blush,
+.bm-mascot--compact .chaos-brand-mascot__spark,
 .bm-mascot--compact .bm-mascot__plush-pose,
 .bm-mascot--compact .bm-mascot__face,
 .bm-mascot--compact .bm-mascot__ground,
 .bm-mascot--compact .bm-mascot__halo,
 .bm-mascot--still .bm-mascot__pose,
+.bm-mascot--still .chaos-brand-mascot__pose,
+.bm-mascot--still .chaos-brand-mascot__face,
+.bm-mascot--still .chaos-brand-mascot__eyes,
+.bm-mascot--still .chaos-brand-mascot__eye-scale,
+.bm-mascot--still .chaos-brand-mascot__blush,
 .bm-mascot--still .bm-mascot__plush-pose,
 .bm-mascot--still .bm-mascot__face,
 .bm-mascot--still .bm-mascot__ground,
 .bm-mascot--still .bm-mascot__halo,
 .bm-mascot--inactive .bm-mascot__pose,
+.bm-mascot--inactive .chaos-brand-mascot__pose,
+.bm-mascot--inactive .chaos-brand-mascot__face,
+.bm-mascot--inactive .chaos-brand-mascot__eyes,
+.bm-mascot--inactive .chaos-brand-mascot__eye-scale,
+.bm-mascot--inactive .chaos-brand-mascot__blush,
+.bm-mascot--inactive .chaos-brand-mascot__spark,
 .bm-mascot--inactive .bm-mascot__plush-pose,
 .bm-mascot--inactive .bm-mascot__face,
 .bm-mascot--inactive .bm-mascot__ground,
@@ -549,6 +629,7 @@
 }
 
 .bm-mascot--compact .bm-mascot__svg,
+.bm-mascot--compact .chaos-brand-mascot > svg,
 .bm-mascot--compact .bm-mascot__plush {
   filter: none;
 }
@@ -612,12 +693,199 @@
   overflow: visible;
 }
 
+.chaos-brand-mascot.bm-mascot__brand {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
 .chaos-brand-mascot__spark {
   transition: opacity 0.18s ease;
 }
 
 .chaos-brand-mascot--still .chaos-brand-mascot__spark {
   transition: none;
+}
+
+/* Live Star-C layers driven by BotMascot's resolved frame. Static brand marks stay still. */
+.chaos-brand-mascot--live .chaos-brand-mascot__pose {
+  transform-box: view-box;
+  transform-origin: 50px 81.25px;
+  transform: translate(var(--bm-pose-x, 0px), var(--bm-pose-y, 0px)) rotate(var(--bm-pose-r, 0deg));
+  transition: transform 0.5s cubic-bezier(0.34, 1.56, 0.64, 1) var(--bm-gaze-lead, 80ms);
+}
+
+.chaos-brand-mascot--live .chaos-brand-mascot__face {
+  transform-box: view-box;
+  transform-origin: 36px 52px;
+  transform: translate(var(--bm-face-x, 0px), var(--bm-face-y, 0px)) rotate(var(--bm-face-r, 0deg));
+  transition: transform 0.2s cubic-bezier(0.22, 1.25, 0.4, 1);
+}
+
+.chaos-brand-mascot--live .chaos-brand-mascot__eye-scale {
+  transform-box: fill-box;
+  transform-origin: center;
+  transform: scaleY(var(--cbm-eye-scale-y, 1));
+  transition: transform 0.14s ease-in-out;
+}
+
+.chaos-brand-mascot--live .chaos-brand-mascot__blush {
+  transition: opacity 0.28s ease;
+}
+
+/* Workspace-scoped cross-avatar star flight layer. One-shot only. */
+.bm-transfer-host {
+  position: relative;
+}
+
+.bm-transfer-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.bm-transfer-flight {
+  position: absolute;
+  left: var(--bm-star-start-x, 0px);
+  top: var(--bm-star-start-y, 0px);
+  width: 18px;
+  height: 18px;
+  margin-top: -9px;
+  margin-left: -9px;
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: bmStarTransferFlight var(--bm-transfer-duration, 900ms) linear 1 both;
+}
+
+.bm-transfer-flight > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.18));
+}
+
+@keyframes bmStarTransferFlight {
+  0% {
+    opacity: 0.92;
+    transform: translate(0px, 0px) scale(0.86) rotate(-4deg);
+  }
+  13.33% {
+    opacity: 0.96;
+    transform: translate(0px, 0px) scale(0.94) rotate(0deg);
+  }
+  26.67% {
+    opacity: 1;
+    transform: translate(calc(var(--bm-star-dx) * -0.02), calc(var(--bm-star-dy) * -0.02))
+      scale(1.07) rotate(-5deg);
+  }
+  40% {
+    opacity: 1;
+    transform: translate(
+        calc(var(--bm-star-dx) * 0.25 + var(--bm-star-curve-x) * 0.375),
+        calc(var(--bm-star-dy) * 0.25 + var(--bm-star-curve-y) * 0.375)
+      )
+      scale(1.06) rotate(8deg);
+  }
+  53.33% {
+    opacity: 1;
+    transform: translate(
+        calc(var(--bm-star-dx) * 0.5 + var(--bm-star-curve-x) * 0.5),
+        calc(var(--bm-star-dy) * 0.5 + var(--bm-star-curve-y) * 0.5)
+      )
+      scale(1.09) rotate(14deg);
+  }
+  66.67% {
+    opacity: 1;
+    transform: translate(
+        calc(var(--bm-star-dx) * 0.75 + var(--bm-star-curve-x) * 0.375),
+        calc(var(--bm-star-dy) * 0.75 + var(--bm-star-curve-y) * 0.375)
+      )
+      scale(1.05) rotate(8deg);
+  }
+  80% {
+    opacity: 1;
+    transform: translate(var(--bm-star-dx), var(--bm-star-dy)) scale(1.02) rotate(0deg);
+  }
+  88% {
+    opacity: 0.86;
+    transform: translate(var(--bm-star-dx), var(--bm-star-dy)) scale(0.92) rotate(0deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(var(--bm-star-dx), var(--bm-star-dy)) scale(0.86) rotate(0deg);
+  }
+}
+
+.bm-mascot--spatial-anticipation .bm-mascot__pose,
+.bm-mascot--spatial-anticipation .chaos-brand-mascot__pose {
+  animation: bmMascotSpatialAnticipate 0.12s ease-out 1;
+}
+
+.bm-mascot--spatial-anticipation .bm-mascot__plush-pose {
+  animation: bmMascotPlushSpatialAnticipate 0.12s ease-out 1;
+}
+
+@keyframes bmMascotSpatialAnticipate {
+  0% {
+    transform: translate(var(--bm-pose-x), var(--bm-pose-y)) rotate(var(--bm-pose-r)) scale(1, 1);
+  }
+  100% {
+    transform: translate(var(--bm-pose-x), calc(var(--bm-pose-y) + 1.8px))
+      rotate(calc(var(--bm-pose-r) + 2deg)) scale(1.05, 0.95);
+  }
+}
+
+@keyframes bmMascotPlushSpatialAnticipate {
+  0% {
+    transform: translate(var(--bm-pose-x-pct), var(--bm-pose-y-pct)) rotate(var(--bm-pose-r))
+      scale(1, 1);
+  }
+  100% {
+    transform: translate(var(--bm-pose-x-pct), var(--bm-pose-y-pct))
+      rotate(calc(var(--bm-pose-r) + 2deg)) scale(1.05, 0.95);
+  }
+}
+
+.bm-mascot--spatial-catch .bm-mascot__pose,
+.bm-mascot--spatial-catch .chaos-brand-mascot__pose {
+  animation: bmMascotSpatialCatch 0.18s cubic-bezier(0.34, 1.56, 0.64, 1) 1;
+}
+
+.bm-mascot--spatial-catch .bm-mascot__plush-pose {
+  animation: bmMascotPlushSpatialCatch 0.18s cubic-bezier(0.34, 1.56, 0.64, 1) 1;
+}
+
+@keyframes bmMascotSpatialCatch {
+  0% {
+    transform: translate(var(--bm-pose-x), calc(var(--bm-pose-y) - 1.6px)) rotate(var(--bm-pose-r))
+      scale(0.97, 1.04);
+  }
+  42% {
+    transform: translate(var(--bm-pose-x), calc(var(--bm-pose-y) + 2.2px)) rotate(var(--bm-pose-r))
+      scale(var(--bm-catch-scale, 1.04), var(--bm-catch-squash, 0.96));
+  }
+  100% {
+    transform: translate(var(--bm-pose-x), var(--bm-pose-y)) rotate(var(--bm-pose-r)) scale(1, 1);
+  }
+}
+
+@keyframes bmMascotPlushSpatialCatch {
+  0% {
+    transform: translate(var(--bm-pose-x-pct), var(--bm-pose-y-pct)) rotate(var(--bm-pose-r))
+      scale(0.97, 1.04);
+  }
+  42% {
+    transform: translate(var(--bm-pose-x-pct), var(--bm-pose-y-pct)) rotate(var(--bm-pose-r))
+      scale(var(--bm-catch-scale, 1.04), var(--bm-catch-squash, 0.96));
+  }
+  100% {
+    transform: translate(var(--bm-pose-x-pct), var(--bm-pose-y-pct)) rotate(var(--bm-pose-r))
+      scale(1, 1);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -627,5 +895,9 @@
   .chaos-brand-mascot * {
     animation: none !important;
     transition: none !important;
+  }
+
+  .bm-transfer-layer {
+    display: none;
   }
 }

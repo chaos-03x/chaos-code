@@ -26,8 +26,10 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Spinner } from "../ui/spinner";
 import {
   BotMascot,
+  BotMascotTransferHost,
   botMascotStarTransferringFromStar,
   botMascotStateFromWorkerStatus,
+  botMascotWorkerActionCorrelation,
   botMascotWorkerAvatarId,
   buildBotMascotObservedEvents,
   resolveBotMascotActivityFromTurnItems,
@@ -36,6 +38,7 @@ import {
 } from "./BotMascot";
 import { ChaosBrandMascot } from "./ChaosBrandMascot";
 import {
+  botChatThreadRef,
   type BotRpcStatus,
   type BotThreadControlView,
   type BotWorkerRunStatus,
@@ -234,7 +237,14 @@ export function BotWorkerList({
     (state) => state.controller.selectedBotId !== null && state.controller.selectedBot !== null,
   );
   const storeActions = useBotsStore((state) => state.controller.actions);
-  const storeComments = useBotsStore((state) => state.controller.comments);
+  const storeHomeChat = useBotsStore((state) => state.controller.selectedHomeChat);
+  const storeThreadBindings = useBotsStore((state) => state.controller.threadBindings);
+  const storeMachineResetKey = useBotsStore((state) => {
+    const coordinator = state.controller.coordinatorState;
+    return coordinator === null
+      ? ""
+      : `${String(coordinator.activeMachineId)}|${coordinator.status}|${coordinator.pendingSwitchId ?? ""}`;
+  });
   const storeItems = useBotsStore((state) => state.controller.shell.items);
   const storeWaits = useBotsStore((state) => state.controller.waits);
   const reducedMotion = useBotMascotReducedMotion();
@@ -296,6 +306,7 @@ export function BotWorkerList({
     Array<{
       readonly avatarId: string;
       readonly workerId: string | null;
+      readonly botId: string;
       readonly environmentId: string;
       readonly threadId: string;
       readonly controlState: BotWorkerControlState;
@@ -315,6 +326,7 @@ export function BotWorkerList({
     list.push({
       avatarId,
       workerId: workerIdsByKey[key] ?? null,
+      botId: String(worker.botId),
       environmentId: String(worker.environmentId),
       threadId: String(threadId),
       controlState: worker.controlState,
@@ -326,12 +338,21 @@ export function BotWorkerList({
   }
   const observedEvents = groups.flatMap(({ botId }) => {
     const selected = storeSelectedBotId !== null && String(storeSelectedBotId) === String(botId);
+    const correlationByWorkerId = botMascotWorkerActionCorrelation(selected ? storeActions : []);
     return buildBotMascotObservedEvents({
       environmentId: coordinatorEnvironmentId,
       botId: String(botId),
-      workers: observedWorkersByBot.get(botId) ?? [],
+      workers: (observedWorkersByBot.get(botId) ?? []).map((worker) => {
+        const correlation =
+          worker.workerId === null ? undefined : correlationByWorkerId.get(worker.workerId);
+        return {
+          ...worker,
+          itemId: correlation?.itemId ?? null,
+          delegationId: correlation?.delegationId ?? null,
+          dispatchRefId: correlation?.dispatchRefId ?? null,
+        };
+      }),
       actions: selected ? storeActions : [],
-      comments: selected ? storeComments : [],
       items: selected ? storeItems.map((item) => ({ id: item.id, status: item.status })) : [],
       waits: selected
         ? storeWaits.map((wait) => ({ waitId: wait.waitId, status: wait.status }))
@@ -383,11 +404,28 @@ export function BotWorkerList({
             ? "waiting"
             : "idle";
     const mainAvatarKey = botMascotAvatarKey(coordinatorEnvironmentId, String(botId));
+    const homeBinding = Object.values(storeThreadBindings).find(
+      (binding) => String(binding.botId) === String(botId) && binding.chatKind === "home",
+    );
+    const homeThreadRef =
+      storeSelectedBotId !== null &&
+      String(storeSelectedBotId) === String(botId) &&
+      storeHomeChat !== null
+        ? botChatThreadRef(storeHomeChat)
+        : homeBinding === undefined
+          ? null
+          : { environmentId: homeBinding.environmentId, threadId: homeBinding.threadId };
+    const mainTurnActivity =
+      homeThreadRef === null
+        ? "focus"
+        : resolveBotMascotActivityFromTurnItems(readThreadTurnItems(homeThreadRef));
+    const mainActivity: BotMascotActivity =
+      mainTurnActivity !== "focus" ? mainTurnActivity : hasActiveRow ? "dispatching" : "focus";
     coordinatorBots.push({
       environmentId: coordinatorEnvironmentId,
       botId: String(botId),
       state: mainState,
-      activity: "focus",
+      activity: mainActivity,
     });
     visibleAvatars.push(mainAvatarKey);
     const workerMeta = new Map<
@@ -427,7 +465,7 @@ export function BotWorkerList({
       if (visible) visibleAvatars.push(botMascotAvatarKey(coordinatorEnvironmentId, avatarId));
       workerMeta.set(key, { avatarId, state, activity, visible });
     }
-    return { botId, bot, rows, mainState, mainAvatarKey, workerMeta };
+    return { botId, bot, rows, mainState, mainActivity, mainAvatarKey, workerMeta };
   });
   const coordinatorSnapshot = useBotMascotEventCoordinator({
     environmentId: coordinatorEnvironmentId,
@@ -540,226 +578,243 @@ export function BotWorkerList({
       ) : null}
 
       {!empty && !unavailable && !loadError
-        ? groupMeta.map(({ botId, bot, rows, mainState, mainAvatarKey, workerMeta }) => {
-            const mainSnapshot = coordinatorSnapshot.bots[mainAvatarKey] ?? null;
-            const mainCelebrating = mainSnapshot !== null && mainSnapshot.celebration !== null;
-            const mainHandoff = mainSnapshot?.handoff ?? null;
-            const mainStar =
-              mainSnapshot === null ? null : botMascotStarTransferringFromStar(mainSnapshot.star);
-            return (
-              <section
-                key={botId}
-                aria-label={bot?.name ?? gt`Bot`}
-                data-testid={`worker-group-${botId}`}
-                className="flex min-w-0 flex-col gap-0.5"
-              >
-                <header className="flex items-center gap-1.5 px-1 pt-1 pb-0.5">
-                  <BotMascot
-                    botId={botId}
-                    mascot={bot?.mascot ?? null}
-                    name={bot?.name}
-                    state={mainCelebrating ? "done" : mainState}
-                    activity="focus"
-                    handoffHint={mainHandoff}
-                    celebrating={mainCelebrating}
-                    starTransferring={mainStar}
-                    size={18}
-                    className="shrink-0"
-                  />
-                  <span className="min-w-0 flex-1 truncate font-medium text-sidebar-foreground text-xs">
-                    {bot?.name ?? gt`Bot`}
-                  </span>
-                  <span className="shrink-0 text-3xs text-sidebar-muted-foreground tabular-nums">
-                    {rows.length}
-                  </span>
-                </header>
-                <ul className="flex min-w-0 flex-col gap-0.5">
-                  {rows.map((worker) => {
-                    const threadId = worker.threadId;
-                    if (!hasBotThreadId(threadId)) return null;
-                    const key = controlKey(worker.environmentId, threadId);
-                    const control = controlByKey.get(key);
-                    const title =
-                      worker.title?.trim() || (bot ? gt`${{ name: bot.name }} task` : gt`Bot task`);
-                    const environmentLabel =
-                      environmentLabels?.get(worker.environmentId) ?? worker.environmentId;
-                    const takenOver = worker.controlState === "user_taken_over";
-                    const run = runsByKey[key];
-                    const runStatus: BotWorkerRunStatus = run?.runStatus ?? "unknown";
-                    const workerId = workerIdsByKey[key] ?? null;
-                    const activeRun =
-                      isBotWorkerActiveRunStatus(runStatus) ||
-                      (runStatus === "unknown" &&
-                        (worker.status === "running" ||
-                          worker.status === "waiting" ||
-                          worker.status === "needs_you"));
-                    const displayStatus = workerDisplayStatus({
-                      controlState: worker.controlState,
-                      runStatus,
-                      workerStatus: worker.status,
-                    });
-                    const runStatusLabel = nativeRunStatusLabel(gt, runStatus, worker.status);
-                    const showRunStatusBadge = !(takenOver && runStatusLabel === gt`Running`);
-                    const meta = workerModelBranchMeta(worker, bot, environmentLabel);
-                    const workerEntry = workerMeta.get(key);
-                    const workerSnapshot =
-                      workerEntry === undefined
-                        ? null
-                        : (coordinatorSnapshot.bots[
-                            botMascotAvatarKey(coordinatorEnvironmentId, workerEntry.avatarId)
-                          ] ?? null);
-                    const workerCelebrating =
-                      workerSnapshot !== null && workerSnapshot.celebration !== null;
-                    const workerHandoff = workerSnapshot?.handoff ?? null;
-                    const workerStar =
-                      workerSnapshot === null
-                        ? null
-                        : botMascotStarTransferringFromStar(workerSnapshot.star);
-                    return (
-                      <li
-                        key={`${worker.botId}:${worker.environmentId}:${threadId}`}
-                        data-testid={`worker-row-${threadId}`}
-                        className="group/worker relative flex min-w-0 flex-col gap-0.5 rounded-lg px-2 py-1.5 transition-colors hover:bg-sidebar-row-hover"
-                      >
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          {bot !== undefined ? (
-                            <BotMascot
-                              botId={bot.id}
-                              mascot={bot.mascot ?? null}
-                              name={bot.name}
-                              size={18}
-                              state={
-                                workerCelebrating
-                                  ? "done"
-                                  : (workerEntry?.state ??
-                                    botMascotStateFromWorkerStatus(displayStatus))
-                              }
-                              activity={workerEntry?.activity ?? "focus"}
-                              handoffHint={workerHandoff}
-                              celebrating={workerCelebrating}
-                              starTransferring={workerStar}
-                              className="shrink-0"
-                            />
-                          ) : null}
-                          <span className="min-w-0 flex-1 truncate font-medium text-sidebar-foreground text-xs">
-                            {title}
-                          </span>
-                        </div>
-                        <div className="flex min-w-0 flex-wrap items-center gap-1 text-2xs text-sidebar-muted-foreground">
-                          <span className="shrink-0 truncate">{meta.model}</span>
-                          {meta.branch.length > 0 ? (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="min-w-0 truncate font-mono text-3xs">
-                                {meta.branch}
+        ? groupMeta.map(
+            ({ botId, bot, rows, mainState, mainActivity, mainAvatarKey, workerMeta }) => {
+              const mainSnapshot = coordinatorSnapshot.bots[mainAvatarKey] ?? null;
+              const mainCelebrating = mainSnapshot !== null && mainSnapshot.celebration !== null;
+              const mainHandoff = mainSnapshot?.handoff ?? null;
+              const mainStar =
+                mainSnapshot === null ? null : botMascotStarTransferringFromStar(mainSnapshot.star);
+              return (
+                <section
+                  key={botId}
+                  aria-label={bot?.name ?? gt`Bot`}
+                  data-testid={`worker-group-${botId}`}
+                  className="flex min-w-0 flex-col gap-0.5"
+                >
+                  <BotMascotTransferHost
+                    snapshot={coordinatorSnapshot}
+                    reducedMotion={reducedMotion}
+                    environmentId={coordinatorEnvironmentId}
+                    resetKey={storeMachineResetKey}
+                    className="flex min-w-0 flex-col gap-0.5"
+                  >
+                    <header className="flex items-center gap-1.5 px-1 pt-1 pb-0.5">
+                      <BotMascot
+                        botId={botId}
+                        mascot={bot?.mascot ?? null}
+                        name={bot?.name}
+                        state={mainCelebrating ? "done" : mainState}
+                        activity={mainActivity}
+                        handoffHint={mainHandoff}
+                        celebrating={mainCelebrating}
+                        starTransferring={mainStar}
+                        size={18}
+                        className="shrink-0"
+                      />
+                      <span className="min-w-0 flex-1 truncate font-medium text-sidebar-foreground text-xs">
+                        {bot?.name ?? gt`Bot`}
+                      </span>
+                      <span className="shrink-0 text-3xs text-sidebar-muted-foreground tabular-nums">
+                        {rows.length}
+                      </span>
+                    </header>
+                    <ul className="flex min-w-0 flex-col gap-0.5">
+                      {rows.map((worker) => {
+                        const threadId = worker.threadId;
+                        if (!hasBotThreadId(threadId)) return null;
+                        const key = controlKey(worker.environmentId, threadId);
+                        const control = controlByKey.get(key);
+                        const title =
+                          worker.title?.trim() ||
+                          (bot ? gt`${{ name: bot.name }} task` : gt`Bot task`);
+                        const environmentLabel =
+                          environmentLabels?.get(worker.environmentId) ?? worker.environmentId;
+                        const takenOver = worker.controlState === "user_taken_over";
+                        const run = runsByKey[key];
+                        const runStatus: BotWorkerRunStatus = run?.runStatus ?? "unknown";
+                        const workerId = workerIdsByKey[key] ?? null;
+                        const activeRun =
+                          isBotWorkerActiveRunStatus(runStatus) ||
+                          (runStatus === "unknown" &&
+                            (worker.status === "running" ||
+                              worker.status === "waiting" ||
+                              worker.status === "needs_you"));
+                        const displayStatus = workerDisplayStatus({
+                          controlState: worker.controlState,
+                          runStatus,
+                          workerStatus: worker.status,
+                        });
+                        const runStatusLabel = nativeRunStatusLabel(gt, runStatus, worker.status);
+                        const showRunStatusBadge = !(takenOver && runStatusLabel === gt`Running`);
+                        const meta = workerModelBranchMeta(worker, bot, environmentLabel);
+                        const workerEntry = workerMeta.get(key);
+                        const workerSnapshot =
+                          workerEntry === undefined
+                            ? null
+                            : (coordinatorSnapshot.bots[
+                                botMascotAvatarKey(coordinatorEnvironmentId, workerEntry.avatarId)
+                              ] ?? null);
+                        const workerCelebrating =
+                          workerSnapshot !== null && workerSnapshot.celebration !== null;
+                        const workerHandoff = workerSnapshot?.handoff ?? null;
+                        const workerStar =
+                          workerSnapshot === null
+                            ? null
+                            : botMascotStarTransferringFromStar(workerSnapshot.star);
+                        const workerAvatarId = workerEntry?.avatarId ?? workerAvatarIdFor(worker);
+                        return (
+                          <li
+                            key={`${worker.botId}:${worker.environmentId}:${threadId}`}
+                            data-testid={`worker-row-${threadId}`}
+                            className="group/worker relative flex min-w-0 flex-col gap-0.5 rounded-lg px-2 py-1.5 transition-colors hover:bg-sidebar-row-hover"
+                          >
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              {bot !== undefined ? (
+                                <BotMascot
+                                  botId={bot.id}
+                                  avatarId={workerAvatarId ?? undefined}
+                                  mascot={bot.mascot ?? null}
+                                  name={bot.name}
+                                  size={18}
+                                  state={
+                                    workerCelebrating
+                                      ? "done"
+                                      : (workerEntry?.state ??
+                                        botMascotStateFromWorkerStatus(displayStatus))
+                                  }
+                                  activity={workerEntry?.activity ?? "focus"}
+                                  handoffHint={workerHandoff}
+                                  celebrating={workerCelebrating}
+                                  starTransferring={workerStar}
+                                  className="shrink-0"
+                                />
+                              ) : null}
+                              <span className="min-w-0 flex-1 truncate font-medium text-sidebar-foreground text-xs">
+                                {title}
                               </span>
-                            </>
-                          ) : null}
-                          {showRunStatusBadge ? (
-                            <span className="shrink-0 transition-opacity group-focus-within/worker:opacity-0 group-hover/worker:opacity-0">
-                              <Badge
-                                size="sm"
-                                variant={
-                                  takenOver && workerRunStatusVariant(runStatus) === "warning"
-                                    ? "outline"
-                                    : workerRunStatusVariant(runStatus)
-                                }
-                                data-testid={`worker-run-status-${threadId}`}
-                              >
-                                {runStatusLabel}
-                              </Badge>
-                            </span>
-                          ) : null}
-                          {takenOver ? (
-                            <span className="shrink-0 transition-opacity group-focus-within/worker:opacity-0 group-hover/worker:opacity-0">
-                              <Badge
-                                size="sm"
-                                variant="outline"
-                                data-testid={`worker-control-state-${threadId}`}
-                              >
-                                {workerControlStateLabel(gt, worker.controlState)}
-                              </Badge>
-                            </span>
-                          ) : null}
-                        </div>
-                        <div className="pointer-events-none absolute top-1.5 right-1.5 flex items-center gap-0.5 rounded-md bg-sidebar px-1 opacity-0 shadow-xs/20 transition-[opacity,transform] duration-150 group-focus-within/worker:pointer-events-auto group-focus-within/worker:opacity-100 group-hover/worker:pointer-events-auto group-hover/worker:opacity-100">
-                          {takenOver ? (
-                            <Button
-                              type="button"
-                              size="icon-micro"
-                              variant="ghost-muted"
-                              aria-label={gt`Hand back`}
-                              disabled={
-                                busy ||
-                                control?.botId == null ||
-                                control.bindingId == null ||
-                                !hasBotThreadId(control.threadId)
-                              }
-                              onClick={() => (control ? onHandBack(worker, control) : undefined)}
-                            >
-                              <HandIcon />
-                              <span className="sr-only">{gt`Hand back`}</span>
-                            </Button>
-                          ) : (
-                            <Button
-                              type="button"
-                              size="icon-micro"
-                              variant="ghost-muted"
-                              aria-label={gt`Take over`}
-                              disabled={busy || !hasBotThreadId(worker.threadId)}
-                              onClick={() => onTakeOver(worker)}
-                            >
-                              <HandIcon />
-                              <span className="sr-only">{gt`Take over`}</span>
-                            </Button>
-                          )}
-                          {onOpenThread !== undefined ? (
-                            <Button
-                              type="button"
-                              size="icon-micro"
-                              variant="ghost-muted"
-                              aria-label={gt`Open thread`}
-                              disabled={!hasBotThreadId(worker.threadId)}
-                              onClick={() => onOpenThread(worker)}
-                            >
-                              <ExternalLinkIcon />
-                              <span className="sr-only">{gt`Open thread`}</span>
-                            </Button>
-                          ) : null}
-                          {activeRun ? (
-                            <Button
-                              type="button"
-                              size="icon-micro"
-                              variant="ghost-muted"
-                              aria-label={gt`Stop`}
-                              data-testid={`worker-stop-${threadId}`}
-                              disabled={busy || (onStopWorker === undefined && workerId === null)}
-                              onClick={() => {
-                                if (onStopWorker !== undefined) {
-                                  onStopWorker(worker);
-                                  return;
-                                }
-                                if (workerId === null) return;
-                                void useBotsStore.getState().stopWorker({
-                                  botId: worker.botId,
-                                  workerId,
-                                  environmentId: worker.environmentId,
-                                  threadId,
-                                });
-                              }}
-                            >
-                              <SquareIcon />
-                              <span className="sr-only">{gt`Stop`}</span>
-                            </Button>
-                          ) : null}
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </section>
-            );
-          })
+                            </div>
+                            <div className="flex min-w-0 flex-wrap items-center gap-1 text-2xs text-sidebar-muted-foreground">
+                              <span className="shrink-0 truncate">{meta.model}</span>
+                              {meta.branch.length > 0 ? (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="min-w-0 truncate font-mono text-3xs">
+                                    {meta.branch}
+                                  </span>
+                                </>
+                              ) : null}
+                              {showRunStatusBadge ? (
+                                <span className="shrink-0 transition-opacity group-focus-within/worker:opacity-0 group-hover/worker:opacity-0">
+                                  <Badge
+                                    size="sm"
+                                    variant={
+                                      takenOver && workerRunStatusVariant(runStatus) === "warning"
+                                        ? "outline"
+                                        : workerRunStatusVariant(runStatus)
+                                    }
+                                    data-testid={`worker-run-status-${threadId}`}
+                                  >
+                                    {runStatusLabel}
+                                  </Badge>
+                                </span>
+                              ) : null}
+                              {takenOver ? (
+                                <span className="shrink-0 transition-opacity group-focus-within/worker:opacity-0 group-hover/worker:opacity-0">
+                                  <Badge
+                                    size="sm"
+                                    variant="outline"
+                                    data-testid={`worker-control-state-${threadId}`}
+                                  >
+                                    {workerControlStateLabel(gt, worker.controlState)}
+                                  </Badge>
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="pointer-events-none absolute top-1.5 right-1.5 flex items-center gap-0.5 rounded-md bg-sidebar px-1 opacity-0 shadow-xs/20 transition-[opacity,transform] duration-150 group-focus-within/worker:pointer-events-auto group-focus-within/worker:opacity-100 group-hover/worker:pointer-events-auto group-hover/worker:opacity-100">
+                              {takenOver ? (
+                                <Button
+                                  type="button"
+                                  size="icon-micro"
+                                  variant="ghost-muted"
+                                  aria-label={gt`Hand back`}
+                                  disabled={
+                                    busy ||
+                                    control?.botId == null ||
+                                    control.bindingId == null ||
+                                    !hasBotThreadId(control.threadId)
+                                  }
+                                  onClick={() =>
+                                    control ? onHandBack(worker, control) : undefined
+                                  }
+                                >
+                                  <HandIcon />
+                                  <span className="sr-only">{gt`Hand back`}</span>
+                                </Button>
+                              ) : (
+                                <Button
+                                  type="button"
+                                  size="icon-micro"
+                                  variant="ghost-muted"
+                                  aria-label={gt`Take over`}
+                                  disabled={busy || !hasBotThreadId(worker.threadId)}
+                                  onClick={() => onTakeOver(worker)}
+                                >
+                                  <HandIcon />
+                                  <span className="sr-only">{gt`Take over`}</span>
+                                </Button>
+                              )}
+                              {onOpenThread !== undefined ? (
+                                <Button
+                                  type="button"
+                                  size="icon-micro"
+                                  variant="ghost-muted"
+                                  aria-label={gt`Open thread`}
+                                  disabled={!hasBotThreadId(worker.threadId)}
+                                  onClick={() => onOpenThread(worker)}
+                                >
+                                  <ExternalLinkIcon />
+                                  <span className="sr-only">{gt`Open thread`}</span>
+                                </Button>
+                              ) : null}
+                              {activeRun ? (
+                                <Button
+                                  type="button"
+                                  size="icon-micro"
+                                  variant="ghost-muted"
+                                  aria-label={gt`Stop`}
+                                  data-testid={`worker-stop-${threadId}`}
+                                  disabled={
+                                    busy || (onStopWorker === undefined && workerId === null)
+                                  }
+                                  onClick={() => {
+                                    if (onStopWorker !== undefined) {
+                                      onStopWorker(worker);
+                                      return;
+                                    }
+                                    if (workerId === null) return;
+                                    void useBotsStore.getState().stopWorker({
+                                      botId: worker.botId,
+                                      workerId,
+                                      environmentId: worker.environmentId,
+                                      threadId,
+                                    });
+                                  }}
+                                >
+                                  <SquareIcon />
+                                  <span className="sr-only">{gt`Stop`}</span>
+                                </Button>
+                              ) : null}
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </BotMascotTransferHost>
+                </section>
+              );
+            },
+          )
         : null}
     </div>
   );

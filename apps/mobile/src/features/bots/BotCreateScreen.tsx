@@ -9,8 +9,11 @@ import {
   BOT_MASCOT_GLAZES,
   BOT_MASCOT_MATERIALS,
   BOT_MASCOT_SHAPES,
+  brandStarCMascotAppearance,
   defaultBotMascotAppearance,
+  environmentSupportsBots,
   filterTemplatesByCategoryAndQuery,
+  isBrandStarCMascot,
   parseBotMascot,
   serializeBotMascot,
   type BotMascotAppearance,
@@ -36,7 +39,7 @@ import { Menu } from "../../components/ui/Menu";
 import { Notice } from "../../components/ui/Notice";
 import { cn } from "../../lib/cn";
 import { buildModelOptions, groupByProvider } from "../../lib/modelOptions";
-import { useProjects, useEnvironmentServerConfig } from "../../state/entities";
+import { useProjects, useEnvironmentServerConfig, useServerConfigs } from "../../state/entities";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import {
@@ -55,7 +58,6 @@ import { ChaosBrandMascot } from "./ChaosBrandMascot";
 import { useBotTemplates, useMobileBots, useResolvedBotEnvironmentId } from "./useMobileBots";
 
 const MODEL_DEFAULT_ACTION = "model:default";
-const PROJECT_NONE_ACTION = "project:none";
 
 function useFocusAndForeground(): boolean {
   const focused = useIsFocused();
@@ -103,6 +105,8 @@ function mascotShapeLabel(shape: BotMascotShapeId, gt: ReturnType<typeof useGT>)
       return gt`Chubby Onigiri`;
     case "bear":
       return gt`Bear-Ear Pebble`;
+    case "poop":
+      return gt`Swirl Poop`;
   }
 }
 
@@ -257,14 +261,32 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
   const insets = useSafeAreaInsets();
   const params = normalizeBotCreateRouteParams(route.params);
   const environments = useWorkspaceEnvironments();
+  const serverConfigs = useServerConfigs();
   const allProjects = useProjects();
   const environmentId = useResolvedBotEnvironmentId(params.environmentId);
-  const serverConfig = useEnvironmentServerConfig(environmentId);
+  const enabledEnvironments = environments.filter((environment) => environment.isEnabled !== false);
+  const anyServerConfigLoaded = enabledEnvironments.some(
+    (environment) => serverConfigs.get(environment.environmentId) !== undefined,
+  );
+  const machineEnvironments = enabledEnvironments.filter((environment) => {
+    const config = serverConfigs.get(environment.environmentId);
+    if (config === undefined) return !anyServerConfigLoaded;
+    return environmentSupportsBots(config.environment.capabilities);
+  });
+  const [defaultMachine, setDefaultMachine] = useState<string | null>(null);
+  const defaultMachineEnvironment =
+    defaultMachine === null
+      ? undefined
+      : machineEnvironments.find(
+          (environment) => String(environment.environmentId) === defaultMachine,
+        );
+  const targetEnvironmentId = defaultMachineEnvironment?.environmentId ?? environmentId;
+  const serverConfig = useEnvironmentServerConfig(targetEnvironmentId);
   const projects = allProjects.filter(
-    (project) => project.environmentId === environmentId && project.archivedAt == null,
+    (project) => project.environmentId === targetEnvironmentId && project.archivedAt == null,
   );
   const active = useFocusAndForeground();
-  const { createBot } = useMobileBots(environmentId, active);
+  const { createBot } = useMobileBots(targetEnvironmentId, active);
   const {
     templates,
     customTemplates,
@@ -272,7 +294,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     error: templatesError,
     disabled: templatesDisabled,
     refresh: refreshTemplates,
-  } = useBotTemplates(environmentId);
+  } = useBotTemplates(targetEnvironmentId);
 
   const [mascot, setMascot] = useState<string | null>(null);
   const [mascotTouched, setMascotTouched] = useState(false);
@@ -285,10 +307,8 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
   const [purpose, setPurpose] = useState("");
   const [purposeTouched, setPurposeTouched] = useState(false);
   const [modelSelection, setModelSelection] = useState<ModelSelection | null>(null);
-  const [defaultMachine, setDefaultMachine] = useState<string | null>(null);
-  const [projectId, setProjectId] = useState<ProjectId | null>(null);
+  const [projectIds, setProjectIds] = useState<ReadonlyArray<ProjectId>>([]);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [timeZone, setTimeZone] = useState(() => deviceTimeZone());
   const [templateId, setTemplateId] = useState<string | null>(null);
   const [category, setCategory] = useState<BotTemplateCategoryFilter>("all");
   const [query, setQuery] = useState("");
@@ -309,7 +329,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
       : filterTemplatesByCategoryAndQuery(allTemplates, category, query);
   const modelConfig =
     serverConfig !== null && Array.isArray(serverConfig.providers) ? serverConfig : null;
-  const modelOptions = buildModelOptions(modelConfig, null, undefined, projectId);
+  const modelOptions = buildModelOptions(modelConfig, null, undefined, projectIds[0] ?? null);
   const modelActions: MenuAction[] = [
     {
       id: MODEL_DEFAULT_ACTION,
@@ -342,35 +362,21 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
             option.selection.model === modelSelection.model,
         ) ?? null);
   const modelLabel = selectedModel?.label ?? modelSelection?.model ?? gt`Server default`;
-  const effectiveMachine =
-    defaultMachine ?? (environmentId === null ? null : String(environmentId));
-  const machineActions: MenuAction[] = environments
-    .filter((environment) => environment.isEnabled !== false)
-    .map((environment) => ({
-      id: String(environment.environmentId),
-      title: environment.environmentLabel,
-      state: String(environment.environmentId) === effectiveMachine ? ("on" as const) : undefined,
-    }));
+  const effectiveMachine = targetEnvironmentId === null ? null : String(targetEnvironmentId);
+  const machineActions: MenuAction[] = machineEnvironments.map((environment) => ({
+    id: String(environment.environmentId),
+    title: environment.environmentLabel,
+    state: String(environment.environmentId) === effectiveMachine ? ("on" as const) : undefined,
+  }));
   const machineLabel = botMachineLabel(environments, effectiveMachine, gt`Unknown machine`);
-  const projectActions: MenuAction[] = [
-    {
-      id: PROJECT_NONE_ACTION,
-      title: gt`No project`,
-      state: projectId === null ? ("on" as const) : undefined,
-    },
-    ...projects.map((project) => ({
-      id: String(project.id),
-      title: project.title,
-      state: project.id === projectId ? ("on" as const) : undefined,
-    })),
-  ];
-  const selectedProject = projects.find((project) => project.id === projectId) ?? null;
   const createBlocked = botCreateDisabled({ name, templateId, creating, templatesDisabled });
   const previewState = name.trim().length > 0 ? "greeting" : "idle";
+  const isStarCSelected = isBrandStarCMascot(appearance);
 
   const applyMascotAppearance = (next: BotMascotAppearance) => {
     const normalized: BotMascotAppearance = {
       kind: next.kind,
+      ...(next.preset === undefined ? {} : { preset: next.preset }),
       shape: next.shape,
       glaze: next.glaze,
     };
@@ -379,16 +385,22 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     setMascotTouched(true);
   };
 
+  const chooseStarC = () => {
+    applyMascotAppearance(brandStarCMascotAppearance());
+  };
+
   const chooseMaterial = (kind: BotMascotMaterial) => {
-    applyMascotAppearance({ ...appearance, kind });
+    applyMascotAppearance({ kind, shape: appearance.shape, glaze: appearance.glaze });
   };
 
   const chooseShape = (shape: BotMascotShapeId) => {
-    applyMascotAppearance({ ...appearance, shape });
+    const kind = appearance.kind === "brand" ? "ceramic" : appearance.kind;
+    applyMascotAppearance({ kind, shape, glaze: appearance.glaze });
   };
 
   const chooseGlaze = (glaze: BotMascotGlazeId) => {
-    applyMascotAppearance({ ...appearance, glaze });
+    const kind = appearance.kind === "brand" ? "ceramic" : appearance.kind;
+    applyMascotAppearance({ kind, shape: appearance.shape, glaze });
   };
 
   const selectTemplate = (nextTemplateId: string | null) => {
@@ -423,17 +435,16 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     if (option !== undefined) setModelSelection(option.selection);
   };
 
-  const selectProjectAction = (actionId: string) => {
-    if (actionId === PROJECT_NONE_ACTION) {
-      setProjectId(null);
-      return;
-    }
-    const project = projects.find((candidate) => String(candidate.id) === actionId);
-    if (project !== undefined) setProjectId(project.id);
+  const toggleProject = (projectId: ProjectId) => {
+    setProjectIds((current) =>
+      current.includes(projectId)
+        ? current.filter((candidate) => candidate !== projectId)
+        : [...current, projectId],
+    );
   };
 
   const handleCreate = async () => {
-    if (environmentId === null) {
+    if (targetEnvironmentId === null) {
       setError(gt`Connect an environment before creating a bot.`);
       return;
     }
@@ -447,8 +458,8 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
       purpose,
       modelSelection,
       defaultMachine: effectiveMachine,
-      projectIds: projectId === null ? [] : [String(projectId)],
-      timeZone,
+      projectIds: projectIds.map(String),
+      timeZone: deviceTimeZone(),
     });
     if (!result.ok) {
       setCreating(false);
@@ -463,7 +474,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
       target === null
         ? StackActions.replace("BotHome", {
             botId: String(created.botId),
-            environmentId: String(environmentId),
+            environmentId: String(targetEnvironmentId),
           })
         : StackActions.replace("Thread", {
             environmentId: String(target.environmentId),
@@ -472,7 +483,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     );
   };
 
-  if (environmentId === null) {
+  if (targetEnvironmentId === null) {
     return (
       <SettingsScreen title={gt`New bot`}>
         <ScrollView
@@ -561,7 +572,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
 
         <View className="gap-3 rounded-[18px] border border-border bg-card p-4">
           <View className="flex-row items-center gap-3">
-            <View className="size-[76px] items-center justify-center rounded-2xl bg-subtle">
+            <View className="size-[76px] items-center justify-center rounded-2xl border border-border-subtle bg-grouped-card">
               <BotMascot
                 appearance={appearance}
                 state={previewState}
@@ -588,6 +599,42 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
           </View>
           <View className="gap-2">
             <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+              {gt`Mascot`}
+            </Text>
+            <Pressable
+              testID="bot-create-mascot-star-c"
+              accessibilityRole="radio"
+              accessibilityLabel={gt`Chaos · Star-C`}
+              accessibilityState={{ selected: isStarCSelected }}
+              onPress={chooseStarC}
+              className={cn(
+                "min-h-11 min-w-11 flex-row items-center gap-3 rounded-xl border px-3 py-2 active:opacity-75",
+                isStarCSelected ? "border-primary bg-subtle" : "border-border-subtle bg-card",
+              )}
+            >
+              <View className="size-10 items-center justify-center rounded-xl border border-border-subtle bg-grouped-card">
+                <ChaosBrandMascot size={32} />
+              </View>
+              <View className="min-w-0 flex-1">
+                <Text
+                  className={cn(
+                    "text-sm font-t3-medium",
+                    isStarCSelected ? "text-foreground" : "text-foreground-muted",
+                  )}
+                >
+                  {gt`Chaos · Star-C`}
+                </Text>
+                <Text className="text-xs text-foreground-muted">
+                  {gt`Official Chaos brand mascot`}
+                </Text>
+              </View>
+              <SymbolView
+                name={isStarCSelected ? "checkmark.circle.fill" : "circle"}
+                size={16}
+                tintColorClassName={isStarCSelected ? "accent-primary" : "accent-icon-muted"}
+              />
+            </Pressable>
+            <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
               {gt`Mascot material`}
             </Text>
             <Text className="text-xs text-foreground-muted">
@@ -595,7 +642,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
             </Text>
             <View className="flex-row gap-2">
               {BOT_MASCOT_MATERIALS.map((material) => {
-                const selected = appearance.kind === material;
+                const selected = !isStarCSelected && appearance.kind === material;
                 const label = mascotMaterialLabel(material, gt);
                 return (
                   <Pressable
@@ -623,7 +670,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
             </View>
             <View className="flex-row flex-wrap gap-2">
               {BOT_MASCOT_SHAPES.map((shape) => {
-                const selected = appearance.shape === shape.id;
+                const selected = !isStarCSelected && appearance.shape === shape.id;
                 const label = mascotShapeLabel(shape.id, gt);
                 return (
                   <Pressable
@@ -641,13 +688,25 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
                       selected ? "border-primary bg-subtle" : "border-border-subtle bg-card",
                     )}
                   >
-                    <BotMascot
-                      appearance={{ ...appearance, shape: shape.id }}
-                      state="idle"
-                      pressed={pressedShape === shape.id}
-                      size={30}
-                      badge={false}
-                    />
+                    <View
+                      className={cn(
+                        "items-center justify-center rounded-xl",
+                        appearance.kind === "plush" &&
+                          "border border-border-subtle bg-grouped-card p-0.5",
+                      )}
+                    >
+                      <BotMascot
+                        appearance={{
+                          kind: isStarCSelected ? "ceramic" : appearance.kind,
+                          shape: shape.id,
+                          glaze: appearance.glaze,
+                        }}
+                        state="idle"
+                        pressed={pressedShape === shape.id}
+                        size={36}
+                        badge={false}
+                      />
+                    </View>
                     <Text
                       numberOfLines={1}
                       className={cn(
@@ -663,7 +722,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
             </View>
             <View className="flex-row flex-wrap gap-2">
               {BOT_MASCOT_GLAZES.map((glaze) => {
-                const selected = appearance.glaze === glaze.id;
+                const selected = !isStarCSelected && appearance.glaze === glaze.id;
                 const label = mascotGlazeLabel(glaze.id, gt);
                 return (
                   <Pressable
@@ -720,18 +779,14 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
               actions={modelActions}
               onSelect={selectModelAction}
             />
-            <PickerRow
-              label={gt`Run on`}
-              value={machineLabel}
-              actions={machineActions}
-              onSelect={(actionId) => setDefaultMachine(actionId)}
-            />
-            <PickerRow
-              label={gt`Project`}
-              value={selectedProject?.title ?? gt`No project`}
-              actions={projectActions}
-              onSelect={selectProjectAction}
-            />
+            {machineActions.length >= 2 ? (
+              <PickerRow
+                label={gt`Run on`}
+                value={machineLabel}
+                actions={machineActions}
+                onSelect={(actionId) => setDefaultMachine(actionId)}
+              />
+            ) : null}
           </View>
         </View>
 
@@ -752,19 +807,52 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
             />
           </Pressable>
           {showAdvanced ? (
-            <View className="gap-1.5 border-t border-border-subtle px-4 pb-4 pt-3">
-              <Text className="text-xs text-foreground-muted">{gt`Time zone`}</Text>
-              <AppTextInput
-                accessibilityLabel={gt`Bot time zone`}
-                placeholder="UTC"
-                autoCapitalize="none"
-                autoCorrect={false}
-                value={timeZone}
-                onChangeText={setTimeZone}
-              />
-              <Text className="text-xs text-foreground-muted">
-                {gt`Detected from this device. Change it only if this bot should follow another time zone.`}
-              </Text>
+            <View className="gap-4 border-t border-border-subtle px-4 pb-4 pt-3">
+              <View className="gap-1.5">
+                <Text className="text-xs text-foreground-muted">{gt`Focus projects (optional)`}</Text>
+                <Text className="text-xs text-foreground-muted">
+                  {gt`Leave empty to work across all projects. Bound projects get priority context and set the default working folder.`}
+                </Text>
+                {projects.length === 0 ? (
+                  <Text className="text-xs text-foreground-muted">
+                    {gt`No projects available on this environment yet.`}
+                  </Text>
+                ) : (
+                  <View className="flex-row flex-wrap gap-2">
+                    {projects.map((project) => {
+                      const checked = projectIds.includes(project.id);
+                      return (
+                        <Pressable
+                          key={String(project.id)}
+                          accessibilityRole="checkbox"
+                          accessibilityLabel={project.title}
+                          accessibilityState={{ checked }}
+                          onPress={() => toggleProject(project.id)}
+                          className={cn(
+                            "max-w-full min-h-11 flex-row items-center gap-1.5 rounded-xl border px-3 py-2 active:opacity-75",
+                            checked ? "border-primary bg-subtle" : "border-border-subtle bg-card",
+                          )}
+                        >
+                          <SymbolView
+                            name={checked ? "checkmark.circle.fill" : "circle"}
+                            size={15}
+                            tintColorClassName={checked ? "accent-primary" : "accent-icon-muted"}
+                          />
+                          <Text
+                            numberOfLines={1}
+                            className={cn(
+                              "shrink text-sm font-t3-medium",
+                              checked ? "text-foreground" : "text-foreground-muted",
+                            )}
+                          >
+                            {project.title}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                )}
+              </View>
             </View>
           ) : null}
         </View>

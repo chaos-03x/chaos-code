@@ -23,22 +23,32 @@ import type {
   BotTemplateSummary,
 } from "@t3tools/contracts/bots";
 import type { BotId } from "@t3tools/contracts/botMcp";
-import type { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ThreadId, type RunId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import {
   appendClientAnalyticsParams,
   RemoteEnvironmentAuthorization,
 } from "@t3tools/client-runtime/authorization";
 import {
+  connectionRouteId,
+  connectionRoutes,
   CredentialStore,
   credentialConnectionId,
   EnvironmentNotRegisteredError,
   EnvironmentRegistry,
+  EnvironmentSupervisor,
+  type ConnectionCatalogEntry,
+  type ConnectionRoute,
+  type ConnectionTarget,
+  type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
 import { ClientCapabilities } from "@t3tools/client-runtime/platform";
 import {
   BOT_WS_METHODS,
   BOT_WORKSPACE_WS_METHODS,
+  aggregateBotsAcrossEnvironments,
   botChangesSyncRpcError,
   botGroupMessageIntentKey,
   botHomeAuthorityRebindFailureMessage,
@@ -60,8 +70,12 @@ import {
   normalizeBotRpcSocketUrl,
   openBotHomeWriteIntents,
   recordedHomeMachineIdFromText,
+  resolveBotMascotActivityFromTurnItem,
+  type AggregatedBotEntry,
   type BotChangesSync,
   type BotCreateDraftInput,
+  type BotMascotActivity,
+  type BotMascotTurnItemSignal,
   type BotRequestToken,
   type BotRpcConnectionResolution,
   type BotRpcPooledClient,
@@ -75,6 +89,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as RpcClient from "effect/rpc/RpcClient";
@@ -84,6 +99,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useEnvironmentServerConfig, useServerConfigs } from "../../state/entities";
+import { useQuietVisibleTurnItems } from "../../state/use-thread-detail";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import {
   botChangeTouchesBot,
@@ -509,16 +525,32 @@ function withBotProtocolParams(socketUrl: string): string {
   return url.toString();
 }
 
-const freshBotSocketAuthorization = Effect.fn("freshBotSocketAuthorization")(function* (
+export function orderBotConnectionRoutes(
+  entry: ConnectionCatalogEntry,
+  preparedTarget: ConnectionTarget | undefined,
+): ReadonlyArray<ConnectionRoute> {
+  const routes = connectionRoutes(entry);
+  if (preparedTarget === undefined) return routes;
+  const activeRouteId = connectionRouteId(preparedTarget);
+  const activeIndex = routes.findIndex(
+    (route) => connectionRouteId(route.target) === activeRouteId,
+  );
+  if (activeIndex <= 0) return routes;
+  const active = routes[activeIndex];
+  if (active === undefined) return routes;
+  return [active, ...routes.slice(0, activeIndex), ...routes.slice(activeIndex + 1)];
+}
+
+const SSH_BOT_ROUTE_UNSUPPORTED_MESSAGE =
+  "SSH environments cannot send bot requests from this device.";
+const isBotRuntimeError = Schema.is(BotRuntimeError);
+
+const authorizeBotSocketRoute = Effect.fn("authorizeBotSocketRoute")(function* (
   environmentId: EnvironmentId,
+  route: ConnectionRoute,
+  remote: RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"],
 ) {
-  const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-  const entry = (yield* SubscriptionRef.get(registry.entries)).get(environmentId);
-  if (entry === undefined) {
-    return yield* new EnvironmentNotRegisteredError({ environmentId });
-  }
-  const target = entry.target;
-  const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+  const target = route.target;
   switch (target._tag) {
     case "PrimaryConnectionTarget": {
       const auth = yield* ClientCapabilities.PrimaryEnvironmentAuth;
@@ -546,7 +578,7 @@ const freshBotSocketAuthorization = Effect.fn("freshBotSocketAuthorization")(fun
       };
     }
     case "BearerConnectionTarget": {
-      const profile = Option.getOrUndefined(entry.profile);
+      const profile = Option.getOrUndefined(route.profile);
       if (profile === undefined || profile._tag !== "BearerConnectionProfile") {
         return yield* new BotRuntimeError({
           message: "The saved connection profile is missing or invalid.",
@@ -608,10 +640,54 @@ const freshBotSocketAuthorization = Effect.fn("freshBotSocketAuthorization")(fun
     }
     case "SshConnectionTarget": {
       return yield* new BotRuntimeError({
-        message: "SSH environments cannot send bot requests from this device.",
+        message: SSH_BOT_ROUTE_UNSUPPORTED_MESSAGE,
       });
     }
   }
+});
+
+type BotSocketAuthorizationError = Effect.Error<ReturnType<typeof authorizeBotSocketRoute>>;
+
+function isSshBotRouteUnsupportedError(error: BotSocketAuthorizationError): boolean {
+  return isBotRuntimeError(error) && error.message === SSH_BOT_ROUTE_UNSUPPORTED_MESSAGE;
+}
+
+export const freshBotSocketAuthorization = Effect.fn("freshBotSocketAuthorization")(function* (
+  environmentId: EnvironmentId,
+) {
+  const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+  const entry = (yield* SubscriptionRef.get(registry.entries)).get(environmentId);
+  if (entry === undefined) {
+    return yield* new EnvironmentNotRegisteredError({ environmentId });
+  }
+  const prepared = yield* registry
+    .run(
+      environmentId,
+      Effect.flatMap(EnvironmentSupervisor.EnvironmentSupervisor, (supervisor) =>
+        SubscriptionRef.get(supervisor.prepared),
+      ),
+    )
+    .pipe(Effect.orElseSucceed(() => Option.none<PreparedConnection>()));
+  const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+  const routes = orderBotConnectionRoutes(entry, Option.getOrUndefined(prepared)?.target);
+  const failures: Array<BotSocketAuthorizationError> = [];
+  for (const route of routes) {
+    const outcome = yield* authorizeBotSocketRoute(environmentId, route, remote).pipe(
+      Effect.match({
+        onFailure: (error) => ({ ok: false as const, error }),
+        onSuccess: (authorized) => ({ ok: true as const, authorized }),
+      }),
+    );
+    if (outcome.ok) return outcome.authorized;
+    failures.push(outcome.error);
+  }
+  const failure = failures.find((error) => !isSshBotRouteUnsupportedError(error)) ?? failures[0];
+  if (failure === undefined) {
+    return yield* new BotRuntimeError({
+      message: "No connection route is available for this environment.",
+    });
+  }
+  return yield* failure;
 });
 
 export { createBotRpcClientPool, isBotRpcTransportFailure, normalizeBotRpcSocketUrl };
@@ -1390,6 +1466,235 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
 
 export type MobileBotsReturn = ReturnType<typeof useMobileBots>;
 
+export interface BotCapableEnvironmentCandidate {
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly connectionState: string;
+  readonly isEnabled?: boolean | undefined;
+}
+
+/** Resolves the enabled Bot-capable environments a Bot surface should query. */
+export function resolveBotCapableEnvironments(input: {
+  readonly selectedEnvironmentId: EnvironmentId | null | undefined;
+  readonly environments: ReadonlyArray<BotCapableEnvironmentCandidate>;
+  readonly serverConfigs: ReadonlyMap<EnvironmentId, ServerConfig>;
+}): ReadonlyArray<BotCapableEnvironmentCandidate> {
+  const enabled = input.environments.filter((environment) => environment.isEnabled !== false);
+  if (input.selectedEnvironmentId != null) {
+    const selected = enabled.find(
+      (environment) => environment.environmentId === input.selectedEnvironmentId,
+    );
+    if (selected === undefined) return [];
+    return environmentSupportsBots(
+      input.serverConfigs.get(selected.environmentId)?.environment.capabilities,
+    )
+      ? [selected]
+      : [];
+  }
+  return enabled.filter((environment) =>
+    environmentSupportsBots(
+      input.serverConfigs.get(environment.environmentId)?.environment.capabilities,
+    ),
+  );
+}
+
+const EMPTY_AGGREGATED_BOTS: ReadonlyArray<AggregatedBotEntry> = [];
+const EMPTY_AGGREGATED_FOLDERS: ReadonlyArray<BotFolderView> = [];
+
+export function useMobileAggregatedBots(
+  selectedEnvironmentId: EnvironmentId | null,
+  active = true,
+) {
+  const environments = useWorkspaceEnvironments();
+  const serverConfigs = useServerConfigs();
+  const targetEnvironments = resolveBotCapableEnvironments({
+    selectedEnvironmentId,
+    environments,
+    serverConfigs,
+  });
+  const targetEnvironmentIds = targetEnvironments.map((environment) => environment.environmentId);
+  const targetKey = targetEnvironmentIds.map(String).join("\n");
+  const supported = targetEnvironments.length > 0;
+  const singleTargetEnvironment =
+    targetEnvironments.length === 1 ? targetEnvironments[0] : undefined;
+  const singleTargetId = singleTargetEnvironment?.environmentId ?? null;
+  const defaultCreateEnvironmentId =
+    targetEnvironments.find((environment) => environment.connectionState === "connected")
+      ?.environmentId ??
+    targetEnvironmentIds[0] ??
+    null;
+
+  const [storedEntries, setStoredEntries] = useState<ReadonlyArray<AggregatedBotEntry>>([]);
+  const [storedFolders, setStoredFolders] = useState<ReadonlyArray<BotFolderView>>([]);
+  const [foldersEnvironmentId, setFoldersEnvironmentId] = useState<EnvironmentId | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [disabled, setDisabled] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reloads aggregated summaries when another device changes a bot, item or wait on the single Bot-capable environment
+  useEffect(() => {
+    if (singleTargetId === null || !active) return;
+    if (botHomeGuard.state().environmentId !== singleTargetId) {
+      botHomeGuard.selectEnvironment(singleTargetId);
+      getSharedBotChangesSync().resetCursor();
+    }
+    const listener: BotChangesListener = (changes) => {
+      if (changes.length > 0) setRefreshKey((key) => key + 1);
+    };
+    const resetListener: BotChangesResetListener = () => setRefreshKey((key) => key + 1);
+    const errorListener: BotChangesErrorListener = (message) => setError(message);
+    botChangesListeners.add(listener);
+    botChangesResetListeners.add(resetListener);
+    botChangesErrorListeners.add(errorListener);
+    const release = retainBotChangesSync();
+    return () => {
+      botChangesListeners.delete(listener);
+      botChangesResetListeners.delete(resetListener);
+      botChangesErrorListeners.delete(errorListener);
+      release();
+    };
+  }, [singleTargetId, active]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads Bot summaries from every Bot-capable target environment from their bot RPCs
+  useEffect(() => {
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- targetKey captures the resolved target environment set
+    const targets = targetEnvironments;
+    if (targets.length === 0) {
+      // oxlint-disable-next-line react/set-state-in-effect -- losing every Bot-capable target drops stale aggregated rows
+      setStoredEntries(EMPTY_AGGREGATED_BOTS);
+      setStoredFolders(EMPTY_AGGREGATED_FOLDERS);
+      setFoldersEnvironmentId(null);
+      setLoading(false);
+      setError(null);
+      setDisabled(false);
+      return;
+    }
+    let cancelled = false;
+    const singleTarget = targets.length === 1 ? targets[0] : undefined;
+    setLoading(true);
+    const summariesPromise = Promise.allSettled(
+      targets.map((environment) =>
+        runBotAction(environment.environmentId, (client) =>
+          client[BOT_WS_METHODS.summariesList]({}),
+        ),
+      ),
+    );
+    const foldersPromise = singleTarget
+      ? Promise.allSettled([
+          runBotAction(singleTarget.environmentId, (client) =>
+            client[BOT_WS_METHODS.foldersList]({}),
+          ),
+        ])
+      : Promise.resolve(null);
+    void Promise.all([summariesPromise, foldersPromise]).then(
+      ([summaryOutcomes, foldersOutcome]) => {
+        if (cancelled) return;
+        const targetIdSet = new Set(
+          targets.map((environment) => String(environment.environmentId)),
+        );
+        const succeededIds = new Set<string>();
+        const freshEntries: AggregatedBotEntry[] = [];
+        const failures: BotRpcFailure[] = [];
+        for (const [index, environment] of targets.entries()) {
+          const outcome = summaryOutcomes[index];
+          if (outcome === undefined) continue;
+          if (outcome.status === "rejected") {
+            failures.push(toBotRpcFailure(outcome.reason));
+            continue;
+          }
+          const result = outcome.value;
+          if (!result.ok) {
+            failures.push(result.error);
+            continue;
+          }
+          succeededIds.add(String(environment.environmentId));
+          const sortedBots = sortMobileBots(
+            result.value.summaries.map((summary) => botSummaryFromRecord(summary.bot, summary.now)),
+          );
+          cacheActiveBots(environment.environmentId, sortedBots);
+          for (const bot of sortedBots) {
+            freshEntries.push({
+              environmentId: environment.environmentId,
+              machineLabel: environment.environmentLabel,
+              connected: environment.connectionState === "connected",
+              bot,
+            });
+          }
+        }
+        const succeededCount = succeededIds.size;
+        const allDisabled =
+          succeededCount === 0 &&
+          failures.length === targets.length &&
+          failures.every((failure) => failure.disabled);
+        setLoading(false);
+        setDisabled(allDisabled);
+        setError(succeededCount === 0 ? (failures[0]?.message ?? null) : null);
+        setStoredEntries((previous) => {
+          const preserved = previous.filter((entry) => {
+            const id = String(entry.environmentId);
+            return !succeededIds.has(id) && targetIdSet.has(id);
+          });
+          return preserved.length === 0 ? freshEntries : [...freshEntries, ...preserved];
+        });
+        if (singleTarget !== undefined) {
+          const folderOutcome = foldersOutcome?.[0];
+          if (folderOutcome?.status === "fulfilled" && folderOutcome.value.ok) {
+            setStoredFolders(sortBotFolders(folderOutcome.value.value.folders));
+          } else {
+            setStoredFolders(EMPTY_AGGREGATED_FOLDERS);
+          }
+          setFoldersEnvironmentId(singleTarget.environmentId);
+        } else {
+          setStoredFolders(EMPTY_AGGREGATED_FOLDERS);
+          setFoldersEnvironmentId(null);
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [targetKey, refreshKey]);
+
+  const refresh = () => setRefreshKey((key) => key + 1);
+  const targetById = new Map(
+    targetEnvironments.map(
+      (environment) => [String(environment.environmentId), environment] as const,
+    ),
+  );
+  const entries = aggregateBotsAcrossEnvironments(
+    storedEntries.flatMap((entry) => {
+      const environment = targetById.get(String(entry.environmentId));
+      if (environment === undefined) return [];
+      return [
+        {
+          ...entry,
+          machineLabel: environment.environmentLabel,
+          connected: environment.connectionState === "connected",
+        },
+      ];
+    }),
+  );
+  const bots = entries.map((entry) => entry.bot);
+  const folders =
+    singleTargetId !== null && foldersEnvironmentId === singleTargetId
+      ? storedFolders
+      : EMPTY_AGGREGATED_FOLDERS;
+
+  return {
+    supported,
+    entries,
+    bots,
+    folders,
+    loading: supported ? loading : false,
+    error: supported ? error : null,
+    disabled: supported ? disabled : false,
+    targetEnvironmentIds,
+    defaultCreateEnvironmentId,
+    refresh,
+  };
+}
+
 export function useBotTemplates(environmentId: EnvironmentId | null) {
   const supported = useEnvironmentSupportsBots(environmentId);
   const [templates, setTemplates] = useState<ReadonlyArray<BotTemplateSummary>>([]);
@@ -1518,6 +1823,70 @@ function loadBotHomeWorkspace(
   return withBotClient(environmentId, (client) =>
     loadBotHomeSnapshot(botWorkspaceInvoke(client), botId),
   );
+}
+
+export type BotProfileUpdateInput = Omit<BotProfileUpdateDraftInput, "botId">;
+
+export type BotMascotTurnItemLike = BotMascotTurnItemSignal & {
+  readonly status?: unknown;
+  readonly runId?: unknown;
+  readonly item?: BotMascotTurnItemLike | null | undefined;
+};
+
+function isActiveBotMascotTurnItemStatus(status: unknown): boolean {
+  if (status === undefined || status === null || status === "") return true;
+  if (typeof status !== "string") return false;
+  const token = status.trim().toLowerCase();
+  return token === "pending" || token === "running" || token === "waiting";
+}
+
+/** Maps only active structured turn items from already-subscribed threads; prose never counts. */
+export function resolveBotMascotActivityFromTurnItems(
+  items: ReadonlyArray<BotMascotTurnItemLike> | null | undefined,
+  options?: { readonly runId?: string | null | undefined } | null,
+): BotMascotActivity {
+  if (!Array.isArray(items) || items.length === 0) return "focus";
+  const runId = options?.runId?.trim() ?? "";
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const row = items[index];
+    if (row === null || row === undefined) continue;
+    const item = row.item ?? row;
+    if (item === null || typeof item !== "object") continue;
+    if (!isActiveBotMascotTurnItemStatus(item.status)) continue;
+    if (
+      runId.length > 0 &&
+      typeof item.runId === "string" &&
+      item.runId.length > 0 &&
+      item.runId !== runId
+    ) {
+      continue;
+    }
+    const activity = resolveBotMascotActivityFromTurnItem(item);
+    if (activity !== "focus") return activity;
+  }
+  return "focus";
+}
+
+/**
+ * Reads only turn items already subscribed for the exact environment/thread; an unsubscribed
+ * thread yields no items, so the avatar keeps its calm fallback.
+ */
+export function useBotMascotTurnItemActivity(input: {
+  readonly environmentId?: string | null | undefined;
+  readonly threadId?: string | null | undefined;
+  readonly runId?: string | null | undefined;
+  readonly enabled?: boolean | undefined;
+}): BotMascotActivity {
+  const environmentId = input.environmentId?.trim() ?? "";
+  const threadId = input.threadId?.trim() ?? "";
+  const ref: ScopedThreadRef | null =
+    input.enabled !== false && environmentId.length > 0 && threadId.length > 0
+      ? { environmentId: EnvironmentId.make(environmentId), threadId: ThreadId.make(threadId) }
+      : null;
+  const items = useQuietVisibleTurnItems(ref);
+  return resolveBotMascotActivityFromTurnItems(Array.isArray(items) ? items : null, {
+    runId: input.runId,
+  });
 }
 
 export function useBotHome(
@@ -3266,13 +3635,14 @@ export function useBotHome(
 
   /** Pins, folder moves and manual ordering all ride the single `bots.update` mutation. */
   const updateBotProfile = async (
-    input: Omit<BotProfileUpdateDraftInput, "botId">,
+    input: BotProfileUpdateInput,
   ): Promise<BotCallResult<BotUpdateResult> | null> => {
     if (botId === null) return null;
     const payload = buildBotProfileUpdatePayload({
       botId: String(botId),
       ...(input.name === undefined ? {} : { name: input.name }),
       ...(input.status === undefined ? {} : { status: input.status }),
+      ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
       ...(input.position === undefined ? {} : { position: input.position }),
       ...(input.pinned === undefined ? {} : { pinned: input.pinned }),
       ...(input.folderId === undefined ? {} : { folderId: input.folderId }),

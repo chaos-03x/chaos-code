@@ -2,7 +2,6 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   botIsApprovalWaitKind,
   botWaitKindLabel,
-  resolveBotMascotActivityFromTurnItem,
   resolveBotMascotState,
 } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react-native";
@@ -31,13 +30,14 @@ import {
   type BotWaitDecisionKind,
   type MobileBotWorkerSummary,
 } from "../botLogic";
-import { BotMascot, useBotMascotLive } from "../BotMascot";
-import type {
-  BotCoordinatorStateView,
-  BotNowView,
-  BotRecordView,
-  MobileBotHomeReturn,
-  MobileBotWaitRow,
+import { BotMascot } from "../BotMascot";
+import {
+  useBotMascotTurnItemActivity,
+  type BotCoordinatorStateView,
+  type BotNowView,
+  type BotRecordView,
+  type MobileBotHomeReturn,
+  type MobileBotWaitRow,
 } from "../useMobileBots";
 import { OrcaSection, errorMessage, type WorkspaceEnvironment } from "./botSectionPrimitives";
 
@@ -49,6 +49,10 @@ export function TopSummaryCard(props: {
   readonly coordinator: BotCoordinatorStateView | null;
   readonly workers: ReadonlyArray<MobileBotWorkerSummary>;
   readonly localEnvironmentId: EnvironmentId | null;
+  readonly mainThread?: {
+    readonly environmentId?: string | null | undefined;
+    readonly threadId?: string | null | undefined;
+  } | null;
   readonly onMove: MobileBotHomeReturn["moveBot"];
   readonly onReconfirm: MobileBotHomeReturn["reconfirmCoordinator"];
   readonly onCancelSwitch: MobileBotHomeReturn["cancelSwitch"];
@@ -101,7 +105,12 @@ export function TopSummaryCard(props: {
     working: props.working > 0 || runningWorkers.length > 0,
     waiting: waitingWorkers.length > 0,
   });
-  const preciseActivity = resolveBotMascotActivityFromTurnItem(null);
+  const preciseActivity = useBotMascotTurnItemActivity({
+    environmentId:
+      props.mainThread?.environmentId ??
+      (props.localEnvironmentId === null ? null : String(props.localEnvironmentId)),
+    threadId: props.mainThread?.threadId ?? null,
+  });
   const mascotActivity =
     mascotState !== "working"
       ? "focus"
@@ -110,13 +119,6 @@ export function TopSummaryCard(props: {
         : runningWorkers.length > 0
           ? "dispatching"
           : "focus";
-  const mascotLive = useBotMascotLive({
-    environmentId: String(props.workers[0]?.environmentId ?? props.bot.defaultMachine ?? "mobile"),
-    coordinatorId: `main:${String(props.bot.botId)}`,
-    botId: String(props.bot.botId),
-    state: mascotState,
-    activity: mascotActivity,
-  });
   const statusLabel =
     props.bot.status === "active"
       ? gt`Active`
@@ -222,10 +224,10 @@ export function TopSummaryCard(props: {
         <View className="size-11 items-center justify-center">
           <BotMascot
             botId={String(props.bot.botId)}
+            avatarId={String(props.bot.botId)}
             mascot={props.bot.mascot ?? null}
-            state={mascotLive.state}
-            activity={mascotLive.activity}
-            allowBlush={mascotLive.celebration !== null}
+            state={mascotState}
+            activity={mascotActivity}
             size={44}
             badge
             testID="bot-home-mascot"

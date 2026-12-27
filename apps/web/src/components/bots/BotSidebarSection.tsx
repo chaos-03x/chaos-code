@@ -13,6 +13,7 @@ import { SidebarGroup } from "../ui/sidebar";
 import {
   BotMascotCoordinatorContext,
   botMascotStateFromSummary,
+  botMascotWorkerActionCorrelation,
   botMascotWorkerAvatarId,
   buildBotMascotObservedEvents,
   useBotMascotEventCoordinator,
@@ -90,6 +91,8 @@ export function BotSidebarSection({
           const selected =
             controller.selectedBotId !== null &&
             String(controller.selectedBotId) === String(bot.id);
+          const actions = selected ? controller.actions : [];
+          const correlationByWorkerId = botMascotWorkerActionCorrelation(actions);
           const workers = controller.shell.workers
             .filter((worker) => worker.botId === bot.id)
             .flatMap((worker) => {
@@ -98,6 +101,8 @@ export function BotSidebarSection({
               const key = `${worker.environmentId}:${threadId}`;
               const workerId = controller.workerIds[key] ?? null;
               const run = controller.workerRuns[key];
+              const correlation =
+                workerId === null ? undefined : correlationByWorkerId.get(workerId);
               return [
                 {
                   avatarId: botMascotWorkerAvatarId(
@@ -106,8 +111,12 @@ export function BotSidebarSection({
                     workerId,
                   ),
                   workerId,
+                  botId: String(bot.id),
                   environmentId: String(worker.environmentId),
                   threadId,
+                  itemId: correlation?.itemId ?? null,
+                  delegationId: correlation?.delegationId ?? null,
+                  dispatchRefId: correlation?.dispatchRefId ?? null,
                   controlState: worker.controlState,
                   status: worker.status,
                   runStatus: run?.runStatus,
@@ -120,8 +129,7 @@ export function BotSidebarSection({
             botId: String(bot.id),
             botStatus: bot.status,
             workers,
-            actions: selected ? controller.actions : [],
-            comments: selected ? controller.comments : [],
+            actions,
             items: selected
               ? controller.shell.items.map((item) => ({ id: item.id, status: item.status }))
               : [],
@@ -131,22 +139,59 @@ export function BotSidebarSection({
             workerIdByThreadKey: controller.workerIds,
           });
         });
-  const coordinatorBots = controller.shell.bots.map((bot) => ({
-    environmentId: coordinatorEnvironmentId ?? "",
-    botId: String(bot.id),
-    state: botMascotStateFromSummary({
-      status: bot.status,
-      needsYou: bot.needsYou,
-      working: bot.working,
-    }),
-    activity: "focus" as const,
-  }));
-  const coordinatorVisibleAvatars =
-    coordinatorEnvironmentId === null
-      ? []
-      : controller.shell.bots.map((bot) =>
-          botMascotAvatarKey(coordinatorEnvironmentId, String(bot.id)),
-        );
+  const coordinatorBots: Array<{
+    readonly environmentId: string;
+    readonly botId: string;
+    readonly state: ReturnType<typeof botMascotStateFromSummary>;
+    readonly activity: "focus";
+  }> = [];
+  const coordinatorBotKeys = new Set<string>();
+  if (coordinatorEnvironmentId !== null) {
+    for (const bot of controller.shell.bots) {
+      const botId = String(bot.id);
+      const key = botMascotAvatarKey(coordinatorEnvironmentId, botId);
+      coordinatorBotKeys.add(key);
+      coordinatorBots.push({
+        environmentId: coordinatorEnvironmentId,
+        botId,
+        state: botMascotStateFromSummary({
+          status: bot.status,
+          needsYou: bot.needsYou,
+          working: bot.working,
+        }),
+        activity: "focus",
+      });
+    }
+  }
+  for (const entry of bots.aggregatedBots) {
+    const environmentId = String(entry.environmentId);
+    const botId = String(entry.bot.id);
+    const key = botMascotAvatarKey(environmentId, botId);
+    if (coordinatorBotKeys.has(key)) continue;
+    coordinatorBotKeys.add(key);
+    coordinatorBots.push({
+      environmentId,
+      botId,
+      state: botMascotStateFromSummary({
+        status: entry.bot.status,
+        needsYou: entry.bot.needsYou,
+        working: entry.bot.working,
+      }),
+      activity: "focus",
+    });
+  }
+  const coordinatorVisibleAvatars = [
+    ...new Set([
+      ...(coordinatorEnvironmentId === null
+        ? []
+        : controller.shell.bots.map((bot) =>
+            botMascotAvatarKey(coordinatorEnvironmentId, String(bot.id)),
+          )),
+      ...bots.aggregatedBots.map((entry) =>
+        botMascotAvatarKey(String(entry.environmentId), String(entry.bot.id)),
+      ),
+    ]),
+  ];
   const coordinatorSnapshot = useBotMascotEventCoordinator({
     enabled: bots.botsSupported && coordinatorEnvironmentId !== null,
     environmentId: coordinatorEnvironmentId,
@@ -182,20 +227,26 @@ export function BotSidebarSection({
           } satisfies ModelSelection,
         })),
     );
+  const botCapableEnvironmentKeys = new Set(
+    bots.machines.map((machine) => String(machine.environmentId)),
+  );
   const botCreateProjects: ReadonlyArray<BotCreateProjectOption> = projects
     .filter(
       (project) =>
-        project.isScratch !== true &&
-        environmentKey !== null &&
-        String(project.environmentId) === environmentKey,
+        project.isScratch !== true && botCapableEnvironmentKeys.has(String(project.environmentId)),
     )
-    .map((project) => ({ projectId: project.id, name: project.title }));
+    .map((project) => ({
+      projectId: project.id,
+      name: project.title,
+      environmentId: project.environmentId,
+    }));
   const workerCount = bots.controller.shell.workers.length;
 
   return (
     <BotMascotCoordinatorContext.Provider value={coordinatorLookup}>
       <BotTopBar
         bots={bots.controller.shell.bots}
+        botEntries={bots.aggregatedBots.length > 0 ? bots.aggregatedBots : undefined}
         activeBotId={bots.selectedBotId}
         globalNeedsYou={bots.controller.globalNeedsYou}
         machines={bots.machines}
@@ -207,7 +258,6 @@ export function BotSidebarSection({
         activeThreadLabel={routeThreadTitle}
         activeThreadIsBotBound={activeThreadIsBotBound}
         folders={bots.controller.folders}
-        onSelectEnvironment={bots.setEnvironment}
         onToggleFolderCollapsed={(folder) => {
           void useBotsStore.getState().upsertFolder({
             folderId: folder.folderId,
@@ -215,9 +265,13 @@ export function BotSidebarSection({
             collapsed: !folder.collapsed,
           });
         }}
-        onSelectBot={(botId) => {
+        onSelectBot={(botId, entryEnvironmentId) => {
           void (async () => {
-            const opened = await useBotsStore.getState().openBotHomeThread(botId);
+            const targetEnv = entryEnvironmentId ?? bots.environmentId;
+            const opened =
+              targetEnv === null
+                ? await useBotsStore.getState().openBotHomeThread(botId)
+                : await useBotsStore.getState().selectBotInEnvironment(targetEnv, botId);
             if (opened.kind === "ready") {
               onOpenThread(opened.threadRef);
             } else if (opened.kind === "error") {
@@ -298,6 +352,7 @@ export function BotSidebarSection({
         customTemplates={bots.controller.customTemplates}
         onLoadCustomTemplates={() => useBotsStore.getState().loadCustomTemplates()}
         machines={bots.machines}
+        defaultEnvironmentId={bots.environmentId}
         projects={botCreateProjects}
         modelOptions={botModelOptions}
         submitting={botCreateSubmitting}

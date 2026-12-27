@@ -1,6 +1,7 @@
 import {
   BOT_GROUP_MESSAGE_SEND_OPERATION,
   BOT_WS_METHODS,
+  aggregateBotsAcrossEnvironments,
   applyBotSnapshotUpdate,
   botChangesSyncRpcError,
   botGroupMessageIntentKey,
@@ -22,6 +23,7 @@ import {
   isBotRpcTransportFailure,
   loadBotWorkspaceSnapshot,
   openBotHomeWriteIntents,
+  type AggregatedBotEntry,
   type BotChangesSync,
   type BotChangesSyncPollResult,
   type BotRequestToken,
@@ -3907,12 +3909,20 @@ export interface BotsStore {
   /** `null` means capabilities are not known yet; an array gates every Bot query. */
   readonly botCapableEnvironmentIds: ReadonlyArray<EnvironmentId> | null;
   readonly machines: ReadonlyArray<BotMachineOption>;
+  readonly aggregatedBots: ReadonlyArray<AggregatedBotEntry>;
+  readonly aggregatedLoading: boolean;
   readonly setMachines: (machines: ReadonlyArray<BotMachineOption>) => void;
   /** Mirrors `capabilities.bots === true` environments from the connection layer. */
   readonly setBotCapableEnvironments: (environmentIds: ReadonlyArray<EnvironmentId>) => void;
   readonly setEnvironment: (environmentId: EnvironmentId) => void;
+  readonly loadAggregatedBots: () => Promise<void>;
   readonly reload: () => Promise<void>;
   readonly selectBot: (botId: BotId | null) => Promise<void>;
+  /** Opens a Bot on another Bot-capable machine, switching the active environment if needed. */
+  readonly selectBotInEnvironment: (
+    environmentId: EnvironmentId,
+    botId: BotId,
+  ) => Promise<BotOpenHomeResult>;
   /** Opens a Bot's bound Home thread directly, retrying a not-ready chat once. */
   readonly openBotHomeThread: (botId: BotId) => Promise<BotOpenHomeResult>;
   /** Finds and caches the Bot chat bound to a native thread (persists across reload). */
@@ -4238,6 +4248,7 @@ function persistBotThreadBindings(bindings: Readonly<Record<string, BotThreadBin
 }
 
 let changesSyncRef: BotChangesSync | null = null;
+let aggregatedRequestSeq = 0;
 const resolvedBotThreadKeys = new Set<string>();
 const pendingBotThreadResolutions = new Map<string, Promise<boolean>>();
 
@@ -4260,6 +4271,50 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       message: mSource(msg("Bots are unavailable on this environment.")),
     },
   });
+
+  /** Switches the active environment without touching the cross-machine Bot cache. */
+  const switchActiveEnvironment = (environmentId: EnvironmentId): void => {
+    environmentGuard.selectEnvironment(environmentId);
+    readRequests.clear();
+    resolvedBotThreadKeys.clear();
+    pendingBotThreadResolutions.clear();
+    changesSync?.resetCursor();
+    set((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "environment-selected",
+        environmentId,
+      }),
+      environmentId,
+    }));
+  };
+
+  const syncActiveEnvIntoAggregated = (
+    environmentId: EnvironmentId,
+    bots: ReadonlyArray<BotSummary>,
+  ): void => {
+    set((state) => {
+      const machine = state.machines.find(
+        (candidate) => String(candidate.environmentId) === String(environmentId),
+      );
+      const existing = state.aggregatedBots.find(
+        (entry) => String(entry.environmentId) === String(environmentId),
+      );
+      const machineLabel = machine?.label ?? existing?.machineLabel ?? "";
+      const connected = machine?.connected ?? existing?.connected ?? true;
+      const freshEntries: AggregatedBotEntry[] = bots.map((bot) => ({
+        environmentId,
+        machineLabel,
+        connected,
+        bot,
+      }));
+      const others = state.aggregatedBots.filter(
+        (entry) => String(entry.environmentId) !== String(environmentId),
+      );
+      return {
+        aggregatedBots: aggregateBotsAcrossEnvironments([...others, ...freshEntries]),
+      };
+    });
+  };
 
   const beginRequest = (
     environmentId: EnvironmentId,
@@ -4335,6 +4390,77 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         : summariesList({});
     });
 
+  const loadAggregatedBotsImpl = async (): Promise<void> => {
+    const targetMachines = get().machines.filter(
+      (machine) => machine.connected && supportsBotsEnvironment(machine.environmentId),
+    );
+    const requestSeq = ++aggregatedRequestSeq;
+    if (targetMachines.length === 0) {
+      const capable = get().botCapableEnvironmentIds;
+      const machineById = new Map(
+        get().machines.map((machine) => [String(machine.environmentId), machine] as const),
+      );
+      const preserved = get().aggregatedBots.flatMap((entry) => {
+        const key = String(entry.environmentId);
+        if (capable !== null && !capable.some((id) => String(id) === key)) return [];
+        const machine = machineById.get(key);
+        if (machine === undefined) return [entry];
+        return [{ ...entry, machineLabel: machine.label, connected: machine.connected }];
+      });
+      set({
+        aggregatedBots: aggregateBotsAcrossEnvironments(preserved),
+        aggregatedLoading: false,
+      });
+      return;
+    }
+    set({ aggregatedLoading: true });
+    const settled = await Promise.allSettled(
+      targetMachines.map(async (machine) => ({
+        machine,
+        result: await fetchSummaries(
+          machine.environmentId,
+          defaultInvokerFor(machine.environmentId),
+        ),
+      })),
+    );
+    if (requestSeq !== aggregatedRequestSeq) return;
+    const capable = get().botCapableEnvironmentIds;
+    const isCapable = (environmentId: string): boolean =>
+      capable === null || capable.some((id) => String(id) === environmentId);
+    const machineById = new Map(
+      get().machines.map((machine) => [String(machine.environmentId), machine] as const),
+    );
+    const successfulEnvironmentIds = new Set<string>();
+    const nextEntries: AggregatedBotEntry[] = [];
+    for (const outcome of settled) {
+      if (outcome.status !== "fulfilled") continue;
+      const { machine, result } = outcome.value;
+      if (!result.ok) continue;
+      if (!isCapable(String(machine.environmentId))) continue;
+      successfulEnvironmentIds.add(String(machine.environmentId));
+      for (const summary of result.value.summaries) {
+        nextEntries.push({
+          environmentId: machine.environmentId,
+          machineLabel: machine.label,
+          connected: machine.connected,
+          bot: botSummaryFromRecord(summary.bot, summary.now),
+        });
+      }
+    }
+    const preserved = get().aggregatedBots.flatMap((entry) => {
+      const key = String(entry.environmentId);
+      if (successfulEnvironmentIds.has(key)) return [];
+      if (!isCapable(key)) return [];
+      const machine = machineById.get(key);
+      if (machine === undefined) return [entry];
+      return [{ ...entry, machineLabel: machine.label, connected: machine.connected }];
+    });
+    set({
+      aggregatedBots: aggregateBotsAcrossEnvironments([...preserved, ...nextEntries]),
+      aggregatedLoading: false,
+    });
+  };
+
   const loadCurrent = async (): Promise<void> => {
     const environmentId = get().controller.environmentId;
     if (environmentId === null || !supportsBotsEnvironment(environmentId)) return;
@@ -4373,6 +4499,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         nowByBotId,
       }),
     }));
+    syncActiveEnvIntoAggregated(environmentId, get().controller.shell.bots);
   };
 
   const refreshSummariesQuiet = async (environmentId: EnvironmentId): Promise<void> => {
@@ -4390,6 +4517,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         summaries: result.value.summaries,
       }),
     }));
+    syncActiveEnvIntoAggregated(environmentId, get().controller.shell.bots);
   };
 
   const mergeThreadBindings = (bindings: Readonly<Record<string, BotThreadBinding>>): void => {
@@ -4439,6 +4567,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         snapshot: result.value,
       }),
     }));
+    syncActiveEnvIntoAggregated(environmentId, get().controller.shell.bots);
     return true;
   };
 
@@ -4486,13 +4615,32 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     current: BotsStore,
     input: BotCreateFormInput,
   ): Promise<BotRpcResult<BotCreateResultView>> => {
-    const environmentId = current.controller.environmentId;
+    const requestedMachine = input.defaultMachine?.trim() ?? "";
+    const targetMachine =
+      requestedMachine.length === 0
+        ? undefined
+        : current.machines.find(
+            (machine) =>
+              machine.connected &&
+              String(machine.environmentId) === requestedMachine &&
+              supportsBotsEnvironment(machine.environmentId),
+          );
+    const currentEnvironmentId = current.controller.environmentId;
+    const routedEnvironmentId =
+      targetMachine !== undefined &&
+      (currentEnvironmentId === null ||
+        String(targetMachine.environmentId) !== String(currentEnvironmentId))
+        ? targetMachine.environmentId
+        : null;
+    const environmentId = routedEnvironmentId ?? currentEnvironmentId;
     if (environmentId === null) {
       return {
         ok: false,
         error: { kind: "unavailable", message: mSource(msg("No environment is selected.")) },
       };
     }
+    const switchedEnvironment = routedEnvironmentId !== null;
+    if (switchedEnvironment) switchActiveEnvironment(environmentId);
     const invoker = defaultInvokerFor(environmentId);
     const timeZone = input.timeZone?.trim() || defaultAutomationTimeZone();
     const purpose = (input.purpose ?? input.goal ?? "").trim();
@@ -4526,7 +4674,8 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       ...(draft.projectIds.length === 0 ? {} : { projectIds: draft.projectIds }),
     });
     if (!result.ok) {
-      if (result.error.kind === "disabled") markFailure(result.error);
+      if (result.error.kind === "disabled") markFailure(result.error, environmentId);
+      if (switchedEnvironment && result.error.kind !== "disabled") void loadCurrent();
       return result;
     }
     idempotency.acknowledge("bots.create", intentKey);
@@ -4537,6 +4686,8 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         homeChat: result.value.homeChat,
       }),
     }));
+    syncActiveEnvIntoAggregated(environmentId, get().controller.shell.bots);
+    if (switchedEnvironment) void loadCurrent();
     return result;
   };
 
@@ -4982,6 +5133,8 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     environmentId: null,
     botCapableEnvironmentIds: null,
     machines: [],
+    aggregatedBots: [],
+    aggregatedLoading: false,
     setMachines: (machines) => set({ machines }),
     setBotCapableEnvironments: (environmentIds) => {
       const nextIds = [...environmentIds];
@@ -5052,6 +5205,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       }));
       void loadCurrent();
     },
+    loadAggregatedBots: loadAggregatedBotsImpl,
     reload: async () => {
       const environmentId = get().controller.environmentId;
       if (environmentId === null || !supportsBotsEnvironment(environmentId)) return;
@@ -5067,6 +5221,19 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       }));
       if (botId === null) return;
       await loadWorkspaceFor(botId);
+    },
+    selectBotInEnvironment: async (environmentId, botId) => {
+      if (!supportsBotsEnvironment(environmentId)) {
+        return {
+          kind: "error",
+          message: mSource(msg("Bots are unavailable on this environment.")),
+        };
+      }
+      if (get().controller.environmentId !== environmentId) {
+        switchActiveEnvironment(environmentId);
+        void loadCurrent();
+      }
+      return openBotHomeThreadImpl(botId);
     },
     openBotHomeThread: async (botId) => openBotHomeThreadImpl(botId),
     resolveBotThread: async (ref) => resolveBotThreadImpl(ref),
@@ -5141,6 +5308,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           bot: result.value.bot,
         }),
       }));
+      syncActiveEnvIntoAggregated(environmentId, get().controller.shell.bots);
       return { ok: true, value: result.value.bot } as const;
     },
     copyBot: async (input) => {
@@ -5168,6 +5336,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           homeChat: result.value.homeChat,
         }),
       }));
+      syncActiveEnvIntoAggregated(environmentId, get().controller.shell.bots);
       return result;
     },
     deleteBot: async (botId) => {
@@ -5191,6 +5360,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           botId,
         }),
       }));
+      syncActiveEnvIntoAggregated(environmentId, get().controller.shell.bots);
       return { ok: true, value: result.value.deleted } as const;
     },
     openHomeChat: async (botId) => {
@@ -6794,6 +6964,7 @@ function getWorkerScanThreads(): ReadonlyArray<BotThreadScanThread> {
 export function resetBotsStoreForTest(): void {
   readRequests.clear();
   workerScanThreads = [];
+  aggregatedRequestSeq += 1;
   changesSyncRef?.stop();
   changesSyncRef?.resetCursor();
   resolvedBotThreadKeys.clear();
@@ -6809,6 +6980,8 @@ export function resetBotsStoreForTest(): void {
     environmentId: null,
     botCapableEnvironmentIds: null,
     machines: [],
+    aggregatedBots: [],
+    aggregatedLoading: false,
   });
 }
 
@@ -6856,6 +7029,8 @@ export function useBotsController() {
   const machineById = useEnvironmentMachines();
   const controller = useBotsStore((state) => state.controller);
   const ui = useBotsStore((state) => state.ui);
+  const aggregatedBots = useBotsStore((state) => state.aggregatedBots);
+  const aggregatedLoading = useBotsStore((state) => state.aggregatedLoading);
   const view = ui.view;
   const selectedBotId = controller.selectedBotId;
   const environmentId = controller.environmentId;
@@ -6936,6 +7111,32 @@ export function useBotsController() {
       );
     if (!unchanged) useBotsStore.getState().setMachines(machines);
   }, [machines]);
+
+  const connectedBotMachineKey = machines
+    .filter((machine) => machine.connected)
+    .map((machine) => `${String(machine.environmentId)}:${machine.label}`)
+    .join("|");
+  const aggregatedRefreshKey = `${botsSupported ? "1" : "0"}|${connectedBotMachineKey}`;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aggregates Bots across connected Bot-capable machines whenever that machine list changes
+  useEffect(() => {
+    if (aggregatedRefreshKey !== "") {
+      void useBotsStore.getState().loadAggregatedBots();
+    }
+  }, [aggregatedRefreshKey]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refreshes aggregated Bots across connected machines when the window regains focus or reconnects
+  useEffect(() => {
+    if (!botsSupported) return;
+    const refreshAggregated = () => {
+      void useBotsStore.getState().loadAggregatedBots();
+    };
+    window.addEventListener("focus", refreshAggregated);
+    window.addEventListener("online", refreshAggregated);
+    return () => {
+      window.removeEventListener("focus", refreshAggregated);
+      window.removeEventListener("online", refreshAggregated);
+    };
+  }, [botsSupported]);
 
   const syncConnected =
     botsSupported &&
@@ -7022,6 +7223,8 @@ export function useBotsController() {
     controller,
     ui,
     machines,
+    aggregatedBots,
+    aggregatedLoading,
     view,
     botsSupported,
     selectedBotId,
@@ -7038,6 +7241,8 @@ export function useBotsController() {
     },
     rescanWorkers,
     selectBot: (botId: BotId | null) => useBotsStore.getState().selectBot(botId),
+    selectBotInEnvironment: (targetEnvironmentId: EnvironmentId, botId: BotId) =>
+      useBotsStore.getState().selectBotInEnvironment(targetEnvironmentId, botId),
     openCreateDialog: () => useBotsStore.getState().openCreateDialog(),
     closeCreateDialog: () => useBotsStore.getState().closeCreateDialog(),
     openHandToBot: (thread: ScopedThreadRef, title: string | null) =>

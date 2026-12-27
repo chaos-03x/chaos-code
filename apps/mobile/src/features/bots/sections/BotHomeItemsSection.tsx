@@ -1,5 +1,6 @@
 import type { MenuAction } from "@react-native-menu/menu";
 import { botItemStatusLabel, botWorkerRunStatusLabel } from "@t3tools/client-runtime/bots";
+import type { BotActionTraceView } from "@t3tools/contracts/rpc";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
@@ -15,15 +16,19 @@ import { SheetScrollView } from "../../../components/ui/SheetScrollView";
 import {
   activeBotWorkers,
   botMachineLabel,
+  botMascotRecentReportWorkers,
+  botMascotWorkerAvatarId,
   botWorkerKey,
   sortBotWorkersForProgress,
   type MobileBotWorkerSummary,
 } from "../botLogic";
-import type {
-  BotCommentView,
-  BotItemView,
-  BotNowView,
-  MobileBotHomeReturn,
+import { BotMascot, botMascotStateFromWorker } from "../BotMascot";
+import {
+  useBotMascotTurnItemActivity,
+  type BotCommentView,
+  type BotItemView,
+  type BotNowView,
+  type MobileBotHomeReturn,
 } from "../useMobileBots";
 import { OrcaSection, errorMessage, type WorkspaceEnvironment } from "./botSectionPrimitives";
 
@@ -54,6 +59,8 @@ const ITEM_STATUS_OPTIONS: ReadonlyArray<BotItemView["status"]> = [
 
 export function WorkerRow(props: {
   readonly worker: MobileBotWorkerSummary;
+  readonly avatarId: string;
+  readonly mascot?: string | null | undefined;
   readonly workerId: string | null;
   readonly crossMachineLabel: string | null;
   readonly onOpen: () => void;
@@ -62,6 +69,13 @@ export function WorkerRow(props: {
 }) {
   const gt = useGT();
   const [pending, setPending] = useState(false);
+  const preciseActivity = useBotMascotTurnItemActivity({
+    environmentId: String(props.worker.environmentId),
+    threadId: String(props.worker.threadId),
+    runId: props.worker.latestRunId,
+  });
+  const mascotState = botMascotStateFromWorker(props.worker);
+  const mascotActivity = mascotState === "working" ? preciseActivity : "focus";
   const statusLabel = botWorkerRunStatusLabel(props.worker.status);
   const title =
     props.worker.title?.trim() || gt`Thread ${{ id: String(props.worker.threadId).slice(0, 8) }}`;
@@ -89,6 +103,18 @@ export function WorkerRow(props: {
 
   return (
     <View className="min-h-[60px] flex-row items-center gap-1 rounded-xl px-1">
+      <View className="items-center justify-center">
+        <BotMascot
+          botId={String(props.worker.botId)}
+          avatarId={props.avatarId}
+          mascot={props.mascot ?? null}
+          state={mascotState}
+          activity={mascotActivity}
+          size={30}
+          badge={false}
+          testID={`bot-home-worker-mascot-${String(props.worker.threadId)}`}
+        />
+      </View>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={gt`Open ${{ title }}, ${{ status: statusLabel }}`}
@@ -278,6 +304,7 @@ export function InProgressSection(props: {
   readonly comments: Readonly<Record<string, ReadonlyArray<BotCommentView>>>;
   readonly workers: ReadonlyArray<MobileBotWorkerSummary>;
   readonly workerIds: MobileBotHomeReturn["workerIds"];
+  readonly mascot?: string | null | undefined;
   readonly environments: ReadonlyArray<WorkspaceEnvironment>;
   readonly activeMachineId: string;
   readonly onOpenWorker: (worker: MobileBotWorkerSummary) => void;
@@ -301,21 +328,28 @@ export function InProgressSection(props: {
   return (
     <OrcaSection title={gt`In progress`} count={sortedWorkers.length + activeItems.length}>
       <View className="gap-0.5">
-        {sortedWorkers.map((worker) => (
-          <WorkerRow
-            key={`${String(worker.environmentId)}:${String(worker.threadId)}`}
-            worker={worker}
-            workerId={
-              props.workerIds[
-                botWorkerKey(String(worker.environmentId), String(worker.threadId))
-              ] ?? null
-            }
-            crossMachineLabel={machineLabelForWorker(worker)}
-            onOpen={() => props.onOpenWorker(worker)}
-            onStop={props.onStopWorker}
-            onError={setError}
-          />
-        ))}
+        {sortedWorkers.map((worker) => {
+          const workerId =
+            props.workerIds[botWorkerKey(String(worker.environmentId), String(worker.threadId))] ??
+            null;
+          return (
+            <WorkerRow
+              key={`${String(worker.environmentId)}:${String(worker.threadId)}`}
+              worker={worker}
+              avatarId={botMascotWorkerAvatarId(
+                String(worker.environmentId),
+                String(worker.threadId),
+                workerId,
+              )}
+              mascot={props.mascot ?? null}
+              workerId={workerId}
+              crossMachineLabel={machineLabelForWorker(worker)}
+              onOpen={() => props.onOpenWorker(worker)}
+              onStop={props.onStopWorker}
+              onError={setError}
+            />
+          );
+        })}
         {activeItems.map((item) => (
           <ItemRow
             key={item.itemId}
@@ -328,6 +362,102 @@ export function InProgressSection(props: {
       </View>
       {error !== null ? <Notice tone="danger" message={error} /> : null}
       <Button label={gt`Add item`} icon="plus" tone="secondary" onPress={props.onAddItem} />
+    </OrcaSection>
+  );
+}
+
+function RecentReportRow(props: {
+  readonly worker: MobileBotWorkerSummary;
+  readonly avatarId: string;
+  readonly report: BotActionTraceView;
+  readonly mascot?: string | null | undefined;
+  readonly meta: string;
+  readonly onOpen: () => void;
+}) {
+  const gt = useGT();
+  const preciseActivity = useBotMascotTurnItemActivity({
+    environmentId: String(props.worker.environmentId),
+    threadId: String(props.worker.threadId),
+    runId: props.worker.latestRunId,
+  });
+  const mascotState = props.report.reportKind === "completed" ? "done" : "idle";
+  const mascotActivity = preciseActivity;
+  const title =
+    props.worker.title?.trim() || gt`Thread ${{ id: String(props.worker.threadId).slice(0, 8) }}`;
+  return (
+    <View
+      testID={`bot-home-recent-report-${String(props.worker.threadId)}`}
+      className="min-h-[56px] flex-row items-center gap-1 rounded-xl px-1"
+    >
+      <View className="items-center justify-center">
+        <BotMascot
+          botId={String(props.worker.botId)}
+          avatarId={props.avatarId}
+          mascot={props.mascot ?? null}
+          state={mascotState}
+          activity={mascotActivity}
+          size={30}
+          badge={false}
+          testID={`bot-home-recent-report-mascot-${String(props.worker.threadId)}`}
+        />
+      </View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={gt`Open ${{ title }}, ${{ meta: props.meta }}`}
+        onPress={props.onOpen}
+        className="min-h-11 min-w-0 flex-1 justify-center gap-0.5 py-2 active:opacity-70"
+      >
+        <Text numberOfLines={2} className="text-sm font-t3-medium text-foreground">
+          {title}
+        </Text>
+        <Text numberOfLines={1} className="text-xs text-foreground-muted">
+          {props.meta}
+        </Text>
+      </Pressable>
+    </View>
+  );
+}
+
+export function RecentReportsSection(props: {
+  readonly workers: ReadonlyArray<MobileBotWorkerSummary>;
+  readonly workerIds: Readonly<Record<string, string>>;
+  readonly actions: ReadonlyArray<BotActionTraceView>;
+  readonly mascot?: string | null | undefined;
+  readonly environments: ReadonlyArray<WorkspaceEnvironment>;
+  readonly activeMachineId: string;
+  readonly onOpenWorker: (worker: MobileBotWorkerSummary) => void;
+}) {
+  const gt = useGT();
+  const entries = botMascotRecentReportWorkers(props.workers, props.workerIds, props.actions);
+  if (entries.length === 0) return null;
+  return (
+    <OrcaSection title={gt`Recent reports`} count={entries.length}>
+      <View className="gap-0.5">
+        {entries.map(({ worker, avatarId, key, report }) => {
+          const workerEnvironmentId = String(worker.environmentId);
+          const machineLabel =
+            workerEnvironmentId === props.activeMachineId
+              ? null
+              : botMachineLabel(props.environments, workerEnvironmentId, gt`Unknown machine`);
+          const reportStatusLabel =
+            report.reportKind === "completed" ? gt`Completed` : gt`Reported`;
+          const meta =
+            machineLabel === null
+              ? gt`Worker · ${{ status: reportStatusLabel }}`
+              : gt`Worker · ${{ machine: machineLabel }} · ${{ status: reportStatusLabel }}`;
+          return (
+            <RecentReportRow
+              key={`recent:${key}`}
+              worker={worker}
+              avatarId={avatarId}
+              report={report}
+              mascot={props.mascot ?? null}
+              meta={meta}
+              onOpen={() => props.onOpenWorker(worker)}
+            />
+          );
+        })}
+      </View>
     </OrcaSection>
   );
 }
