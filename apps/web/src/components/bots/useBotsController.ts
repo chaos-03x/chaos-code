@@ -6,6 +6,12 @@ import {
   botChangesSyncRpcError,
   botGroupMessageIntentKey,
   botSoulSeed,
+  configureKnownBotThreadStorage,
+  forgetKnownBotThreads,
+  observeKnownBotChats,
+  reconcileKnownBotIds,
+  rememberKnownBotChat,
+  resetKnownBotThreadsForTest,
   botGroupMessageSendPayload,
   botHomeAuthorityRebindFailureMessage,
   botHomeWriteIntentAbandon,
@@ -242,6 +248,45 @@ export function findBotThreadBinding(
   if (ref === null) return null;
   return bindings[botThreadBindingKey(ref)] ?? null;
 }
+
+const observeKnownChatsForBot = (
+  environmentId: EnvironmentId,
+  botId: BotId,
+  chats: ReadonlyArray<BotChatView>,
+): void => {
+  observeKnownBotChats({
+    homeEnvironmentId: String(environmentId),
+    botId: String(botId),
+    chats: chats.map((chat) => ({
+      chatId: chat.chatId,
+      kind: chat.kind,
+      environmentId: chat.environmentId === undefined ? null : chat.environmentId,
+      threadId: chat.threadId === undefined ? null : chat.threadId,
+    })),
+  });
+};
+
+const rememberKnownChatForBot = (
+  environmentId: EnvironmentId,
+  botId: BotId | string,
+  chat: {
+    readonly chatId: string;
+    readonly kind: string;
+    readonly environmentId?: EnvironmentId | null | undefined;
+    readonly threadId?: ThreadId | null | undefined;
+  },
+): void => {
+  rememberKnownBotChat({
+    homeEnvironmentId: String(environmentId),
+    botId: String(botId),
+    chat: {
+      chatId: chat.chatId,
+      kind: chat.kind,
+      environmentId: chat.environmentId === undefined ? null : chat.environmentId,
+      threadId: chat.threadId === undefined ? null : chat.threadId,
+    },
+  });
+};
 
 export interface BotMemoryFileView {
   readonly botId: BotId;
@@ -4183,6 +4228,18 @@ const BOT_THREAD_BINDINGS_STORAGE_KEY = "t3code:bot-thread-bindings:v1";
 const botThreadBindingsStorage = resolveStorage(
   typeof window !== "undefined" ? window.localStorage : undefined,
 );
+configureKnownBotThreadStorage({
+  getItem: (key) => {
+    const value = botThreadBindingsStorage.getItem(key);
+    return typeof value === "string" ? value : null;
+  },
+  setItem: (key, value) => {
+    void botThreadBindingsStorage.setItem(key, value);
+  },
+  removeItem: (key) => {
+    void botThreadBindingsStorage.removeItem(key);
+  },
+});
 
 function parseBotThreadBindings(raw: unknown): Record<string, BotThreadBinding> {
   if (raw === null || typeof raw !== "object") return {};
@@ -4230,6 +4287,20 @@ function persistBotThreadBindings(bindings: Readonly<Record<string, BotThreadBin
   } catch {
     // Persisting a recognition cache must never break navigation.
   }
+}
+
+for (const binding of Object.values(loadPersistedBotThreadBindings())) {
+  if (binding.chatKind !== "home" && binding.chatKind !== "side") continue;
+  rememberKnownBotChat({
+    homeEnvironmentId: String(binding.homeEnvironmentId ?? binding.environmentId),
+    botId: String(binding.botId),
+    chat: {
+      chatId: binding.chatId,
+      kind: binding.chatKind,
+      environmentId: String(binding.environmentId),
+      threadId: String(binding.threadId),
+    },
+  });
 }
 
 let changesSyncRef: BotChangesSync | null = null;
@@ -4423,6 +4494,10 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       if (!result.ok) continue;
       if (!isCapable(String(machine.environmentId))) continue;
       successfulEnvironmentIds.add(String(machine.environmentId));
+      reconcileKnownBotIds(
+        String(machine.environmentId),
+        result.value.summaries.map((summary) => String(summary.bot.botId)),
+      );
       for (const summary of result.value.summaries) {
         nextEntries.push({
           environmentId: machine.environmentId,
@@ -4466,6 +4541,10 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       markFailure(summariesResult.error, environmentId);
       return;
     }
+    reconcileKnownBotIds(
+      String(environmentId),
+      summariesResult.value.summaries.map((entry) => String(entry.bot.botId)),
+    );
     if (!templatesResult.ok) {
       markFailure(templatesResult.error, environmentId);
       return;
@@ -4495,6 +4574,10 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       return;
     }
     if (get().controller.environmentId !== environmentId) return;
+    reconcileKnownBotIds(
+      String(environmentId),
+      result.value.summaries.map((entry) => String(entry.bot.botId)),
+    );
     set((state) => ({
       controller: reduceBotsControllerState(state.controller, {
         type: "summaries-loaded",
@@ -4546,6 +4629,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     environmentGuard.observeSnapshotSeq(result.value.changeSeq);
     changesSync?.observeSnapshotSeq(result.value.changeSeq);
     environmentGuard.markApplied(token);
+    observeKnownChatsForBot(environmentId, botId, [result.value.homeChat, ...result.value.chats]);
     set((state) => ({
       controller: reduceBotsControllerState(state.controller, {
         type: "workspace-loaded",
@@ -4664,6 +4748,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       return result;
     }
     idempotency.acknowledge("bots.create", intentKey);
+    rememberKnownChatForBot(environmentId, result.value.bot.botId, result.value.homeChat);
     set((state) => ({
       controller: reduceBotsControllerState(state.controller, {
         type: "bot-created",
@@ -4911,6 +4996,12 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           resolvedBotThreadKeys.add(key);
           return false;
         }
+        rememberKnownChatForBot(environmentId, match.botId, {
+          chatId: match.chatId,
+          kind: match.kind,
+          environmentId: ref.environmentId,
+          threadId: ref.threadId,
+        });
         mergeThreadBindings({
           [key]: {
             environmentId: ref.environmentId,
@@ -4936,6 +5027,10 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           continue;
         }
         completedAnyRead = true;
+        observeKnownChatsForBot(environmentId, botId, [
+          result.value.homeChat,
+          ...result.value.chats,
+        ]);
         const bindings = botThreadBindingsFromChats(
           [result.value.homeChat, ...result.value.chats],
           environmentId,
@@ -5314,6 +5409,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         return result;
       }
       idempotency.acknowledge("bots.copy", intentKey);
+      rememberKnownChatForBot(environmentId, result.value.bot.botId, result.value.homeChat);
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
           type: "bot-created",
@@ -5339,6 +5435,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
         return result;
       }
+      forgetKnownBotThreads(String(environmentId), String(botId));
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
           type: "bot-deleted",
@@ -5362,6 +5459,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         return null;
       }
       // The answer carries the freshly prepared native binding, so no second chat read is needed.
+      rememberKnownChatForBot(environmentId, botId, result.value.chat);
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
           type: "home-chat-updated",
@@ -5383,6 +5481,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         );
         return null;
       }
+      rememberKnownChatForBot(environmentId, botId, result.value.chat);
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
           type: "home-chat-updated",
@@ -5404,6 +5503,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         );
         return null;
       }
+      rememberKnownChatForBot(environmentId, botId, result.value.chat);
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
           type: "side-chat-upserted",
@@ -5420,6 +5520,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
         return;
       }
+      rememberKnownChatForBot(environmentId, botId, result.value.chat);
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
           type: "side-chat-upserted",
@@ -5597,6 +5698,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         return null;
       }
       const chat = result.value.chat;
+      rememberKnownChatForBot(environmentId, botId, chat);
       set((state) => ({
         controller: reduceBotsControllerState(
           state.controller,
@@ -6959,6 +7061,7 @@ export function resetBotsStoreForTest(): void {
   } catch {
     // ignore storage failures in tests
   }
+  resetKnownBotThreadsForTest();
   useBotsStore.setState({
     controller: createInitialBotsControllerState(),
     ui: createInitialBotsUiState(),

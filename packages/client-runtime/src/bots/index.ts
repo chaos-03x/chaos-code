@@ -8,6 +8,7 @@ import { WS_METHODS } from "@t3tools/contracts/rpc";
 
 export * from "./botState.ts";
 export * from "./botSoul.ts";
+export * from "./knownBotThreads.ts";
 export * from "./botMascot.ts";
 export * from "./chaosBrandMascot.ts";
 export * from "./botCapabilities.ts";

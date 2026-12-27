@@ -44,6 +44,7 @@ import {
 import {
   createMemoizedSettledThreadSorter,
   deriveThreadListShelves,
+  filterVisibleThreadListThreads,
   partitionThreadList,
   PROJECT_FOLDER_PREVIEW_COUNT,
   resolveOlderSettledScopes,
@@ -80,6 +81,12 @@ import {
   scopedThreadKey,
 } from "@t3tools/client-runtime/environment";
 import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
+import {
+  filterKnownBotThreads,
+  getKnownBotThreadsSnapshot,
+  isKnownBotThread,
+  subscribeKnownBotThreads,
+} from "@t3tools/client-runtime/bots";
 
 import { ChevronDownIcon, ListFilterIcon, PlusIcon, XIcon } from "lucide-react";
 import {
@@ -1214,6 +1221,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   );
   const routeThreadKey = routeThreadRef ? scopedThreadKey(routeThreadRef) : null;
   const botsView = useBotsStore((state) => state.ui.view);
+  const knownBotThreads = useSyncExternalStore(
+    subscribeKnownBotThreads,
+    getKnownBotThreadsSnapshot,
+    getKnownBotThreadsSnapshot,
+  );
   const pagePanelRef = usePagePanelRef();
   const shortcutPanelRef = routeThreadRef ?? pagePanelRef;
   // A selection made under one scope can hold threads the next scope hides.
@@ -1239,10 +1251,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const showRecentSearches = searchFocused && !isSearchingThreads && recentSearches.length > 0;
   const showThreadList = !isSearchingThreads && !showRecentSearches;
   const allThreads = useQuietThreadShells(isSearchingThreads);
-  const threads =
+  const environmentThreads =
     excludedEnvironmentIds.size === 0
       ? allThreads
       : allThreads.filter((thread) => !excludedEnvironmentIds.has(thread.environmentId));
+  const threads = filterKnownBotThreads(environmentThreads, knownBotThreads);
   const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
   const listedThreads =
     promotingDraftThreadKeys.length === 0
@@ -1490,7 +1503,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     inboxReturnAt,
     workingShelfEnabled,
     snoozeNow,
-    searchableThreads,
+    searchableThreads: listedSearchableThreads,
     settledVisibleCount,
     settledCount,
     olderSettledShelf,
@@ -1535,6 +1548,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     keepEmptyFolders: (group) =>
       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
   });
+
+  // Project rows hide known Bot threads, but ordinary search still finds and opens them.
+  const hiddenBotSearchableThreads =
+    Object.keys(knownBotThreads).length === 0
+      ? EMPTY_THREADS
+      : filterVisibleThreadListThreads(
+          environmentThreads.filter((thread) =>
+            isKnownBotThread(knownBotThreads, thread.environmentId, thread.id),
+          ),
+          { scopedProjectKeys, delegatedUnderParent },
+        );
+  const searchableThreads =
+    hiddenBotSearchableThreads.length === 0
+      ? listedSearchableThreads
+      : [...listedSearchableThreads, ...hiddenBotSearchableThreads];
 
   const setThreadGroups = useSetThreadGroups();
   const { outlines, groupOutlines, groupOutlinesByGroup, toggleGroup, orderedThreadKeys } =

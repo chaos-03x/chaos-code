@@ -83,6 +83,24 @@ vi.mock("react-native", () => ({
   },
 }));
 
+vi.mock("expo-secure-store", () => {
+  const values = new Map<string, string>();
+  return {
+    WHEN_UNLOCKED_THIS_DEVICE_ONLY: 1,
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      values.set(key, value);
+    },
+    deleteItemAsync: async (key: string) => {
+      values.delete(key);
+    },
+    getItemAsync: async (key: string) => values.get(key) ?? null,
+    setItemAsync: async (key: string, value: string) => {
+      values.set(key, value);
+    },
+  };
+});
+
 vi.mock("../../state/workspace", () => ({
   useWorkspaceEnvironments: () => [],
 }));
@@ -249,6 +267,7 @@ import {
   resolveBotHomeThreadTarget,
   resolveBotThreadHomeTarget,
 } from "./useMobileBots";
+import { mobileKnownBotThreadStorage } from "./knownBotThreadsStorage";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment:test");
 const OTHER_ENVIRONMENT_ID = EnvironmentId.make("environment:other");
@@ -3121,6 +3140,35 @@ describe("backup create/verify and import plan/apply", () => {
       skippedCount: 1,
       warningCount: 1,
     });
+  });
+});
+
+describe("mobile known Bot thread cache storage", () => {
+  it("round-trips snapshots past one SecureStore value in bounded chunks and clears stale chunks", () => {
+    const key = "t3code.known-bot-threads.test";
+    const value = JSON.stringify({
+      version: 1,
+      threads: Object.fromEntries(
+        Array.from({ length: 40 }, (_, index) => [
+          `environment:test:thread-${index}`,
+          {
+            environmentId: "environment:test",
+            threadId: `thread-${index}`,
+            botId: "bot-1",
+            homeEnvironmentId: "environment:test",
+            chatId: `chat-${index}`,
+            chatKind: "side",
+          },
+        ]),
+      ),
+    });
+    expect(value.length).toBeGreaterThan(2048);
+    mobileKnownBotThreadStorage.setItem(key, value);
+    expect(mobileKnownBotThreadStorage.getItem(key)).toBe(value);
+    mobileKnownBotThreadStorage.setItem(key, "{}");
+    expect(mobileKnownBotThreadStorage.getItem(key)).toBe("{}");
+    mobileKnownBotThreadStorage.removeItem?.(key);
+    expect(mobileKnownBotThreadStorage.getItem(key)).toBeNull();
   });
 });
 

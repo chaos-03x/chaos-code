@@ -26,6 +26,11 @@ import {
 } from "@t3tools/client-runtime/state/shell";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
+import {
+  filterKnownBotThreads,
+  getKnownBotThreadsSnapshot,
+  subscribeKnownBotThreads,
+} from "@t3tools/client-runtime/bots";
 import type { ThreadSelectionState } from "@t3tools/client-runtime/state/thread-selection";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
@@ -39,6 +44,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ComponentProps,
 } from "react";
 import {
@@ -271,6 +277,15 @@ export function HomeScreen(props: HomeScreenProps) {
   const rowLayout = useThreadRowLayout();
   const threadSwipes = useThreadSwipes();
   const m = useMessages();
+  const knownBotThreads = useSyncExternalStore(
+    subscribeKnownBotThreads,
+    getKnownBotThreadsSnapshot,
+    getKnownBotThreadsSnapshot,
+  );
+  const filteredThreads = useMemo(
+    () => filterKnownBotThreads(props.threads, knownBotThreads),
+    [props.threads, knownBotThreads],
+  );
   const usesNativeWorkspaceColumns = useNativeWorkspaceColumnsSupported();
   const workspace = useWorkspaceTabControls();
   const threadsTab = useWorkspaceTabsSelector((state) => state.tabs.threads);
@@ -492,7 +507,7 @@ export function HomeScreen(props: HomeScreenProps) {
     toggleProjectFolder,
   } = useThreadListShelfPreferences();
   const [readListedThreadGroups] = useState(createListedThreadGroupsCache);
-  const listedThreadGroups = readListedThreadGroups(props.threads);
+  const listedThreadGroups = readListedThreadGroups(filteredThreads);
   const {
     projectFolders,
     scopeByKey: folderScopeByKey,
@@ -502,12 +517,12 @@ export function HomeScreen(props: HomeScreenProps) {
   } = useThreadListProjectFolders({
     enabled: boringSidebarEnabled,
     projectScopes,
-    threads: props.threads,
+    threads: filteredThreads,
     filterScope: scopedProjectGroup,
     collapsedKeys: collapsedProjectFolderKeys,
     selectedThreadKey,
   });
-  const now = useThreadListNow(props.threads);
+  const now = useThreadListNow(filteredThreads);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const {
     providersByEnvironmentId,
@@ -524,7 +539,7 @@ export function HomeScreen(props: HomeScreenProps) {
   const rowPermissionsByEnvironmentId = useAtomValue(threadRowPermissionsAtom);
   const [readGroupDestinations] = useState(createThreadGroupDestinationsCache);
   const groupDestinationsOf = readGroupDestinations({
-    threads: props.threads,
+    threads: filteredThreads,
     projectLabel: (projectRef) => {
       const key = scopedProjectKey(projectRef.environmentId, projectRef.projectId);
       const project = projectByKey.get(key);
@@ -555,7 +570,8 @@ export function HomeScreen(props: HomeScreenProps) {
     olderSettledShelf,
     olderSettledFailed,
   } = useThreadList({
-    threads: props.threads,
+    // Searching still reaches known Bot home/side threads; the unfiltered list only shows them for a query.
+    threads: hasSearchQuery ? props.threads : filteredThreads,
     pendingTasks: props.pendingTasks,
     environmentId: props.selectedEnvironmentId,
     projectRefs: scopedProjectGroup === null ? null : scopedProjectGroup.projectRefs,
@@ -627,7 +643,9 @@ export function HomeScreen(props: HomeScreenProps) {
   });
   const homeListItems = insertThreadListShelfSpacer(threadListItems);
   const hasAnyThreads =
-    props.threads.some((thread) => thread.archivedAt === null) ||
+    (hasSearchQuery ? props.threads : filteredThreads).some(
+      (thread) => thread.archivedAt === null,
+    ) ||
     props.pendingTasks.length > 0 ||
     threadListLayout.settledCount > 0 ||
     (boringSidebarEnabled &&
@@ -1063,7 +1081,7 @@ export function HomeScreen(props: HomeScreenProps) {
           projects={pickableProjectGroups(
             sortHomeProjectScopes({
               scopes: projectScopes,
-              threads: props.threads,
+              threads: filteredThreads,
               pendingTasks: [],
               projectSortOrder: "updated_at",
             }),

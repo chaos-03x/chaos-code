@@ -42,7 +42,9 @@ import {
   computeGlobalNeedsYouBadge,
   filterBotsByQuery,
   filterTemplatesByCategoryAndQuery,
+  getKnownBotThreadsSnapshot,
   humanizeBotSchedule,
+  isKnownBotThread,
   parseScheduleToPreset,
   partitionWorkersByState,
   resolveBotMascotPersonality,
@@ -10609,5 +10611,54 @@ describe("aggregated Bots across Chaos machines", () => {
       threadRef: { environmentId: TARGET_ENVIRONMENT_ID, threadId: TARGET_THREAD_ID },
     });
     await drain();
+  });
+});
+
+describe("known Bot thread cache wiring", () => {
+  it("caches workspace home and side threads and forgets them when the Bot is deleted", async () => {
+    const sideThreadId = ThreadId.make("thread-side");
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        workspaceGet: async () => ({
+          ok: true,
+          value: workspaceSnapshotFixture({
+            chats: [
+              chatFixture({
+                environmentId: ENVIRONMENT_ID,
+                threadId: THREAD_ID,
+                generation: 1,
+                locationState: "ready",
+              }),
+              chatFixture({
+                chatId: "chat-side",
+                kind: "side",
+                title: "Side chat",
+                environmentId: ENVIRONMENT_ID,
+                threadId: sideThreadId,
+                generation: 1,
+                locationState: "ready",
+              }),
+            ],
+          }),
+        }),
+        remove: async (botId) => ({ ok: true, value: { botId, deleted: true } }),
+      }),
+    );
+    seedSelectedBot();
+    await useBotsStore.getState().selectBot(BOT_ID);
+    expect(
+      isKnownBotThread(getKnownBotThreadsSnapshot(), String(ENVIRONMENT_ID), String(THREAD_ID)),
+    ).toBe(true);
+    expect(
+      isKnownBotThread(getKnownBotThreadsSnapshot(), String(ENVIRONMENT_ID), String(sideThreadId)),
+    ).toBe(true);
+
+    await useBotsStore.getState().deleteBot(BOT_ID);
+    expect(
+      isKnownBotThread(getKnownBotThreadsSnapshot(), String(ENVIRONMENT_ID), String(THREAD_ID)),
+    ).toBe(false);
+    expect(
+      isKnownBotThread(getKnownBotThreadsSnapshot(), String(ENVIRONMENT_ID), String(sideThreadId)),
+    ).toBe(false);
   });
 });

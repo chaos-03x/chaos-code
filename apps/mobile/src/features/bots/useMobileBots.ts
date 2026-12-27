@@ -59,6 +59,7 @@ import {
   buildBotCreateDraft,
   buildBotHomeAuthorityRebindDraft,
   computeGlobalNeedsYouBadge,
+  configureKnownBotThreadStorage,
   createBotChangesSync,
   createBotEnvironmentController,
   createBotIdempotencyRegistry,
@@ -68,8 +69,11 @@ import {
   isBotRpcTransportFailure,
   loadBotWorkspaceSnapshot,
   normalizeBotRpcSocketUrl,
+  observeKnownBotChats,
   openBotHomeWriteIntents,
+  reconcileKnownBotIds,
   recordedHomeMachineIdFromText,
+  rememberKnownBotChat,
   resolveBotMascotActivityFromTurnItem,
   type AggregatedBotEntry,
   type BotChangesSync,
@@ -197,6 +201,9 @@ import {
   type BotWaitDecisionInput,
   type MobileBotWorkerSummary,
 } from "./botLogic";
+import { mobileKnownBotThreadStorage } from "./knownBotThreadsStorage";
+
+configureKnownBotThreadStorage(mobileKnownBotThreadStorage);
 
 type ConnectionRuntimeModule = typeof import("../../connection/runtime");
 let connectionRuntimeModule: Promise<ConnectionRuntimeModule> | null = null;
@@ -1039,6 +1046,45 @@ export function botHomeSnapshotFromView(view: BotWorkspaceSnapshotView): BotHome
   };
 }
 
+const observeKnownChatsForBot = (
+  environmentId: EnvironmentId,
+  botId: BotId,
+  chats: ReadonlyArray<BotChatView>,
+): void => {
+  observeKnownBotChats({
+    homeEnvironmentId: String(environmentId),
+    botId: String(botId),
+    chats: chats.map((chat) => ({
+      chatId: chat.chatId,
+      kind: chat.kind,
+      environmentId: chat.environmentId ?? null,
+      threadId: chat.threadId ?? null,
+    })),
+  });
+};
+
+const rememberKnownChatForBot = (
+  environmentId: EnvironmentId,
+  botId: BotId | string,
+  chat: {
+    readonly chatId: string;
+    readonly kind: string;
+    readonly environmentId?: EnvironmentId | null | undefined;
+    readonly threadId?: ThreadId | null | undefined;
+  },
+): void => {
+  rememberKnownBotChat({
+    homeEnvironmentId: String(environmentId),
+    botId: String(botId),
+    chat: {
+      chatId: chat.chatId,
+      kind: chat.kind,
+      environmentId: chat.environmentId ?? null,
+      threadId: chat.threadId ?? null,
+    },
+  });
+};
+
 /** One `bots.workspace.get` round trip for the whole bot view: no per-resource fan-out. */
 export async function loadBotHomeSnapshot(
   invoke: BotWorkspaceRpcInvoke,
@@ -1068,6 +1114,7 @@ export async function resolveBotHomeThreadTarget(
     : await runBotAction(environmentId, (client) => client[BOT_WS_METHODS.get]({ botId }));
   if (!acceptBotHomeResult(requestToken)) return null;
   if (!result.ok) return result;
+  rememberKnownChatForBot(environmentId, botId, result.value.homeChat);
   const home = botChatThreadState(result.value.homeChat);
   return { ok: true, value: home.locationState === "ready" ? home.target : null };
 }
@@ -1101,10 +1148,19 @@ export async function resolveBotThreadHomeTarget(
       ));
   const result = await invoke({ threadId });
   if (!result.ok) return null;
+  const match = result.value.match;
+  if (match !== null && match.chatId != null && match.kind != null) {
+    rememberKnownChatForBot(targetEnvironmentId, match.botId, {
+      chatId: match.chatId,
+      kind: match.kind,
+      environmentId: targetEnvironmentId,
+      threadId,
+    });
+  }
   return botThreadHomeRouteTarget({
     threadEnvironmentId: targetEnvironmentId,
     resolvedEnvironmentId: options.resolvedEnvironmentId ?? targetEnvironmentId,
-    match: result.value.match,
+    match,
     canOperate,
   });
 }
@@ -1250,6 +1306,10 @@ const threadBotProbe = createThreadBotProbeCache((environmentId) =>
   runBotAction(environmentId, (client) => client[BOT_WS_METHODS.summariesList]({})).then(
     (result) => {
       if (!result.ok) return EMPTY_BOT_SUMMARIES;
+      reconcileKnownBotIds(
+        String(environmentId),
+        result.value.summaries.map((summary) => String(summary.bot.botId)),
+      );
       return result.value.summaries
         .filter((summary) => summary.bot.status === "active")
         .map((summary) => botSummaryFromRecord(summary.bot, summary.now));
@@ -1382,6 +1442,10 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
         ),
       );
       cacheActiveBots(environmentId, sortedBots);
+      reconcileKnownBotIds(
+        String(environmentId),
+        sortedBots.map((bot) => String(bot.id)),
+      );
       setBots(sortedBots);
       // An older server may not know folders; the strip still works without them.
       setFolders(foldersResult.ok ? sortBotFolders(foldersResult.value.folders) : []);
@@ -1403,6 +1467,9 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
     );
     if (result.ok) {
       botCreateRequests.acknowledge("bots.create", draft.clientRequestId);
+      if (environmentId !== null) {
+        rememberKnownChatForBot(environmentId, result.value.bot.botId, result.value.homeChat);
+      }
       refresh();
     }
     return result;
@@ -1613,6 +1680,10 @@ export function useMobileAggregatedBots(
             result.value.summaries.map((summary) => botSummaryFromRecord(summary.bot, summary.now)),
           );
           cacheActiveBots(environment.environmentId, sortedBots);
+          reconcileKnownBotIds(
+            String(environment.environmentId),
+            sortedBots.map((bot) => String(bot.id)),
+          );
           for (const bot of sortedBots) {
             freshEntries.push({
               environmentId: environment.environmentId,
@@ -1820,9 +1891,14 @@ function loadBotHomeWorkspace(
   environmentId: EnvironmentId,
   botId: BotId,
 ): Promise<BotCallResult<BotHomeSnapshotState>> {
-  return withBotClient(environmentId, (client) =>
-    loadBotHomeSnapshot(botWorkspaceInvoke(client), botId),
-  );
+  return withBotClient(environmentId, async (client) => {
+    const snapshot = await loadBotWorkspaceSnapshot(botWorkspaceInvoke(client), {
+      botId,
+      includeAllItems: true,
+    });
+    observeKnownChatsForBot(environmentId, botId, [snapshot.homeChat, ...snapshot.chats]);
+    return botHomeSnapshotFromView(snapshot);
+  });
 }
 
 export type BotProfileUpdateInput = Omit<BotProfileUpdateDraftInput, "botId">;
@@ -2385,7 +2461,10 @@ export function useBotHome(
     const result = await runBotAction(environmentId, (client) =>
       client[BOT_WS_METHODS.homeChatOpen]({ botId }),
     );
-    if (result.ok) setHomeChat(result.value.chat);
+    if (result.ok) {
+      if (environmentId !== null) rememberKnownChatForBot(environmentId, botId, result.value.chat);
+      setHomeChat(result.value.chat);
+    }
     return result;
   };
 
@@ -2394,7 +2473,10 @@ export function useBotHome(
     const result = await runBotAction(environmentId, (client) =>
       client[BOT_WS_METHODS.homeChatReset]({ botId }),
     );
-    if (result.ok) setHomeChat(result.value.chat);
+    if (result.ok) {
+      if (environmentId !== null) rememberKnownChatForBot(environmentId, botId, result.value.chat);
+      setHomeChat(result.value.chat);
+    }
     return result;
   };
 
@@ -2407,6 +2489,7 @@ export function useBotHome(
     );
     if (result.ok) {
       const chat = result.value.chat;
+      if (environmentId !== null) rememberKnownChatForBot(environmentId, botId, chat);
       setSideChats((current) =>
         botSideChatsFromViews([
           ...current.filter((candidate) => candidate.chatId !== chat.chatId),
@@ -2426,6 +2509,7 @@ export function useBotHome(
     );
     if (result.ok) {
       const chat = result.value.chat;
+      if (environmentId !== null) rememberKnownChatForBot(environmentId, botId, chat);
       setSideChats((current) =>
         botSideChatsFromViews(
           current.map((candidate) => (candidate.chatId === chat.chatId ? chat : candidate)),
@@ -2448,6 +2532,7 @@ export function useBotHome(
     );
     if (result.ok) {
       const chat = result.value.chat;
+      if (environmentId !== null) rememberKnownChatForBot(environmentId, botId, chat);
       setSideChats((current) =>
         botSideChatsFromViews(
           current.some((candidate) => candidate.chatId === chat.chatId)

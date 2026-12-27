@@ -257,6 +257,24 @@ vi.mock("expo-clipboard", () => ({
   },
 }));
 
+vi.mock("expo-secure-store", () => {
+  const values = new Map<string, string>();
+  return {
+    WHEN_UNLOCKED_THIS_DEVICE_ONLY: 1,
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      values.set(key, value);
+    },
+    deleteItemAsync: async (key: string) => {
+      values.delete(key);
+    },
+    getItemAsync: async (key: string) => values.get(key) ?? null,
+    setItemAsync: async (key: string, value: string) => {
+      values.set(key, value);
+    },
+  };
+});
+
 vi.mock("../../components/ui/useControlTheme", () => ({
   useControlTheme: () => ({ colorScheme: "light", colors: {} }),
 }));
