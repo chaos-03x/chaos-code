@@ -171,11 +171,36 @@ function MascotPicker({
           ))}
         </div>
         <div className="flex flex-wrap gap-1.5" role="group" aria-label={gt`Mascot glaze`}>
-          {BOT_MASCOT_GLAZES.map((glaze) => (
-            <button key={glaze.id} type="button" disabled={disabled} aria-pressed={!isBrandStarC && appearance.glaze === glaze.id} data-testid={`bot-general-mascot-glaze-${glaze.id}`} onClick={() => chooseGlaze(glaze.id)} className={cn("size-5 cursor-pointer rounded-full border-2", !isBrandStarC && appearance.glaze === glaze.id ? "border-foreground" : "border-transparent")} style={{ backgroundColor: glaze.hex }} aria-label={botMascotGlazeLabel(gt, glaze.id)}>
-              <span aria-hidden className="mx-auto block size-1.5 rounded-full" style={{ backgroundColor: glaze.eye }} />
-            </button>
-          ))}
+          {BOT_MASCOT_GLAZES.map((glaze) => {
+            const selected = !isBrandStarC && appearance.glaze === glaze.id;
+            return (
+              <button
+                key={glaze.id}
+                type="button"
+                disabled={disabled}
+                aria-pressed={selected}
+                aria-label={botMascotGlazeLabel(gt, glaze.id)}
+                data-testid={`bot-general-mascot-glaze-${glaze.id}`}
+                onClick={() => chooseGlaze(glaze.id)}
+                className={cn(
+                  "flex size-7 cursor-pointer items-center justify-center rounded-full border-2 outline-none transition-[border-color,box-shadow] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset disabled:pointer-events-none disabled:opacity-60",
+                  selected
+                    ? "border-foreground ring-2 ring-foreground/25 ring-inset"
+                    : "border-black/10 hover:border-foreground/40 dark:border-white/15",
+                )}
+                style={{ backgroundColor: glaze.hex }}
+              >
+                {selected ? (
+                  <CheckIcon
+                    aria-hidden
+                    className="size-3.5"
+                    strokeWidth={2.5}
+                    style={{ color: glaze.eye }}
+                  />
+                ) : null}
+              </button>
+            );
+          })}
         </div>
       </div>
     </div>

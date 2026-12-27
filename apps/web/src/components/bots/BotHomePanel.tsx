@@ -61,8 +61,8 @@ import { workerDisplayStatus } from "./BotWorkerList";
 import { botChatDisplayTitle } from "./botChatLabel";
 import { confirmDiscardBotDraft, hasNonProfileBotDraft } from "./botDraftGuard";
 import {
-  BOT_SETTINGS_SECTIONS,
   BotSettingsContent,
+  BotSettingsDirectory,
   botSettingsSectionLabel,
 } from "./settings/BotSettingsContent";
 import {
@@ -269,7 +269,8 @@ export function BotHomePanel({
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [groupsOpen, setGroupsOpen] = useState(false);
   const [dockView, setDockView] = useState<"overview" | "settings">("overview");
-  const [settingsSection, setSettingsSection] = useState<BotWorkspaceSection>("general");
+  const [settingsSection, setSettingsSection] = useState<BotWorkspaceSection | null>(null);
+  const [settingsParent, setSettingsParent] = useState<"overview" | "directory">("overview");
   const overviewScrollRef = useRef<HTMLDivElement | null>(null);
   const overviewScrollTopRef = useRef(0);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -321,7 +322,8 @@ export function BotHomePanel({
     setMenuOpen(false);
     setResetConfirmOpen(false);
     setDockView("overview");
-    setSettingsSection("general");
+    setSettingsSection(null);
+    setSettingsParent("overview");
   }
   if (
     currentBoundKey !== null &&
@@ -684,22 +686,30 @@ export function BotHomePanel({
     );
   };
 
-  const openSettings = (section: BotWorkspaceSection = "general") => {
+  const openSettings = (section?: BotWorkspaceSection) => {
     void (async () => {
       if (!(await discardDraftConfirmed())) return;
       if (onOpenSettings !== undefined) {
         onOpenSettings();
         return;
       }
-      setSettingsSection(section);
+      setSettingsSection(section ?? null);
+      setSettingsParent("overview");
       setDockView("settings");
     })();
   };
 
-  const backToOverview = () => {
+  const backFromSettings = () => {
     void (async () => {
       if (!(await discardDraftConfirmed())) return;
+      if (settingsSection !== null && settingsParent === "directory") {
+        setSettingsSection(null);
+        setSettingsParent("overview");
+        return;
+      }
       setDockView("overview");
+      setSettingsSection(null);
+      setSettingsParent("overview");
     })();
   };
 
@@ -715,6 +725,7 @@ export function BotHomePanel({
     void (async () => {
       if (!(await discardDraftConfirmed())) return;
       setSettingsSection(section);
+      setSettingsParent("directory");
     })();
   };
 
@@ -959,6 +970,7 @@ export function BotHomePanel({
       <section
         data-testid="bot-home-panel"
         data-dock-view="settings"
+        data-settings-level={settingsSection === null ? "directory" : "section"}
         aria-label={gt`Bot settings`}
         className="flex h-full min-h-0 w-full min-w-0 flex-col bg-background text-foreground"
       >
@@ -968,8 +980,12 @@ export function BotHomePanel({
             size="xs"
             variant="ghost-muted"
             data-testid="bot-settings-back"
-            aria-label={gt`Back to Bot overview`}
-            onClick={backToOverview}
+            aria-label={
+              settingsSection === null || settingsParent !== "directory"
+                ? gt`Back to Bot overview`
+                : gt`Back to settings`
+            }
+            onClick={backFromSettings}
           >
             <ArrowLeftIcon />
             {gt`Back`}
@@ -983,37 +999,14 @@ export function BotHomePanel({
             className="shrink-0"
           />
           <div className="flex min-w-0 flex-1 flex-col">
-            <span className="truncate font-semibold text-sm leading-tight">{gt`Settings`}</span>
+            <span className="truncate font-semibold text-sm leading-tight">
+              {settingsSection === null
+                ? gt`Settings`
+                : botSettingsSectionLabel(gt, settingsSection)}
+            </span>
             <span className="truncate text-muted-foreground text-2xs">{bot.name}</span>
           </div>
         </header>
-        <nav
-          role="tablist"
-          aria-label={gt`Bot settings sections`}
-          className="flex shrink-0 gap-0.5 overflow-x-auto border-border border-b bg-muted/20 px-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-        >
-          {BOT_SETTINGS_SECTIONS.map((section) => {
-            const active = settingsSection === section;
-            return (
-              <button
-                key={section}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                data-testid={`bot-dock-settings-tab-${section}`}
-                className={cn(
-                  "flex h-9 shrink-0 cursor-pointer items-center border-b-2 px-2 font-medium text-xs transition-colors",
-                  active
-                    ? "border-foreground text-foreground"
-                    : "border-transparent text-muted-foreground hover:text-foreground",
-                )}
-                onClick={() => selectSettingsSection(section)}
-              >
-                {botSettingsSectionLabel(gt, section)}
-              </button>
-            );
-          })}
-        </nav>
         {controller.notice !== null ? (
           <div className="px-3 pt-2">
             <Alert variant="info" size="compact" data-testid="bot-home-notice">
@@ -1035,17 +1028,28 @@ export function BotHomePanel({
         ) : null}
         <div
           className="min-h-0 flex-1 overflow-y-auto px-3 py-3"
-          data-testid={`bot-settings-body-${settingsSection}`}
+          data-testid={
+            settingsSection === null
+              ? "bot-settings-body-directory"
+              : `bot-settings-body-${settingsSection}`
+          }
         >
           {selectedRecord !== null ? (
-            <BotSettingsContent
-              controller={controller}
-              bot={selectedRecord}
-              environmentId={controller.environmentId}
-              section={settingsSection}
-              machines={machineOptions}
-              onReload={reloadSettings}
-            />
+            settingsSection === null ? (
+              <BotSettingsDirectory
+                testIdPrefix="bot-dock-settings"
+                onSelect={selectSettingsSection}
+              />
+            ) : (
+              <BotSettingsContent
+                controller={controller}
+                bot={selectedRecord}
+                environmentId={controller.environmentId}
+                section={settingsSection}
+                machines={machineOptions}
+                onReload={reloadSettings}
+              />
+            )
           ) : (
             <div className="flex items-center gap-2 py-4 text-muted-foreground text-xs">
               <Spinner size="xs" tone="muted" />
@@ -1127,7 +1131,7 @@ export function BotHomePanel({
                   aria-label={gt`Bot settings`}
                   data-testid="bot-home-settings"
                   className="shrink-0"
-                  onClick={() => openSettings("general")}
+                  onClick={() => openSettings()}
                 >
                   <SettingsIcon />
                 </Button>

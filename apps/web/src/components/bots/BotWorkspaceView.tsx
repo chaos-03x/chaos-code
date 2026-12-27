@@ -15,7 +15,6 @@ import { useState } from "react";
 import { isElectron } from "~/env";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import { workspaceAreaProps } from "~/lib/workspaceFocus";
-import { cn } from "~/lib/utils";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
@@ -52,8 +51,9 @@ import {
 } from "./settings/BotMachineAuthorityPanel";
 import { BotMemoryPanel, MemoryPanel } from "./settings/BotMemoryPanel";
 import {
-  BOT_SETTINGS_SECTIONS,
   BotSettingsContent,
+  BotSettingsDirectory,
+  botSettingsSectionDescription,
   botSettingsSectionLabel,
 } from "./settings/BotSettingsContent";
 import {
@@ -197,8 +197,6 @@ export function BotPreparingHome() {
   );
 }
 
-const SETTINGS_SECTIONS = BOT_SETTINGS_SECTIONS;
-
 export function botWorkspacePanelKeys(botId: BotId) {
   return {
     general: `general:${botId}`,
@@ -255,6 +253,7 @@ export function BotWorkspaceView() {
   const controller = useBotsStore((state) => state.controller);
   const ui = useBotsStore((state) => state.ui);
   const machines = useBotsStore((state) => state.machines);
+  const [settingsDirectoryOpen, setSettingsDirectoryOpen] = useState(true);
   if (ui.preparingBotId !== null && !ui.workspaceOpen) return <BotPreparingHome />;
   const selectedBotId = controller.selectedBotId;
   const selectedBot = controller.selectedBot;
@@ -291,11 +290,39 @@ export function BotWorkspaceView() {
     updatedAt: selectedBot.updatedAt,
   };
   const activeSection = ui.workspaceSection;
+  const discardWorkspaceDraft = () => {
+    const scope = { environmentId: controller.environmentId, botId: selectedBot.botId };
+    return confirmDiscardBotDraft(
+      hasNonProfileBotDraft(scope)
+        ? gt`Discard unsaved Bot changes?`
+        : gt`Discard unsaved profile changes?`,
+      scope,
+    );
+  };
+  const backFromWorkspace = () => {
+    void (async () => {
+      if (!(await discardWorkspaceDraft())) return;
+      if (!settingsDirectoryOpen) {
+        setSettingsDirectoryOpen(true);
+        return;
+      }
+      const store = useBotsStore.getState();
+      store.closeWorkspace();
+      store.clearPreparingBot();
+    })();
+  };
+  const openWorkspaceSection = (section: BotWorkspaceSection) => {
+    void (async () => {
+      if (!(await discardWorkspaceDraft())) return;
+      useBotsStore.getState().setWorkspaceSection(section);
+      setSettingsDirectoryOpen(false);
+    })();
+  };
   return (
     // prettier-ignore
     <SidebarInset {...areaProps} data-testid="bot-workspace" className="h-svh min-h-0 overflow-hidden overscroll-y-none md:h-dvh" role="main">
       <WorkspacePageHeader electron={isElectron} className="gap-2">
-        <Button size="sm" variant="ghost-muted" aria-label={gt`Back to Bot`} data-testid="bot-workspace-back" onClick={() => { void (async () => { const scope = { environmentId: controller.environmentId, botId: selectedBot.botId }; if (!(await confirmDiscardBotDraft(hasNonProfileBotDraft(scope) ? gt`Discard unsaved Bot changes?` : gt`Discard unsaved profile changes?`, scope))) return; const store = useBotsStore.getState(); store.closeWorkspace(); store.clearPreparingBot(); })(); }}><ArrowLeftIcon />{gt`Back`}</Button>
+        <Button size="sm" variant="ghost-muted" aria-label={settingsDirectoryOpen ? gt`Back to Bot` : gt`Back to settings`} data-testid="bot-workspace-back" onClick={backFromWorkspace}><ArrowLeftIcon />{gt`Back`}</Button>
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <BotAvatar bot={selectedBotSummary} className="size-7 rounded-lg text-sm" />
           <div className="flex min-w-0 flex-1 flex-col">
@@ -319,19 +346,30 @@ export function BotWorkspaceView() {
       </WorkspacePageHeader>
       <div className="flex min-h-0 flex-1 flex-col gap-2 px-(--workspace-gutter-start) pr-(--workspace-gutter-end) pb-4">
         <div className="flex flex-wrap items-center justify-between gap-2 border-border border-b pb-2">
-          <div role="tablist" aria-label={gt`Bot settings sections`} className="flex flex-wrap gap-1">
-            {SETTINGS_SECTIONS.map((section) => (
-              <button key={section} type="button" role="tab" aria-selected={activeSection === section} onClick={() => { void (async () => { const scope = { environmentId: controller.environmentId, botId: selectedBot.botId }; if (section !== activeSection && !(await confirmDiscardBotDraft(hasNonProfileBotDraft(scope) ? gt`Discard unsaved Bot changes?` : gt`Discard unsaved profile changes?`, scope))) return; useBotsStore.getState().setWorkspaceSection(section); })(); }} className={cn("flex h-8 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-sm transition-colors", activeSection === section ? "bg-foreground/[0.08] font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground")}>{botSettingsSectionLabel(gt, section)}</button>
-            ))}
+          <div className="flex min-w-0 flex-col">
+            <h2 className="font-medium text-sm">
+              {settingsDirectoryOpen ? gt`Settings` : botSettingsSectionLabel(gt, activeSection)}
+            </h2>
+            {!settingsDirectoryOpen ? (
+              <p className="text-muted-foreground text-2xs">
+                {botSettingsSectionDescription(gt, activeSection)}
+              </p>
+            ) : null}
           </div>
           <div className="min-w-0"><BotMachineSwitcher controller={controller} botId={selectedBot.botId} machines={machines} compact /></div>
         </div>
         {controller.notice !== null ? <Alert variant="info" size="compact" data-testid="bot-workspace-notice"><CircleAlertIcon /><AlertDescription>{controller.notice}</AlertDescription><AlertAction><Button size="icon-micro" variant="ghost-muted" aria-label={gt`Dismiss notice`} onClick={() => useBotsStore.getState().setNotice(null)}><XIcon /></Button></AlertAction></Alert> : null}
         {controller.status === "error" && controller.error !== null ? <Alert variant="error" size="compact"><CircleAlertIcon /><AlertDescription>{controller.error}</AlertDescription><AlertAction><Button size="micro" variant="ghost-muted" onClick={() => void useBotsStore.getState().reload()}><RefreshCwIcon />{gt`Retry`}</Button></AlertAction></Alert> : null}
         <ScrollArea className="min-h-0 flex-1" hideScrollbars={false}>
-          <div className="mx-auto flex w-full max-w-4xl flex-col gap-4 px-1 pb-8">
-            <BotWorkspacePanels controller={controller} bot={selectedBot} environmentId={controller.environmentId} activeSection={activeSection} pendingAction={null} machines={machines} onReload={async () => { await useBotsStore.getState().reload(); const selected = useBotsStore.getState().controller.selectedBotId; if (selected !== null) await useBotsStore.getState().refreshSelectedBot(); }} />
-          </div>
+          {settingsDirectoryOpen ? (
+            <div className="mx-auto w-full max-w-3xl px-1 pb-8" data-testid="bot-settings-directory-view">
+              <BotSettingsDirectory onSelect={openWorkspaceSection} />
+            </div>
+          ) : (
+            <div className="mx-auto flex w-full max-w-4xl flex-col gap-4 px-1 pb-8">
+              <BotWorkspacePanels controller={controller} bot={selectedBot} environmentId={controller.environmentId} activeSection={activeSection} pendingAction={null} machines={machines} onReload={async () => { await useBotsStore.getState().reload(); const selected = useBotsStore.getState().controller.selectedBotId; if (selected !== null) await useBotsStore.getState().refreshSelectedBot(); }} />
+            </div>
+          )}
         </ScrollArea>
       </div>
     </SidebarInset>

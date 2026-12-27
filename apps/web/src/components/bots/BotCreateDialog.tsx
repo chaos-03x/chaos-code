@@ -583,27 +583,31 @@ export function BotCreateDialog({
           >
             {BOT_MASCOT_GLAZES.map((glaze) => {
               const selected = !isBrandStarC && derivedAppearance.glaze === glaze.id;
+              const label = botMascotGlazeLabel(gt, glaze.id);
               return (
                 <button
                   key={glaze.id}
                   type="button"
                   aria-pressed={selected}
-                  aria-label={botMascotGlazeLabel(gt, glaze.id)}
+                  aria-label={label}
                   data-testid={`bot-create-mascot-glaze-${glaze.id}`}
                   onClick={() => chooseGlaze(glaze.id)}
                   className={cn(
-                    "flex size-6 cursor-pointer items-center justify-center rounded-full border-2 transition-transform hover:scale-110",
-                    selected ? "border-foreground" : "border-transparent",
+                    "flex size-7 cursor-pointer items-center justify-center rounded-full border-2 outline-none transition-[border-color,box-shadow] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+                    selected
+                      ? "border-foreground ring-2 ring-foreground/25 ring-inset"
+                      : "border-black/10 hover:border-foreground/40 dark:border-white/15",
                   )}
                   style={{ backgroundColor: glaze.hex }}
                 >
-                  <span
-                    aria-hidden
-                    className="block size-1.5 rounded-full"
-                    style={{
-                      backgroundColor: glaze.id === "obsidian" ? "#fbf9f5" : glaze.eye,
-                    }}
-                  />
+                  {selected ? (
+                    <CheckIcon
+                      aria-hidden
+                      className="size-3.5"
+                      strokeWidth={2.5}
+                      style={{ color: glaze.eye }}
+                    />
+                  ) : null}
                 </button>
               );
             })}
