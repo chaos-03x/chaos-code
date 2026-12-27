@@ -12,8 +12,12 @@ export const CHAOS_PRODUCT_NAME = "Chaos";
 export const CHAOS_APP_ID = "com.chaoscode.desktop";
 export const CHAOS_DEV_APP_ID = "com.chaoscode.desktop.dev";
 
-/** Desktop URL schemes registered for app links. */
-export const CHAOS_PROTOCOL_SCHEME = "chaos-code";
+/**
+ * Desktop URL schemes registered for app links. Packaged Chaos borrows the official
+ * `t3code-dev://app` dev-slot scheme for official Clerk OAuth/Connect without colliding with
+ * official production `t3code://`; local dev stays on `chaos-code-dev`.
+ */
+export const CHAOS_PROTOCOL_SCHEME = "t3code-dev";
 export const CHAOS_DEV_PROTOCOL_SCHEME = "chaos-code-dev";
 
 /** Base data directory under the user's home; worktrees use the same name locally. */

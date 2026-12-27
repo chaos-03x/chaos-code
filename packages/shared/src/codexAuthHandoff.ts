@@ -77,11 +77,17 @@ export function readCodexAuthHandoff(value: string, development: boolean) {
   try {
     const url = new URL(value);
     const scheme = development ? CHAOS_DEV_PROTOCOL_SCHEME : CHAOS_PROTOCOL_SCHEME;
-    // Desktop translates its scheme to the shared `t3code://` form at one boundary.
-    const legacyScheme = development ? "t3code-dev" : "t3code";
+    // Accept every Chaos app scheme plus legacy upstream `t3code:` links.
+    const acceptedProtocols = new Set([
+      `${scheme}:`,
+      `${CHAOS_PROTOCOL_SCHEME}:`,
+      `${CHAOS_DEV_PROTOCOL_SCHEME}:`,
+      "chaos-code:",
+      "t3code:",
+    ]);
     if (
       value.length > 32_768 ||
-      (url.protocol !== `${scheme}:` && url.protocol !== `${legacyScheme}:`) ||
+      !acceptedProtocols.has(url.protocol) ||
       url.host !== "auth" ||
       url.pathname !== "/codex" ||
       url.username ||

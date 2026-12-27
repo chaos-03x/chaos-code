@@ -3068,7 +3068,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       protocols: [
         {
           name: "Chaos",
-          schemes: ["chaos-code", "chaos-code-dev"],
+          schemes: ["t3code-dev", "chaos-code"],
         },
         {
           name: "Web site URL",
@@ -3121,7 +3121,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       protocols: [
         {
           name: "Chaos",
-          schemes: ["chaos-code", "chaos-code-dev"],
+          schemes: ["t3code-dev", "chaos-code"],
         },
       ],
       desktop: {

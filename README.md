@@ -16,7 +16,9 @@ It is built for one person coordinating their own trusted devices, not as a mult
 
 ### Independent identity and data home
 
-- App name **Chaos**, desktop app id `com.chaoscode.desktop` (dev `com.chaoscode.desktop.dev`), URL scheme `chaos-code://` (dev `chaos-code-dev://`).
+- App name **Chaos**, desktop app id `com.chaoscode.desktop` (dev `com.chaoscode.desktop.dev`), independent data home, boot services and `chaos` CLI.
+- Dual-Track Identity: local data, service, CLI, app id and Star-C artwork stay independent, while packaged desktop and Android borrow the official `dev`-slot Connect identifiers (`t3code-dev://app` plus legacy `chaos-code://`; Android package `com.t3tools.t3code.dev`, scheme `t3code-dev`; iOS bundle id `com.chaoscode.mobile`) so official Clerk OAuth/Connect works without private secrets. Local `vp run dev:desktop` stays `chaos-code-dev://`, and official production `t3code://` is never claimed.
+- CI builds embed the public `.env.example` Connect identifiers (`T3CODE_CLERK_PUBLISHABLE_KEY`, `T3CODE_CLERK_JWT_TEMPLATE`, `T3CODE_CLERK_CLI_OAUTH_CLIENT_ID`, `T3CODE_RELAY_URL`); official auto-updates, telemetry and upstream triage remain disabled.
 - Data home `~/.chaos-code`, resolved in order `CHAOS_CODE_HOME` > `T3CODE_HOME` > `~/.chaos-code` on both server and desktop.
 - Independent boot service identities: launchd label `com.chaoscode.service` (`com.chaoscode.service.plist`) and systemd user unit `chaos-code.service`.
 - Automatic updates from the official T3 Code release feed are disabled in Chaos.
@@ -37,10 +39,11 @@ Chaos can copy a snapshot of official T3 Code data (`~/.t3/userdata`, or `CHAOS_
 
 `APP_VARIANT=chaos` builds a standalone Android app:
 
-- package `com.chaoscode.mobile`, application label `Chaos`, scheme `chaos-code`;
+- package `com.t3tools.t3code.dev`, application label `Chaos`, scheme `t3code-dev` (iOS bundle id stays `com.chaoscode.mobile`);
+- official `dev`-slot Connect is built in via the public `.env.example` identifiers (Clerk publishable key/JWT template and relay URL); `updates.enabled: false` and no Expo project or owner, so it never receives upstream T3 Code OTA updates;
 - embedded JS bundle (`assets/index.android.bundle`, CI checks it is larger than 500 KB) so it boots without Metro or an Expo dev server;
-- `updates.enabled: false` and no Expo project or owner, so it never receives upstream T3 Code OTA updates;
 - signed with Expo's generated **debug keystore** for sideloading — no release keystore or signing credential is supplied, and it is not a Play Store build.
+- native FCM push remains optional and is not enabled by CI.
 
 Status: CI builds the APK and verifies its embedded JS bundle, package name, label and signature (**L4** artifact/bundle verification). Installation and cold boot on a physical Android device (**L5**) have been verified. The APK remains signed with Expo's generated **debug keystore** for sideloading — no release keystore or signing credential is supplied, and it is not a Play Store build.
 

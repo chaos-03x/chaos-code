@@ -52,10 +52,12 @@ const frontendLayer = (settings = DesktopAppSettings.layerTest()) =>
   );
 
 describe("ElectronProtocol", () => {
-  it("uses a Chaos origin scheme instead of the official Chaos schemes", () => {
-    assert.equal(ElectronProtocol.getDesktopScheme(false), "chaos-code");
+  it("uses the dual-track dev-slot scheme instead of official production t3code", () => {
+    assert.equal(ElectronProtocol.getDesktopScheme(false), "t3code-dev");
     assert.equal(ElectronProtocol.getDesktopScheme(true), "chaos-code-dev");
-    assert.equal(ElectronProtocol.getDesktopOrigin(false), "chaos-code://app");
+    assert.equal(ElectronProtocol.getDesktopOrigin(false), "t3code-dev://app");
+    assert.deepEqual(ElectronProtocol.getDesktopSchemes(false), ["t3code-dev", "chaos-code"]);
+    assert.deepEqual(ElectronProtocol.getDesktopSchemes(true), ["chaos-code-dev"]);
     assert.notEqual(ElectronProtocol.getDesktopScheme(false), "t3code");
     assert.notEqual(ElectronProtocol.getDesktopScheme(true), "t3code-dev");
   });

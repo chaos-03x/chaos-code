@@ -69,13 +69,14 @@ describe("remote", () => {
   it("round-trips pairing urls through app links on every channel scheme", () => {
     const pairingUrl = "https://vps.example.com/pair#token=ABC123";
     const appLink = buildPairingAppLink(pairingUrl);
-    expect(appLink.startsWith("chaos-code://pair?")).toBe(true);
+    expect(appLink.startsWith("t3code-dev://pair?")).toBe(true);
     expect(readPairingAppLink(appLink)).toBe(pairingUrl);
-    expect(readPairingAppLink(appLink.replace("chaos-code:", "chaos-code-dev:"))).toBe(pairingUrl);
-    expect(readPairingAppLink("chaos-code://pair")).toBeNull();
+    expect(readPairingAppLink(appLink.replace("t3code-dev:", "chaos-code:"))).toBe(pairingUrl);
+    expect(readPairingAppLink(appLink.replace("t3code-dev:", "chaos-code-dev:"))).toBe(pairingUrl);
+    expect(readPairingAppLink("t3code-dev://pair")).toBeNull();
     expect(readPairingAppLink(appLink.replace("//pair?", "//pair/other?"))).toBeNull();
     expect(
-      readPairingAppLink(`chaos-code://threads?pairingUrl=${encodeURIComponent(pairingUrl)}`),
+      readPairingAppLink(`t3code-dev://threads?pairingUrl=${encodeURIComponent(pairingUrl)}`),
     ).toBeNull();
     expect(
       readPairingAppLink(`https://pair?pairingUrl=${encodeURIComponent(pairingUrl)}`),

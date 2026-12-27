@@ -9,6 +9,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
+import { CHAOS_DEV_PROTOCOL_SCHEME, CHAOS_PROTOCOL_SCHEME } from "@t3tools/shared/chaosIdentity";
 import * as Electron from "electron";
 
 import type { CustomFrontendSource } from "../app/DesktopCustomFrontend.ts";
@@ -16,11 +17,18 @@ import { unavailableHtml } from "../window/DesktopFrontendPages.ts";
 import { proxyRequest } from "./FrontendServer.ts";
 
 export const DESKTOP_HOST = "app";
-const DESKTOP_PRODUCTION_SCHEME = "chaos-code";
-const DESKTOP_DEVELOPMENT_SCHEME = "chaos-code-dev";
+const DESKTOP_PRODUCTION_SCHEME = CHAOS_PROTOCOL_SCHEME;
+const DESKTOP_DEVELOPMENT_SCHEME = CHAOS_DEV_PROTOCOL_SCHEME;
+const DESKTOP_LEGACY_PRODUCTION_SCHEME = "chaos-code";
 
 export function getDesktopScheme(isDevelopment: boolean): string {
   return isDevelopment ? DESKTOP_DEVELOPMENT_SCHEME : DESKTOP_PRODUCTION_SCHEME;
+}
+
+export function getDesktopSchemes(isDevelopment: boolean): readonly string[] {
+  return isDevelopment
+    ? [DESKTOP_DEVELOPMENT_SCHEME]
+    : [DESKTOP_PRODUCTION_SCHEME, DESKTOP_LEGACY_PRODUCTION_SCHEME];
 }
 
 export function getDesktopOrigin(isDevelopment: boolean): string {

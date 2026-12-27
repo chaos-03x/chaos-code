@@ -17,8 +17,9 @@ export const CHAOS_BRANDING_EXCEPTIONS = [
   },
   {
     path: "README.md",
-    line: /T3 Code|T3 Tools|~\/\.t3/,
-    reason: "The fork's attribution, trademark disclaimer and one-way import notes.",
+    line: /T3 Code|T3 Tools|~\/\.t3|t3code-dev|com\.t3tools/,
+    reason:
+      "The fork's attribution, trademark disclaimer, dual-track Connect identifiers and one-way import notes.",
   },
   {
     path: "AGENTS.md",
@@ -291,7 +292,7 @@ export const CHAOS_BRANDING_EXCEPTIONS = [
   {
     path: "apps/mobile/app.config.ts",
     reason:
-      "Upstream's Expo config for non-Chaos variants; the Chaos variant is pinned by check-chaos-identity.",
+      "Upstream's Expo config for non-Chaos variants; the Chaos Dual-Track variant is pinned by check-chaos-identity.",
   },
   {
     path: "apps/web/public/.well-known/",
@@ -418,7 +419,8 @@ export const CHAOS_BRANDING_EXCEPTIONS = [
   {
     path: "apps/mobile/src/App.tsx",
     line: /^\s*"t3code(?:-dev|-preview)?:\/\/",$/,
-    reason: "Legacy upstream scheme prefixes stay for backward-compatible deep links.",
+    reason:
+      "Dual-track scheme prefixes (official dev-slot t3code-dev, legacy chaos-code and upstream t3code) stay for backward-compatible deep links.",
   },
   {
     path: "apps/mobile/src/widgets/AgentActivity.tsx",

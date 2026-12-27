@@ -434,7 +434,7 @@ describe("DesktopWindow", () => {
   });
 
   it("rejects renderer navigations whose origin only serializes as null", () => {
-    for (const applicationUrl of ["chaos-code://app/", "chaos-code-dev://app/"]) {
+    for (const applicationUrl of ["t3code-dev://app/", "chaos-code-dev://app/"]) {
       assert.isTrue(
         DesktopWindow.isSameOriginRendererNavigation({
           applicationUrl,
@@ -443,27 +443,28 @@ describe("DesktopWindow", () => {
         applicationUrl,
       );
     }
-    for (const navigationUrl of [
-      "chaos-code://other/",
-      "chaos-code://app.example/",
-      "chaos-code://app:8080/",
-      "chaos-code://user@other/",
-      "chaos-code:app",
-      "chaos-code-dev://app/",
-      "t3code://app/",
-      "t3code-dev://app/",
-      "file:///etc/passwd",
-      "data:text/html,<p>hi</p>",
-      "javascript:alert(1)",
-      "about:blank",
-      "blob:chaos-code://app/0b5e2c4a",
-    ]) {
+    for (const [applicationUrl, navigationUrl] of [
+      ["t3code-dev://app/", "t3code-dev://other/"],
+      ["t3code-dev://app/", "t3code-dev://app.example/"],
+      ["t3code-dev://app/", "t3code-dev://app:8080/"],
+      ["t3code-dev://app/", "t3code-dev://user@other/"],
+      ["t3code-dev://app/", "t3code-dev:app"],
+      ["t3code-dev://app/", "chaos-code://app/"],
+      ["t3code-dev://app/", "t3code://app/"],
+      ["t3code-dev://app/", "file:///etc/passwd"],
+      ["t3code-dev://app/", "data:text/html,<p>hi</p>"],
+      ["t3code-dev://app/", "javascript:alert(1)"],
+      ["t3code-dev://app/", "about:blank"],
+      ["t3code-dev://app/", "blob:t3code-dev://app/0b5e2c4a"],
+      ["chaos-code-dev://app/", "t3code-dev://app/"],
+      ["chaos-code-dev://app/", "chaos-code://app/"],
+    ] as const) {
       assert.isFalse(
         DesktopWindow.isSameOriginRendererNavigation({
-          applicationUrl: "chaos-code://app/",
+          applicationUrl,
           navigationUrl,
         }),
-        navigationUrl,
+        `${applicationUrl} vs ${navigationUrl}`,
       );
     }
     assert.isFalse(
@@ -1054,6 +1055,7 @@ describe("DesktopWindow", () => {
           ["chaos-code-dev://app/threads?id=1#latest", false],
           ["chaos-code-dev://other/", true],
           ["chaos-code://app/", true],
+          ["t3code-dev://app/", true],
         ] as const) {
           const preventDefault = vi.fn();
           willNavigate({ preventDefault }, url);

@@ -19,6 +19,7 @@ export const browserApiCorsExposedHeaders = ["etag", "content-range", "content-e
 
 export const DESKTOP_RENDERER_ORIGINS = [
   `${CHAOS_PROTOCOL_SCHEME}://app`,
+  "chaos-code://app",
   `${CHAOS_DEV_PROTOCOL_SCHEME}://app`,
 ] as const;
 

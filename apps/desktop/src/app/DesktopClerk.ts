@@ -359,7 +359,10 @@ export const make = Effect.gen(function* () {
         void runPromise(webLinks.receive(NodeURL.pathToFileURL(file).href));
       };
       for (const file of pendingOpenFiles.splice(0)) handleOpenFile(file);
-      const appSchemePrefix = `${ElectronProtocol.getDesktopScheme(environment.isDevelopment)}://`;
+      const appSchemePrefixes = [
+        ...ElectronProtocol.getDesktopSchemes(false),
+        ...ElectronProtocol.getDesktopSchemes(true),
+      ].map((scheme) => `${scheme}://`);
       let relaunchAfterQuit = false;
       handleSecondInstance = (argv, additionalData) => {
         // dev-electron.mjs tags its launches. One that lost the single-instance lock to a
@@ -390,9 +393,10 @@ export const make = Effect.gen(function* () {
         )
           return;
         // Clerk handles its own app-scheme OAuth callbacks; never treat them as a channel switch.
-        const hasAppSchemeUrl = argv?.some((value) =>
-          value.toLowerCase().startsWith(appSchemePrefix),
-        );
+        const hasAppSchemeUrl = argv?.some((value) => {
+          const lower = value.toLowerCase();
+          return appSchemePrefixes.some((prefix) => lower.startsWith(prefix));
+        });
         if (!hasAppSchemeUrl && promptChannelSwitch(additionalData)) return;
         void runPromise(
           Effect.gen(function* () {

@@ -185,6 +185,10 @@ describe("DesktopClerk", () => {
         [{ path: NodePath.posix.resolve(clerkStateDir, "clerk") }],
       ]);
       assert.strictEqual(createClerkBridgeMock.mock.calls[0]?.[0]?.storage, storageAdapter);
+      assert.strictEqual(
+        createClerkBridgeMock.mock.calls[0]?.[0]?.renderer?.scheme,
+        isDevelopment ? "chaos-code-dev" : "t3code-dev",
+      );
     },
   );
 
@@ -311,13 +315,7 @@ describe("DesktopClerk", () => {
       listeners.get("second-instance")!({}, ["t3", later]);
       yield* Effect.promise(() => delivered.promise);
 
-      assert.deepEqual(received, [
-        launchPair.replace("chaos-code-dev:", "t3code-dev:"),
-        "file:///tmp/page.html",
-        first.replace("chaos-code-dev:", "t3code-dev:"),
-        second.replace("chaos-code-dev:", "t3code-dev:"),
-        later.replace("chaos-code-dev:", "t3code-dev:"),
-      ]);
+      assert.deepEqual(received, [launchPair, "file:///tmp/page.html", first, second, later]);
     }).pipe(
       Effect.scoped,
       Effect.provide(layerDesktopClerk(true, [], "darwin", undefined, undefined, listeners)),
@@ -334,7 +332,7 @@ describe("DesktopClerk", () => {
           receive: (url) =>
             Effect.sync(() => {
               received.push(url);
-              if (url === later.replace("chaos-code-dev:", "t3code-dev:")) delivered.resolve();
+              if (url === later) delivered.resolve();
             }),
           setRendererReady: () => Effect.void,
         }),
@@ -412,10 +410,16 @@ describe("DesktopClerk", () => {
       ]);
       yield* clerk.configure({ relaunch });
 
-      // Clerk OAuth callbacks on the app scheme never trigger a channel-switch prompt.
+      // Clerk OAuth callbacks on any Chaos app scheme never trigger a channel-switch prompt.
       listeners.get("second-instance")!(
         {},
         ["nightly", "chaos-code://app/?__clerk_oauth_attempt=abc"],
+        "/tmp",
+        nightly,
+      );
+      listeners.get("second-instance")!(
+        {},
+        ["nightly", "t3code-dev://app/?__clerk_oauth_attempt=def"],
         "/tmp",
         nightly,
       );
@@ -491,7 +495,7 @@ it.effect(
       yield* clerk.configure();
       const event = { preventDefault: vi.fn() };
       listeners.get("open-url")!(event, "chaos-code-dev://app/auth/callback?code=clerk-code");
-      listeners.get("open-url")!(event, "chaos-code://app/welcome");
+      listeners.get("open-url")!(event, "t3code://app/welcome");
       assert.equal(loadURL.mock.calls.length, 0);
       assert.equal(event.preventDefault.mock.calls.length, 0);
       listeners.get("second-instance")!({}, [
@@ -632,6 +636,8 @@ it.effect("hands web and app links to the renderer and leaves other links alone"
       assert.strictEqual(open("http://localhost:3000/"), 1);
       assert.strictEqual(open("chaos-code-dev://new?prompt=hi"), 1);
       assert.strictEqual(open("chaos-code-dev://threads/env-1/thread-1"), 1);
+      assert.strictEqual(open("t3code-dev://new?prompt=dev"), 1);
+      assert.strictEqual(open("chaos-code://new?prompt=legacy"), 1);
       assert.strictEqual(open(pairLink), 1);
       assert.strictEqual(open("chaos-code-dev://pair"), 0);
       assert.strictEqual(open("mailto:hello@example.com"), 0);
@@ -640,9 +646,11 @@ it.effect("hands web and app links to the renderer and leaves other links alone"
       assert.deepStrictEqual(received, [
         "https://example.com/page",
         "http://localhost:3000/",
-        "t3code-dev://new?prompt=hi",
-        "t3code-dev://threads/env-1/thread-1",
-        pairLink.replace("chaos-code-dev:", "t3code-dev:"),
+        "chaos-code-dev://new?prompt=hi",
+        "chaos-code-dev://threads/env-1/thread-1",
+        "chaos-code-dev://new?prompt=dev",
+        "chaos-code-dev://new?prompt=legacy",
+        pairLink,
       ]);
     }).pipe(
       Effect.provide(layerDesktopClerk(true, [], "darwin", undefined, undefined, listeners)),

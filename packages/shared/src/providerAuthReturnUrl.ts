@@ -5,13 +5,12 @@ export function providerAuthReturnUrl(value: string | undefined): string | undef
   if (!value) return undefined;
   try {
     const url = new URL(value);
-    // Desktop translates its scheme to the shared `t3code://` form at one boundary.
     const desktop =
       [
         `${CHAOS_PROTOCOL_SCHEME}:`,
         `${CHAOS_DEV_PROTOCOL_SCHEME}:`,
+        "chaos-code:",
         "t3code:",
-        "t3code-dev:",
       ].includes(url.protocol) && url.host === "app";
     const web =
       ["http:", "https:"].includes(url.protocol) &&

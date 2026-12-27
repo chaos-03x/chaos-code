@@ -263,7 +263,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
             Effect.provideService(HostProcess.Platform, "darwin"),
             Effect.provideService(HostProcess.Architecture, "arm64"),
           );
-        assert.equal(CHAOS_VERSION, "0.2.0-rc.4");
+        assert.equal(CHAOS_VERSION, "0.2.0-rc.5");
         assert.equal((yield* resolve()).version, CHAOS_VERSION);
         assert.equal(
           (yield* resolve({ ...baseInput, buildVersion: Option.some("9.9.9") })).version,

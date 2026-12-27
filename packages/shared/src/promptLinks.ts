@@ -231,8 +231,9 @@ export function buildNewThreadLink(input: {
   return url.toString();
 }
 
+// Dual-track Chaos schemes: legacy `chaos-code`, official dev-slot `t3code-dev`, and dev
+// `chaos-code-dev`, plus upstream `t3code` compatibility.
 const APP_SCHEME = /^chaos-code(?:-[a-z]+)?:$/;
-// Desktop translates its scheme to the shared `t3code://` form at one boundary.
 const LEGACY_APP_SCHEME = /^t3code(?:-[a-z]+)?:$/;
 const THREAD_PATH = /^\/([^/]+)\/([^/]+)\/?$/;
 

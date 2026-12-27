@@ -1,6 +1,7 @@
+import "vite-plus/test/config";
 import { defineConfig } from "vite-plus";
 
-// Tests borrow the root vite.config.ts; this file configures cached `vp run` tasks.
+// Tests borrow the root vite.config.ts for `vp run test`; keep direct `vp test run` aligned.
 export default defineConfig({
   run: {
     tasks: {
@@ -14,5 +15,15 @@ export default defineConfig({
         },
       },
     },
+  },
+  test: {
+    environment: "node",
+    include: ["src/**/*.test.ts"],
+    setupFiles: [
+      "./src/testing/i18n.ts",
+      "./src/testing/longTempDir.ts",
+      "./src/testing/providerEnv.ts",
+      "./src/testing/gitEnv.ts",
+    ],
   },
 });

@@ -89,6 +89,7 @@ const VARIANT_CONFIG = {
     scheme: "t3code-dev",
     iosBundleIdentifier: "com.t3tools.t3code.dev",
     androidPackage: "com.t3tools.t3code.dev",
+    relyingParty: "clerk.t3.codes",
     assets: DEVELOPMENT_ASSETS,
   },
   preview: {
@@ -96,6 +97,7 @@ const VARIANT_CONFIG = {
     scheme: "t3code-preview",
     iosBundleIdentifier: "com.t3tools.t3code.preview",
     androidPackage: "com.t3tools.t3code.preview",
+    relyingParty: "clerk.t3.codes",
     assets: PREVIEW_ASSETS,
   },
   production: {
@@ -103,13 +105,15 @@ const VARIANT_CONFIG = {
     scheme: "t3code",
     iosBundleIdentifier: "com.t3tools.t3code",
     androidPackage: "com.t3tools.t3code",
+    relyingParty: "clerk.t3.codes",
     assets: RELEASE_ASSETS,
   },
   chaos: {
     appName: "Chaos",
-    scheme: "chaos-code",
+    scheme: "t3code-dev",
     iosBundleIdentifier: "com.chaoscode.mobile",
-    androidPackage: "com.chaoscode.mobile",
+    androidPackage: "com.t3tools.t3code.dev",
+    relyingParty: "clerk.t3.codes",
     assets: CHAOS_ASSETS,
   },
 } as const;
@@ -132,7 +136,7 @@ const isChaosVariant = APP_VARIANT === "chaos";
 const variant = VARIANT_CONFIG[APP_VARIANT];
 const productName = isChaosVariant ? "Chaos" : "T3 Code";
 const chaosAppleTeamId = repoEnv.CHAOS_CODE_APPLE_TEAM_ID?.trim();
-const relyingParty = isChaosVariant ? undefined : "clerk.t3.codes";
+const relyingParty = variant.relyingParty;
 // Copied thread links open the app. app.t3.codes/.well-known lists every variant's identifiers.
 const HOSTED_APP_HOST = "app.t3.codes";
 const iosBundleIdentifier = isIosPersonalTeamBuild
@@ -289,14 +293,13 @@ const config: ExpoConfig = {
         : {}
       : { appleTeamId: "ARK85ZXQ4Z" }),
     ...(isChaosVariant ? { buildNumber: String(chaosUpstream.mobileBuildNumber) } : {}),
-    associatedDomains:
-      relyingParty === undefined
-        ? []
-        : [
-            `applinks:${relyingParty}`,
-            `webcredentials:${relyingParty}`,
-            ...(isChaosVariant ? [] : [`applinks:${HOSTED_APP_HOST}`]),
-          ],
+    associatedDomains: isChaosVariant
+      ? []
+      : [
+          `applinks:${relyingParty}`,
+          `webcredentials:${relyingParty}`,
+          `applinks:${HOSTED_APP_HOST}`,
+        ],
     entitlements: {
       "keychain-access-groups": [`$(AppIdentifierPrefix)${iosBundleIdentifier}`],
     },

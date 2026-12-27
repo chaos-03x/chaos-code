@@ -272,7 +272,7 @@ describe("DesktopLifecycle", () => {
         Effect.provideService(HostProcess.Arguments, [
           "/opt/Chaos/t3code",
           "--no-sandbox",
-          "CHAOS-CODE://pair?token=spent",
+          "T3CODE-DEV://pair?token=spent",
           "chaos-code://new?prompt=hello",
         ]),
       );

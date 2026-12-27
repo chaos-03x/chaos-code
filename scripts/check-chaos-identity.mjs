@@ -168,6 +168,11 @@ if (desktopBuildScript !== null) {
   );
   checkIncludes(
     desktopBuildScript,
+    '"t3code-dev"',
+    "scripts/build-desktop-artifact.ts: missing t3code-dev dual-track scheme",
+  );
+  checkIncludes(
+    desktopBuildScript,
     "CHAOS_VERSION",
     "scripts/build-desktop-artifact.ts: desktop artifact version must default to CHAOS_VERSION",
   );
@@ -235,13 +240,16 @@ const view = {
   owner: config.owner,
 };
 process.stdout.write(JSON.stringify(view));`;
+  const env = { ...process.env, APP_VARIANT: "chaos" };
+  delete env.CHAOS_CODE_APPLE_TEAM_ID;
+  delete env.T3CODE_MOBILE_VERSION;
   try {
     const output = NodeChildProcess.execFileSync(
       process.execPath,
       ["--no-warnings", "--input-type=module", "-e", script],
       {
         cwd: repoRoot,
-        env: { ...process.env, APP_VARIANT: "chaos" },
+        env,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
       },
@@ -264,9 +272,16 @@ if (chaosMobileConfig !== null) {
     `apps/mobile/app.config.ts: Chaos variant name must be "Chaos" (got ${JSON.stringify(chaosMobileConfig.name)})`,
   );
   check(
-    chaosMobileConfig.ios?.bundleIdentifier === "com.chaoscode.mobile" &&
-      chaosMobileConfig.android?.package === "com.chaoscode.mobile",
-    "apps/mobile/app.config.ts: Chaos variant identifiers must be com.chaoscode.mobile",
+    chaosMobileConfig.scheme === "t3code-dev",
+    `apps/mobile/app.config.ts: Chaos variant scheme must be "t3code-dev" (got ${JSON.stringify(chaosMobileConfig.scheme)})`,
+  );
+  check(
+    chaosMobileConfig.ios?.bundleIdentifier === "com.chaoscode.mobile",
+    `apps/mobile/app.config.ts: Chaos variant iOS bundle id must be com.chaoscode.mobile (got ${JSON.stringify(chaosMobileConfig.ios?.bundleIdentifier)})`,
+  );
+  check(
+    chaosMobileConfig.android?.package === "com.t3tools.t3code.dev",
+    `apps/mobile/app.config.ts: Chaos variant Android package must be com.t3tools.t3code.dev (got ${JSON.stringify(chaosMobileConfig.android?.package)})`,
   );
   check(
     chaosMobileConfig.updates?.enabled === false && chaosMobileConfig.updates?.url === undefined,
@@ -277,12 +292,70 @@ if (chaosMobileConfig !== null) {
     "apps/mobile/app.config.ts: Chaos variant still activates app.t3.codes",
   );
   check(
-    !JSON.stringify(chaosMobileConfig.ios?.associatedDomains ?? []).includes("clerk.t3.codes"),
-    "apps/mobile/app.config.ts: Chaos variant still associates clerk.t3.codes",
+    Array.isArray(chaosMobileConfig.ios?.associatedDomains) &&
+      chaosMobileConfig.ios.associatedDomains.length === 0,
+    "apps/mobile/app.config.ts: Chaos variant associatedDomains must stay empty",
   );
   check(
-    chaosMobileConfig.ios?.appleTeamId !== "ARK85ZXQ4Z",
+    chaosMobileConfig.ios?.appleTeamId === undefined,
+    `apps/mobile/app.config.ts: Chaos variant appleTeamId must be omitted unless configured (got ${JSON.stringify(chaosMobileConfig.ios?.appleTeamId)})`,
+  );
+  check(
+    chaosMobileConfig.android?.intentFilters === undefined,
+    "apps/mobile/app.config.ts: Chaos variant must not claim app.t3.codes intent filters",
+  );
+  check(
+    chaosMobileConfig.owner === undefined && chaosMobileConfig.extra?.eas?.projectId === undefined,
+    "apps/mobile/app.config.ts: Chaos variant must not set an Expo owner or EAS project id",
+  );
+  check(
+    !JSON.stringify(chaosMobileConfig).includes("ARK85ZXQ4Z"),
     "apps/mobile/app.config.ts: Chaos variant still hardcodes appleTeamId ARK85ZXQ4Z",
+  );
+}
+
+const evaluateDesktopRendererOrigins = () => {
+  const script = `const { DESKTOP_RENDERER_ORIGINS } = await import("./apps/server/src/httpCors.ts");
+process.stdout.write(JSON.stringify(DESKTOP_RENDERER_ORIGINS));`;
+  try {
+    const output = NodeChildProcess.execFileSync(
+      process.execPath,
+      ["--no-warnings", "--input-type=module", "-e", script],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    return JSON.parse(output);
+  } catch (error) {
+    const stderr =
+      error !== null && typeof error === "object" && "stderr" in error ? String(error.stderr) : "";
+    fail(
+      `apps/server/src/httpCors.ts: could not evaluate DESKTOP_RENDERER_ORIGINS (${stderr.trim() || String(error)})`,
+    );
+    return null;
+  }
+};
+
+const desktopRendererOrigins = evaluateDesktopRendererOrigins();
+if (desktopRendererOrigins !== null) {
+  check(
+    Array.isArray(desktopRendererOrigins) && desktopRendererOrigins.includes("t3code-dev://app"),
+    `apps/server/src/httpCors.ts: DESKTOP_RENDERER_ORIGINS must trust t3code-dev://app (got ${JSON.stringify(desktopRendererOrigins)})`,
+  );
+  check(
+    Array.isArray(desktopRendererOrigins) && desktopRendererOrigins.includes("chaos-code://app"),
+    `apps/server/src/httpCors.ts: DESKTOP_RENDERER_ORIGINS must trust legacy chaos-code://app (got ${JSON.stringify(desktopRendererOrigins)})`,
+  );
+  check(
+    Array.isArray(desktopRendererOrigins) &&
+      desktopRendererOrigins.includes("chaos-code-dev://app"),
+    `apps/server/src/httpCors.ts: DESKTOP_RENDERER_ORIGINS must trust chaos-code-dev://app (got ${JSON.stringify(desktopRendererOrigins)})`,
+  );
+  check(
+    Array.isArray(desktopRendererOrigins) && !desktopRendererOrigins.includes("t3code://app"),
+    `apps/server/src/httpCors.ts: DESKTOP_RENDERER_ORIGINS must not trust official production t3code://app (got ${JSON.stringify(desktopRendererOrigins)})`,
   );
 }
 

@@ -14,25 +14,32 @@ import {
 } from "./appLinking";
 
 describe("shouldHandleAppLink", () => {
-  it.each(["chaos-code://", "t3code://"])("ignores scheme-only URL %s", (url) => {
-    expect(shouldHandleAppLink(url, true)).toBe(false);
-  });
-
-  it.each([
-    "chaos-code://threads/env-1/thread-1",
-    "chaos-code://pair?pairingUrl=x",
-    "t3code://threads/env-1/thread-1",
-    "t3code://pair?pairingUrl=x",
-  ])("handles path-bearing URL %s", (url) => {
-    expect(shouldHandleAppLink(url, true)).toBe(true);
-  });
-
-  it.each(["chaos-code://expo-sharing/anything", "t3code://expo-sharing/anything"])(
-    "ignores lifecycle URL %s",
+  it.each(["chaos-code://", "chaos-code-dev://", "t3code://", "t3code-dev://"])(
+    "ignores scheme-only URL %s",
     (url) => {
       expect(shouldHandleAppLink(url, true)).toBe(false);
     },
   );
+
+  it.each([
+    "chaos-code://threads/env-1/thread-1",
+    "chaos-code://pair?pairingUrl=x",
+    "chaos-code-dev://threads/env-1/thread-1",
+    "t3code://threads/env-1/thread-1",
+    "t3code://pair?pairingUrl=x",
+    "t3code-dev://threads/env-1/thread-1",
+    "t3code-dev://pair?pairingUrl=x",
+  ])("handles path-bearing URL %s", (url) => {
+    expect(shouldHandleAppLink(url, true)).toBe(true);
+  });
+
+  it.each([
+    "chaos-code://expo-sharing/anything",
+    "t3code://expo-sharing/anything",
+    "t3code-dev://expo-sharing/anything",
+  ])("ignores lifecycle URL %s", (url) => {
+    expect(shouldHandleAppLink(url, true)).toBe(false);
+  });
 });
 
 describe("consumeInitialAppURL", () => {
@@ -150,12 +157,15 @@ describe("takeCachedAndroidNotificationPath", () => {
     expect(linking.clearInitialURL).toHaveBeenCalledTimes(1);
   });
 
-  it("accepts legacy t3code notification links", () => {
-    const linking = cachedLinking("t3code-preview://threads/env-1/thread-1");
+  it.each(["chaos-code-preview", "t3code-dev", "t3code-preview"])(
+    "accepts %s notification links",
+    (scheme) => {
+      const linking = cachedLinking(`${scheme}://threads/env-1/thread-1`);
 
-    expect(takeCachedAndroidNotificationPath(linking)).toBe("/threads/env-1/thread-1");
-    expect(linking.clearInitialURL).toHaveBeenCalledTimes(1);
-  });
+      expect(takeCachedAndroidNotificationPath(linking)).toBe("/threads/env-1/thread-1");
+      expect(linking.clearInitialURL).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("leaves other cached links and a newer cached tap alone", () => {
     const other = cachedLinking("chaos-code://pair?pairingUrl=x");
@@ -197,14 +207,20 @@ describe("file deep links", () => {
 });
 
 describe("cloud-only deep links", () => {
-  it.each(["chaos-code://connect-onboarding"])("ignores %s without cloud config", (url) => {
-    expect(shouldHandleAppLink(url, false)).toBe(false);
-    expect(shouldHandleAppLink(url, true)).toBe(true);
-  });
+  it.each(["chaos-code://connect-onboarding", "t3code-dev://connect-onboarding"])(
+    "ignores %s without cloud config",
+    (url) => {
+      expect(shouldHandleAppLink(url, false)).toBe(false);
+      expect(shouldHandleAppLink(url, true)).toBe(true);
+    },
+  );
 
-  it.each(["chaos-code://settings"])("still handles %s without cloud config", (url) => {
-    expect(shouldHandleAppLink(url, false)).toBe(true);
-  });
+  it.each(["chaos-code://settings", "t3code-dev://settings"])(
+    "still handles %s without cloud config",
+    (url) => {
+      expect(shouldHandleAppLink(url, false)).toBe(true);
+    },
+  );
 });
 
 describe("draft deep links", () => {

@@ -211,8 +211,9 @@ const BARE_T3_FILE = /^(apps\/(web|mobile)\/src\/.+\.tsx?|packages\/client-runti
 export const BARE_T3 = />\s*T3\s*<|(["'`])T3\1/;
 
 /**
- * Upstream's app URL schemes in user docs and copy. Ours are `chaos-code://` and
- * `chaos-code-dev://`; code elsewhere may still name upstream's for compatibility.
+ * Upstream's app URL schemes in user docs and copy. Chaos's own schemes are `chaos-code://`,
+ * `t3code-dev://` (official dev-slot dual-track) and `chaos-code-dev://`; code elsewhere may
+ * still name upstream's for compatibility.
  */
 export const UPSTREAM_SCHEME = /(?<![\w-])t3code(?:-dev|-preview)?:\/\//;
 
@@ -364,7 +365,8 @@ export const CHAOS_BRANDING_REGISTRY = [
     requires: [
       'CHAOS_PRODUCT_NAME = "Chaos"',
       'CHAOS_APP_ID = "com.chaoscode.desktop"',
-      'CHAOS_PROTOCOL_SCHEME = "chaos-code"',
+      'CHAOS_PROTOCOL_SCHEME = "t3code-dev"',
+      'CHAOS_DEV_PROTOCOL_SCHEME = "chaos-code-dev"',
       'CHAOS_CLI_NAME = "chaos"',
       'CHAOS_HOME_DIRECTORY_NAME = ".chaos-code"',
       'CHAOS_UPDATE_REPOSITORY = "chaos-03x/chaos-code"',
@@ -375,8 +377,16 @@ export const CHAOS_BRANDING_REGISTRY = [
   // P0-2: protocol schemes and return URLs.
   {
     path: "apps/server/src/httpCors.ts",
-    requires: ["CHAOS_PROTOCOL_SCHEME"],
-    forbids: ['"t3code://app"', '"t3code-dev://app"'],
+    requires: ["CHAOS_PROTOCOL_SCHEME", "CHAOS_DEV_PROTOCOL_SCHEME", '"chaos-code://app"'],
+    forbids: ['"t3code://app"'],
+  },
+  {
+    path: "apps/desktop/src/electron/ElectronProtocol.ts",
+    requires: ["CHAOS_PROTOCOL_SCHEME", "CHAOS_DEV_PROTOCOL_SCHEME"],
+  },
+  {
+    path: "apps/desktop/scripts/electron-launcher.mjs",
+    requires: ['["t3code-dev", "chaos-code"]', '["chaos-code-dev"]'],
   },
   {
     path: "packages/shared/src/promptLinks.ts",
@@ -473,7 +483,13 @@ export const CHAOS_BRANDING_REGISTRY = [
   },
   {
     path: "apps/mobile/app.config.ts",
-    requires: ["com.chaoscode.mobile", 'appName: "Chaos"'],
+    requires: [
+      "com.chaoscode.mobile",
+      'appName: "Chaos"',
+      'scheme: "t3code-dev"',
+      'androidPackage: "com.t3tools.t3code.dev"',
+      'relyingParty: "clerk.t3.codes"',
+    ],
   },
   // P0-8: upstream T3 wordmark glyph is gone from shipped brand assets.
   {

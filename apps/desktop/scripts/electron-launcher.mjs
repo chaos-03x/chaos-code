@@ -12,7 +12,7 @@ export const desktopDir = NodePath.resolve(__dirname, "..");
 const repoRoot = NodePath.resolve(desktopDir, "..", "..");
 const APP_DISPLAY_NAME = isDevelopment ? "Chaos (Dev)" : "Chaos (Beta)";
 const APP_BUNDLE_ID = isDevelopment ? "com.chaoscode.desktop.dev" : "com.chaoscode.desktop";
-const APP_PROTOCOL_SCHEMES = isDevelopment ? ["chaos-code-dev"] : ["chaos-code"];
+const APP_PROTOCOL_SCHEMES = isDevelopment ? ["chaos-code-dev"] : ["t3code-dev", "chaos-code"];
 const LAUNCHER_VERSION = 22;
 const developmentMacIconPngPath = NodePath.join(
   repoRoot,

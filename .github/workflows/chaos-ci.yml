@@ -540,6 +540,11 @@ jobs:
       (needs['test-server'].result == 'success' || needs['test-server'].result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      T3CODE_CLERK_PUBLISHABLE_KEY: pk_live_Y2xlcmsudDMuY29kZXMk
+      T3CODE_CLERK_JWT_TEMPLATE: t3-relay
+      T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: hzxSgY2cH10sDU2r
+      T3CODE_RELAY_URL: https://relay.t3.codes
     steps:
       - name: Checkout
         shell: bash
@@ -603,6 +608,11 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.build_android_apk == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      T3CODE_CLERK_PUBLISHABLE_KEY: pk_live_Y2xlcmsudDMuY29kZXMk
+      T3CODE_CLERK_JWT_TEMPLATE: t3-relay
+      T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: hzxSgY2cH10sDU2r
+      T3CODE_RELAY_URL: https://relay.t3.codes
     steps:
       - name: Checkout
         shell: bash
@@ -728,8 +738,8 @@ jobs:
           fi
           badging="$("$aapt2" dump badging "$apk")"
           printf '%s\n' "$badging" | grep -E "^(package:|application-label:)"
-          if ! grep -Fq "package: name='com.chaoscode.mobile'" <<< "$badging"; then
-            echo "::error::APK package is not com.chaoscode.mobile" >&2
+          if ! grep -Fq "package: name='com.t3tools.t3code.dev'" <<< "$badging"; then
+            echo "::error::APK package is not com.t3tools.t3code.dev" >&2
             exit 1
           fi
           if ! grep -Fq "application-label:'Chaos'" <<< "$badging"; then
@@ -758,6 +768,11 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.build_desktop_mac == 'true' }}
     runs-on: macos-26-intel
     timeout-minutes: 60
+    env:
+      T3CODE_CLERK_PUBLISHABLE_KEY: pk_live_Y2xlcmsudDMuY29kZXMk
+      T3CODE_CLERK_JWT_TEMPLATE: t3-relay
+      T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: hzxSgY2cH10sDU2r
+      T3CODE_RELAY_URL: https://relay.t3.codes
     steps:
       - name: Checkout
         shell: bash
@@ -833,6 +848,11 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.build_desktop_win == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      T3CODE_CLERK_PUBLISHABLE_KEY: pk_live_Y2xlcmsudDMuY29kZXMk
+      T3CODE_CLERK_JWT_TEMPLATE: t3-relay
+      T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: hzxSgY2cH10sDU2r
+      T3CODE_RELAY_URL: https://relay.t3.codes
     steps:
       - name: Checkout
         shell: bash

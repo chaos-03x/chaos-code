@@ -3,23 +3,27 @@ import { providerAuthReturnUrl } from "@t3tools/shared/providerAuthReturnUrl";
 
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 
-const sharedScheme = (isDevelopment: boolean): string => (isDevelopment ? "t3code-dev" : "t3code");
+// Dual-track Chaos app schemes: packaged `t3code-dev` (official dev slot), legacy `chaos-code`,
+// and local dev `chaos-code-dev`. Normalize every inbound link to the current build's scheme.
+const CHAOS_APP_SCHEME_PREFIXES = ["t3code-dev:", "chaos-code:", "chaos-code-dev:"] as const;
 
-/**
- * Shared link parsers currently recognize `t3code://`/`t3code-dev://`. Chaos Code registers its
- * own scheme so official T3 Code remains the handler for `t3code://`; translate at that boundary.
- */
+function normalizeAppLinkScheme(value: string, isDevelopment: boolean): string {
+  const target = `${ElectronProtocol.getDesktopScheme(isDevelopment)}:`;
+  const lower = value.toLowerCase();
+  for (const prefix of CHAOS_APP_SCHEME_PREFIXES) {
+    if (lower.startsWith(prefix)) {
+      return `${target}${value.slice(prefix.length)}`;
+    }
+  }
+  return value;
+}
+
 export function toSharedAppLink(value: string, isDevelopment: boolean): string {
-  const scheme = ElectronProtocol.getDesktopScheme(isDevelopment);
-  const prefix = `${scheme}:`;
-  if (!value.toLowerCase().startsWith(prefix)) return value;
-  return `${sharedScheme(isDevelopment)}:${value.slice(prefix.length)}`;
+  return normalizeAppLinkScheme(value, isDevelopment);
 }
 
 export function fromSharedAppLink(value: string, isDevelopment: boolean): string {
-  const prefix = `${sharedScheme(isDevelopment)}:`;
-  if (!value.toLowerCase().startsWith(prefix)) return value;
-  return `${ElectronProtocol.getDesktopScheme(isDevelopment)}:${value.slice(prefix.length)}`;
+  return normalizeAppLinkScheme(value, isDevelopment);
 }
 
 export function readDesktopProviderAuthReturnUrl(
