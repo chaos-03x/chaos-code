@@ -17,7 +17,10 @@ import {
   filterKnownBotThreads,
   forgetKnownBotThreads,
   getKnownBotThreadsSnapshot,
+  humanizeBotScheduleLocalized,
+  humanizeBotSchedule,
   isKnownBotThread,
+  localizedBotTimeZoneLabel,
   nextBotChangesCursor,
   observeKnownBotChats,
   reconcileKnownBotIds,
@@ -325,5 +328,47 @@ describe("known bot threads cache", () => {
     forgetKnownBotThreads(home, "bot-1");
     expect(getKnownBotThreadsSnapshot()).toEqual({});
     resetKnownBotThreadsForTest();
+  });
+});
+
+describe("localized Bot schedule labels", () => {
+  it("matches the English schedule labels while formatting by locale", () => {
+    expect(humanizeBotScheduleLocalized("0 9 * * *", "UTC", { locale: "en" })).toBe(
+      humanizeBotSchedule("0 9 * * *", "UTC"),
+    );
+    expect(humanizeBotScheduleLocalized("0 18 * * 1,3,5", "UTC", { locale: "en" })).toBe(
+      "Mon, Wed, Fri at 6:00 PM UTC",
+    );
+    expect(humanizeBotScheduleLocalized("0 18 * * 1,3,5", "UTC", { locale: "de" })).toBe(
+      "Mo, Mi, Fr at 18:00 UTC",
+    );
+    expect(humanizeBotScheduleLocalized("0 9 * * *", "UTC", { locale: "zh" })).toBe(
+      "Every day at 9:00 UTC",
+    );
+    expect(
+      humanizeBotScheduleLocalized("once:2027-01-01T09:00:00.000Z", "America/Los_Angeles", {
+        locale: "de",
+      }),
+    ).toBe("Once on 1. Jan. 2027 at 1:00 GMT-8");
+    expect(
+      humanizeBotScheduleLocalized("0 9 * * *", "America/Los_Angeles", {
+        includeTimeZone: false,
+        locale: "zh",
+      }),
+    ).toBe("Every day at 9:00");
+    expect(humanizeBotScheduleLocalized("event:pr.changed", undefined, { locale: "zh" })).toBe(
+      "When PR changes",
+    );
+    expect(humanizeBotScheduleLocalized("*/15 * * * *", undefined, { locale: "zh" })).toBe(
+      "Every 15 minutes",
+    );
+    expect(humanizeBotScheduleLocalized("", undefined, { locale: "zh" })).toBe("Not scheduled");
+  });
+
+  it("localizes time zone labels and keeps explicit zones readable", () => {
+    expect(localizedBotTimeZoneLabel("America/Los_Angeles", "en")).toBe("PT");
+    expect(localizedBotTimeZoneLabel("America/Los_Angeles", "zh")).toBe("洛杉矶时间");
+    expect(localizedBotTimeZoneLabel("Not/AZone", "zh")).toBe("AZone");
+    expect(localizedBotTimeZoneLabel(undefined, "zh")).toBe("");
   });
 });

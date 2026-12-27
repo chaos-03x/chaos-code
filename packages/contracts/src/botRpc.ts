@@ -20,6 +20,7 @@ import {
   BotFolderId,
   BotFolderView,
   BotRpcError,
+  BotTemplateSummary,
   BotUpdateInput,
 } from "./bots.ts";
 import { BotId, BotMemoryPath } from "./botMcp.ts";
@@ -320,17 +321,6 @@ const BotThreadControlView = Schema.Struct({
   updatedAt: Schema.NullOr(IsoDateTime),
 });
 
-const BotTemplateView = Schema.Struct({
-  id: TrimmedNonEmptyString,
-  category: TrimmedNonEmptyString,
-  name: TrimmedNonEmptyString,
-  line: Schema.String,
-  mascot: TrimmedNonEmptyString,
-  skills: Schema.Array(TrimmedNonEmptyString),
-  connectors: Schema.Array(TrimmedNonEmptyString),
-  scheduleCount: NonNegativeInt,
-});
-
 export const BotCustomTemplateView = Schema.Struct({
   templateId: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
@@ -551,7 +541,7 @@ const WsBotCopyRpc = Rpc.make(BOT_WS_METHODS.botCopy, {
 
 const WsBotTemplatesListRpc = Rpc.make(BOT_WS_METHODS.botTemplatesList, {
   payload: Schema.Struct({}),
-  success: Schema.Struct({ templates: Schema.Array(BotTemplateView) }),
+  success: Schema.Struct({ templates: Schema.Array(BotTemplateSummary) }),
   error: BotRpcFailure,
 });
 

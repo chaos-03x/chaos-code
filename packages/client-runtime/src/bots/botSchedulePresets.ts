@@ -1,5 +1,8 @@
-/* oxlint-disable t3code/no-untranslated-copy -- shared English schedule labels; UI callers localize at their boundary. */
+/* oxlint-disable t3code/no-untranslated-copy -- the legacy plain helper keeps its English contract; UI callers use humanizeBotScheduleLocalized. */
+import { mSource, msg, part, plural, type M } from "gt-i18n";
+
 import { scheduleTimeZoneLabel } from "../scheduledTaskTimeZone.ts";
+import { weekdayShortLabel } from "../weekdayLabel.ts";
 
 export type BotSchedulePreset =
   | { readonly kind: "daily"; readonly hour: number; readonly minute: number }
@@ -484,6 +487,246 @@ export function humanizeBotSchedule(
   const includeTimeZone =
     (typeof options === "boolean" ? options : options?.includeTimeZone) ?? true;
   return humanizePreset(parseScheduleToPreset(schedule), timeZone, includeTimeZone);
+}
+
+const LOCALIZED_EVENT_SOURCE_LABELS = {
+  pr: msg("When PR changes"),
+  prs: msg("When PR changes"),
+  "pr.changed": msg("When PR changes"),
+  pr_changed: msg("When PR changes"),
+  pr_changes: msg("When PR changes"),
+  "pr-changes": msg("When PR changes"),
+  "pr changes": msg("When PR changes"),
+  "pull request": msg("When PR changes"),
+  "pull-request": msg("When PR changes"),
+  pull_request: msg("When PR changes"),
+  ci: msg("When CI changes"),
+  github: msg("When a GitHub event arrives"),
+  slack: msg("When a Slack message arrives"),
+  telegram: msg("When a Telegram message arrives"),
+  lark: msg("When a Lark message arrives"),
+  webhook: msg("When a webhook arrives"),
+} as const;
+
+const localizedTimeFormatters = new Map<string, Intl.DateTimeFormat>();
+const localizedDateFormatters = new Map<string, Intl.DateTimeFormat>();
+const localizedZoneFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function localizedTimeFormatter(locale: string, timeZone: string): Intl.DateTimeFormat {
+  const key = `${locale}|${timeZone}`;
+  let formatter = localizedTimeFormatters.get(key);
+  if (formatter === undefined) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      hour: "numeric",
+      minute: "2-digit",
+      timeZone,
+    });
+    localizedTimeFormatters.set(key, formatter);
+  }
+  return formatter;
+}
+
+function localizedDateFormatter(locale: string, timeZone: string): Intl.DateTimeFormat {
+  const key = `${locale}|${timeZone}`;
+  let formatter = localizedDateFormatters.get(key);
+  if (formatter === undefined) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      timeZone,
+    });
+    localizedDateFormatters.set(key, formatter);
+  }
+  return formatter;
+}
+
+function localizedZoneLabel(
+  timeZone: string | undefined,
+  runAtIso: string | null,
+  locale: string,
+): string {
+  const trimmed = timeZone?.trim() ?? "";
+  if (trimmed.length === 0) return "";
+  if (trimmed === "UTC" || trimmed === "Etc/UTC" || trimmed === "GMT") return "UTC";
+  try {
+    const timeZoneName = runAtIso === null ? "shortGeneric" : "short";
+    const key = `${locale}|${trimmed}|${timeZoneName}`;
+    let formatter = localizedZoneFormatters.get(key);
+    if (formatter === undefined) {
+      formatter = new Intl.DateTimeFormat(locale, { timeZone: trimmed, timeZoneName });
+      localizedZoneFormatters.set(key, formatter);
+    }
+    const name = formatter
+      .formatToParts(runAtIso === null ? undefined : Date.parse(runAtIso))
+      .find((entry) => entry.type === "timeZoneName")?.value;
+    if (name !== undefined && name.length > 0) return name;
+  } catch {
+    // Fall back to the friendly IANA segment below.
+  }
+  return friendlyTimeZoneLabel(trimmed);
+}
+
+/** Locale-aware display label for a schedule time zone, preserving the explicit zone. */
+export function localizedBotTimeZoneLabel(
+  timeZone: string | undefined,
+  locale?: string | undefined,
+): string {
+  return localizedZoneLabel(timeZone, null, locale?.trim() || "en-US");
+}
+
+function localizedTimeZoneSuffix(
+  timeZone: string | undefined,
+  includeTimeZone: boolean,
+  locale: string,
+): string {
+  if (!includeTimeZone) return "";
+  const label = localizedZoneLabel(timeZone, null, locale);
+  return label.length === 0 ? "" : ` ${label}`;
+}
+
+function localizedTimeOfDay(hour: number, minute: number, locale: string): string {
+  return localizedTimeFormatter(locale, "UTC").format(Date.UTC(2000, 0, 1, hour, minute));
+}
+
+function localizedOnce(
+  runAtIso: string,
+  timeZone: string | undefined,
+  includeTimeZone: boolean,
+  resolve: M,
+  locale: string,
+): string {
+  if (!isIsoRunAt(runAtIso)) return resolve(msg("Once"));
+  const timestamp = Date.parse(runAtIso);
+  if (!Number.isFinite(timestamp)) return resolve(msg("Once"));
+  const requestedZone = timeZone?.trim() ?? "";
+  const zone =
+    requestedZone.length > 0 && scheduleTimeZoneLabel(requestedZone) !== undefined
+      ? requestedZone
+      : "UTC";
+  try {
+    const date = localizedDateFormatter(locale, zone).format(timestamp);
+    const time = localizedTimeFormatter(locale, zone).format(timestamp);
+    const zoneLabel = includeTimeZone ? localizedZoneLabel(zone, runAtIso, locale) : "";
+    return zoneLabel.length === 0
+      ? resolve(msg`Once on ${{ date }} at ${{ time }}`)
+      : resolve(msg`Once on ${{ date }} at ${{ time }} ${{ zone: zoneLabel }}`);
+  } catch {
+    return resolve(msg("Once"));
+  }
+}
+
+function localizedCustomExpression(expression: string, resolve: M): string {
+  const trimmed = expression.trim();
+  if (trimmed.length === 0) return resolve(msg("Not scheduled"));
+  const step = MINUTE_STEP_CRON.exec(trimmed);
+  if (step !== null) {
+    const minutes = Number(step[1]);
+    if (Number.isInteger(minutes) && minutes >= 1 && minutes <= 59) {
+      if (minutes === 1) return resolve(msg("Every minute"));
+      const count = minutes;
+      return resolve(
+        msg`${plural(
+          { count },
+          {
+            one: part`Every ${{ count }} minute`,
+            other: part`Every ${{ count }} minutes`,
+          },
+        )}`,
+      );
+    }
+  }
+  return resolve(msg`Custom (${{ expression: trimmed }})`);
+}
+
+function localizedPreset(
+  preset: BotSchedulePreset,
+  timeZone: string | undefined,
+  includeTimeZone: boolean,
+  resolve: M,
+  locale: string,
+): string {
+  const timeWithZone = (hour: number, minute: number): string =>
+    `${localizedTimeOfDay(hour, minute, locale)}${localizedTimeZoneSuffix(timeZone, includeTimeZone, locale)}`;
+  switch (preset.kind) {
+    case "daily":
+      return resolve(msg`Every day at ${{ time: timeWithZone(preset.hour, preset.minute) }}`);
+    case "weekdays":
+      return resolve(msg`Weekdays at ${{ time: timeWithZone(preset.hour, preset.minute) }}`);
+    case "weekly": {
+      const days = [...new Set(preset.days)]
+        .filter((day) => Number.isInteger(day) && day >= 0 && day <= 6)
+        .sort((left, right) => left - right);
+      const time = timeWithZone(preset.hour, preset.minute);
+      if (days.length === 7) return resolve(msg`Every day at ${{ time }}`);
+      if (days.length === 5 && days.every((day, index) => day === index + 1)) {
+        return resolve(msg`Weekdays at ${{ time }}`);
+      }
+      if (days.length === 0) {
+        const zone = localizedTimeZoneSuffix(timeZone, includeTimeZone, locale);
+        return zone.length === 0 ? resolve(msg("Weekly")) : resolve(msg`Weekly${{ zone }}`);
+      }
+      const dayLabels = days.map((day) => weekdayShortLabel(day, locale)).join(", ");
+      return resolve(msg`${{ days: dayLabels }} at ${{ time }}`);
+    }
+    case "hourly": {
+      if (preset.everyHours <= 1) return resolve(msg("Every hour"));
+      const count = preset.everyHours;
+      return resolve(
+        msg`${plural(
+          { count },
+          {
+            one: part`Every ${{ count }} hour`,
+            other: part`Every ${{ count }} hours`,
+          },
+        )}`,
+      );
+    }
+    case "event": {
+      const source = preset.eventSource.trim();
+      if (source.length === 0) return resolve(msg("When an event arrives"));
+      const known =
+        LOCALIZED_EVENT_SOURCE_LABELS[
+          source.toLowerCase() as keyof typeof LOCALIZED_EVENT_SOURCE_LABELS
+        ];
+      if (known !== undefined) return resolve(known);
+      if (/^when\b/i.test(source)) return `${source[0]!.toUpperCase()}${source.slice(1)}`;
+      return resolve(msg`When ${{ source }}`);
+    }
+    case "once":
+      return localizedOnce(preset.runAtIso, timeZone, includeTimeZone, resolve, locale);
+    case "custom":
+      return localizedCustomExpression(preset.expression, resolve);
+  }
+}
+
+export interface BotScheduleLocalizedHumanizeOptions extends BotScheduleHumanizeOptions {
+  /** Message resolver bound to the active locale; defaults to the source-language resolver. */
+  readonly resolve?: M | undefined;
+  /** BCP 47 locale used for weekday, time and date formatting; defaults to en-US. */
+  readonly locale?: string | undefined;
+}
+
+/**
+ * Locale-aware schedule label for user-facing surfaces. Keeps the stored schedule and explicit
+ * time zone unchanged; only the presentation (phrases, weekdays, clock and date) follows the UI.
+ */
+export function humanizeBotScheduleLocalized(
+  schedule: string | null | undefined,
+  timeZone?: string,
+  options?: boolean | BotScheduleLocalizedHumanizeOptions | undefined,
+): string {
+  const includeTimeZone =
+    (typeof options === "boolean" ? options : options?.includeTimeZone) ?? true;
+  const resolve = typeof options === "boolean" ? mSource : (options?.resolve ?? mSource);
+  const locale = (typeof options === "boolean" ? undefined : options?.locale)?.trim() || "en-US";
+  return localizedPreset(
+    parseScheduleToPreset(schedule),
+    timeZone,
+    includeTimeZone,
+    resolve,
+    locale,
+  );
 }
 
 /**

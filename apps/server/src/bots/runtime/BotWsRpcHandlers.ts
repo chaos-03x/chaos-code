@@ -1966,6 +1966,12 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 skills: [...template.skills],
                 connectors: [...template.connectors],
                 scheduleCount: template.schedules.length,
+                firstChat: template.firstChat,
+                schedules: template.schedules.map((schedule) => ({
+                  when: schedule.when,
+                  what: schedule.what,
+                })),
+                ...(template.needsSetup === undefined ? {} : { needsSetup: template.needsSetup }),
               })),
             })),
           ),

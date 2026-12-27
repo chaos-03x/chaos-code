@@ -305,6 +305,12 @@ export const BotTemplateCategory = Schema.Literals([
 ]);
 export type BotTemplateCategory = typeof BotTemplateCategory.Type;
 
+export const BotTemplateSchedulePreview = Schema.Struct({
+  when: Schema.String,
+  what: Schema.String,
+});
+export type BotTemplateSchedulePreview = typeof BotTemplateSchedulePreview.Type;
+
 export const BotTemplateSummary = Schema.Struct({
   id: TrimmedNonEmptyString,
   category: BotTemplateCategory,
@@ -314,6 +320,12 @@ export const BotTemplateSummary = Schema.Struct({
   skills: Schema.Array(TrimmedNonEmptyString),
   connectors: Schema.Array(TrimmedNonEmptyString),
   scheduleCount: NonNegativeInt,
+  /** What a bot made from the template does in its first chat; omitted by older hosts. */
+  firstChat: Schema.optionalKey(Schema.String),
+  /** Paused schedule previews (when and what only, never raw rrules or prompts); omitted by older hosts. */
+  schedules: Schema.optionalKey(Schema.Array(BotTemplateSchedulePreview)),
+  /** Plain-language setup still needed; omitted when none or by older hosts. */
+  needsSetup: Schema.optionalKey(Schema.String),
 });
 export type BotTemplateSummary = typeof BotTemplateSummary.Type;
 

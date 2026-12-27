@@ -45,7 +45,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerConfig from "../../config.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import { BOT_FIRST_RUN_RULES } from "../catalog/botPreamble.ts";
-import { BOT_CREATED_KICKOFF } from "../catalog/botTemplates.ts";
+import { BOT_CREATED_KICKOFF, BOT_TEMPLATES } from "../catalog/botTemplates.ts";
 import * as BotImportService from "../backup/BotImportService.ts";
 import * as BotBackupService from "../backup/BotBackupService.ts";
 import * as LocalConnectorHostService from "../connectors/LocalConnectorHostService.ts";
@@ -11146,6 +11146,71 @@ it.effect(
       { peerLinks },
     );
   },
+);
+
+it.effect("A5-0: lists built-in template previews without raw schedule prompts or rrules", () =>
+  withBotWsClient([AuthOrchestrationReadScope], ({ client }) =>
+    Effect.gen(function* () {
+      const listed = yield* client[WS_METHODS.botTemplatesList]({});
+      decodeWire(WS_METHODS.botTemplatesList, listed);
+      assert.lengthOf(listed.templates, BOT_TEMPLATES.length);
+
+      for (const [index, template] of listed.templates.entries()) {
+        const source = BOT_TEMPLATES[index]!;
+        assert.equal(template.id, source.id);
+        assert.equal(template.firstChat, source.firstChat);
+        assert.equal(template.scheduleCount, source.schedules.length);
+        assert.deepEqual(
+          template.schedules,
+          source.schedules.map((schedule) => ({ when: schedule.when, what: schedule.what })),
+        );
+        assert.equal(template.needsSetup, source.needsSetup);
+        for (const schedule of template.schedules ?? []) {
+          assert.deepEqual(Object.keys(schedule).toSorted(), ["what", "when"]);
+        }
+      }
+
+      const withPreview = listed.templates.find((template) => template.id === "email-digest");
+      assert.equal(
+        withPreview?.firstChat,
+        BOT_TEMPLATES.find((template) => template.id === "email-digest")?.firstChat,
+      );
+      assert.deepEqual(withPreview?.schedules, [
+        { when: "Weekdays at 9 AM", what: "Emails that need you" },
+        { when: "Weekdays at 2 PM", what: "Emails that need you" },
+      ]);
+      assert.equal(withPreview?.scheduleCount, 2);
+      assert.notInclude(JSON.stringify(listed), "rrule");
+      assert.notInclude(JSON.stringify(listed), "enabledByDefault");
+      assert.notInclude(JSON.stringify(listed), "0 9-17/2 * * 1-5");
+      assert.notInclude(
+        JSON.stringify(listed),
+        "Check the repos my owner picked for new security advisories",
+      );
+
+      const withSetup = listed.templates.find((template) => template.id === "ci-failures");
+      assert.isString(withSetup?.needsSetup);
+      assert.notProperty(
+        listed.templates.find((template) => template.id === "pr-review")!,
+        "needsSetup",
+      );
+
+      decodeWire(WS_METHODS.botTemplatesList, {
+        templates: [
+          {
+            id: "pr-review",
+            category: "coding",
+            name: "Pull request review",
+            line: "Reviews pull requests.",
+            mascot: "B1",
+            skills: ["pr-review-checklist"],
+            connectors: ["github"],
+            scheduleCount: 0,
+          },
+        ],
+      });
+    }),
+  ),
 );
 
 it.effect("A5-1: saves, lists and deletes custom templates over the bot RPCs", () =>
