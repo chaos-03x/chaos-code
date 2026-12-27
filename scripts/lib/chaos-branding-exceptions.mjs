@@ -114,6 +114,11 @@ export const CHAOS_BRANDING_EXCEPTIONS = [
     reason: "One-way T3 data import names upstream's data folder and app.",
   },
   {
+    path: "apps/server/src/persistence/ImportFromT3Incremental.ts",
+    line: /T3 Code|~\/\.t3/,
+    reason: "One-way T3 data import names upstream's data folder and app.",
+  },
+  {
     path: "apps/web/src/components/settings/ChaosDataImportCard.tsx",
     line: /T3 Code|~\/\.t3/,
     reason: "Import card describes importing data from upstream T3 Code.",
