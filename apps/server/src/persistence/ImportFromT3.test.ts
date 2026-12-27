@@ -19,7 +19,9 @@ import {
   stageT3UserDataFullSnapshot,
   T3ImportSourceMissingError,
   T3ImportTargetExistsError,
+  T3ImportUnsupportedMigrationError,
 } from "./ImportFromT3.ts";
+import { migrationManifest } from "./Migrations.ts";
 
 const LIVE_WAL_WRITER_SOURCE = `
 const { workerData } = require("node:worker_threads");
@@ -61,6 +63,27 @@ const exists = async (path: string): Promise<boolean> =>
     () => true,
     () => false,
   );
+
+const migrationHistoryThrough = (head: number): ReadonlyArray<readonly [number, string]> =>
+  migrationManifest.filter(([id]) => id <= head).map(([id, name]) => [id, name] as const);
+
+const writeMigrationDatabase = async (
+  databasePath: string,
+  migrations: ReadonlyArray<readonly [number, string]>,
+): Promise<void> => {
+  const database = new NodeSqlite.DatabaseSync(databasePath);
+  try {
+    database.exec(
+      "CREATE TABLE effect_sql_migrations (migration_id INTEGER PRIMARY KEY, name TEXT NOT NULL);",
+    );
+    const insert = database.prepare(
+      "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (?, ?)",
+    );
+    for (const [id, name] of migrations) insert.run(id, name);
+  } finally {
+    database.close();
+  }
+};
 
 const expectRejection = async <E extends Error>(
   effect: Promise<unknown>,
@@ -498,6 +521,199 @@ describe("ImportFromT3", () => {
         T3ImportSourceMissingError,
       );
       assert.isFalse(await exists(NodePath.join(targetDir, "statev2.sqlite")));
+    } finally {
+      await NodeFSP.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reports whether the target folder contains a bots.sqlite database", async () => {
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "chaos-t3-import-bots-"));
+    try {
+      const sourceDir = NodePath.join(root, "source");
+      const targetDir = NodePath.join(root, "target");
+      await NodeFSP.mkdir(sourceDir);
+      await NodeFSP.mkdir(targetDir);
+      assert.isFalse(
+        (await inspectT3UserDataFast(sourceDir, targetDir)).targetHasBotsDatabase === true,
+      );
+      await NodeFSP.writeFile(NodePath.join(targetDir, "bots.sqlite"), "bot-db");
+      assert.isTrue(
+        (await inspectT3UserDataFast(sourceDir, targetDir)).targetHasBotsDatabase === true,
+      );
+    } finally {
+      await NodeFSP.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preflights migration compatibility, accepting 173/185/188 and rejecting 189, skipped, and corrupt databases", async () => {
+    const root = await NodeFSP.mkdtemp(
+      NodePath.join(NodeOS.tmpdir(), "chaos-t3-import-migrations-"),
+    );
+    try {
+      for (const head of [173, 185, 188] as const) {
+        const sourceDir = NodePath.join(root, `source-${head}`);
+        const targetDir = NodePath.join(root, `target-${head}`);
+        await NodeFSP.mkdir(sourceDir);
+        await writeMigrationDatabase(
+          NodePath.join(sourceDir, "statev2.sqlite"),
+          migrationHistoryThrough(head),
+        );
+        const staged = await stageT3UserDataFullSnapshot({ sourceDir, targetDir });
+        assert.isTrue(await exists(NodePath.join(staged.pendingDir, "statev2.sqlite")));
+      }
+
+      const newerSource = NodePath.join(root, "source-189");
+      const newerTarget = NodePath.join(root, "target-189");
+      await NodeFSP.mkdir(NodePath.join(newerSource, "attachments"), { recursive: true });
+      await NodeFSP.writeFile(NodePath.join(newerSource, "attachments", "a.bin"), "attachment");
+      await writeMigrationDatabase(NodePath.join(newerSource, "statev2.sqlite"), [
+        ...migrationHistoryThrough(188),
+        [189, "FutureMigration"],
+      ]);
+      const newerPhases: Array<string> = [];
+      const newerError = await expectRejection(
+        stageT3UserDataFullSnapshot({
+          sourceDir: newerSource,
+          targetDir: newerTarget,
+          onProgress: (phase) => newerPhases.push(phase),
+        }),
+        T3ImportUnsupportedMigrationError,
+      );
+      assert.include(newerError.message, "189_FutureMigration");
+      assert.notInclude(newerPhases, "copying_attachments");
+      assert.isFalse(await exists(NodePath.join(newerTarget, ".pending-t3-import")));
+
+      const skippedSource = NodePath.join(root, "source-skipped");
+      const skippedTarget = NodePath.join(root, "target-skipped");
+      await NodeFSP.mkdir(skippedSource);
+      await writeMigrationDatabase(
+        NodePath.join(skippedSource, "statev2.sqlite"),
+        migrationHistoryThrough(188).filter(([id]) => id !== 173),
+      );
+      const skippedError = await expectRejection(
+        stageT3UserDataFullSnapshot({ sourceDir: skippedSource, targetDir: skippedTarget }),
+        T3ImportUnsupportedMigrationError,
+      );
+      assert.include(skippedError.message, "would skip 173_");
+
+      const corruptSource = NodePath.join(root, "source-corrupt");
+      const corruptTarget = NodePath.join(root, "target-corrupt");
+      await NodeFSP.mkdir(corruptSource);
+      await NodeFSP.writeFile(
+        NodePath.join(corruptSource, "statev2.sqlite"),
+        Buffer.from("not a sqlite database"),
+      );
+      await expectRejection(
+        stageT3UserDataFullSnapshot({ sourceDir: corruptSource, targetDir: corruptTarget }),
+        T3ImportUnsupportedMigrationError,
+      );
+      assert.isFalse(await exists(NodePath.join(corruptTarget, ".pending-t3-import")));
+    } finally {
+      await NodeFSP.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("disarms imported execution authority while preserving history and paused task definitions", async () => {
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "chaos-t3-import-disarm-"));
+    try {
+      const sourceDir = NodePath.join(root, "source");
+      const targetDir = NodePath.join(root, "target");
+      await NodeFSP.mkdir(NodePath.join(sourceDir, "attachments"), { recursive: true });
+      await NodeFSP.writeFile(NodePath.join(sourceDir, "attachments", "keep.bin"), "keep-me");
+      const database = new NodeSqlite.DatabaseSync(NodePath.join(sourceDir, "statev2.sqlite"));
+      database.exec(`
+        CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY);
+        CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY);
+        CREATE TABLE scheduled_tasks (
+          task_id TEXT PRIMARY KEY,
+          enabled INTEGER NOT NULL,
+          next_run_at TEXT,
+          last_run_status TEXT NOT NULL,
+          webhook_token TEXT,
+          webhook_secret TEXT,
+          pending_outcome_message_id TEXT
+        );
+        CREATE TABLE scheduled_task_webhook_pending (delivery_id TEXT PRIMARY KEY);
+        CREATE TABLE workflow_triggers (trigger_id TEXT PRIMARY KEY, next_at TEXT);
+        CREATE TABLE workflow_hooks (hook_id TEXT PRIMARY KEY, token TEXT);
+        CREATE TABLE pending_settle_scripts (thread_id TEXT PRIMARY KEY);
+        CREATE TABLE orchestration_v2_effect_outbox (effect_id TEXT PRIMARY KEY);
+        CREATE TABLE orchestration_v2_effect_outbox_next (effect_id TEXT PRIMARY KEY);
+        CREATE TABLE workflow_runs (run_id TEXT PRIMARY KEY);
+        CREATE TABLE peer_environment_links (link_id TEXT PRIMARY KEY, token TEXT);
+        INSERT INTO projection_projects VALUES ('project-1');
+        INSERT INTO projection_threads VALUES ('thread-1');
+        INSERT INTO scheduled_tasks VALUES
+          ('due-completed', 1, '2026-12-22T12:00:00Z', 'completed', 'tok-1', 'sec-1', 'msg-1'),
+          ('due-running', 1, '2026-12-22T12:00:00Z', 'running', 'tok-2', 'sec-2', 'msg-2');
+        INSERT INTO scheduled_task_webhook_pending VALUES ('delivery-1');
+        INSERT INTO workflow_triggers VALUES ('trigger-1', '2026-12-22T12:00:00Z');
+        INSERT INTO workflow_hooks VALUES ('hook-1', 'hook-secret');
+        INSERT INTO pending_settle_scripts VALUES ('thread-1');
+        INSERT INTO orchestration_v2_effect_outbox VALUES ('effect-1');
+        INSERT INTO orchestration_v2_effect_outbox_next VALUES ('effect-2');
+        INSERT INTO workflow_runs VALUES ('run-1');
+        INSERT INTO peer_environment_links VALUES ('link-1', 'peer-token');
+      `);
+      database.close();
+
+      const staged = await stageT3UserDataFullSnapshot({ sourceDir, targetDir });
+      const imported = new NodeSqlite.DatabaseSync(staged.databasePath, { readOnly: true });
+      try {
+        const due = imported
+          .prepare(
+            "SELECT COUNT(*) AS count FROM scheduled_tasks WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ? AND last_run_status <> 'running'",
+          )
+          .get("2026-12-27T00:00:00Z") as { readonly count: number | bigint };
+        assert.equal(Number(due.count), 0);
+        const tasks = imported
+          .prepare(
+            "SELECT task_id, enabled, next_run_at, last_run_status, webhook_token, webhook_secret, pending_outcome_message_id FROM scheduled_tasks ORDER BY task_id",
+          )
+          .all() as ReadonlyArray<Record<string, unknown>>;
+        assert.equal(tasks.length, 2);
+        assert.equal(tasks[0]?.task_id, "due-completed");
+        assert.equal(Number(tasks[0]?.enabled), 0);
+        assert.isNull(tasks[0]?.next_run_at);
+        assert.equal(tasks[0]?.last_run_status, "completed");
+        assert.isNull(tasks[0]?.webhook_token);
+        assert.isNull(tasks[0]?.webhook_secret);
+        assert.isNull(tasks[0]?.pending_outcome_message_id);
+        assert.equal(tasks[1]?.task_id, "due-running");
+        assert.equal(Number(tasks[1]?.enabled), 0);
+        assert.isNull(tasks[1]?.next_run_at);
+        assert.equal(tasks[1]?.last_run_status, "interrupted");
+        for (const table of [
+          "scheduled_task_webhook_pending",
+          "workflow_triggers",
+          "workflow_hooks",
+          "pending_settle_scripts",
+          "orchestration_v2_effect_outbox",
+          "orchestration_v2_effect_outbox_next",
+          "peer_environment_links",
+        ] as const) {
+          const row = imported.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as {
+            readonly count: number | bigint;
+          };
+          assert.equal(Number(row.count), 0);
+        }
+        for (const table of [
+          "projection_projects",
+          "projection_threads",
+          "workflow_runs",
+        ] as const) {
+          const row = imported.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as {
+            readonly count: number | bigint;
+          };
+          assert.equal(Number(row.count), 1);
+        }
+      } finally {
+        imported.close();
+      }
+      assert.equal(
+        await NodeFSP.readFile(NodePath.join(staged.pendingDir, "attachments", "keep.bin"), "utf8"),
+        "keep-me",
+      );
     } finally {
       await NodeFSP.rm(root, { recursive: true, force: true });
     }

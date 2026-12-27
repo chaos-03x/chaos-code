@@ -266,7 +266,7 @@ const startLocalBackend = Effect.gen(function* () {
       }
     } else {
       yield* dialog.showErrorBox(
-        m(msg("This T3 home is unavailable")),
+        m(msg("This Chaos home is unavailable")),
         DesktopHomeOwner.homeOwnedMessage(owner, environment.baseDir),
       );
     }

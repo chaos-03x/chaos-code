@@ -275,6 +275,9 @@ export function ChaosDataImportCard({ mode }: { readonly mode: "welcome" | "sett
         <p className="text-sm text-foreground">
           {gt`Bring your T3 Code history and settings into Chaos. Your original T3 Code data is never modified.`}
         </p>
+        <p className="text-xs text-muted-foreground">
+          {gt`Import settings only copies settings, keybindings, and themes. Import full snapshot replaces statev2.sqlite, attachments, themes, and settings on restart, archives existing state into a consistent backup generation, and pauses imported scheduled tasks.`}
+        </p>
         {loading && status === null ? (
           <p className="text-xs text-muted-foreground">{gt`Checking for T3 Code data…`}</p>
         ) : null}
@@ -284,6 +287,11 @@ export function ChaosDataImportCard({ mode }: { readonly mode: "welcome" | "sett
               <code className="select-text break-all text-foreground/80">{status.sourceDir}</code>
               {sourceSummary === null ? null : <> · {sourceSummary}</>}
             </p>
+            {status.targetHasBotsDatabase === true ? (
+              <p role="note" className="text-xs text-destructive">
+                {gt`This Chaos data folder already contains bots.sqlite. A full snapshot import replaces the shared database, so existing Bot native thread links may detach.`}
+              </p>
+            ) : null}
             {needsRelaunch ? (
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-sm text-foreground">
@@ -424,8 +432,13 @@ export function ChaosDataImportCard({ mode }: { readonly mode: "welcome" | "sett
             description={
               <span className="block space-y-1">
                 <span className="block">
-                  {gt`Import settings only copies settings, keybindings, and themes without touching your database. Import full snapshot replaces Chaos's database and attachments, backing up existing statev2.sqlite and settings.json to .pre-import-*.bak backup files first. T3 Code's original data is never modified.`}
+                  {gt`Import settings only copies settings, keybindings, and themes without touching your database. Import full snapshot replaces statev2.sqlite, attachments, themes, and settings on restart; existing state is archived into a consistent .pre-import-* backup generation (with statev2.sqlite.pre-import-*.bak and settings.json.pre-import-*.bak snapshots) before anything changes. Imported scheduled tasks are paused until you re-enable them. T3 Code's original data is never modified.`}
                 </span>
+                {status?.targetHasBotsDatabase === true ? (
+                  <span role="note" className="block text-destructive">
+                    {gt`This Chaos data folder already contains bots.sqlite. A full snapshot import replaces the shared database, so existing Bot native thread links may detach; a consistent bots.sqlite backup is kept inside the backup generation.`}
+                  </span>
+                ) : null}
                 {phaseMessage !== null ? (
                   <span
                     role={progress?.phase === "failed" ? "alert" : "status"}

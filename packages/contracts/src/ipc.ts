@@ -1187,6 +1187,7 @@ export const DesktopT3ImportStatusSchema = Schema.Struct({
   hasThemes: Schema.Boolean,
   targetDatabaseExists: Schema.Boolean,
   targetDatabaseBytes: Schema.Number,
+  targetHasBotsDatabase: Schema.optional(Schema.Boolean),
   skippedFiles: Schema.Array(Schema.String),
   pendingImportReady: Schema.Boolean,
   progress: DesktopT3ImportProgressSchema,

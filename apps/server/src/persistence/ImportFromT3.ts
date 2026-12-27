@@ -6,9 +6,11 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeTimersPromises from "node:timers/promises";
-import * as NodeWorkerThreads from "node:worker_threads";
 import type { DesktopT3ImportPhase } from "@t3tools/contracts/ipc";
 import * as Schema from "effect/Schema";
+
+import { recordedMigrations } from "./databaseMigrationHead.ts";
+import { checkMigrationHistory } from "./Migrations.ts";
 
 const DATABASE_FILE_NAME = "statev2.sqlite";
 const DATABASE_SNAPSHOT_FILES = [
@@ -28,6 +30,20 @@ const SENSITIVE_SKIPPED_ITEMS = [
   "peer_environment_links",
   "environment-id",
   "secrets",
+] as const;
+const AUTH_TOKEN_TABLES = new Set([
+  "auth_pairing_links",
+  "auth_sessions",
+  "auth_connect_devices",
+  "peer_environment_links",
+]);
+const DISARMED_QUEUE_TABLES = [
+  "scheduled_task_webhook_pending",
+  "workflow_triggers",
+  "workflow_hooks",
+  "pending_settle_scripts",
+  "orchestration_v2_effect_outbox",
+  "orchestration_v2_effect_outbox_next",
 ] as const;
 const FICLONE_MAX_ATTEMPTS = 5;
 const FICLONE_RETRY_DELAY_MS = 30;
@@ -59,6 +75,7 @@ export interface T3UserDataFastInspection {
   readonly hasThemes: boolean;
   readonly targetDatabaseExists: boolean;
   readonly targetDatabaseBytes: number;
+  readonly targetHasBotsDatabase?: boolean;
   readonly skippedFiles: ReadonlyArray<string>;
   readonly pendingImportReady: boolean;
 }
@@ -133,6 +150,15 @@ export class T3ImportInvalidPathError extends Schema.TaggedError<T3ImportInvalid
 ) {
   override get message() {
     return `Refusing to import T3 Code data into itself (${this.sourceDir} -> ${this.targetDir}).`;
+  }
+}
+
+export class T3ImportUnsupportedMigrationError extends Schema.TaggedError<T3ImportUnsupportedMigrationError>()(
+  "T3ImportUnsupportedMigrationError",
+  { databasePath: Schema.String, reason: Schema.String },
+) {
+  override get message() {
+    return this.reason;
   }
 }
 
@@ -225,6 +251,79 @@ const removeSnapshotFiles = async (directory: string): Promise<void> => {
     ),
   );
 };
+
+const readDatabaseQuickCheck = (databasePath: string): string | null => {
+  let database: NodeSqlite.DatabaseSync | undefined;
+  try {
+    database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+    database.exec("PRAGMA busy_timeout = 5000;");
+    const row = database.prepare("PRAGMA quick_check").get() as Record<string, unknown> | undefined;
+    const value = row === undefined ? undefined : Object.values(row)[0];
+    return typeof value === "string" ? value : null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      database?.close();
+    } catch {
+      // A read-only handle has nothing to flush.
+    }
+  }
+};
+
+export function assertT3ImportDatabaseSupported(databasePath: string): void {
+  const quickCheck = readDatabaseQuickCheck(databasePath);
+  if (quickCheck !== "ok") {
+    throw new T3ImportUnsupportedMigrationError({
+      databasePath,
+      reason:
+        quickCheck === null
+          ? `The T3 Code database at ${databasePath} could not be read to confirm this build supports it.`
+          : `The T3 Code database at ${databasePath} failed SQLite quick_check: ${quickCheck}`,
+    });
+  }
+  const recorded = recordedMigrations(databasePath);
+  if (recorded === null) {
+    throw new T3ImportUnsupportedMigrationError({
+      databasePath,
+      reason: `Could not read the migration history of the T3 Code database at ${databasePath} to confirm this build supports it.`,
+    });
+  }
+  if ("message" in recorded) {
+    throw new T3ImportUnsupportedMigrationError({
+      databasePath,
+      reason: recorded.message,
+    });
+  }
+  const check = checkMigrationHistory(recorded);
+  if (check.reason !== undefined) {
+    throw new T3ImportUnsupportedMigrationError({
+      databasePath,
+      reason: check.reason,
+    });
+  }
+}
+
+export async function backupDatabaseWithVacuumInto(
+  sourceDatabasePath: string,
+  destinationPath: string,
+): Promise<void> {
+  await NodeFSP.rm(destinationPath, { force: true });
+  const database = new NodeSqlite.DatabaseSync(sourceDatabasePath, { readOnly: true });
+  try {
+    database.exec("PRAGMA busy_timeout = 5000;");
+    database.prepare("VACUUM INTO ?").run(destinationPath);
+  } finally {
+    database.close();
+  }
+  const quickCheck = readDatabaseQuickCheck(destinationPath);
+  if (quickCheck !== "ok") {
+    await NodeFSP.rm(destinationPath, { force: true });
+    throw new Error(
+      `The backup database at ${destinationPath} failed SQLite quick_check${quickCheck === null ? "" : `: ${quickCheck}`}.`,
+    );
+  }
+}
 
 const vacuumSourceDatabase = async (sourceDir: string, destinationPath: string): Promise<void> => {
   await NodeFSP.rm(destinationPath, { force: true });
@@ -375,6 +474,7 @@ export async function inspectT3UserDataFast(
     : null;
   const targetDatabaseStat = await statFile(NodePath.join(targetDir, DATABASE_FILE_NAME));
   const targetWalStat = await statFile(NodePath.join(targetDir, `${DATABASE_FILE_NAME}-wal`));
+  const targetBotsStat = await statFile(NodePath.join(targetDir, "bots.sqlite"));
   const [attachmentBytes, hasSettings, hasKeybindings, hasThemes, pendingImportReady] =
     await Promise.all([
       sourceExists ? directoryBytes(NodePath.join(sourceDir, "attachments")) : Promise.resolve(0),
@@ -400,6 +500,7 @@ export async function inspectT3UserDataFast(
     hasThemes,
     targetDatabaseExists: targetDatabaseStat !== null,
     targetDatabaseBytes: (targetDatabaseStat?.size ?? 0) + (targetWalStat?.size ?? 0),
+    targetHasBotsDatabase: targetBotsStat !== null,
     skippedFiles: skippedEntriesOf(entries),
     pendingImportReady,
   };
@@ -471,11 +572,19 @@ export async function scanT3UserData(sourceDir: string): Promise<T3UserDataSumma
   }
 }
 
+interface CopiedDirectoryResult {
+  readonly skipped: ReadonlyArray<string>;
+  readonly bytes: number;
+  readonly created: boolean;
+}
+
 const copyRegularDirectory = async (
   source: string,
   destination: string,
-): Promise<ReadonlyArray<string>> => {
+): Promise<CopiedDirectoryResult> => {
   const skipped: string[] = [];
+  let bytes = 0;
+  let created = false;
   const walk = async (from: string, to: string): Promise<void> => {
     let entries;
     try {
@@ -485,13 +594,16 @@ const copyRegularDirectory = async (
       throw error;
     }
     await NodeFSP.mkdir(to, { recursive: true });
+    created = true;
     for (const entry of entries) {
       const sourcePath = NodePath.join(from, entry.name);
       const destinationPath = NodePath.join(to, entry.name);
       if (entry.isDirectory()) {
         await walk(sourcePath, destinationPath);
       } else if (entry.isFile()) {
+        const stat = await NodeFSP.lstat(sourcePath);
         await copyFileWithCloneFallback(sourcePath, destinationPath);
+        bytes += stat.size;
       } else {
         skipped.push(NodePath.relative(source, sourcePath));
       }
@@ -499,13 +611,13 @@ const copyRegularDirectory = async (
   };
   try {
     const stat = await NodeFSP.lstat(source);
-    if (!stat.isDirectory()) return skipped;
+    if (!stat.isDirectory()) return { skipped, bytes, created };
   } catch (error) {
-    if (isNotFoundError(error)) return skipped;
+    if (isNotFoundError(error)) return { skipped, bytes, created };
     throw error;
   }
   await walk(source, destination);
-  return skipped;
+  return { skipped, bytes, created };
 };
 
 const removeSqliteSidecars = async (databasePath: string): Promise<void> => {
@@ -566,7 +678,7 @@ export async function importT3UserDataConfigOnly(
 
   if (hasThemes) {
     const temporaryThemesDir = NodePath.join(targetDir, `.chaos-code-t3-themes-${suffix}`);
-    const skipped = await copyRegularDirectory(
+    const { skipped } = await copyRegularDirectory(
       NodePath.join(sourceDir, "themes"),
       temporaryThemesDir,
     );
@@ -584,176 +696,73 @@ export async function importT3UserDataConfigOnly(
   return { copiedFiles, skippedFiles, backupPaths };
 }
 
-const FULL_SNAPSHOT_WORKER_SOURCE = `
-"use strict";
-const { parentPort, workerData } = require("node:worker_threads");
-const NodeFS = require("node:fs");
-const NodeFSP = require("node:fs/promises");
-const NodePath = require("node:path");
-const NodeSqlite = require("node:sqlite");
-
-const DATABASE_FILE_NAME = "statev2.sqlite";
-const DATABASE_SNAPSHOT_FILES = [DATABASE_FILE_NAME, DATABASE_FILE_NAME + "-wal", DATABASE_FILE_NAME + "-shm"];
-const IMPORTABLE_ENTRIES = new Set([
-  DATABASE_FILE_NAME,
-  DATABASE_FILE_NAME + "-wal",
-  DATABASE_FILE_NAME + "-shm",
-  "attachments",
-  "settings.json",
-  "keybindings.json",
-  "themes",
-]);
-const AUTH_TOKEN_TABLES = new Set([
-  "auth_pairing_links",
-  "auth_sessions",
-  "auth_connect_devices",
-  "peer_environment_links",
-]);
-const SENSITIVE_SKIPPED_ITEMS = ["auth_*", "peer_environment_links", "environment-id", "secrets"];
-const PENDING_DIR_NAME = ".pending-t3-import";
-const READY_FILE_NAME = "ready.json";
-const FICLONE_MAX_ATTEMPTS = 5;
-const FICLONE_RETRY_DELAY_MS = 30;
-
-const postProgress = (phase) => {
-  parentPort.postMessage({ type: "progress", phase });
-};
-const delay = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
-const isNotFoundError = (error) =>
-  typeof error === "object" && error !== null && error.code === "ENOENT";
-const pathExists = async (path) => {
-  try {
-    await NodeFSP.lstat(path);
-    return true;
-  } catch (error) {
-    if (isNotFoundError(error)) return false;
-    throw error;
+const tableColumns = (
+  database: NodeSqlite.DatabaseSync,
+  tableName: string,
+): ReadonlySet<string> => {
+  const rows = database
+    .prepare(`PRAGMA table_info(${quotedIdentifier(tableName)})`)
+    .all() as ReadonlyArray<{
+    readonly name?: unknown;
+  }>;
+  const columns = new Set<string>();
+  for (const row of rows) {
+    if (typeof row.name === "string") columns.add(row.name);
   }
+  return columns;
 };
-const copyFileWithCloneFallback = async (source, destination) => {
-  try {
-    await NodeFSP.copyFile(source, destination, NodeFS.constants.COPYFILE_FICLONE);
-  } catch (error) {
-    if (isNotFoundError(error)) throw error;
-    await NodeFSP.copyFile(source, destination);
-  }
-};
-const signatureOf = async (sourceDir) => {
-  const parts = [];
-  for (const name of DATABASE_SNAPSHOT_FILES) {
-    try {
-      const stat = await NodeFSP.stat(NodePath.join(sourceDir, name), { bigint: true });
-      parts.push(name + ":" + String(stat.size) + ":" + String(stat.mtimeNs));
-    } catch (error) {
-      if (!isNotFoundError(error)) throw error;
-      parts.push(name + ":missing");
+
+const disarmImportedExecutionAuthority = (database: NodeSqlite.DatabaseSync): void => {
+  if (tableExists(database, "scheduled_tasks")) {
+    const columns = tableColumns(database, "scheduled_tasks");
+    const assignments: Array<string> = [];
+    if (columns.has("enabled")) assignments.push("enabled = 0");
+    if (columns.has("next_run_at")) assignments.push("next_run_at = NULL");
+    if (columns.has("last_run_status")) {
+      assignments.push(
+        "last_run_status = CASE WHEN last_run_status = 'running' THEN 'interrupted' ELSE last_run_status END",
+      );
+    }
+    for (const column of ["webhook_token", "webhook_secret", "pending_outcome_message_id"]) {
+      if (columns.has(column)) assignments.push(`${column} = NULL`);
+    }
+    if (assignments.length > 0) {
+      database.exec(`UPDATE scheduled_tasks SET ${assignments.join(", ")}`);
     }
   }
-  return parts.join("|");
-};
-const removeSnapshotFiles = async (directory) => {
-  await Promise.all(DATABASE_SNAPSHOT_FILES.map((name) =>
-    NodeFSP.rm(NodePath.join(directory, name), { force: true }),
-  ));
-};
-const vacuumSourceDatabase = async (sourceDir, destinationPath) => {
-  await NodeFSP.rm(destinationPath, { force: true });
-  const database = new NodeSqlite.DatabaseSync(NodePath.join(sourceDir, DATABASE_FILE_NAME), { readOnly: true });
-  try {
-    database.exec("PRAGMA busy_timeout = 10000;");
-    database.prepare("VACUUM INTO ?").run(destinationPath);
-  } finally {
-    database.close();
+  for (const tableName of DISARMED_QUEUE_TABLES) {
+    if (tableExists(database, tableName)) {
+      database.exec(`DELETE FROM ${quotedIdentifier(tableName)}`);
+    }
   }
 };
-const quotedIdentifier = (identifier) => '"' + identifier.replaceAll('"', '""') + '"';
-const tableExists = (database, tableName) =>
-  database.prepare("SELECT 1 AS found FROM sqlite_schema WHERE type = 'table' AND name = ?").get(tableName) !== undefined;
-const countRows = (database, tableName) => {
-  if (!tableExists(database, tableName)) return 0;
-  const row = database.prepare("SELECT COUNT(*) AS count FROM " + quotedIdentifier(tableName)).get();
-  return Number(row && row.count !== undefined ? row.count : 0);
-};
-const countDistinctRows = (database, tableName, column) => {
-  if (!tableExists(database, tableName)) return 0;
-  const row = database.prepare(
-    "SELECT COUNT(DISTINCT " + quotedIdentifier(column) + ") AS count FROM " + quotedIdentifier(tableName),
-  ).get();
-  return Number(row && row.count !== undefined ? row.count : 0);
-};
-const readCounts = (database) => {
-  const v2Threads = countRows(database, "orchestration_v2_projection_threads");
-  const legacyThreads = countRows(database, "projection_threads");
-  const legacyProjects = countRows(database, "projection_projects");
-  const v2Projects = countDistinctRows(database, "orchestration_v2_projection_threads", "project_id");
-  return {
-    projectsCount: legacyProjects > 0 ? legacyProjects : v2Projects,
-    threadsCount: v2Threads > 0 ? v2Threads : legacyThreads,
-  };
-};
-const stripLiveAuthState = (databasePath) => {
+
+const sanitizeImportedDatabase = (databasePath: string): ReadonlyArray<string> => {
   const database = new NodeSqlite.DatabaseSync(databasePath);
   try {
     database.exec("PRAGMA secure_delete = ON;");
-    const tables = database.prepare(
-      "SELECT name FROM sqlite_schema WHERE type = 'table' AND (name LIKE 'auth_%' OR name = 'peer_environment_links') ORDER BY name",
-    ).all();
-    const stripped = [];
+    const tables = database
+      .prepare(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND (name LIKE 'auth_%' OR name = 'peer_environment_links') ORDER BY name",
+      )
+      .all();
+    const stripped: Array<string> = [];
     for (const row of tables) {
       if (typeof row.name !== "string") continue;
-      database.exec("DELETE FROM " + quotedIdentifier(row.name));
-      if (AUTH_TOKEN_TABLES.has(row.name) || row.name.startsWith("auth_")) stripped.push(row.name);
+      database.exec(`DELETE FROM ${quotedIdentifier(row.name)}`);
+      if (AUTH_TOKEN_TABLES.has(row.name) || row.name.startsWith("auth_")) {
+        stripped.push(row.name);
+      }
     }
+    disarmImportedExecutionAuthority(database);
     database.exec("PRAGMA journal_mode = DELETE;");
     return stripped;
   } finally {
     database.close();
   }
 };
-const removeSqliteSidecars = async (databasePath) => {
-  await Promise.all(["-wal", "-shm", "-journal"].map((suffix) =>
-    NodeFSP.rm(databasePath + suffix, { force: true }),
-  ));
-};
-const copyRegularDirectory = async (source, destination) => {
-  const skipped = [];
-  let bytes = 0;
-  let created = false;
-  const walk = async (from, to) => {
-    let entries;
-    try {
-      entries = await NodeFSP.readdir(from, { withFileTypes: true });
-    } catch (error) {
-      if (isNotFoundError(error)) return;
-      throw error;
-    }
-    await NodeFSP.mkdir(to, { recursive: true });
-    created = true;
-    for (const entry of entries) {
-      const sourcePath = NodePath.join(from, entry.name);
-      const destinationPath = NodePath.join(to, entry.name);
-      if (entry.isDirectory()) {
-        await walk(sourcePath, destinationPath);
-      } else if (entry.isFile()) {
-        const stat = await NodeFSP.lstat(sourcePath);
-        await copyFileWithCloneFallback(sourcePath, destinationPath);
-        bytes += stat.size;
-      } else {
-        skipped.push(NodePath.relative(source, sourcePath));
-      }
-    }
-  };
-  try {
-    const stat = await NodeFSP.lstat(source);
-    if (!stat.isDirectory()) return { skipped, bytes, created };
-  } catch (error) {
-    if (isNotFoundError(error)) return { skipped, bytes, created };
-    throw error;
-  }
-  await walk(source, destination);
-  return { skipped, bytes, created };
-};
-const copyFileIfExists = async (source, destination) => {
+
+const copyFileIfExists = async (source: string, destination: string): Promise<boolean> => {
   try {
     const stat = await NodeFSP.lstat(source);
     if (!stat.isFile()) return false;
@@ -764,79 +773,50 @@ const copyFileIfExists = async (source, destination) => {
     throw error;
   }
 };
-const skippedEntriesOf = (entries) => {
-  const skipped = [];
-  const push = (entry) => {
-    if (!skipped.includes(entry)) skipped.push(entry);
-  };
-  for (const sensitive of SENSITIVE_SKIPPED_ITEMS) push(sensitive);
-  for (const entry of entries) {
-    if (!IMPORTABLE_ENTRIES.has(entry)) push(entry);
-  }
-  return skipped;
-};
 
-(async () => {
-  const { sourceDir, targetDir } = workerData;
-  const pendingDir = NodePath.join(targetDir, PENDING_DIR_NAME);
+export async function stageT3UserDataFullSnapshotInProcess(
+  options: StageT3UserDataFullSnapshotOptions,
+): Promise<StageT3UserDataFullSnapshotResult> {
+  const sourceDir = NodePath.resolve(options.sourceDir);
+  const targetDir = NodePath.resolve(options.targetDir);
+  if (isSameOrNestedPath(sourceDir, targetDir) || isSameOrNestedPath(targetDir, sourceDir)) {
+    throw new T3ImportInvalidPathError({ sourceDir, targetDir });
+  }
+  if (!(await pathExists(NodePath.join(sourceDir, DATABASE_FILE_NAME)))) {
+    throw new T3ImportSourceMissingError({ sourceDir });
+  }
+  const pendingDir = NodePath.join(targetDir, T3_PENDING_IMPORT_DIR_NAME);
   const stagedDatabasePath = NodePath.join(pendingDir, DATABASE_FILE_NAME);
-  let cloneDirectory;
+  let snapshotDirectory: string | undefined;
   try {
-    postProgress("inspecting");
+    options.onProgress?.("inspecting");
     await NodeFSP.mkdir(targetDir, { recursive: true });
     await NodeFSP.rm(pendingDir, { recursive: true, force: true });
     await NodeFSP.mkdir(pendingDir, { recursive: true });
     const entries = (await NodeFSP.readdir(sourceDir)).sort();
 
-    postProgress("copying_database");
-    cloneDirectory = await NodeFSP.mkdtemp(NodePath.join(targetDir, ".chaos-code-t3-source-"));
-    let cloned = false;
-    for (let attempt = 0; attempt < FICLONE_MAX_ATTEMPTS; attempt += 1) {
-      const before = await signatureOf(sourceDir);
-      let copyFailed = false;
-      try {
-        for (const name of DATABASE_SNAPSHOT_FILES) {
-          const sourcePath = NodePath.join(sourceDir, name);
-          const destinationPath = NodePath.join(cloneDirectory, name);
-          if (await pathExists(sourcePath)) {
-            await NodeFSP.copyFile(sourcePath, destinationPath, NodeFS.constants.COPYFILE_FICLONE);
-          } else {
-            await NodeFSP.rm(destinationPath, { force: true });
-          }
-        }
-      } catch (error) {
-        copyFailed = true;
-      }
-      if (copyFailed) break;
-      const after = await signatureOf(sourceDir);
-      if (before === after) {
-        cloned = true;
-        break;
-      }
-      if (attempt < FICLONE_MAX_ATTEMPTS - 1) await delay(FICLONE_RETRY_DELAY_MS);
+    options.onProgress?.("copying_database");
+    const snapshot = await copySourceDatabaseSnapshot(sourceDir, targetDir);
+    snapshotDirectory = snapshot.directory;
+    for (const name of DATABASE_SNAPSHOT_FILES) {
+      const sourcePath = NodePath.join(snapshot.directory, name);
+      if (!(await pathExists(sourcePath))) continue;
+      const destinationPath = NodePath.join(pendingDir, name);
+      await NodeFSP.rm(destinationPath, { force: true });
+      await NodeFSP.rename(sourcePath, destinationPath);
     }
-    if (cloned) {
-      for (const name of DATABASE_SNAPSHOT_FILES) {
-        const sourcePath = NodePath.join(cloneDirectory, name);
-        if (await pathExists(sourcePath)) {
-          const destinationPath = NodePath.join(pendingDir, name);
-          await NodeFSP.rm(destinationPath, { force: true });
-          await NodeFSP.rename(sourcePath, destinationPath);
-        }
-      }
-      await NodeFSP.rm(cloneDirectory, { recursive: true, force: true });
-      cloneDirectory = undefined;
-    } else {
-      await removeSnapshotFiles(cloneDirectory);
-      await NodeFSP.rm(cloneDirectory, { recursive: true, force: true });
-      cloneDirectory = undefined;
-      await vacuumSourceDatabase(sourceDir, stagedDatabasePath);
-    }
+    await NodeFSP.rm(snapshot.directory, { recursive: true, force: true });
+    snapshotDirectory = undefined;
 
-    postProgress("sanitizing_database");
-    const strippedTokenTables = stripLiveAuthState(stagedDatabasePath);
+    assertT3ImportDatabaseSupported(stagedDatabasePath);
+
+    options.onProgress?.("sanitizing_database");
+    const strippedTokenTables = sanitizeImportedDatabase(stagedDatabasePath);
     await removeSqliteSidecars(stagedDatabasePath);
-    let counts = { projectsCount: 0, threadsCount: 0 };
+    let counts: Pick<T3UserDataSummary, "projectsCount" | "threadsCount"> = {
+      projectsCount: 0,
+      threadsCount: 0,
+    };
     try {
       const database = new NodeSqlite.DatabaseSync(stagedDatabasePath, { readOnly: true });
       try {
@@ -844,21 +824,23 @@ const skippedEntriesOf = (entries) => {
       } finally {
         database.close();
       }
-    } catch (error) {
+    } catch {
       counts = { projectsCount: 0, threadsCount: 0 };
     }
 
-    postProgress("copying_attachments");
-    const copiedFiles = [DATABASE_FILE_NAME];
-    const skippedNested = [];
+    options.onProgress?.("copying_attachments");
+    const copiedFiles: Array<string> = [DATABASE_FILE_NAME];
+    const skippedNested: Array<string> = [];
     const attachmentsResult = await copyRegularDirectory(
       NodePath.join(sourceDir, "attachments"),
       NodePath.join(pendingDir, "attachments"),
     );
     if (attachmentsResult.created) copiedFiles.push("attachments");
-    skippedNested.push(...attachmentsResult.skipped.map((entry) => NodePath.join("attachments", entry)));
+    skippedNested.push(
+      ...attachmentsResult.skipped.map((entry) => NodePath.join("attachments", entry)),
+    );
 
-    postProgress("copying_config");
+    options.onProgress?.("copying_config");
     const themesResult = await copyRegularDirectory(
       NodePath.join(sourceDir, "themes"),
       NodePath.join(pendingDir, "themes"),
@@ -866,16 +848,21 @@ const skippedEntriesOf = (entries) => {
     if (themesResult.created) copiedFiles.push("themes");
     skippedNested.push(...themesResult.skipped.map((entry) => NodePath.join("themes", entry)));
     for (const fileName of ["settings.json", "keybindings.json"]) {
-      if (await copyFileIfExists(NodePath.join(sourceDir, fileName), NodePath.join(pendingDir, fileName))) {
+      if (
+        await copyFileIfExists(
+          NodePath.join(sourceDir, fileName),
+          NodePath.join(pendingDir, fileName),
+        )
+      ) {
         copiedFiles.push(fileName);
       }
     }
 
-    const skippedFiles = skippedEntriesOf(entries);
+    const skippedFiles = [...skippedEntriesOf(entries)];
     for (const entry of skippedNested) {
       if (!skippedFiles.includes(entry)) skippedFiles.push(entry);
     }
-    const summary = {
+    const summary: T3UserDataSummary = {
       exists: true,
       projectsCount: counts.projectsCount,
       threadsCount: counts.threadsCount,
@@ -885,8 +872,8 @@ const skippedEntriesOf = (entries) => {
       hasThemes: copiedFiles.includes("themes"),
       skippedFiles,
     };
-    const readyPath = NodePath.join(pendingDir, READY_FILE_NAME);
-    const temporaryReadyPath = readyPath + ".tmp";
+    const readyPath = NodePath.join(pendingDir, T3_PENDING_IMPORT_READY_FILE_NAME);
+    const temporaryReadyPath = `${readyPath}.tmp`;
     await NodeFSP.writeFile(
       temporaryReadyPath,
       JSON.stringify({
@@ -901,91 +888,38 @@ const skippedEntriesOf = (entries) => {
       }),
     );
     await NodeFSP.rename(temporaryReadyPath, readyPath);
-    postProgress("ready_to_relaunch");
-    parentPort.postMessage({
-      type: "result",
-      result: {
-        databasePath: stagedDatabasePath,
-        pendingDir,
-        readyPath,
-        summary,
-        copiedFiles,
-        skippedFiles,
-        strippedTokenTables,
-      },
-    });
+    options.onProgress?.("ready_to_relaunch");
+    return {
+      databasePath: stagedDatabasePath,
+      pendingDir,
+      readyPath,
+      summary,
+      copiedFiles,
+      skippedFiles,
+      strippedTokenTables,
+    };
   } catch (error) {
-    if (cloneDirectory) {
+    if (snapshotDirectory !== undefined) {
       try {
-        await NodeFSP.rm(cloneDirectory, { recursive: true, force: true });
-      } catch {}
+        await NodeFSP.rm(snapshotDirectory, { recursive: true, force: true });
+      } catch {
+        // The snapshot directory is temporary; a failed cleanup must not mask the import error.
+      }
     }
     try {
       await NodeFSP.rm(pendingDir, { recursive: true, force: true });
-    } catch {}
-    const message = error instanceof Error ? error.message : String(error);
-    postProgress("failed");
-    parentPort.postMessage({ type: "error", error: message });
+    } catch {
+      // The pending directory is best-effort cleanup on failure.
+    }
+    options.onProgress?.("failed");
+    throw error;
   }
-})();
-`;
+}
 
 export async function stageT3UserDataFullSnapshot(
   options: StageT3UserDataFullSnapshotOptions,
 ): Promise<StageT3UserDataFullSnapshotResult> {
-  const sourceDir = NodePath.resolve(options.sourceDir);
-  const targetDir = NodePath.resolve(options.targetDir);
-  if (isSameOrNestedPath(sourceDir, targetDir) || isSameOrNestedPath(targetDir, sourceDir)) {
-    throw new T3ImportInvalidPathError({ sourceDir, targetDir });
-  }
-  if (!(await pathExists(NodePath.join(sourceDir, DATABASE_FILE_NAME)))) {
-    throw new T3ImportSourceMissingError({ sourceDir });
-  }
-  return new Promise<StageT3UserDataFullSnapshotResult>((resolve, reject) => {
-    let settled = false;
-    const fail = (error: Error) => {
-      if (settled) return;
-      settled = true;
-      reject(error);
-    };
-    const succeed = (result: StageT3UserDataFullSnapshotResult) => {
-      if (settled) return;
-      settled = true;
-      resolve(result);
-    };
-    const worker = new NodeWorkerThreads.Worker(FULL_SNAPSHOT_WORKER_SOURCE, {
-      eval: true,
-      workerData: { sourceDir, targetDir },
-      name: "chaos-code-t3-import",
-    });
-    worker.on("message", (message: unknown) => {
-      if (typeof message !== "object" || message === null) return;
-      const typed = message as {
-        readonly type?: unknown;
-        readonly phase?: unknown;
-        readonly result?: unknown;
-        readonly error?: unknown;
-      };
-      if (typed.type === "progress" && typeof typed.phase === "string") {
-        options.onProgress?.(typed.phase as DesktopT3ImportPhase);
-        return;
-      }
-      if (typed.type === "result" && typeof typed.result === "object" && typed.result !== null) {
-        succeed(typed.result as StageT3UserDataFullSnapshotResult);
-        return;
-      }
-      if (typed.type === "error") {
-        fail(new Error(typeof typed.error === "string" ? typed.error : "T3 Code import failed."));
-      }
-    });
-    worker.on("error", (error) => {
-      fail(error instanceof Error ? error : new Error(String(error)));
-    });
-    worker.on("exit", (code) => {
-      if (settled) return;
-      fail(new Error(`T3 Code import worker exited before finishing (code ${code}).`));
-    });
-  });
+  return stageT3UserDataFullSnapshotInProcess(options);
 }
 
 export async function importT3UserDataSnapshot(

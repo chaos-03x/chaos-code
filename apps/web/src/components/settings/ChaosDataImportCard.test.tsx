@@ -53,13 +53,14 @@ function progressFor(mode: DesktopT3ImportMode): DesktopT3ImportProgress {
   };
 }
 
-function makeBridge() {
+function makeBridge(initialOverrides: Partial<DesktopT3ImportStatus> = {}) {
   let latestProgress: DesktopT3ImportProgress = IDLE_PROGRESS;
   const bridge = {
-    getT3ImportStatus: vi.fn(async (_sourceDir?: string) => makeStatus()),
+    getT3ImportStatus: vi.fn(async (_sourceDir?: string) => makeStatus(initialOverrides)),
     startT3Import: vi.fn(async (input: { mode: DesktopT3ImportMode; sourceDir?: string }) => {
       latestProgress = progressFor(input.mode);
       return makeStatus({
+        ...initialOverrides,
         sourceDir: input.sourceDir ?? "/Users/test/.t3/userdata",
         pendingImportReady: input.mode === "full_snapshot",
         progress: latestProgress,
@@ -176,6 +177,10 @@ describe("ChaosDataImportCard", () => {
     expect(container.textContent).toContain("/Users/test/.chaos-code/userdata");
     expect(container.textContent).toContain("Database size: 2.00 KB");
     expect(container.textContent).toContain("pre-import-*.bak");
+    expect(container.textContent).toContain("replaces statev2.sqlite");
+    expect(container.textContent).toContain("consistent .pre-import-* backup generation");
+    expect(container.textContent).toContain("scheduled tasks are paused");
+    expect(container.textContent).not.toContain("Bot native thread links may detach");
     expect(container.textContent).toContain("peer_environment_links");
     expect(container.textContent).toContain("environment-id");
     expect(container.textContent).toContain("secrets/");
@@ -204,6 +209,16 @@ describe("ChaosDataImportCard", () => {
     });
     await click(container, "Relaunch Chaos to finish");
     expect(bridge.relaunchForT3Import).toHaveBeenCalledOnce();
+  });
+
+  it("warns when the target folder already has a Bot database", async () => {
+    const bridge = makeBridge({ targetHasBotsDatabase: true });
+    window.desktopBridge = bridge as unknown as DesktopBridge;
+    const container = await mount("settings");
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("bots.sqlite");
+      expect(container.textContent).toContain("Bot native thread links may detach");
+    });
   });
 
   it("shows an error when the desktop host rejects an import", async () => {
