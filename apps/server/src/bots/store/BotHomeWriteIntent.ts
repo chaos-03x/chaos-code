@@ -8,6 +8,9 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import { checkBotMemoryWrite, memoryWriteViolationDetail } from "../memory/memoryWriteGuard.ts";
+import { readBotMemoryState } from "../memory/memoryState.ts";
+
 /**
  * A structured Home write intent: an executing machine names the `baseVersion` it read and asks H
  * to commit one write. The executor proposes; H is the only writer and decides.
@@ -359,6 +362,10 @@ export type CommitHomeWriteOutcome =
   | {
       readonly status: "conflict";
       readonly currentVersion: number;
+    }
+  | {
+      readonly status: "rejected";
+      readonly detail: string;
     };
 
 /**
@@ -394,8 +401,11 @@ export const commitHomeWrite = Effect.fn("commitHomeWrite")(function* (
     `;
     return { status: "conflict", currentVersion: Number(current[0]?.revision ?? 0) };
   }
-  const current = yield* sql<{ readonly revision: number }>`
-    SELECT revision FROM bot_home_files
+  const current = yield* sql<{
+    readonly revision: number;
+    readonly content: string;
+  }>`
+    SELECT revision, content FROM bot_home_files
     WHERE bot_id = ${input.botId} AND path = ${input.path}
     LIMIT 1
   `;
@@ -403,7 +413,23 @@ export const commitHomeWrite = Effect.fn("commitHomeWrite")(function* (
   if (input.baseVersion !== currentVersion) {
     return { status: "conflict", currentVersion };
   }
-  const nowIso = DateTime.formatIso(yield* DateTime.now);
+  const now = yield* DateTime.now;
+  const nowIso = DateTime.formatIso(now);
+  const memoryState = yield* readBotMemoryState(sql, input.botId);
+  const guarded = checkBotMemoryWrite({
+    path: input.path,
+    beforeContent: current[0]?.content ?? "",
+    content: input.content,
+    state: memoryState,
+    now: DateTime.toEpochMillis(now),
+    sourceKind: "agent",
+  });
+  if (!guarded.allowed) {
+    return {
+      status: "rejected",
+      detail: memoryWriteViolationDetail(guarded.violation),
+    };
+  }
   const nextRows = yield* sql<{ readonly revision: number }>`
     SELECT COALESCE(MAX(revision), 0) + 1 AS revision
     FROM bot_memory_revisions

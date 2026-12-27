@@ -21,8 +21,12 @@ import {
   BotItemCreateInput,
   BotItemListInput,
   BotItemUpdateInput,
+  BotMemoryForgetInput,
+  BotMemoryForgetResult,
   BotMemoryReadInput,
   BotMemoryReadResult,
+  BotMemorySearchInput,
+  BotMemorySearchResult,
   BotMemoryUndoInput,
   BotMemoryWriteResult,
   BotWaitResolveInput,
@@ -52,6 +56,7 @@ import {
   type BotMcpItemView,
   type BotMcpWaitStatus,
   type BotMcpWaitView,
+  type BotMemoryForgetFile,
   type BotMemoryUndoResult,
   type BotMemoryWriteInput,
   type BotSessionBinding,
@@ -101,6 +106,10 @@ import { sourceControlDefinitions } from "../../sourceControl/sourceControlDefin
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
+import * as BotMemoryGuard from "../memory/memoryGuard.ts";
+import * as BotMemorySearch from "../memory/memorySearch.ts";
+import * as BotMemoryState from "../memory/memoryState.ts";
+import * as BotMemoryWriteGuard from "../memory/memoryWriteGuard.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotRepository from "../store/BotRepository.ts";
@@ -1061,7 +1070,9 @@ const HOME_MCP_OPERATION_MODES: Readonly<
   Record<BotHomeSnapshot.BotHomeMcpOperation, "read" | "write">
 > = {
   "memory.read": "read",
+  "memory.search": "read",
   "memory.undo": "write",
+  "memory.forget": "write",
   "chat.list": "read",
   "chat.open": "write",
   "chat.reset": "write",
@@ -2444,6 +2455,14 @@ export class BotMcpService extends Context.Service<
       scope: McpInvocationContext.McpInvocationScope,
       input: BotMemoryUndoInput,
     ) => Effect.Effect<BotMemoryUndoResult, OrchestratorMcpFailure>;
+    readonly searchMemory: (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: BotMemorySearchInput,
+    ) => Effect.Effect<BotMemorySearchResult, OrchestratorMcpFailure>;
+    readonly forgetMemory: (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: BotMemoryForgetInput,
+    ) => Effect.Effect<BotMemoryForgetResult, OrchestratorMcpFailure>;
     readonly listChats: (
       scope: McpInvocationContext.McpInvocationScope,
       input: BotChatListInput,
@@ -2920,6 +2939,266 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     }
   };
 
+  const MEMORY_SEARCH_FILE_CHARS = BotMemorySearch.BOT_MEMORY_SEARCH_LIMITS.maxFileBytes;
+
+  const searchMemoryWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
+    input: BotMemorySearchInput,
+  ) {
+    const state = yield* BotMemoryState.readBotMemoryState(sql, binding.botId);
+    const maxFiles = BotMemorySearch.BOT_MEMORY_SEARCH_LIMITS.maxFiles;
+    const rows = yield* sql<{
+      readonly path: string;
+      readonly content: string;
+      readonly full_length: number;
+    }>`
+      SELECT
+        path,
+        substr(content, 1, ${MEMORY_SEARCH_FILE_CHARS}) AS content,
+        length(content) AS full_length
+      FROM bot_home_files
+      WHERE bot_id = ${binding.botId}
+        AND (path = 'MEMORY.md' OR path LIKE 'memory/%')
+      ORDER BY CASE WHEN path = 'MEMORY.md' THEN 0 ELSE 1 END, path ASC
+      LIMIT ${maxFiles + 1}
+    `;
+    const files = rows
+      .filter((row) => BotMemorySearch.isSearchableMemoryPath(row.path))
+      .map((row) => ({
+        path: row.path,
+        content: row.content,
+        clipped: Number(row.full_length) > MEMORY_SEARCH_FILE_CHARS,
+      }));
+    const searched = BotMemorySearch.searchBotMemory({
+      files: files.slice(0, maxFiles),
+      query: input.query,
+      ...(input.limit === undefined ? {} : { limit: input.limit }),
+      tombstones: state.forgotten,
+      inventoryTruncated: rows.length > maxFiles || files.length > maxFiles,
+    });
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      query: input.query,
+      ...searched,
+    } satisfies BotMemorySearchResult;
+  });
+
+  interface ForgetRevisionRow {
+    readonly revision: number;
+    readonly path: string;
+    readonly content: string;
+    readonly client_request_id: string | null;
+  }
+
+  const readCurrentMemoryFileWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    botId: string,
+  ) {
+    const rows = yield* sql<{
+      readonly revision: number;
+      readonly content: string;
+    }>`
+      SELECT revision, content
+      FROM bot_home_files
+      WHERE bot_id = ${botId} AND path = 'MEMORY.md'
+      LIMIT 1
+    `;
+    return {
+      revision: Number(rows[0]?.revision ?? 0),
+      content: rows[0]?.content ?? null,
+    };
+  });
+
+  const forgetMemoryWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
+    input: BotMemoryForgetInput,
+  ) {
+    const fact = input.fact.trim();
+    if (fact.length === 0) {
+      return yield* invalidRequest("fact must not be empty.");
+    }
+    const clientRequestId = optionalTrimmed(input.clientRequestId);
+    if (input.clientRequestId !== undefined && clientRequestId === null) {
+      return yield* invalidRequest("clientRequestId must not be empty.");
+    }
+    const now = yield* DateTime.now;
+    const nowIso = DateTime.formatIso(now);
+    const nowMillis = DateTime.toEpochMillis(now);
+    const digest = BotMemoryGuard.memoryFactDigest(fact);
+    const state = yield* BotMemoryState.readBotMemoryState(sql, binding.botId);
+    const currentMemory = () => readCurrentMemoryFileWithSql(sql, binding.botId);
+    if (clientRequestId !== null) {
+      const prefix = `${clientRequestId}:`;
+      const existingRows = yield* sql<ForgetRevisionRow>`
+        SELECT revision, path, content, client_request_id
+        FROM bot_memory_revisions
+        WHERE bot_id = ${binding.botId}
+          AND client_request_id IS NOT NULL
+          AND (
+            client_request_id = ${clientRequestId}
+            OR substr(client_request_id, 1, ${prefix.length}) = ${prefix}
+          )
+        ORDER BY revision ASC
+      `;
+      const tombstone = state.forgotten.find((entry) => entry.digest === digest);
+      if (existingRows.length > 0) {
+        if (tombstone?.requestId !== clientRequestId) {
+          return yield* invalidRequest(
+            `clientRequestId "${clientRequestId}" was already used for a different bot memory operation. Retry with a new clientRequestId.`,
+          );
+        }
+        const files: BotMemoryForgetFile[] = existingRows.map((row) => ({
+          path: row.path,
+          revision: Number(row.revision),
+          content: row.content,
+        }));
+        const primary = existingRows.find((row) => row.client_request_id === clientRequestId);
+        if (primary !== undefined) {
+          return {
+            botId: binding.botId,
+            epoch: binding.epoch,
+            forgotten: true,
+            alreadyForgotten: true,
+            removed: 0,
+            replayed: true,
+            path: primary.path,
+            revision: Number(primary.revision),
+            content: primary.content,
+            files,
+          } satisfies BotMemoryForgetResult;
+        }
+        const current = yield* currentMemory();
+        return {
+          botId: binding.botId,
+          epoch: binding.epoch,
+          forgotten: false,
+          alreadyForgotten: true,
+          removed: 0,
+          replayed: true,
+          path: "MEMORY.md",
+          revision: current.revision,
+          content: current.content,
+          files: [],
+        } satisfies BotMemoryForgetResult;
+      }
+      if (tombstone?.requestId === clientRequestId) {
+        const current = yield* currentMemory();
+        return {
+          botId: binding.botId,
+          epoch: binding.epoch,
+          forgotten: false,
+          alreadyForgotten: true,
+          removed: 0,
+          replayed: true,
+          path: "MEMORY.md",
+          revision: current.revision,
+          content: current.content,
+          files: [],
+        } satisfies BotMemoryForgetResult;
+      }
+    }
+    const added = BotMemoryState.addMemoryTombstone(
+      state,
+      fact,
+      nowMillis,
+      clientRequestId ?? undefined,
+    );
+    const nextState = added.state;
+    const rows = yield* sql<{
+      readonly path: string;
+      readonly content: string;
+      readonly revision: number;
+    }>`
+      SELECT path, content, revision
+      FROM bot_home_files
+      WHERE bot_id = ${binding.botId}
+        AND (path = 'MEMORY.md' OR path LIKE 'memory/%')
+      ORDER BY CASE WHEN path = 'MEMORY.md' THEN 0 ELSE 1 END, path ASC
+    `;
+    const changed: Array<{
+      readonly path: string;
+      readonly content: string;
+    }> = [];
+    let removed = 0;
+    for (const row of rows) {
+      if (!BotMemorySearch.isSearchableMemoryPath(row.path)) continue;
+      const filtered = BotMemoryGuard.filterForgottenLines(row.content, nextState.forgotten);
+      if (filtered.removedCount > 0) {
+        removed += filtered.removedCount;
+        changed.push({ path: row.path, content: filtered.content });
+      }
+    }
+    const files: BotMemoryForgetFile[] = [];
+    if (changed.length > 0) {
+      const nextRows = yield* sql<{ readonly revision: number }>`
+        SELECT COALESCE(MAX(revision), 0) + 1 AS revision
+        FROM bot_memory_revisions
+        WHERE bot_id = ${binding.botId}
+      `;
+      let revision = Number(nextRows[0]?.revision ?? 1);
+      for (const [index, file] of changed.entries()) {
+        const requestKey =
+          clientRequestId === null
+            ? null
+            : index === 0
+              ? clientRequestId
+              : `${clientRequestId}:${file.path}`;
+        const fileDigest = memoryDigest(file.path, file.content);
+        yield* sql`
+          INSERT INTO bot_memory_revisions (
+            bot_id,
+            revision,
+            content,
+            created_at,
+            path,
+            digest,
+            client_request_id,
+            kind,
+            reverted_from_revision
+          ) VALUES (
+            ${binding.botId},
+            ${revision},
+            ${file.content},
+            ${nowIso},
+            ${file.path},
+            ${fileDigest},
+            ${requestKey},
+            'write',
+            NULL
+          )
+        `;
+        yield* sql`
+          INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
+          VALUES (${binding.botId}, ${file.path}, ${file.content}, ${nowIso}, ${revision})
+          ON CONFLICT(bot_id, path) DO UPDATE SET
+            content = excluded.content,
+            updated_at = excluded.updated_at,
+            revision = excluded.revision
+        `;
+        files.push({ path: file.path, revision, content: file.content });
+        revision += 1;
+      }
+    }
+    yield* BotMemoryState.writeBotMemoryState(sql, binding.botId, nextState, nowIso);
+    const primaryFile = files[0];
+    const current = yield* currentMemory();
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      forgotten: removed > 0,
+      alreadyForgotten: added.alreadyForgotten,
+      removed,
+      replayed: false,
+      path: primaryFile?.path ?? "MEMORY.md",
+      revision: primaryFile?.revision ?? current.revision,
+      content: primaryFile?.content ?? current.content,
+      files,
+    } satisfies BotMemoryForgetResult;
+  });
+
   const readMemoryWithSql = Effect.fnUntraced(function* (
     sql: SqlClient.SqlClient,
     binding: ResolvedBotBinding,
@@ -3042,6 +3321,30 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     } satisfies BotMemoryReadResult;
   });
 
+  const assertMemoryWriteAllowedWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: BotSessionBinding,
+    input: {
+      readonly path: string;
+      readonly beforeContent: string;
+      readonly content: string;
+    },
+  ) {
+    const state = yield* BotMemoryState.readBotMemoryState(sql, binding.botId);
+    const now = DateTime.toEpochMillis(yield* DateTime.now);
+    const guarded = BotMemoryWriteGuard.checkBotMemoryWrite({
+      path: input.path,
+      beforeContent: input.beforeContent,
+      content: input.content,
+      state,
+      now,
+      sourceKind: "agent",
+    });
+    if (!guarded.allowed) {
+      return yield* invalidRequest(guarded.violation.detail);
+    }
+  });
+
   const writeMemoryLocallyWithSql = Effect.fnUntraced(function* (
     sql: SqlClient.SqlClient,
     binding: BotSessionBinding,
@@ -3075,8 +3378,8 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         `clientRequestId "${input.clientRequestId}" was already used for a different bot_memory_write. Retry with identical content or use a new clientRequestId.`,
       );
     }
-    const fileRows = yield* sql<{ readonly revision: number }>`
-      SELECT revision
+    const fileRows = yield* sql<{ readonly revision: number; readonly content: string }>`
+      SELECT revision, content
       FROM bot_home_files
       WHERE bot_id = ${binding.botId} AND path = ${input.path}
       LIMIT 1
@@ -3089,6 +3392,11 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         `Version conflict for "${input.path}": baseVersion ${input.baseVersion} is stale; the latest revision is ${currentVersion}. Read it again and retry with a new clientRequestId.`,
       );
     }
+    yield* assertMemoryWriteAllowedWithSql(sql, binding, {
+      path: input.path,
+      beforeContent: fileRows[0]?.content ?? "",
+      content: input.content,
+    });
     const nextRows = yield* sql<{ readonly revision: number }>`
       SELECT COALESCE(MAX(revision), 0) + 1 AS revision
       FROM bot_memory_revisions
@@ -3257,6 +3565,17 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           const written = yield* writeMemoryLocallyWithSql(sql, binding, input);
           return { kind: "local" as const, written, binding };
         }
+        const mirrorRows = yield* sql<{ readonly content: string }>`
+          SELECT content
+          FROM bot_home_files
+          WHERE bot_id = ${binding.botId} AND path = ${input.path}
+          LIMIT 1
+        `;
+        yield* assertMemoryWriteAllowedWithSql(sql, binding, {
+          path: input.path,
+          beforeContent: mirrorRows[0]?.content ?? "",
+          content: input.content,
+        });
         // This machine executes for a Home on another machine: H is the only writer, so the model's
         // read-only snapshot never becomes authoritative here. A write is a structured intent that
         // names the exact baseVersion it read; without one there is nothing H could check.
@@ -3466,6 +3785,14 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         updated_at = excluded.updated_at,
         revision = excluded.revision
     `;
+    const state = yield* BotMemoryState.readBotMemoryState(sql, binding.botId);
+    const cleared = BotMemoryState.clearBotMemoryProtectionForRestoredContent(
+      state,
+      target.content,
+    );
+    if (cleared.clearedTombstones > 0 || cleared.clearedTidyUpRemovals > 0) {
+      yield* BotMemoryState.writeBotMemoryState(sql, binding.botId, cleared.state, createdAt);
+    }
     return {
       botId: binding.botId,
       path: target.path,
@@ -3530,15 +3857,13 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       yield* syncUndoSnapshotIfCurrent(undone);
       return undone;
     }
-    // A remote undo runs on Home; mirror its returned content and revision into this machine's
-    // read-only bot_home_files copy so bot_memory_read here immediately sees the reverted file
-    // and the next write's baseVersion matches Home. Guard the upsert so replaying an old undo
-    // after a newer write never rolls the mirror back.
+    // Remote undo mirrors Home's content/revision forward-only, and lifts the local mirror's
+    // tombstones and tidy-up guards for restored content just as Home's authorized undo did.
     yield* database
       .transaction(
-        Effect.flatMap(
-          SqlClient.SqlClient,
-          (sql) => sql`
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
             INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
             VALUES (
               ${undone.botId}, ${undone.path}, ${undone.content},
@@ -3549,12 +3874,122 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
               updated_at = excluded.updated_at,
               revision = excluded.revision
             WHERE excluded.revision > bot_home_files.revision
-          `,
-        ),
+          `;
+          const state = yield* BotMemoryState.readBotMemoryState(sql, undone.botId);
+          const cleared = BotMemoryState.clearBotMemoryProtectionForRestoredContent(
+            state,
+            undone.content,
+          );
+          if (cleared.clearedTombstones > 0 || cleared.clearedTidyUpRemovals > 0) {
+            yield* BotMemoryState.writeBotMemoryState(
+              sql,
+              undone.botId,
+              cleared.state,
+              undone.createdAt,
+            );
+          }
+        }),
       )
       .pipe(Effect.mapError(mapStorageFailure));
     yield* syncUndoSnapshotIfCurrent(undone);
     return undone;
+  });
+
+  const searchMemory = Effect.fn("BotMcpService.searchMemory")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotMemorySearchInput,
+  ) {
+    const query = input.query.trim();
+    if (query.length === 0) {
+      return yield* invalidRequest("query must not be empty.");
+    }
+    if (input.limit !== undefined && (!Number.isInteger(input.limit) || input.limit < 1)) {
+      return yield* invalidRequest("limit must be a positive integer.");
+    }
+    return yield* withHomeRoutedBot("memory.search", "read", scope, input, (sql, binding) =>
+      searchMemoryWithSql(sql, binding, { ...input, query }),
+    );
+  });
+
+  const forgetMemory = Effect.fn("BotMcpService.forgetMemory")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotMemoryForgetInput,
+  ) {
+    const routed = yield* withHomeRoutedBotDetailed(
+      "memory.forget",
+      "write",
+      scope,
+      input,
+      (sql, binding) => forgetMemoryWithSql(sql, binding, input),
+    );
+    if (routed.kind === "local") {
+      for (const file of routed.value.files) {
+        yield* syncSnapshotFile(
+          database,
+          snapshot,
+          routed.value.botId,
+          file.path,
+          file.content,
+          file.revision,
+        );
+      }
+      return routed.value;
+    }
+    const result = routed.value;
+    const now = yield* DateTime.now;
+    const nowIso = DateTime.formatIso(now);
+    const nowMillis = DateTime.toEpochMillis(now);
+    if (result.files.length > 0) {
+      yield* database
+        .transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.forEach(
+              result.files,
+              (file) =>
+                sql`
+                INSERT INTO bot_home_files (bot_id, path, content, updated_at, revision)
+                VALUES (
+                  ${result.botId}, ${file.path}, ${file.content},
+                  ${nowIso}, ${file.revision}
+                )
+                ON CONFLICT(bot_id, path) DO UPDATE SET
+                  content = excluded.content,
+                  updated_at = excluded.updated_at,
+                  revision = excluded.revision
+                WHERE excluded.revision > bot_home_files.revision
+              `,
+            ),
+          ),
+        )
+        .pipe(Effect.ignore);
+      for (const file of result.files) {
+        yield* syncSnapshotFile(
+          database,
+          snapshot,
+          result.botId,
+          file.path,
+          file.content,
+          file.revision,
+        ).pipe(Effect.ignore);
+      }
+    }
+    yield* database
+      .transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            const state = yield* BotMemoryState.readBotMemoryState(sql, result.botId);
+            const added = BotMemoryState.addMemoryTombstone(
+              state,
+              input.fact,
+              nowMillis,
+              optionalTrimmed(input.clientRequestId) ?? undefined,
+            );
+            yield* BotMemoryState.writeBotMemoryState(sql, result.botId, added.state, nowIso);
+          }),
+        ),
+      )
+      .pipe(Effect.ignore);
+    return result;
   });
 
   const listChatsWithSql = Effect.fnUntraced(function* (
@@ -5428,15 +5863,46 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           yield* validateMemoryPath(payload.path);
           return yield* runSql((sql) => readMemoryWithSql(sql, binding, payload));
         }
+        case "memory.search": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotMemorySearchInput),
+          );
+          return yield* runSql((sql) => searchMemoryWithSql(sql, binding, payload));
+        }
         case "memory.undo": {
           const payload = yield* decodeTrustedPayload(
             input.operation,
             input.payload,
             Schema.decodeUnknownOption(BotMemoryUndoInput),
           );
-          const undone = yield* runSql((sql) => undoMemoryWithSql(sql, binding, payload));
+          const undone = yield* runLockedFence(
+            runSql((sql) => undoMemoryWithSql(sql, binding, payload)),
+          );
           yield* syncUndoSnapshotIfCurrent(undone);
           return undone;
+        }
+        case "memory.forget": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotMemoryForgetInput),
+          );
+          const forgotten = yield* runLockedFence(
+            runSql((sql) => forgetMemoryWithSql(sql, binding, payload)),
+          );
+          for (const file of forgotten.files) {
+            yield* syncSnapshotFile(
+              database,
+              snapshot,
+              forgotten.botId,
+              file.path,
+              file.content,
+              file.revision,
+            );
+          }
+          return forgotten;
         }
         case "chat.list": {
           const payload = yield* decodeTrustedPayload(
@@ -5616,6 +6082,10 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     ),
     undoMemory: Effect.fn("BotMcpService.undoMemory")((scope, input) =>
       withMaintenanceWrite(undoMemory(scope, input)),
+    ),
+    searchMemory,
+    forgetMemory: Effect.fn("BotMcpService.forgetMemory")((scope, input) =>
+      withMaintenanceWrite(forgetMemory(scope, input)),
     ),
     listChats,
     openChat: Effect.fn("BotMcpService.openChat")((scope, input) =>

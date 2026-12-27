@@ -37,6 +37,9 @@ import {
   type ClosedSideChatReason,
 } from "../domain/mailRouting.ts";
 import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
+import * as BotMemoryGuard from "../memory/memoryGuard.ts";
+import * as BotMemoryState from "../memory/memoryState.ts";
+import * as BotMemoryWriteGuard from "../memory/memoryWriteGuard.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotHomeWriterGuard from "../store/BotHomeWriterGuard.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
@@ -326,6 +329,7 @@ const COPY_FOREIGN_ID_KEYS = new Set([
  * behind, and only a normalized relative path can describe a copyable Home file.
  */
 const isPortableCopiedHomePath = (path: string): boolean => {
+  if (BotMemoryState.isBotMemoryStatePath(path)) return false;
   if (path.length === 0 || path.startsWith("/") || path.includes("\\") || path.includes("\0")) {
     return false;
   }
@@ -799,12 +803,81 @@ const make = Effect.gen(function* () {
     ).pipe(Effect.asVoid);
   });
 
+  const assertOrdinaryHomePath = (
+    path: string,
+  ): Effect.Effect<void, BotRepository.BotValidationError> =>
+    BotHomeSnapshot.validateBotHomePath(path).pipe(
+      Effect.mapError(
+        (error) =>
+          new BotRepository.BotValidationError({
+            field: "path",
+            reason: error.reason,
+          }),
+      ),
+      Effect.asVoid,
+    );
+
   const writeHomeFileWithSnapshot = Effect.fn("BotService.writeHomeFileWithSnapshot")(function* (
     input: BotRepository.WriteHomeFileInput,
   ) {
-    // The repository refuses a write this machine is not the Home writer for, so creation-time
-    // seeding, the ws RPC and every other caller share one gate.
-    const result = yield* repository.writeHomeFile(input);
+    yield* assertOrdinaryHomePath(input.path);
+    const protectedWrite = Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      // A replayed request returns the stored revision; it must not be re-validated against
+      // tombstones added after the original write, and it changes no state.
+      const clientRequestId = input.clientRequestId?.trim() ?? "";
+      if (clientRequestId.length > 0) {
+        const existing = yield* sql<{ readonly revision: number }>`
+          SELECT revision FROM bot_memory_revisions
+          WHERE bot_id = ${input.botId} AND client_request_id = ${clientRequestId}
+          LIMIT 1
+        `;
+        if (existing[0] !== undefined) {
+          return yield* repository.writeHomeFile(input);
+        }
+      }
+      const memoryState = yield* BotMemoryState.readBotMemoryState(sql, input.botId);
+      const beforeRows = yield* sql<{ readonly content: string }>`
+        SELECT content FROM bot_home_files
+        WHERE bot_id = ${input.botId} AND path = ${input.path}
+        LIMIT 1
+      `;
+      const now = yield* DateTime.now;
+      const guarded = BotMemoryWriteGuard.checkBotMemoryWrite({
+        path: input.path,
+        beforeContent: beforeRows[0]?.content ?? "",
+        content: input.content,
+        state: memoryState,
+        now: DateTime.toEpochMillis(now),
+        sourceKind: "owner_manual",
+      });
+      if (!guarded.allowed) {
+        return yield* new BotRepository.BotValidationError({
+          field: "content",
+          reason: guarded.violation.detail,
+        });
+      }
+      // The repository refuses a write this machine is not the Home writer for, so creation-time
+      // seeding, the ws RPC and every other caller share one gate.
+      const written = yield* repository.writeHomeFile(input);
+      if (!written.replayed && input.path === "MEMORY.md") {
+        const cleared = BotMemoryState.clearTidyUpRemovalsForContent(memoryState, written.content);
+        if (cleared.cleared > 0) {
+          yield* BotMemoryState.writeBotMemoryState(
+            sql,
+            input.botId,
+            cleared.state,
+            DateTime.formatIso(now),
+          );
+        }
+      }
+      return written;
+    });
+    const result = Option.isNone(database)
+      ? yield* repository.writeHomeFile(input)
+      : yield* database.value
+          .transaction(protectedWrite)
+          .pipe(Effect.mapError((cause) => storageError("writeHomeFile", cause)));
     // A replayed request returns the stored revision without writing, so syncing it would push
     // an old payload over newer snapshot state.
     if (!result.replayed) {
@@ -815,7 +888,44 @@ const make = Effect.gen(function* () {
 
   const undoMemoryRevisionWithSnapshot = Effect.fn("BotService.undoMemoryRevisionWithSnapshot")(
     function* (input: BotRepository.UndoMemoryRevisionInput) {
-      const result = yield* repository.undoMemoryRevision(input);
+      const protectedUndo = Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const targetRows = yield* sql<{
+          readonly path: string;
+        }>`
+          SELECT path FROM bot_memory_revisions
+          WHERE bot_id = ${input.botId} AND revision = ${input.revision}
+          LIMIT 1
+        `;
+        const target = targetRows[0];
+        if (target === undefined) {
+          return yield* repository.undoMemoryRevision(input);
+        }
+        yield* assertOrdinaryHomePath(target.path);
+        const result = yield* repository.undoMemoryRevision(input);
+        if (!result.replayed) {
+          const now = yield* DateTime.now;
+          const memoryState = yield* BotMemoryState.readBotMemoryState(sql, input.botId);
+          const cleared = BotMemoryState.clearBotMemoryProtectionForRestoredContent(
+            memoryState,
+            result.content,
+          );
+          if (cleared.clearedTombstones > 0 || cleared.clearedTidyUpRemovals > 0) {
+            yield* BotMemoryState.writeBotMemoryState(
+              sql,
+              result.botId,
+              cleared.state,
+              DateTime.formatIso(now),
+            );
+          }
+        }
+        return result;
+      });
+      const result = Option.isNone(database)
+        ? yield* repository.undoMemoryRevision(input)
+        : yield* database.value
+            .transaction(protectedUndo)
+            .pipe(Effect.mapError((cause) => storageError("undoMemoryRevision", cause)));
       yield* syncHomeFile(result.botId, result.path, result.content, result.revision);
       return result;
     },
@@ -1318,9 +1428,21 @@ const make = Effect.gen(function* () {
               `,
             ),
           );
-          const portableSourceFiles = sourceHomeFiles.filter((file) =>
-            isPortableCopiedHomePath(file.path),
+          const sourceMemoryState = yield* runInBotDatabase(
+            "copyBot",
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              BotMemoryState.readBotMemoryState(sql, source.botId),
+            ),
           );
+          const portableSourceFiles = sourceHomeFiles
+            .filter((file) => isPortableCopiedHomePath(file.path))
+            .map((file) => ({
+              path: file.path,
+              content: BotMemoryGuard.filterForgottenLines(
+                file.content,
+                sourceMemoryState.forgotten,
+              ).content,
+            }));
           const skillPaths = portableSourceFiles
             .filter((file) => file.path.startsWith("skills/"))
             .map((file) => file.path);
@@ -1800,13 +1922,19 @@ const make = Effect.gen(function* () {
   });
 
   const readHomeFile: BotService["Service"]["readHomeFile"] = (botId, path) =>
-    repository.readHomeFile(botId, path);
+    assertOrdinaryHomePath(path).pipe(Effect.andThen(repository.readHomeFile(botId, path)));
 
   const writeHomeFile: BotService["Service"]["writeHomeFile"] = (input) =>
     writeHomeFileWithSnapshot(input);
 
   const listMemoryRevisions: BotService["Service"]["listMemoryRevisions"] = (botId, options) =>
-    repository.listMemoryRevisions(botId, options);
+    repository
+      .listMemoryRevisions(botId, options)
+      .pipe(
+        Effect.map((revisions) =>
+          revisions.filter((revision) => !BotMemoryState.isBotMemoryStatePath(revision.path)),
+        ),
+      );
 
   const undoMemoryRevision: BotService["Service"]["undoMemoryRevision"] = (input) =>
     undoMemoryRevisionWithSnapshot(input);
@@ -1992,6 +2120,20 @@ const make = Effect.gen(function* () {
                 committedNow: true,
                 replayed: outcome.replayed,
                 committedRevision: outcome.revision,
+              } as const;
+            }
+            if (outcome.status === "rejected") {
+              const noted = yield* BotHomeWriteIntent.noteBotHomeWriteIntentAttempt(sql, {
+                intentId: intent.intentId,
+                status: "rejected",
+                conflictReason: null,
+                lastError: outcome.detail,
+              });
+              return {
+                intent: noted ?? intent,
+                committedNow: false,
+                replayed: false,
+                committedRevision: null,
               } as const;
             }
             const conflictReason = `Version conflict for "${intent.path}": baseVersion ${intent.baseVersion} is stale; the latest revision is ${outcome.currentVersion}. Read it again and retry with a new clientRequestId.`;

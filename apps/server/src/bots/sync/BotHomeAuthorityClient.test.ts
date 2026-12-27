@@ -534,7 +534,9 @@ it.effect("BotHomeMcpOperationSchema covers all proxied Home MCP operations", ()
       [...Home.BOT_HOME_MCP_OPERATIONS],
       [
         "memory.read",
+        "memory.search",
         "memory.undo",
+        "memory.forget",
         "chat.list",
         "chat.open",
         "chat.reset",

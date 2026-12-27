@@ -20,6 +20,8 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as BotAutomationService from "./BotAutomationService.ts";
+import * as BotMemoryGuard from "../memory/memoryGuard.ts";
+import * as BotMemoryState from "../memory/memoryState.ts";
 import * as BotMemoryTidyUpOps from "./botMemoryTidyUpOps.ts";
 import * as BotMaintenanceGate from "../core/BotMaintenanceGate.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
@@ -3806,6 +3808,160 @@ describe("BotAutomationService", () => {
         );
       }),
   );
+  it.effect("records tidy-up removed lines for the 14-day readd guard and lifts them on undo", () =>
+    withTempDir((stateDir) =>
+      withServices(
+        stateDir,
+        {},
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const database = yield* BotPersistence.BotDatabase;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const bot = yield* repository.createBot({ name: "Guard Tidy Bot" });
+          const memory = [
+            "# Memory",
+            "- 2026-12-01 09:00 Fact alpha",
+            "- 2026-12-01 10:00 Fact beta",
+            "- 2026-12-01 11:00 Fact gamma",
+            "- 2026-12-01 12:00 Fact delta",
+            "- 2026-12-01 13:00 Fact epsilon",
+          ].join("\n");
+          yield* repository.writeHomeFile({
+            botId: bot.botId,
+            path: "MEMORY.md",
+            content: memory,
+            baseVersion: 0,
+            clientRequestId: "seed-guard-memory",
+          });
+          const snapshot = BotMemoryTidyUpOps.memorySnapshot(memory);
+          const removedLine = snapshot[0]!.raw;
+          const ops = [{ op: "retire", line: snapshot[0]!.ref, reason: "stale" }];
+          const tidy = yield* service.runTidyUp(bot.botId, {
+            opsReplyJson: JSON.stringify(ops),
+            nowMillis: BASE,
+            clientRequestId: "tidy-guard-state",
+          });
+          assert.equal(tidy.unchanged, false);
+          const stateAfterTidy = yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              BotMemoryState.readBotMemoryState(sql, bot.botId),
+            ),
+          );
+          assert.lengthOf(stateAfterTidy.tidyUpRemoved, 1);
+          assert.equal(
+            stateAfterTidy.tidyUpRemoved[0]?.digest,
+            BotMemoryGuard.memoryFactDigest(removedLine),
+          );
+          assert.deepStrictEqual(
+            BotMemoryGuard.linesToKeepOut(
+              [removedLine],
+              stateAfterTidy.tidyUpRemoved,
+              "",
+              BASE + DAY,
+              "agent",
+            ),
+            [removedLine],
+          );
+          assert.deepStrictEqual(
+            BotMemoryGuard.linesToKeepOut(
+              [removedLine],
+              stateAfterTidy.tidyUpRemoved,
+              "",
+              BASE + 15 * DAY,
+              "agent",
+            ),
+            [],
+          );
+
+          yield* service.undoTidyUp(bot.botId, 1);
+          const stateAfterUndo = yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              BotMemoryState.readBotMemoryState(sql, bot.botId),
+            ),
+          );
+          assert.lengthOf(stateAfterUndo.tidyUpRemoved, 0);
+          assert.equal((yield* repository.readHomeFile(bot.botId, "MEMORY.md")).content, memory);
+        }),
+      ),
+    ),
+  );
+
+  it.effect(
+    "tidy-up writes cannot restore forgotten facts, guard removals atomically and refuse the reserved path",
+    () =>
+      withTempDir((stateDir) =>
+        withServices(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const database = yield* BotPersistence.BotDatabase;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Guard Content Bot" });
+            const initial = "# Memory\n- keep\n- old line\n";
+            yield* repository.writeHomeFile({
+              botId: bot.botId,
+              path: "MEMORY.md",
+              content: initial,
+              clientRequestId: "seed-content-guard",
+            });
+            const activeAt = 4_102_444_800_000;
+            yield* database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                BotMemoryState.writeBotMemoryState(
+                  sql,
+                  bot.botId,
+                  BotMemoryState.addMemoryTombstone(
+                    BotMemoryState.emptyBotMemoryState(),
+                    "secret fact",
+                    activeAt,
+                    "forget-content-guard",
+                  ).state,
+                  "2027-01-01T00:00:00.000Z",
+                ),
+              ),
+            );
+            const tidy = yield* service.runTidyUp(bot.botId, {
+              content: "# Memory\n- keep\n- secret fact\n- new line\n",
+              baseVersion: 1,
+              clientRequestId: "content-guard-1",
+              nowMillis: BASE,
+            });
+            assert.notInclude(tidy.content, "secret fact");
+            assert.include(tidy.content, "new line");
+            const stored = yield* repository.readHomeFile(bot.botId, "MEMORY.md");
+            assert.equal(stored.content, tidy.content);
+            const state = yield* database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                BotMemoryState.readBotMemoryState(sql, bot.botId),
+              ),
+            );
+            assert.lengthOf(state.forgotten, 1);
+            assert.lengthOf(state.tidyUpRemoved, 1);
+            assert.equal(
+              state.tidyUpRemoved[0]?.digest,
+              BotMemoryGuard.memoryFactDigest("- old line"),
+            );
+
+            const reserved = yield* Effect.flip(
+              service.runTidyUp(bot.botId, {
+                path: BotMemoryState.BOT_MEMORY_STATE_PATH,
+                content: "{}",
+                baseVersion: 1,
+              }),
+            );
+            assert.equal(reserved._tag, "BotValidationError");
+            const stateAfterReserved = yield* database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                BotMemoryState.readBotMemoryState(sql, bot.botId),
+              ),
+            );
+            assert.deepStrictEqual(stateAfterReserved, state);
+          }),
+        ),
+      ),
+  );
+
   it.effect(
     "A13: proactive tick runs the model look-around instead of local deterministic suggestions",
     () =>

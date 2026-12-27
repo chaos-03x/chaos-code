@@ -466,6 +466,11 @@ const T3_MCP_TOOL_DEFINITIONS = {
   bot_memory_read: tool(["Read", "Reading", "Read", "bot memory"], "environment-read"),
   bot_memory_write: tool(["Write", "Writing", "Wrote", "bot memory"], "environment-update"),
   bot_memory_undo: tool(["Undo", "Undoing", "Undid", "a bot memory change"], "environment-update"),
+  bot_memory_search: tool(["Search", "Searching", "Searched", "bot memory"], "environment-read"),
+  bot_memory_forget: tool(
+    ["Forget", "Forgetting", "Forgot", "a bot memory fact"],
+    "environment-update",
+  ),
   bot_chat_list: tool(["List", "Listing", "Listed", "bot chats"], "environment-read"),
   bot_chat_open: tool(["Open", "Opening", "Opened", "a bot chat"], "environment-update"),
   bot_chat_reset: tool(["Reset", "Resetting", "Reset", "a bot home chat"], "environment-update"),

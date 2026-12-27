@@ -36,6 +36,9 @@ import {
   type BotChatTarget,
 } from "../domain/mailRouting.ts";
 import * as BotMaintenanceGate from "../core/BotMaintenanceGate.ts";
+import * as BotMemoryGuard from "../memory/memoryGuard.ts";
+import * as BotMemoryLines from "../memory/botMemoryLines.ts";
+import * as BotMemoryState from "../memory/memoryState.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import { assertLocalHomeWriter } from "../store/BotHomeWriterGuard.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
@@ -3385,7 +3388,20 @@ export const layerWithOptions = (
         const memory = before.content ?? "";
         const today = nowIso.slice(0, 10);
         const beforeMemoryFiles = yield* readMemoryFiles(botId);
-        const snapshot = BotMemoryTidyUpOps.memorySnapshot(memory);
+        const memoryState = yield* withSql(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            BotMemoryState.readBotMemoryState(sql, botId),
+          ),
+        );
+        let tombstones = memoryState.forgotten;
+        const promptMemory = BotMemoryGuard.filterForgottenLines(memory, tombstones).content;
+        const promptTopics = Object.fromEntries(
+          Object.entries(beforeMemoryFiles.contents).map(([name, text]) => [
+            name,
+            BotMemoryGuard.filterForgottenLines(text, tombstones).content,
+          ]),
+        );
+        const snapshot = BotMemoryTidyUpOps.memorySnapshot(promptMemory);
         let coveredThrough: BotMemoryTidyUpOps.TidyUpCursor | undefined;
         // Only a run that read its own window may advance the ceiling; a recovered reply
         // (opsReplyJson) read no chats, so its window is not known here.
@@ -3407,7 +3423,7 @@ export const layerWithOptions = (
           readWindowForModel = true;
           const prompt = BotMemoryTidyUpOps.tidyUpOpsPrompt({
             snapshot,
-            files: Object.entries(beforeMemoryFiles.contents).map(([name, text]) => ({
+            files: Object.entries(promptTopics).map(([name, text]) => ({
               name,
               text,
             })),
@@ -3441,6 +3457,14 @@ export const layerWithOptions = (
         const freshMemory = yield* repository.readHomeFile(botId, "MEMORY.md");
         const freshMemoryFiles = yield* readMemoryFiles(botId);
         const freshArchive = yield* repository.readHomeFile(botId, "memory/archive.md");
+        // A forget may have committed while the model turn ran; re-read the durable state with
+        // the fresh files so nothing the model echoed back from chat can restore a tombstoned fact.
+        const freshMemoryState = yield* withSql(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            BotMemoryState.readBotMemoryState(sql, botId),
+          ),
+        );
+        tombstones = freshMemoryState.forgotten;
         const expectedVersion = input.baseVersion ?? before.revision;
         if (freshMemory.revision !== expectedVersion) {
           // A crash between writing memory and settling the outcome can replay the exact same
@@ -3468,6 +3492,8 @@ export const layerWithOptions = (
                 );
           const replay = replayRows[0];
           if (replay !== undefined && input.clientRequestId !== undefined) {
+            // Writes and the 14-day guard state commit in one transaction, so a recovered replay
+            // only reports that revision and never re-records removals undone since.
             const replayRun = yield* recordTidyUpRun({
               botId,
               epoch: bot.activeEpoch,
@@ -3538,19 +3564,48 @@ export const layerWithOptions = (
           });
         }
 
+        const sanitizedFreshMemory = BotMemoryGuard.filterForgottenLines(
+          freshMemory.content ?? "",
+          tombstones,
+        ).content;
+        const sanitizedFreshTopics = Object.fromEntries(
+          Object.entries(freshMemoryFiles.contents).map(([name, text]) => [
+            name,
+            BotMemoryGuard.filterForgottenLines(text, tombstones).content,
+          ]),
+        );
+        const sanitizedFreshArchive = BotMemoryGuard.filterForgottenLines(
+          freshArchive.content ?? "",
+          tombstones,
+        ).content;
+        const sanitizedMemoryChanged = sanitizedFreshMemory !== (freshMemory.content ?? "");
         const applied =
           ops === null
             ? null
             : BotMemoryTidyUpOps.applyTidyUpOps({
-                memory: freshMemory.content ?? "",
+                memory: sanitizedFreshMemory,
                 ops,
-                topicFiles: freshMemoryFiles.contents,
-                archiveContent: freshArchive.content ?? undefined,
+                topicFiles: sanitizedFreshTopics,
+                archiveContent: sanitizedFreshArchive || undefined,
                 today,
               });
         const skippedReasons =
           applied === null ? ["the tidy-up reply had no ops array"] : applied.skippedReasons;
         const clientRequestId = input.clientRequestId;
+        const demotedFiles = Object.fromEntries(
+          Object.entries(applied?.demotedFiles ?? {}).map(([topic, content]) => [
+            topic,
+            BotMemoryGuard.filterForgottenLines(content, tombstones).content,
+          ]),
+        );
+        const archiveContent =
+          applied === null || applied.archiveContent === null
+            ? null
+            : BotMemoryGuard.filterForgottenLines(applied.archiveContent, tombstones).content;
+        const nextMemory = BotMemoryGuard.filterForgottenLines(
+          applied === null ? sanitizedFreshMemory : applied.nextMemory,
+          tombstones,
+        ).content;
         // Topic files and the archive first, then MEMORY.md, all in one transaction: a line
         // MEMORY.md loses is always kept somewhere, and a conflict writes nothing at all.
         const writes: Array<{
@@ -3560,7 +3615,7 @@ export const layerWithOptions = (
           readonly clientRequestId?: string | undefined;
         }> = [];
         const demotedPaths: string[] = [];
-        for (const [topic, content] of Object.entries(applied?.demotedFiles ?? {})) {
+        for (const [topic, content] of Object.entries(demotedFiles)) {
           const filePath = `memory/${topic}.md`;
           demotedPaths.push(filePath);
           writes.push({
@@ -3572,18 +3627,17 @@ export const layerWithOptions = (
               : { clientRequestId: `${clientRequestId}:${filePath}` }),
           });
         }
-        if (applied !== null && applied.archiveContent !== null) {
+        if (archiveContent !== null) {
           writes.push({
             path: "memory/archive.md",
-            content: applied.archiveContent,
+            content: archiveContent,
             baseVersion: freshArchive.revision,
             ...(clientRequestId === undefined
               ? {}
               : { clientRequestId: `${clientRequestId}:memory/archive.md` }),
           });
         }
-        const nextMemory = applied === null ? (freshMemory.content ?? "") : applied.nextMemory;
-        const changed = applied !== null && applied.changed;
+        const changed = sanitizedMemoryChanged || nextMemory !== sanitizedFreshMemory;
         if (changed) {
           writes.push({
             path: "MEMORY.md",
@@ -3595,8 +3649,34 @@ export const layerWithOptions = (
         let revision = freshMemory.revision;
         let replayed = false;
         const touchedFiles: TidyUpTouchedFile[] = [];
+        const removedLines = BotMemoryLines.botMemoryChange(
+          sanitizedFreshMemory,
+          nextMemory,
+        ).removed.map(({ line }) => line);
         if (writes.length > 0) {
-          const written = yield* repository.writeHomeFilesAtomic({ botId, writes });
+          // The files and the 14-day tidy-up guard state commit in one database transaction;
+          // snapshot mirroring only happens after that authority commit succeeds.
+          const written = yield* withSql(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const results = yield* repository.writeHomeFilesAtomic({ botId, writes });
+              if (removedLines.length > 0 && results.some((result) => !result.replayed)) {
+                const state = yield* BotMemoryState.readBotMemoryState(sql, botId);
+                yield* BotMemoryState.writeBotMemoryState(
+                  sql,
+                  botId,
+                  BotMemoryState.recordTidyUpRemovedLines(
+                    state,
+                    removedLines,
+                    nowMillis,
+                    nowMillis,
+                  ),
+                  nowIso,
+                );
+              }
+              return results;
+            }),
+          );
           for (const result of written) {
             yield* syncHomeFile(botId, result.path, result.content);
             if (result.path === "MEMORY.md") {
@@ -3700,23 +3780,67 @@ export const layerWithOptions = (
         yield* assertLocalHomeWriterFor("runTidyUp", botId);
         const bot = yield* repository.getBot(botId);
         const path = input.path?.trim() || "MEMORY.md";
+        yield* BotHomeSnapshot.validateBotHomePath(path).pipe(
+          Effect.mapError(
+            (error) =>
+              new BotRepository.BotValidationError({
+                field: "path",
+                reason: error.reason,
+              }),
+          ),
+        );
         const before = yield* repository.readHomeFile(botId, path);
         const nowMillis = input.nowMillis ?? (yield* nowMillisEffect);
         const nowIso = isoFromMillis(nowMillis);
         if (input.content === undefined) {
           return yield* applyTidyUpOpsToHome(bot, path, before, input, nowMillis, nowIso);
         }
-        const written = yield* repository.writeHomeFile({
-          botId,
-          path,
-          content: input.content,
-          baseVersion: input.baseVersion ?? before.revision,
-          ...(input.clientRequestId === undefined
-            ? {}
-            : { clientRequestId: input.clientRequestId }),
-        });
+        const legacyState = yield* withSql(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            BotMemoryState.readBotMemoryState(sql, botId),
+          ),
+        );
+        const legacyContent = BotMemoryGuard.filterForgottenLines(
+          input.content,
+          legacyState.forgotten,
+        ).content;
+        const written = yield* withSql(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const result = yield* repository.writeHomeFile({
+              botId,
+              path,
+              content: legacyContent,
+              baseVersion: input.baseVersion ?? before.revision,
+              ...(input.clientRequestId === undefined
+                ? {}
+                : { clientRequestId: input.clientRequestId }),
+            });
+            if (!result.replayed) {
+              const legacyRemoved = BotMemoryLines.botMemoryChange(
+                before.content ?? "",
+                result.content,
+              ).removed.map(({ line }) => line);
+              if (legacyRemoved.length > 0) {
+                const state = yield* BotMemoryState.readBotMemoryState(sql, botId);
+                yield* BotMemoryState.writeBotMemoryState(
+                  sql,
+                  botId,
+                  BotMemoryState.recordTidyUpRemovedLines(
+                    state,
+                    legacyRemoved,
+                    nowMillis,
+                    nowMillis,
+                  ),
+                  nowIso,
+                );
+              }
+            }
+            return result;
+          }),
+        );
         yield* syncHomeFile(botId, path, written.content);
-        const diff = memoryDiff(before.content, input.content);
+        const diff = memoryDiff(before.content, written.content);
         const dedupeKey = `tidy-up:${path}:${written.revision}:${input.clientRequestId ?? NodeCrypto.randomUUID()}`;
         const inserted = yield* withSql(
           Effect.flatMap(SqlClient.SqlClient, (sql) =>
@@ -3737,7 +3861,7 @@ export const layerWithOptions = (
                 revision: written.revision,
                 previousRevision: before.revision,
                 previousContent: before.content,
-                content: input.content,
+                content: written.content,
                 diff,
               },
               epoch: bot.activeEpoch,
@@ -3750,7 +3874,7 @@ export const layerWithOptions = (
           run: inserted.run,
           path,
           revision: written.revision,
-          content: input.content,
+          content: written.content,
           previousContent: before.content,
           diff,
           replayed: written.replayed,
@@ -7041,6 +7165,16 @@ export const layerWithOptions = (
           if (target === undefined) {
             return yield* new BotRepository.BotMemoryRevisionNotFoundError({ botId, revision });
           }
+          yield* BotHomeSnapshot.validateBotHomePath(target.path).pipe(
+            Effect.mapError(
+              (error) =>
+                new BotRepository.BotValidationError({
+                  field: "path",
+                  reason: error.reason,
+                }),
+            ),
+          );
+          const restoredContents: string[] = [];
           const beforeFile = yield* repository.readHomeFile(botId, target.path);
           const tidyRun = yield* findTidyUpRunForUndo(botId, revision);
           const touchedFiles = tidyRun.touchedFiles;
@@ -7061,6 +7195,7 @@ export const layerWithOptions = (
                 ...fileUndoRequestId(entry.path),
               });
               yield* syncHomeFile(botId, reverted.path, reverted.content);
+              restoredContents.push(reverted.content);
               revertedFiles.push({
                 path: reverted.path,
                 revision: reverted.revision,
@@ -7110,6 +7245,29 @@ export const layerWithOptions = (
                   })
                   .pipe(Effect.map((written) => ({ ...written, revertedFromRevision: 0 })));
           yield* syncHomeFile(botId, undo.path, undo.content);
+          restoredContents.push(undo.content);
+          yield* withSql(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                let state = yield* BotMemoryState.readBotMemoryState(sql, botId);
+                let clearedTombstones = 0;
+                let clearedTidyUpRemovals = 0;
+                for (const content of restoredContents) {
+                  const cleared = BotMemoryState.clearBotMemoryProtectionForRestoredContent(
+                    state,
+                    content,
+                  );
+                  state = cleared.state;
+                  clearedTombstones += cleared.clearedTombstones;
+                  clearedTidyUpRemovals += cleared.clearedTidyUpRemovals;
+                }
+                if (clearedTombstones > 0 || clearedTidyUpRemovals > 0) {
+                  const nowIso = isoFromMillis(yield* nowMillisEffect);
+                  yield* BotMemoryState.writeBotMemoryState(sql, botId, state, nowIso);
+                }
+              }),
+            ),
+          );
           const previous = beforeFile.content;
           const diff = memoryDiff(previous, undo.content);
           const nowMillis = yield* nowMillisEffect;

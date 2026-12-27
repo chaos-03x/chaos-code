@@ -17,6 +17,15 @@ import type * as SqlError from "effect/sql/SqlError";
 import { BotEpochStaleError } from "./BotCoordinatorSwitch.ts";
 import { BotSwitchPeerError, type PreflightChecks } from "./BotCoordinatorSwitch.ts";
 import * as BotCoordinatorSwitch from "./BotCoordinatorSwitch.ts";
+import * as BotMemoryGuard from "../memory/memoryGuard.ts";
+import {
+  decodeBotMemoryState,
+  emptyBotMemoryState,
+  encodeBotMemoryState,
+  isBotMemoryStatePath,
+  readBotMemoryState,
+  type BotMemoryState,
+} from "../memory/memoryState.ts";
 
 export { BotEpochStaleError };
 export { BotSwitchPeerError };
@@ -653,7 +662,9 @@ export type BotSwitchPeerHomeWriteIntentResult =
 /** Every bot MCP operation H owns and an executor may proxy to it over a peer link. */
 export const BOT_HOME_MCP_OPERATIONS = [
   "memory.read",
+  "memory.search",
   "memory.undo",
+  "memory.forget",
   "chat.list",
   "chat.open",
   "chat.reset",
@@ -908,6 +919,44 @@ export const decodeSnapshotBlobPayload = (payload: string): Uint8Array | null =>
 export const sha256Hex = (bytes: Uint8Array): string =>
   NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 
+export type TransferredBotMemoryState =
+  | { readonly ok: true; readonly state: BotMemoryState | null }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Extracts the internal memory guard carried beside a snapshot bundle as the one blob no manifest
+ * file references. It is integrity checked, absent from the manifest and materialized tree; an
+ * old sender without it yields null so the receiver keeps its own local state.
+ */
+export const decodeTransferredBotMemoryState = (
+  blobs: Readonly<Record<string, string>>,
+  manifest: Pick<BotHomeSnapshotManifest, "files">,
+): TransferredBotMemoryState => {
+  const referenced = new Set(manifest.files.map((file) => file.sha256));
+  const entries = Object.entries(blobs).filter(([key]) => !referenced.has(key));
+  if (entries.length === 0) return { ok: true, state: null };
+  if (entries.length > 1) return { ok: false, reason: "multiple_memory_state_blobs" };
+  const [key, payload] = entries[0]!;
+  if (!/^[0-9a-f]{64}$/.test(key)) {
+    return { ok: false, reason: "malformed_memory_state_key" };
+  }
+  const bytes = decodeSnapshotBlobPayload(payload);
+  if (bytes === null) return { ok: false, reason: "malformed_memory_state_payload" };
+  if (sha256Hex(bytes) !== key) {
+    return { ok: false, reason: "memory_state_digest_mismatch" };
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return { ok: false, reason: "malformed_memory_state_text" };
+  }
+  const state = decodeBotMemoryState(text);
+  return state === null
+    ? { ok: false, reason: "malformed_memory_state_json" }
+    : { ok: true, state };
+};
+
 const canonicalManifestPayload = (
   manifest: Omit<BotHomeSnapshotManifest, "manifestDigest">,
 ): string => {
@@ -942,6 +991,9 @@ export const validateBotHomePath = (
 ): Effect.Effect<void, BotHomeInvalidPathError> => {
   const reject = (reason: string) =>
     Effect.fail(new BotHomeInvalidPathError({ path: filePath, reason }));
+  if (isBotMemoryStatePath(filePath)) {
+    return reject("is reserved for internal bot memory state");
+  }
   if (filePath.length === 0 || filePath.length > 1024) {
     return reject("must be a non-empty relative path under 1024 characters");
   }
@@ -1558,7 +1610,11 @@ const runExportSnapshotManifest = Effect.fn("BotHomeSnapshot.runExportSnapshotMa
         }
       }
       const filesByPath = new Map<string, BotHomeSnapshotFile>();
-      if (yield* tableExists(sql, "bot_home_files")) {
+      const hasHomeFiles = yield* tableExists(sql, "bot_home_files");
+      const memoryState = hasHomeFiles
+        ? yield* readBotMemoryState(sql, botId)
+        : emptyBotMemoryState();
+      if (hasHomeFiles) {
         const columns = yield* tableColumns(sql, "bot_home_files");
         const rows = columns.has("revision")
           ? yield* sql<{
@@ -1582,7 +1638,11 @@ const runExportSnapshotManifest = Effect.fn("BotHomeSnapshot.runExportSnapshotMa
               ORDER BY path ASC
             `;
         for (const row of rows) {
-          const content = typeof row.content === "string" ? row.content : String(row.content ?? "");
+          if (isBotMemoryStatePath(row.path)) continue;
+          const raw = typeof row.content === "string" ? row.content : String(row.content ?? "");
+          // A forgotten fact never leaves Home inside an exported snapshot, even if an old row
+          // still carries its plaintext; the internal state blob travels beside the manifest.
+          const content = BotMemoryGuard.filterForgottenLines(raw, memoryState.forgotten).content;
           const bytes = new TextEncoder().encode(content);
           const sha256 = sha256Hex(bytes);
           yield* writeBlobAtomic(fs, path, blobDir, botId, sha256, bytes);
@@ -1602,8 +1662,38 @@ const runExportSnapshotManifest = Effect.fn("BotHomeSnapshot.runExportSnapshotMa
           ORDER BY path ASC
         `;
         for (const row of fileRows) {
-          if (filesByPath.has(row.path)) continue;
-          filesByPath.set(row.path, rowToSnapshotFile(row));
+          if (isBotMemoryStatePath(row.path) || filesByPath.has(row.path)) continue;
+          const blobPath = path.join(blobDir, "blobs", row.sha256);
+          const rawBytes = yield* fs
+            .readFile(blobPath)
+            .pipe(Effect.orElseSucceed((): Uint8Array | null => null));
+          if (
+            rawBytes === null ||
+            rawBytes.byteLength !== Number(row.bytes) ||
+            sha256Hex(rawBytes) !== row.sha256
+          ) {
+            filesByPath.set(row.path, rowToSnapshotFile(row));
+            continue;
+          }
+          const text = decodeUtf8Exactly(rawBytes);
+          if (text === null) {
+            filesByPath.set(row.path, rowToSnapshotFile(row));
+            continue;
+          }
+          const filtered = BotMemoryGuard.filterForgottenLines(text, memoryState.forgotten);
+          if (filtered.removedCount === 0) {
+            filesByPath.set(row.path, rowToSnapshotFile(row));
+            continue;
+          }
+          const bytes = new TextEncoder().encode(filtered.content);
+          const sha256 = sha256Hex(bytes);
+          yield* writeBlobAtomic(fs, path, blobDir, botId, sha256, bytes);
+          filesByPath.set(row.path, {
+            path: row.path,
+            sha256,
+            bytes: bytes.byteLength,
+            revision: Number(row.revision),
+          });
         }
       }
       const files = [...filesByPath.values()].toSorted((left, right) =>
@@ -1624,36 +1714,46 @@ const runExportSnapshotBundle = Effect.fn("BotHomeSnapshot.runExportSnapshotBund
   blobDir: string,
   botId: string,
 ) {
-  const manifest = yield* runExportSnapshotManifest(sql, fs, path, blobDir, botId);
-  const declaredBytes = new Map<string, number>();
-  for (const file of manifest.files) {
-    const existing = declaredBytes.get(file.sha256);
-    if (existing !== undefined && existing !== file.bytes) {
-      return yield* new BotHomeDigestMismatchError({
-        botId,
-        path: file.path,
-        expected: file.sha256,
-        actual: sha256Hex(new TextEncoder().encode(file.path)),
-        reason: "manifest_blob_size_conflict",
-      });
-    }
-    declaredBytes.set(file.sha256, file.bytes);
-  }
-  const blobs: Record<string, string> = {};
-  for (const [sha256, bytes] of declaredBytes) {
-    const content = yield* runFetchBlob(fs, path, blobDir, sha256);
-    if (content.byteLength !== bytes) {
-      return yield* new BotHomeDigestMismatchError({
-        botId,
-        path: sha256,
-        expected: sha256,
-        actual: sha256Hex(content),
-        reason: "export_blob_size_mismatch",
-      });
-    }
-    blobs[sha256] = encodeSnapshotBlobPayload(content);
-  }
-  return { manifest, blobs } satisfies BotHomeSnapshotBundle;
+  // Manifest files and the internal memory state are read in one transaction so a concurrent
+  // forget cannot leave a stale manifest paired with a newer or older guard state.
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      const manifest = yield* runExportSnapshotManifest(sql, fs, path, blobDir, botId);
+      const memoryState = yield* readBotMemoryState(sql, botId);
+      const declaredBytes = new Map<string, number>();
+      for (const file of manifest.files) {
+        const existing = declaredBytes.get(file.sha256);
+        if (existing !== undefined && existing !== file.bytes) {
+          return yield* new BotHomeDigestMismatchError({
+            botId,
+            path: file.path,
+            expected: file.sha256,
+            actual: sha256Hex(new TextEncoder().encode(file.path)),
+            reason: "manifest_blob_size_conflict",
+          });
+        }
+        declaredBytes.set(file.sha256, file.bytes);
+      }
+      const blobs: Record<string, string> = {};
+      for (const [sha256, bytes] of declaredBytes) {
+        const content = yield* runFetchBlob(fs, path, blobDir, sha256);
+        if (content.byteLength !== bytes) {
+          return yield* new BotHomeDigestMismatchError({
+            botId,
+            path: sha256,
+            expected: sha256,
+            actual: sha256Hex(content),
+            reason: "export_blob_size_mismatch",
+          });
+        }
+        blobs[sha256] = encodeSnapshotBlobPayload(content);
+      }
+      const stateBytes = new TextEncoder().encode(encodeBotMemoryState(memoryState));
+      const stateDigest = sha256Hex(stateBytes);
+      blobs[stateDigest] = encodeSnapshotBlobPayload(stateBytes);
+      return { manifest, blobs } satisfies BotHomeSnapshotBundle;
+    }),
+  );
 });
 
 const runFetchBlob = Effect.fn("BotHomeSnapshot.runFetchBlob")(function* (
@@ -1994,7 +2094,7 @@ const checkSnapshotBundleLimits = (
     return tooLarge("manifest_files", SNAPSHOT_MAX_MANIFEST_FILES, manifest.files.length);
   }
   const payloads = Object.values(blobs);
-  if (payloads.length > SNAPSHOT_MAX_MANIFEST_FILES) {
+  if (payloads.length > SNAPSHOT_MAX_MANIFEST_FILES + 1) {
     return tooLarge("bundle_blobs", SNAPSHOT_MAX_MANIFEST_FILES, payloads.length);
   }
   const declaredBytes = new Map<string, number>();
@@ -2080,6 +2180,16 @@ export const receiveSnapshotBundle = Effect.fn("BotHomeSnapshot.receiveSnapshotB
   if (tooLarge !== null) {
     return yield* tooLarge;
   }
+  const transferredMemoryState = decodeTransferredBotMemoryState(input.blobs, input.manifest);
+  if (!transferredMemoryState.ok) {
+    return yield* new BotHomeDigestMismatchError({
+      botId,
+      path: "<memory-state>",
+      expected: "valid_bot_memory_state",
+      actual: transferredMemoryState.reason,
+      reason: "memory_state_invalid",
+    });
+  }
   const declaredBytes = new Map<string, number>();
   const seenPaths = new Set<string>();
   for (const entry of input.manifest.files) {
@@ -2151,6 +2261,27 @@ export const receiveSnapshotBundle = Effect.fn("BotHomeSnapshot.receiveSnapshotB
       });
     }
     verifiedBlobs.set(sha256, content);
+  }
+
+  if (transferredMemoryState.state !== null) {
+    for (const entry of input.manifest.files) {
+      const content = verifiedBlobs.get(entry.sha256);
+      if (content === undefined) continue;
+      const text = new TextDecoder().decode(content);
+      const filtered = BotMemoryGuard.filterForgottenLines(
+        text,
+        transferredMemoryState.state.forgotten,
+      );
+      if (filtered.removedCount > 0) {
+        return yield* new BotHomeDigestMismatchError({
+          botId,
+          path: entry.path,
+          expected: "no_forgotten_plaintext",
+          actual: `${filtered.removedCount} forgotten ${filtered.removedCount === 1 ? "line" : "lines"}`,
+          reason: "forgotten_plaintext_in_snapshot",
+        });
+      }
+    }
   }
 
   for (const [sha256, content] of verifiedBlobs) {

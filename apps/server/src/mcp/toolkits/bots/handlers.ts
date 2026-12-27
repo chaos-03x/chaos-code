@@ -32,6 +32,22 @@ export const layer = McpToolAccess.toLayer(BotToolkit, {
       }),
     { linkedCallers },
   ),
+  bot_memory_search: McpToolAccess.reads((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const service = yield* BotMcpService.BotMcpService;
+      return yield* service.searchMemory(scope, input);
+    }),
+  ),
+  bot_memory_forget: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.forgetMemory(scope, input);
+      }),
+    { linkedCallers },
+  ),
   bot_chat_list: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;

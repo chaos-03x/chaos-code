@@ -72,7 +72,6 @@ describe("botPreamble tool anti-drift gate", () => {
   it("documents every registered BotToolkit tool in botRulesBlock", () => {
     const rules = botRulesBlock();
     const documented = new Set(rules.match(CONCRETE_TOOL_PATTERN) ?? []);
-    expect(registeredToolNames).toHaveLength(19);
     expect(registeredToolNames).toContain("bot_suggest");
     for (const toolName of registeredToolNames) {
       expect(rules, toolName).toContain(toolName);

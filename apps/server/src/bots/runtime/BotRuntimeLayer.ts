@@ -47,6 +47,7 @@ import * as ThreadToolkit from "../../mcp/toolkits/thread/tools.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
+import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import { buildWorkerPreamble } from "../catalog/botPreamble.ts";
 import * as BotMemoryTidyUpOps from "../automations/botMemoryTidyUpOps.ts";
@@ -63,15 +64,34 @@ import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
 import * as BotGroupService from "../groups/BotGroupService.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotMcpService from "../mcp/BotMcpService.ts";
+import * as BotMemoryGuard from "../memory/memoryGuard.ts";
+import * as BotMemoryState from "../memory/memoryState.ts";
+import type {
+  BotMemoryTurnAsker,
+  BotMemoryTurnMessage,
+  BotMemoryWriteSource,
+} from "../memory/memorySource.ts";
+import { applyTurnEndMemory } from "../memory/turnEndMemory.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import { botTurnTargetFromChat, resolveExplicitTurnChat } from "../domain/botTurnTarget.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
+import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
 import * as ThreadObserverService from "../observation/ThreadObserverService.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
+import * as BotHomeAuthorityClient from "../sync/BotHomeAuthorityClient.ts";
+import * as BotHomeWriteIntentDelivery from "../sync/BotHomeWriteIntentDelivery.ts";
 import * as BotSwitchRequest from "../sync/BotSwitchRequest.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
+import {
+  BotTurnContextReaderError,
+  makeBotTurnContextReader,
+} from "../context/BotTurnContextReader.ts";
+import {
+  BOT_TURN_CONTEXT_LIMITS,
+  type BotTurnContextSkill,
+} from "../context/BotTurnContextSnapshot.ts";
 import { BotMaintenanceGate, layerBotMaintenanceGate } from "../core/BotMaintenanceGate.ts";
 import * as BotChatHistoryMirror from "./BotChatHistoryMirror.ts";
 import * as BotConversationService from "./BotConversationService.ts";
@@ -86,6 +106,7 @@ export const BOT_DISABLED_ENV_VAR = "CHAOS_BOTS_DISABLED";
 
 export const BOT_HOME_BLOBS_DIRNAME = "home";
 const BOT_CHAT_HISTORY_DIRNAME = "chat-history";
+const PROJECT_SKILL_SCOPES = new Set(["project", "workspace", "local", "repo", "repository"]);
 
 /**
  * Serializes maintenance restores with background ticks. A restore holds the gate for its
@@ -132,6 +153,8 @@ export interface BotRuntimeLayerOptions {
   readonly disabled: boolean;
   /** The machine-to-machine link `bots.switch.move` uses; absent keeps remote moves refused. */
   readonly peerTransport?: BotCoordinatorSwitch.BotSwitchPeerTransport;
+  /** Connector transport/registration overrides for tests; production uses direct platform APIs. */
+  readonly connectorOptions?: LocalConnectorHostService.LocalConnectorHostOptions;
 }
 
 export const isBotsDisabled = (env: Readonly<Record<string, string | undefined>>): boolean =>
@@ -516,7 +539,6 @@ export const makeBotConnectorInboundDispatcher = (
     const database = services.database;
     const repository = services.repository;
     const botConversation = services.conversation;
-    const turnContext = services.turnContext;
     const threadManagement = services.threadManagement;
     const threadControl = services.threadControl;
     const runOutcomes = services.runOutcomes;
@@ -579,32 +601,7 @@ export const makeBotConnectorInboundDispatcher = (
       if (movedHome === undefined) {
         return refuse(`Bot ${bot.botId} has no Home chat to answer in.`);
       }
-      const movedTurn = yield* turnContext
-        .prepareTurnContext(bot.botId, chatSessionIdOf(movedHome), {
-          firstRun: false,
-        })
-        .pipe(
-          Effect.provideService(BotRepository.BotRepository, repository),
-          Effect.catchCause((cause) =>
-            Cause.hasInterruptsOnly(cause)
-              ? Effect.interrupt
-              : Effect.logWarning("Forwarded connector dispatch could not build the turn context", {
-                  botId: bot.botId,
-                  chatId: movedHome.chatId,
-                  cause,
-                }).pipe(Effect.as(null)),
-          ),
-        );
-      if (movedTurn === null) {
-        return refuse("The bot turn context could not be built.");
-      }
-      const movedText = [
-        movedTurn.preamble,
-        movedTurn.changeNote,
-        connectorInboundTurnText(input.message),
-      ]
-        .filter((part): part is string => part !== null && part.trim().length > 0)
-        .join("\n\n");
+      const movedText = connectorInboundTurnText(input.message);
       const movedServices: BotCoordinatorTurnServices = {
         environmentId: currentEnvironmentId,
         database,
@@ -701,29 +698,7 @@ export const makeBotConnectorInboundDispatcher = (
         `Chat ${chat.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
       );
     }
-    const sessionId = chatSessionIdOf(chat);
-    const turn = yield* turnContext
-      .prepareTurnContext(bot.botId, sessionId, {
-        firstRun: false,
-      })
-      .pipe(
-        Effect.provideService(BotRepository.BotRepository, repository),
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.interrupt
-            : Effect.logWarning("Bot connector dispatch could not build the turn context", {
-                botId: bot.botId,
-                chatId: chat.chatId,
-                cause,
-              }).pipe(Effect.as(null)),
-        ),
-      );
-    if (turn === null) {
-      return refuse("The bot turn context could not be built.");
-    }
-    const text = [turn.preamble, turn.changeNote, connectorInboundTurnText(input.message)]
-      .filter((part): part is string => part !== null && part.trim().length > 0)
-      .join("\n\n");
+    const text = connectorInboundTurnText(input.message);
     const commandId = `bot-connector:${input.message.platform}:${input.account.accountId}:${input.message.eventId}`;
     const userMessageId = `bot-connector-message:${input.message.platform}:${input.account.accountId}:${input.message.eventId}`;
     const outcomeConsumerRef = {
@@ -1214,7 +1189,15 @@ interface PendingTurnContext {
   readonly tracker: BotTurnContextService.BotTurnContextTracker;
 }
 
+interface TurnMemoryBaseline {
+  readonly botId: string;
+  readonly content: string;
+  readonly revision: number;
+  readonly sessionId: string;
+}
+
 const PENDING_TURN_CONTEXT_LIMIT = 64;
+const TURN_MEMORY_BASELINE_LIMIT = 512;
 const THREAD_SESSION_LIMIT = 2048;
 
 /** Tracks provider sessions per thread with bounded memory, evicting the oldest thread entry. */
@@ -1605,7 +1588,10 @@ export const makeBotRunOutcomeDeliverers = (
     const accountId = outcome.consumerRef.accountId;
     const inboundEventId = outcome.consumerRef.inboundEventId;
     if (
-      (platform !== "telegram" && platform !== "lark") ||
+      (platform !== "telegram" &&
+        platform !== "lark" &&
+        platform !== "slack" &&
+        platform !== "discord") ||
       typeof accountId !== "string" ||
       accountId.length === 0 ||
       typeof inboundEventId !== "string" ||
@@ -2596,14 +2582,18 @@ const readDispatchedWorkerForThread = (
   database: BotPersistence.BotDatabase["Service"],
   botId: string,
   threadId: string,
-): Effect.Effect<{ readonly workerId: string; readonly itemId: string } | null> =>
+): Effect.Effect<{
+  readonly workerId: string;
+  readonly itemId: string;
+  readonly chatId: string;
+} | null> =>
   database
     .transaction(
       Effect.flatMap(
         SqlClient.SqlClient,
         (sql) =>
-          sql<{ readonly worker_id: string; readonly item_id: string }>`
-            SELECT worker_id, item_id
+          sql<{ readonly worker_id: string; readonly item_id: string; readonly chat_id: string }>`
+            SELECT worker_id, item_id, chat_id
             FROM bot_workers
             WHERE bot_id = ${botId} AND worker_thread_id = ${threadId}
             ORDER BY created_at DESC
@@ -2613,7 +2603,13 @@ const readDispatchedWorkerForThread = (
     )
     .pipe(
       Effect.map((rows) =>
-        rows[0] === undefined ? null : { workerId: rows[0].worker_id, itemId: rows[0].item_id },
+        rows[0] === undefined
+          ? null
+          : {
+              workerId: rows[0].worker_id,
+              itemId: rows[0].item_id,
+              chatId: rows[0].chat_id,
+            },
       ),
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
@@ -2678,6 +2674,39 @@ export const layerBotTurnContextHook: Layer.Layer<
         return next;
       });
 
+    const memoryBaselines = new Map<string, TurnMemoryBaseline>();
+    const memoryBaselineKey = (envId: string, threadId: string, runId: string): string =>
+      JSON.stringify([envId, threadId, runId]);
+    const rememberMemoryBaseline = (key: string, baseline: TurnMemoryBaseline): void => {
+      if (memoryBaselines.has(key)) return;
+      memoryBaselines.set(key, baseline);
+      while (memoryBaselines.size > TURN_MEMORY_BASELINE_LIMIT) {
+        const oldest = memoryBaselines.keys().next().value;
+        if (oldest === undefined) break;
+        memoryBaselines.delete(oldest);
+      }
+    };
+    const captureMemoryBaseline = (
+      botId: string,
+      input: BotUpstreamHooks.BotTurnContextHookInput,
+    ) =>
+      repository.readHomeFile(botId, BotTurnContextService.BOT_TURN_MEMORY_PATH).pipe(
+        Effect.map((file) => {
+          rememberMemoryBaseline(
+            memoryBaselineKey(String(environmentId), String(input.threadId), String(input.runId)),
+            {
+              botId,
+              content: file.content ?? "",
+              revision: file.revision,
+              sessionId: String(input.providerSessionId),
+            },
+          );
+        }),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.void,
+        ),
+      );
+
     const resolveTurnContext = Effect.fn("BotRuntimeLayer.resolveBotTurnContext")(function* (
       input: BotUpstreamHooks.BotTurnContextHookInput,
     ) {
@@ -2691,40 +2720,48 @@ export const layerBotTurnContextHook: Layer.Layer<
       if (Option.isNone(role)) return null;
       const threadRole = role.value;
       if (threadRole.kind === "work" && threadRole.state !== "bot_managed") return null;
+      yield* captureMemoryBaseline(threadRole.botId, input);
       const syntheticBotGreeting =
         "syntheticBotGreeting" in input &&
         (input as { readonly syntheticBotGreeting?: unknown }).syntheticBotGreeting === true;
       rememberThreadSession(input.threadId, String(input.providerSessionId));
-      if (threadRole.kind === "work" && input.isFreshSession) {
+      let recipientChatId =
+        threadRole.kind === "conversation" ? String(threadRole.chatId) : undefined;
+      const worker =
+        threadRole.kind === "work"
+          ? yield* readDispatchedWorkerForThread(database, threadRole.botId, String(input.threadId))
+          : null;
+      if (worker !== null) recipientChatId = worker.chatId;
+      if (threadRole.kind === "work" && input.isFreshSession && worker !== null) {
         // A dispatched worker does the task itself and reports through bot_worker_report; the
         // coordinator rules ("You are a coordinator") must never reach its thread.
-        const worker = yield* readDispatchedWorkerForThread(
-          database,
-          threadRole.botId,
-          String(input.threadId),
+        const workerBot = yield* repository.getBot(threadRole.botId);
+        const readWorkerHomeContent = Effect.fn("BotRuntimeLayer.readWorkerHomeContent")(function* (
+          homePath: string,
+        ) {
+          const memoryState = yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              BotMemoryState.readBotMemoryState(sql, threadRole.botId),
+            ),
+          );
+          const file = yield* repository.readHomeFile(threadRole.botId, homePath);
+          return file.content === null
+            ? null
+            : BotMemoryGuard.filterForgottenLines(file.content, memoryState.forgotten).content;
+        });
+        const soul = yield* readWorkerHomeContent(BotTurnContextService.BOT_TURN_SOUL_PATH).pipe(
+          Effect.orElseSucceed(() => null),
         );
-        if (worker !== null) {
-          const workerBot = yield* repository.getBot(threadRole.botId);
-          const soul = yield* repository
-            .readHomeFile(threadRole.botId, BotTurnContextService.BOT_TURN_SOUL_PATH)
-            .pipe(
-              Effect.map((file) => file.content),
-              Effect.orElseSucceed(() => null),
-            );
-          const memory = yield* repository
-            .readHomeFile(threadRole.botId, BotTurnContextService.BOT_TURN_MEMORY_PATH)
-            .pipe(
-              Effect.map((file) => file.content),
-              Effect.orElseSucceed(() => null),
-            );
-          return buildWorkerPreamble({
-            name: workerBot.name,
-            soul,
-            memory,
-            workerId: worker.workerId,
-            itemId: worker.itemId,
-          });
-        }
+        const memory = yield* readWorkerHomeContent(
+          BotTurnContextService.BOT_TURN_MEMORY_PATH,
+        ).pipe(Effect.orElseSucceed(() => null));
+        return buildWorkerPreamble({
+          name: workerBot.name,
+          soul,
+          memory,
+          workerId: worker.workerId,
+          itemId: worker.itemId,
+        });
       }
       if (
         threadRole.kind === "conversation" &&
@@ -2805,6 +2842,8 @@ export const layerBotTurnContextHook: Layer.Layer<
         botId: bot.botId,
         sessionId: String(input.providerSessionId),
         isFreshSession: input.isFreshSession,
+        machineId: String(environmentId),
+        ...(recipientChatId === undefined ? {} : { recipientChatId }),
         homeDirPath,
         kickoff: {
           pending: firstRunPending,
@@ -2851,6 +2890,485 @@ export const layerBotTurnContextHook: Layer.Layer<
         }
       },
     );
+
+    const settleTurnEndMemory = Effect.fn("BotRuntimeLayer.settleTurnEndMemory")(function* (
+      input: BotUpstreamHooks.BotTurnCompletedInput,
+    ) {
+      const roleResult = yield* Effect.result(
+        conversation.resolveThreadRole(input.environmentId, input.threadId),
+      );
+      if (roleResult._tag === "Failure") return;
+      const role = roleResult.success;
+      if (role.kind === "ordinary") return;
+      if (role.kind === "work" && role.control.state !== "bot_managed") return;
+      const botId =
+        role.kind === "conversation"
+          ? String(role.botId)
+          : role.control.state === "bot_managed"
+            ? String(role.control.botId)
+            : null;
+      if (botId === null) return;
+      const currentFile = yield* repository.readHomeFile(
+        botId,
+        BotTurnContextService.BOT_TURN_MEMORY_PATH,
+      );
+      const currentContent = currentFile.content ?? "";
+      const baselineKey = memoryBaselineKey(
+        String(input.environmentId),
+        String(input.threadId),
+        String(input.runId),
+      );
+      let baseline = memoryBaselines.get(baselineKey);
+      if (baseline === undefined) {
+        // A hook test or recovered turn can settle without a captured resolve baseline. Only an
+        // actual revision pair proves a memory edit happened in this turn; never guess from an
+        // unrelated seed.
+        const revisions = yield* repository
+          .listMemoryRevisions(botId, { path: BotTurnContextService.BOT_TURN_MEMORY_PATH })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+            ),
+          );
+        if (revisions === null) return;
+        const latest = revisions.at(-1);
+        const previous = revisions.at(-2);
+        if (
+          latest === undefined ||
+          previous === undefined ||
+          latest.revision !== currentFile.revision ||
+          latest.content !== currentContent ||
+          previous.content === currentContent
+        ) {
+          return;
+        }
+        baseline = {
+          botId,
+          content: previous.content,
+          revision: previous.revision,
+          sessionId: String(input.runId),
+        };
+      }
+      if (baseline.botId !== botId || baseline.content === currentContent) return;
+
+      const threadManagement = Option.getOrUndefined(
+        yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService),
+      );
+      const projection =
+        threadManagement === undefined
+          ? null
+          : yield* threadManagement
+              .getThreadProjection(input.threadId)
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+                ),
+              );
+      const run = projection?.runs.find(
+        (candidate) => String(candidate.id) === String(input.runId),
+      );
+      const userMessages =
+        projection === null
+          ? []
+          : projection.messages.filter(
+              (message) =>
+                message.role === "user" &&
+                ((run?.userMessageId !== undefined &&
+                  String(message.id) === String(run.userMessageId)) ||
+                  (message.runId !== undefined && String(message.runId) === String(input.runId))),
+            );
+      const primaryUser = userMessages[0];
+      let sourceKind: BotChatHistoryMirror.ChatHistorySource = primaryUser
+        ? localChatTurnSource(input, primaryUser)
+        : input.ownerTurn
+          ? "owner"
+          : "other";
+      if (sourceKind === "other" && primaryUser !== undefined) {
+        const id = String(primaryUser.id);
+        if (id.includes("bot-automation:")) sourceKind = "automation";
+        else if (id.includes("bot-connector:")) sourceKind = "connector";
+        else if (id.includes("bot-look-around:")) sourceKind = "look_around";
+        else if (id.includes("bot-tidy-up:")) sourceKind = "tidy_up";
+        else if (id.includes("bot-group-turn:")) sourceKind = "group";
+      }
+      if (role.kind === "work") sourceKind = "worker";
+
+      const outcomeRows = yield* database
+        .transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly consumer_kind: string;
+                readonly consumer_ref_json: string;
+              }>`
+              SELECT consumer_kind, consumer_ref_json
+              FROM bot_run_outcomes
+              WHERE bot_id = ${botId}
+                AND (root_run_id = ${String(input.runId)} OR answering_run_id = ${String(input.runId)})
+              ORDER BY updated_at DESC
+              LIMIT 1
+            `,
+          ),
+        )
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.succeed(
+                  [] as ReadonlyArray<{
+                    readonly consumer_kind: string;
+                    readonly consumer_ref_json: string;
+                  }>,
+                ),
+          ),
+        );
+      const outcomeRow = outcomeRows[0];
+      const outcomeRef = parsePayloadObject(outcomeRow?.consumer_ref_json ?? "{}") ?? {};
+      if (sourceKind === "other") {
+        switch (outcomeRow?.consumer_kind) {
+          case "connector":
+            sourceKind = "connector";
+            break;
+          case "automation":
+            sourceKind = "automation";
+            break;
+          case "look_around":
+            sourceKind = "look_around";
+            break;
+          case "group":
+            sourceKind = "group";
+            break;
+          default:
+            break;
+        }
+      }
+      const chat =
+        role.kind === "conversation"
+          ? (yield* repository
+              .listChats(botId)
+              .pipe(
+                Effect.orElseSucceed(() => [] as ReadonlyArray<BotRepository.ChatRecord>),
+              )).find((candidate) => candidate.chatId === String(role.chatId))
+          : undefined;
+      const chatMetadata = chat?.metadata ?? {};
+      if (sourceKind === "other") {
+        if (chatMetadata.proactiveKind === "look_around") sourceKind = "look_around";
+        else if (chatMetadata.proactiveKind === "tidy_up") sourceKind = "tidy_up";
+        else if (chat?.kind === "automation") sourceKind = "automation";
+        else if (chat?.kind === "external") sourceKind = "connector";
+        else if (chat?.kind === "group") sourceKind = "group";
+      }
+
+      const userTexts =
+        userMessages.length > 0
+          ? userMessages.map((message) => (typeof message.text === "string" ? message.text : ""))
+          : [typeof primaryUser?.text === "string" ? primaryUser.text : ""];
+      let connectorAsker: BotMemoryTurnAsker | undefined;
+      const connectorPlatform =
+        typeof outcomeRef.platform === "string" ? outcomeRef.platform : undefined;
+      if (sourceKind === "connector") {
+        const accountId =
+          typeof outcomeRef.accountId === "string" ? outcomeRef.accountId : undefined;
+        const inboundEventId =
+          typeof outcomeRef.inboundEventId === "string" ? outcomeRef.inboundEventId : undefined;
+        if (
+          connectorPlatform !== undefined &&
+          accountId !== undefined &&
+          inboundEventId !== undefined
+        ) {
+          const eventRows = yield* database
+            .transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{ readonly message_json: string }>`
+                  SELECT message_json
+                  FROM bot_connector_inbound_events
+                  WHERE platform = ${connectorPlatform}
+                    AND account_id = ${accountId}
+                    AND event_id = ${inboundEventId}
+                  LIMIT 1
+                `,
+              ),
+            )
+            .pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Effect.succeed([] as ReadonlyArray<{ readonly message_json: string }>),
+              ),
+            );
+          const event = parsePayloadObject(eventRows[0]?.message_json ?? "{}") ?? {};
+          const sender =
+            typeof event.sender === "object" &&
+            event.sender !== null &&
+            !Array.isArray(event.sender)
+              ? (event.sender as Record<string, unknown>)
+              : null;
+          const origin =
+            typeof event.origin === "object" &&
+            event.origin !== null &&
+            !Array.isArray(event.origin)
+              ? (event.origin as Record<string, unknown>)
+              : null;
+          const name =
+            typeof sender?.displayName === "string"
+              ? sender.displayName
+              : typeof sender?.username === "string"
+                ? sender.username
+                : undefined;
+          const userId = typeof sender?.senderId === "string" ? sender.senderId : undefined;
+          const placeId = typeof origin?.chatId === "string" ? origin.chatId : undefined;
+          connectorAsker = {
+            source: connectorPlatform,
+            ...(name === undefined ? {} : { name }),
+            ...(userId === undefined ? {} : { userId }),
+            ...(placeId === undefined ? {} : { placeId }),
+          };
+        }
+        if (connectorAsker === undefined) {
+          const rawText = userTexts.join("\n");
+          const platformMatch = /Inbound ([a-z]+) message for this bot\./i.exec(rawText);
+          const senderMatch = /Sender: (.+?) \(([^)]+)\)\./.exec(rawText);
+          const originMatch = /Origin chat: ([^;,\n]+)/.exec(rawText);
+          const platform = connectorPlatform ?? platformMatch?.[1]?.toLowerCase();
+          if (platform !== undefined || senderMatch !== null || originMatch !== null) {
+            const name = senderMatch?.[1]?.trim();
+            const userId = senderMatch?.[2]?.trim();
+            const placeId = originMatch?.[1]?.trim();
+            connectorAsker = {
+              source: platform ?? "connector",
+              ...(name === undefined || name.length === 0 ? {} : { name }),
+              ...(userId === undefined || userId.length === 0 ? {} : { userId }),
+              ...(placeId === undefined || placeId.length === 0 ? {} : { placeId }),
+            };
+          }
+        }
+        if (connectorAsker === undefined && connectorPlatform !== undefined) {
+          connectorAsker = { source: connectorPlatform };
+        }
+      }
+      let automationName: string | null = null;
+      if (sourceKind === "automation") {
+        const automationId =
+          typeof outcomeRef.automationId === "string" ? outcomeRef.automationId : undefined;
+        if (automationId !== undefined) {
+          const rows = yield* database
+            .transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{ readonly name: string }>`
+                  SELECT name
+                  FROM automations
+                  WHERE automation_id = ${automationId} AND bot_id = ${botId}
+                  LIMIT 1
+                `,
+              ),
+            )
+            .pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Effect.succeed([] as ReadonlyArray<{ readonly name: string }>),
+              ),
+            );
+          const name = rows[0]?.name?.trim() ?? "";
+          if (name.length > 0) automationName = name;
+        }
+      }
+
+      const sessionId = baseline.sessionId;
+      const source: BotMemoryWriteSource =
+        sourceKind === "owner"
+          ? { kind: "agent", sessionId }
+          : sourceKind === "connector"
+            ? { kind: "connector", sessionId }
+            : sourceKind === "automation"
+              ? {
+                  kind: "automation",
+                  sessionId,
+                  ...(automationName === null ? {} : { automationName }),
+                }
+              : sourceKind === "worker"
+                ? { kind: "worker", sessionId }
+                : sourceKind === "tidy_up"
+                  ? { kind: "tidy_up", sessionId }
+                  : sourceKind === "look_around"
+                    ? { kind: "system", sessionId, label: "Look around" }
+                    : sourceKind === "system"
+                      ? { kind: "system", sessionId }
+                      : { kind: "agent", sessionId };
+      const messages: ReadonlyArray<BotMemoryTurnMessage> = userTexts.map((text) => ({
+        role: "user" as const,
+        text,
+        ...(sourceKind === "owner" ? {} : { origin: sourceKind }),
+        ...(connectorAsker === undefined ? {} : { asker: connectorAsker }),
+        ...(automationName === null ? {} : { automationName }),
+      }));
+      const nowMillis = DateTime.toEpochMillis(yield* DateTime.now);
+      const localMachineId = String(environmentId);
+      // A model memory edit has already advanced MEMORY.md, so the pre-turn baseline travels into
+      // this single transaction together with the guard state, authority route, version check and
+      // write/intent. That mirrors commitTurnEndMemory's atomicity without accepting a reset.
+      const settlement = yield* database
+        .transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const current = yield* repository.readHomeFile(
+              botId,
+              BotTurnContextService.BOT_TURN_MEMORY_PATH,
+            );
+            const currentNow = current.content ?? "";
+            if (currentNow === baseline.content) {
+              return { kind: "unchanged" as const };
+            }
+            const memoryState = yield* BotMemoryState.readBotMemoryState(sql, botId);
+            const applied = applyTurnEndMemory({
+              before: baseline.content,
+              after: currentNow,
+              messages,
+              source,
+              now: nowMillis,
+              forgotten: memoryState.forgotten,
+              tidyUpRemoved: memoryState.tidyUpRemoved,
+            });
+            if (applied.content === currentNow) {
+              return { kind: "unchanged" as const };
+            }
+            const route = yield* BotHomeAuthorityClient.resolveRemoteHomePeerContext(sql, {
+              botId,
+              localMachineId,
+            });
+            if (route.kind === "unmigrated") {
+              return {
+                kind: "skipped" as const,
+                reason: "unmigrated_home",
+                detail: "this bot store cannot prove which machine may write Home",
+              };
+            }
+            const baseVersion = current.revision;
+            const clientRequestId = `turn-end:${botId}:${String(input.runId)}:${baseVersion}`;
+            if (route.kind === "local") {
+              const written = yield* repository.writeHomeFile({
+                botId,
+                path: BotTurnContextService.BOT_TURN_MEMORY_PATH,
+                content: applied.content,
+                baseVersion,
+                clientRequestId,
+              });
+              return { kind: "local" as const, content: written.content };
+            }
+            const switchId = route.activeSwitchId?.trim() ?? "";
+            if (switchId.length === 0) {
+              return {
+                kind: "skipped" as const,
+                reason: "no_switch_fence",
+                detail: `Home machine ${route.homeMachineId} cannot accept an unfenced write`,
+              };
+            }
+            const intent = yield* BotHomeWriteIntent.recordBotHomeWriteIntent(sql, {
+              botId,
+              path: BotTurnContextService.BOT_TURN_MEMORY_PATH,
+              baseVersion,
+              content: applied.content,
+              clientRequestId,
+              executionEnvironmentId: localMachineId,
+              executionEpoch: route.activeEpoch,
+              source: "local",
+            });
+            return {
+              kind: "remote" as const,
+              intent,
+              homeMachineId: route.homeMachineId,
+              executionEpoch: route.activeEpoch,
+              switchId,
+            };
+          }),
+        )
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Turn-end memory transaction failed; no local fallback", {
+                  botId,
+                  runId: String(input.runId),
+                  cause,
+                }).pipe(Effect.as({ kind: "failed" as const })),
+          ),
+        );
+      if (settlement.kind === "unchanged" || settlement.kind === "failed") return;
+      if (settlement.kind === "skipped") {
+        yield* Effect.logWarning("Turn-end memory was skipped by the Home authority fence", {
+          botId,
+          runId: String(input.runId),
+          reason: settlement.reason,
+          detail: settlement.detail,
+        });
+        return;
+      }
+      if (settlement.kind === "local") {
+        yield* snapshot
+          .syncFile(botId, BotTurnContextService.BOT_TURN_MEMORY_PATH, settlement.content)
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Turn-end memory snapshot sync failed", { botId, cause }),
+            ),
+          );
+        return;
+      }
+      const { intent, homeMachineId, executionEpoch, switchId } = settlement;
+      if (intent.status === "committed") return;
+      if (intent.status !== "pending") {
+        yield* Effect.logWarning("Turn-end memory write intent is already closed", {
+          botId,
+          runId: String(input.runId),
+          status: intent.status,
+        });
+        return;
+      }
+      const delivered = yield* BotHomeWriteIntentDelivery.deliverHomeWriteIntentAttempt({
+        database,
+        intent,
+        homeMachineId,
+        executionEpoch,
+        switchId,
+        localMachineId,
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+        ),
+      );
+      if (delivered === null) {
+        yield* Effect.logWarning("Turn-end memory write intent delivery failed", {
+          botId,
+          runId: String(input.runId),
+          intentId: intent.intentId,
+        });
+        return;
+      }
+      if (delivered.status !== "committed") {
+        yield* Effect.logWarning("Turn-end memory write intent was not committed by Home", {
+          botId,
+          runId: String(input.runId),
+          intentId: intent.intentId,
+          status: delivered.status,
+        });
+        return;
+      }
+      yield* snapshot
+        .syncFile(botId, BotTurnContextService.BOT_TURN_MEMORY_PATH, intent.content)
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Turn-end memory snapshot sync failed", { botId, cause }),
+          ),
+        );
+    });
 
     const onTurnCompleted = Effect.fn("BotRuntimeLayer.onBotTurnCompleted")(function* (
       input: BotUpstreamHooks.BotTurnCompletedInput,
@@ -2911,6 +3429,17 @@ export const layerBotTurnContextHook: Layer.Layer<
           ),
         },
         input,
+      );
+      yield* settleTurnEndMemory(input).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Bot turn-end memory settlement failed", {
+                threadId: input.threadId,
+                runId: input.runId,
+                cause,
+              }),
+        ),
       );
       const runOutcomes = yield* Effect.serviceOption(BotRunOutcomeService.BotRunOutcomeService);
       if (Option.isNone(runOutcomes)) return;
@@ -4916,9 +5445,15 @@ const layerEnabledRuntime = (
         Layer.provide(BotService.layer),
       );
 
-      const layerServices = Layer.mergeAll(
+      const projectStore = Option.getOrUndefined(
+        yield* Effect.serviceOption(ProjectStore.ProjectStoreV2),
+      );
+      const providerRegistry = Option.getOrUndefined(
+        yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry),
+      );
+
+      const layerBaseServices = Layer.mergeAll(
         layerBotMaintenanceGate,
-        BotTurnContextService.layer,
         BotService.layer,
         BotAnswerService.layer,
         layerConversationService,
@@ -4926,7 +5461,7 @@ const layerEnabledRuntime = (
         layerOutboxSchema,
         BotRunOutcomeService.layer,
         layerMcpService,
-        LocalConnectorHostService.layer,
+        LocalConnectorHostService.layerWithOptions(options.connectorOptions ?? {}),
         BotGroupService.layer,
         BotPrWatchBridge.layer,
         BotBackupService.layer,
@@ -4936,13 +5471,155 @@ const layerEnabledRuntime = (
 
       // Handoff orchestrates threads, workers and chat handovers, so it reads the bot
       // services, control store and repository on the same shared connection.
-      return BotHandoffService.layer.pipe(
-        Layer.provideMerge(layerServices),
+      const layerHandoff = BotHandoffService.layer.pipe(
+        Layer.provideMerge(layerBaseServices),
         Layer.provideMerge(layerStorage),
         Layer.provideMerge(BotRepository.layer),
         Layer.provideMerge(layerDatabase),
         Layer.provide(layerSqlClient),
       );
+
+      // The turn context reads the same authority-scoped stores as the rest of the runtime:
+      // items/chats from the repository, workers from handoff, connected apps from the
+      // connector host, own skills from Home and project skills from the linked workspaces.
+      const layerTurnContext = Layer.unwrap(
+        Effect.gen(function* () {
+          const database = yield* BotPersistence.BotDatabase;
+          const repository = yield* BotRepository.BotRepository;
+          const handoff = yield* BotHandoffService.BotHandoffService;
+          const connectorHost = yield* LocalConnectorHostService.LocalConnectorHostService;
+          const ownSkillPaths = Effect.fn("BotRuntimeLayer.readOwnTurnContextSkills")(function* (
+            botId: string,
+          ) {
+            const rows = yield* database
+              .transaction(
+                Effect.flatMap(
+                  SqlClient.SqlClient,
+                  (sql) =>
+                    sql<{ readonly path: string }>`
+                        SELECT path
+                        FROM bot_home_files
+                        WHERE bot_id = ${botId}
+                          AND path LIKE 'skills/%'
+                          AND lower(path) LIKE '%/skill.md'
+                        ORDER BY path ASC
+                      `,
+                ),
+              )
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new BotTurnContextReaderError({
+                      operation: "readSkills",
+                      cause,
+                    }),
+                ),
+              );
+            return rows.map((row) => row.path);
+          });
+          const linkedProjectSkills = Effect.fn("BotRuntimeLayer.readLinkedProjectSkills")(
+            function* (botId: string) {
+              if (projectStore === undefined || providerRegistry === undefined) return [];
+              const bot = yield* repository
+                .getBot(botId)
+                .pipe(
+                  Effect.catchCause((cause) =>
+                    Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+                  ),
+                );
+              if (bot === null) return [];
+              const projectIds = [
+                ...new Set(
+                  bot.projectBindings
+                    .map((binding) => binding.projectId.trim())
+                    .filter((projectId) => projectId.length > 0),
+                ),
+              ];
+              if (projectIds.length === 0) return [];
+              const projects = yield* Effect.forEach(
+                projectIds,
+                (projectId) =>
+                  projectStore.get(ProjectId.make(projectId)).pipe(
+                    Effect.catchCause((cause) =>
+                      Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeedNone,
+                    ),
+                    Effect.map(Option.getOrUndefined),
+                  ),
+                { concurrency: "unbounded" },
+              );
+              const workspaceRoots = [
+                ...new Set(
+                  projects.flatMap((project) =>
+                    project !== undefined &&
+                    project !== null &&
+                    project.workspaceRoot.trim().length > 0
+                      ? [project.workspaceRoot]
+                      : [],
+                  ),
+                ),
+              ];
+              if (workspaceRoots.length === 0) return [];
+              const providers = yield* providerRegistry.getProviders.pipe(
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause)
+                    ? Effect.interrupt
+                    : Effect.succeed([] as ReadonlyArray<never>),
+                ),
+              );
+              const skills: BotTurnContextSkill[] = [];
+              for (const provider of providers) {
+                if (!provider.enabled) continue;
+                for (const root of workspaceRoots) {
+                  const snapshot = provider.workspaceSnapshots?.find(
+                    (candidate) => candidate.cwd === root,
+                  );
+                  if (snapshot === undefined) continue;
+                  for (const skill of snapshot.skills) {
+                    if (!skill.enabled) continue;
+                    const scope = skill.scope?.trim().toLowerCase() ?? "";
+                    if (scope.length > 0 && !PROJECT_SKILL_SCOPES.has(scope)) continue;
+                    skills.push({ name: skill.name, source: "project" });
+                  }
+                }
+              }
+              return skills;
+            },
+          );
+          const listSkills = Effect.fn("BotRuntimeLayer.listTurnContextSkills")(function* (
+            botId: string,
+          ) {
+            const own = yield* ownSkillPaths(botId);
+            const project = yield* linkedProjectSkills(botId);
+            return [...own, ...project];
+          });
+          const reader = makeBotTurnContextReader({
+            repository,
+            listWorkers: (botId) =>
+              handoff
+                .listWorkers({ botId })
+                .pipe(
+                  Effect.mapError(
+                    (cause) => new BotTurnContextReaderError({ operation: "readWorkers", cause }),
+                  ),
+                ),
+            listChatAccounts: (botId) =>
+              connectorHost
+                .listAccounts({ botId, activeOnly: true })
+                .pipe(
+                  Effect.mapError(
+                    (cause) => new BotTurnContextReaderError({ operation: "readChatApps", cause }),
+                  ),
+                ),
+            listSkills,
+          });
+          return BotTurnContextService.layerWithOptions({
+            reader,
+            queryTimeoutMs: BOT_TURN_CONTEXT_LIMITS.queryTimeoutMs,
+          });
+        }),
+      ).pipe(Layer.provideMerge(layerHandoff));
+
+      return layerTurnContext;
     }),
   );
 
@@ -5618,7 +6295,6 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
   const runOutcomes = yield* BotRunOutcomeService.BotRunOutcomeService;
   const botGroups = yield* BotGroupService.BotGroupService;
   const botConversation = yield* BotConversationService.BotConversationService;
-  const turnContext = yield* BotTurnContextService.BotTurnContextService;
   const connectorHost = Option.getOrUndefined(
     yield* Effect.serviceOption(LocalConnectorHostService.LocalConnectorHostService),
   );
@@ -6150,18 +6826,6 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
         }
         return { kind: "target", threadId: bound.value.threadId, text };
       }
-      const turn = yield* turnContext
-        .prepareTurnContext(action.botId, chatSessionIdOf(selectedChat), { firstRun: false })
-        .pipe(
-          Effect.provideService(BotRepository.BotRepository, repository),
-          Effect.orElseSucceed(() => null),
-        );
-      if (turn === null) {
-        return {
-          kind: "rejected",
-          reason: `Worker report chat ${selectedChat.chatId} could not build a turn context.`,
-        };
-      }
       return { kind: "target", threadId: bound.value.threadId, text };
     }
     if (action.commandType === BotService.BOT_FIRST_GREETING_COMMAND_TYPE) {
@@ -6243,26 +6907,6 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
           threadId: bound.value.threadId,
         });
         if (freshness.kind !== "sendable") return freshness;
-        const turn = yield* turnContext
-          .prepareTurnContext(action.botId, chatSessionIdOf(home), { firstRun: true })
-          .pipe(
-            Effect.provideService(BotRepository.BotRepository, repository),
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause)
-                ? Effect.interrupt
-                : Effect.logWarning("Bot outbox could not build the first greeting turn context", {
-                    botId: action.botId,
-                    chatId: home.chatId,
-                    cause,
-                  }).pipe(Effect.as(null)),
-            ),
-          );
-        if (turn === null) {
-          return {
-            kind: "retry",
-            reason: `Home chat ${home.chatId} could not build a turn context yet.`,
-          };
-        }
       }
       const kickoffRows = yield* database
         .transaction(
@@ -7991,7 +8635,6 @@ export const makeBotLookAroundDispatcher = (options: {
     database,
     repository,
     botConversation,
-    turnContext,
     coordinatorTurnServices,
     threadManagement,
     threadControl,
@@ -8029,15 +8672,7 @@ export const makeBotLookAroundDispatcher = (options: {
         const activeChat = yield* botConversation
           .ensureProactiveChat(bot.botId, "look_around")
           .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-        const turn = yield* turnContext
-          .prepareTurnContext(bot.botId, chatSessionIdOf(activeChat), { firstRun: false })
-          .pipe(
-            Effect.provideService(BotRepository.BotRepository, repository),
-            Effect.mapError((cause) => dispatchError(errorMessageOf(cause))),
-          );
-        const text = [turn.preamble, turn.changeNote, input.prompt]
-          .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
-          .join("\n\n");
+        const text = input.prompt;
         const commandId = `bot-look-around:${input.runId}`;
         const forwarded = yield* executeBotTurnWithServices(
           coordinatorTurnServices,
@@ -8089,15 +8724,7 @@ export const makeBotLookAroundDispatcher = (options: {
           `Chat ${activeChat.chatId} is bound to thread ${threadId} on another environment.`,
         );
       }
-      const turn = yield* turnContext
-        .prepareTurnContext(bot.botId, chatSessionIdOf(activeChat), { firstRun: false })
-        .pipe(
-          Effect.provideService(BotRepository.BotRepository, repository),
-          Effect.mapError((cause) => dispatchError(errorMessageOf(cause))),
-        );
-      const text = [turn.preamble, turn.changeNote, input.prompt]
-        .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
-        .join("\n\n");
+      const text = input.prompt;
       const commandId = `bot-look-around:${input.runId}`;
       const userMessageId = `bot-look-around-message:${input.runId}`;
       const outcomeInput = {
@@ -8233,9 +8860,14 @@ export const layerServerIntegrations: Layer.Layer<
       runOutcomes,
     });
 
-    const connectorHost = yield* LocalConnectorHostService.makeLocalConnectorHost(database, {
-      dispatchInboundEvent: dispatchConnectorInbound,
-    });
+    const connectorHost = yield* LocalConnectorHostService.LocalConnectorHostService;
+    yield* connectorHost
+      .configureInboundDispatcher(dispatchConnectorInbound)
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Connector connections could not be reconciled", { cause }),
+        ),
+      );
     const connectorTickContext = Context.add(
       tickContext,
       LocalConnectorHostService.LocalConnectorHostService,
@@ -8266,23 +8898,12 @@ export const layerServerIntegrations: Layer.Layer<
             );
           }
           const chat = target.chat;
-          const sessionId = chatSessionIdOf(chat);
-          const turn = yield* turnContext
-            .prepareTurnContext(bot.botId, sessionId, {
-              firstRun: false,
-            })
-            .pipe(
-              Effect.provideService(BotRepository.BotRepository, repository),
-              Effect.mapError((cause) => dispatchError(errorMessageOf(cause))),
-            );
           const prompt =
             typeof input.automation.config.prompt === "string" &&
             input.automation.config.prompt.trim().length > 0
               ? input.automation.config.prompt.trim()
               : input.automation.name;
-          const text = [turn.preamble, turn.changeNote, prompt]
-            .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
-            .join("\n\n");
+          const text = prompt;
           const commandId = `bot-automation:${input.run.runId}`;
           const userMessageId = `bot-automation-message:${input.run.runId}`;
           const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId).pipe(

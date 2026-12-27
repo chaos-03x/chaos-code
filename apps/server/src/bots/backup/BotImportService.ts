@@ -9,8 +9,18 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { isKnownTimeZone, isValidAutomationSchedule } from "../automations/scheduleParsing.ts";
+import {
+  isBotMemoryStatePath,
+  BOT_MEMORY_STATE_PATH,
+  decodeBotMemoryState,
+  emptyBotMemoryState,
+  readBotMemoryState,
+  type BotMemoryState,
+} from "../memory/memoryState.ts";
+import { checkBotMemoryWrite, memoryWriteViolationDetail } from "../memory/memoryWriteGuard.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import type * as BotRepositoryStore from "../store/BotRepository.ts";
 
@@ -461,6 +471,14 @@ const scanDirectory = async (
         });
         continue;
       }
+      if (entry.name.startsWith(".")) {
+        state.excluded.push({
+          path: `${relativePath}/`,
+          category: "unsupported",
+          reason: "Hidden folders stay behind.",
+        });
+        continue;
+      }
       await scanDirectory(state, absolutePath, [...relativeParts, entry.name], depth + 1);
       continue;
     }
@@ -485,6 +503,14 @@ const scanDirectory = async (
         path: relativePath,
         category: "model_config",
         reason: "Model settings stay behind.",
+      });
+      continue;
+    }
+    if (entry.name.startsWith(".")) {
+      state.excluded.push({
+        path: relativePath,
+        category: "unsupported",
+        reason: "Hidden files stay behind.",
       });
       continue;
     }
@@ -654,6 +680,9 @@ const importedFileRequestId = (
   `${BOT_IMPORT_REQUEST_PREFIX}${botId}:${importSourceDigest(sourceDir, item.id)}:${item.sha256}:${revisionSuffix}`;
 
 const importPathViolation = (path: string): string | null => {
+  if (isBotMemoryStatePath(path)) {
+    return "is reserved for internal bot memory state";
+  }
   if (path.length === 0 || path.length > 1024) {
     return "must be a non-empty relative path under 1024 characters";
   }
@@ -671,6 +700,31 @@ const importPathViolation = (path: string): string | null => {
   }
   return null;
 };
+
+/**
+ * Reads the memory guard state on the same transaction connection that will commit the import,
+ * so a concurrent forget or tidy-up commit cannot be missed between validation and write.
+ */
+const readTargetMemoryState = Effect.fn("BotImportService.readTargetMemoryState")(function* (
+  botRepo: BotRepositoryStore.BotRepository["Service"],
+  botId: string,
+): Effect.fn.Return<BotMemoryState, BotImportError | BotRepositoryStore.BotRepositoryError> {
+  const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
+  if (Option.isSome(sql)) {
+    return yield* readBotMemoryState(sql.value, botId).pipe(
+      Effect.mapError(
+        (cause) =>
+          new BotImportError({
+            operation: "applyImportPlan",
+            detail: `Could not read the target Bot's memory guard state: ${errorMessage(cause)}`,
+          }),
+      ),
+    );
+  }
+  const stateFile = yield* botRepo.readHomeFile(botId, BOT_MEMORY_STATE_PATH);
+  if (stateFile.content === null) return emptyBotMemoryState();
+  return decodeBotMemoryState(stateFile.content) ?? emptyBotMemoryState();
+});
 
 const verifyImportSourceDir = (sourceDir: string): Effect.Effect<void, BotImportError> =>
   sourceDir.trim().length === 0
@@ -735,7 +789,7 @@ export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(fun
 
   // Stage, pre-read and apply in one transaction so pre-reads cannot race the writes they authorize.
   yield* verifyImportSourceDir(plan.sourceDir);
-  const outcome = yield* options.botRepo.transaction(
+  const transaction = options.botRepo.transaction(
     "applyImportPlan",
     Effect.gen(function* () {
       yield* options.botRepo.getBot(botId);
@@ -744,6 +798,7 @@ export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(fun
           (automation) => automation.automationId,
         ),
       );
+      const memoryState = yield* readTargetMemoryState(options.botRepo, botId);
       const nowMillis = DateTime.toEpochMillis(yield* DateTime.now);
       const staged: Array<StagedImportWrite> = [];
 
@@ -817,17 +872,36 @@ export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(fun
         }
 
         const current = yield* options.botRepo.readHomeFile(botId, item.targetPath);
-        if (current.content === null) {
-          staged.push({
-            kind: "file",
-            item,
-            status: "imported",
-            baseVersion: 0,
-            clientRequestId: importedFileRequestId(botId, plan.sourceDir, item, 1),
+        const guarded = checkBotMemoryWrite({
+          path: item.targetPath,
+          beforeContent: current.content ?? "",
+          content: item.content,
+          state: memoryState,
+          now: nowMillis,
+          // Imported files are external content, not an owner edit or an authorized undo.
+          sourceKind: "system",
+        });
+        if (!guarded.allowed) {
+          const detail = memoryWriteViolationDetail(guarded.violation);
+          skipped.push({
+            id: item.id,
+            kind: item.kind,
+            reason: "user_edited",
+            detail,
           });
+          warnings.push(
+            `${item.targetPath}: import skipped because protected memory would not be preserved (${detail}).`,
+          );
           continue;
         }
-        if (current.content === item.content) {
+        let status: "imported" | "updated";
+        let baseVersion: number;
+        let nextRevision: number;
+        if (current.content === null) {
+          status = "imported";
+          baseVersion = 0;
+          nextRevision = 1;
+        } else if (current.content === item.content) {
           skipped.push({
             id: item.id,
             kind: item.kind,
@@ -835,44 +909,48 @@ export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(fun
             detail: "File content already matches the imported source.",
           });
           continue;
-        }
-        // The previously imported revision is what a re-import may safely replace. Anything else
-        // means the owner edited the file, and their edit wins over the incoming source.
-        const revisions = yield* options.botRepo.listMemoryRevisions(botId, {
-          path: item.targetPath,
-        });
-        let latestImport: (typeof revisions)[number] | undefined;
-        for (let index = revisions.length - 1; index >= 0; index -= 1) {
-          const revision = revisions[index];
-          if (revision?.clientRequestId?.startsWith(BOT_IMPORT_REQUEST_PREFIX)) {
-            latestImport = revision;
-            break;
+        } else {
+          // The previously imported revision is what a re-import may safely replace. Anything else
+          // means the owner edited the file, and their edit wins over the incoming source.
+          const revisions = yield* options.botRepo.listMemoryRevisions(botId, {
+            path: item.targetPath,
+          });
+          let latestImport: (typeof revisions)[number] | undefined;
+          for (let index = revisions.length - 1; index >= 0; index -= 1) {
+            const revision = revisions[index];
+            if (revision?.clientRequestId?.startsWith(BOT_IMPORT_REQUEST_PREFIX)) {
+              latestImport = revision;
+              break;
+            }
           }
-        }
-        if (latestImport === undefined) {
-          skipped.push({
-            id: item.id,
-            kind: item.kind,
-            reason: "already_present",
-            detail: "A file already exists at this path and was not created by import.",
-          });
-          continue;
-        }
-        if (latestImport.content !== current.content) {
-          skipped.push({
-            id: item.id,
-            kind: item.kind,
-            reason: "user_edited",
-            detail: "The imported file was edited after import and will not be overwritten.",
-          });
-          continue;
+          if (latestImport === undefined) {
+            skipped.push({
+              id: item.id,
+              kind: item.kind,
+              reason: "already_present",
+              detail: "A file already exists at this path and was not created by import.",
+            });
+            continue;
+          }
+          if (latestImport.content !== current.content) {
+            skipped.push({
+              id: item.id,
+              kind: item.kind,
+              reason: "user_edited",
+              detail: "The imported file was edited after import and will not be overwritten.",
+            });
+            continue;
+          }
+          status = "updated";
+          baseVersion = current.revision;
+          nextRevision = current.revision + 1;
         }
         staged.push({
           kind: "file",
           item,
-          status: "updated",
-          baseVersion: current.revision,
-          clientRequestId: importedFileRequestId(botId, plan.sourceDir, item, current.revision + 1),
+          status,
+          baseVersion,
+          clientRequestId: importedFileRequestId(botId, plan.sourceDir, item, nextRevision),
         });
       }
 
@@ -939,6 +1017,15 @@ export const applyImportPlan = Effect.fn("BotImportService.applyImportPlan")(fun
         if (options.onApplyItem !== undefined) yield* options.onApplyItem(write.item);
       }
       return { applied: committed, staged };
+    }),
+  );
+  const outcome = yield* transaction.pipe(
+    Effect.catch((cause) => {
+      const importError =
+        cause._tag === "BotRepositoryStorageError" && isBotImportError(cause.cause)
+          ? cause.cause
+          : null;
+      return Effect.fail(importError ?? cause);
     }),
   );
 

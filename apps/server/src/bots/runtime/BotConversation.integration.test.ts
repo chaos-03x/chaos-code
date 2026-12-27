@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
   EnvironmentId,
+  EventId,
   MessageId,
   ProviderSessionId,
   ProviderThreadId,
@@ -36,8 +37,10 @@ import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import { BOT_TEMPLATE_SKILL_TEXT } from "../catalog/botTemplateSkills.ts";
 import { BOT_FIRST_RUN_RULES } from "../catalog/botPreamble.ts";
 import { BOT_CREATED_KICKOFF } from "../catalog/botTemplates.ts";
+import * as LocalConnectorHostService from "../connectors/LocalConnectorHostService.ts";
 import * as ThreadControlStore from "../control/ThreadControlStore.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
+import * as BotMemoryState from "../memory/memoryState.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
@@ -53,6 +56,7 @@ import * as BotTurnContextService from "./BotTurnContextService.ts";
 import * as BotUpstreamHooks from "./BotUpstreamHooks.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistryMock from "../../provider/testUtils/providerRegistryMock.ts";
+import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
@@ -137,7 +141,12 @@ const callTool = (
       );
   });
 
-const layerConversationRuntime = (stateDir: string) => {
+const layerConversationRuntime = (
+  stateDir: string,
+  options: {
+    readonly provider?: typeof provider | undefined;
+  } = {},
+) => {
   const base = McpToolkitSupport.makeMcpTestBaseLayer({
     prefix: "t3-bot-conversation-",
     environmentDescriptor: {
@@ -147,7 +156,7 @@ const layerConversationRuntime = (stateDir: string) => {
       serverVersion: "0.0.0",
       capabilities: { repositoryIdentity: false },
     },
-    providerRegistry: ProviderRegistryMock.layer([provider]),
+    providerRegistry: ProviderRegistryMock.layer([options.provider ?? provider]),
     settings: {
       providerInstances: {
         [providerInstanceId]: { driver: "codex", enabled: true, config: {} },
@@ -344,13 +353,124 @@ const withScriptedModelRuntime = <A, E>(
 
 const withConversationRuntime = <A, E>(
   use: (stateDir: string) => Effect.Effect<A, E, ConversationServices>,
+  options: {
+    readonly provider?: typeof provider | undefined;
+  } = {},
 ): Effect.Effect<A, E | PlatformError.PlatformError> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-conversation-" });
     return yield* use(stateDir).pipe(
-      Effect.provide(layerConversationRuntime(stateDir).pipe(Layer.orDie)),
+      Effect.provide(layerConversationRuntime(stateDir, options).pipe(Layer.orDie)),
+      Effect.ensuring(cleanupStateDir(stateDir)),
+      Effect.provideService(Path.Path, path),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+
+const makeTurnMemoryApp = (
+  stateDir: string,
+  options: {
+    readonly threads: ThreadManagementService.ThreadManagementService["Service"];
+    readonly peerLinks?: Pick<PeerLinks.PeerLinks["Service"], "resolve"> | undefined;
+  },
+) => {
+  const runtime = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
+    Layer.orDie,
+    Layer.provide(NodeServices.layer),
+  );
+  const environment = Layer.succeed(
+    ServerEnvironment.ServerEnvironment,
+    ServerEnvironment.ServerEnvironment.of({
+      getEnvironmentId: Effect.succeed(environmentId),
+      getDescriptor: Effect.succeed({
+        environmentId,
+        label: "Turn memory bot",
+        platform: { os: "darwin", arch: "arm64" },
+        serverVersion: "test",
+        capabilities: {},
+      } as never),
+    }),
+  );
+  const threads = Layer.succeed(ThreadManagementService.ThreadManagementService, options.threads);
+  let launched = 0;
+  const launch = Layer.succeed(
+    ThreadLaunchService.ThreadLaunchService,
+    ThreadLaunchService.ThreadLaunchService.of({
+      launch: () =>
+        Effect.sync(() => {
+          launched += 1;
+          return {
+            threadId: ThreadId.make(`thread:turn-memory-${launched}`),
+            projection: {} as never,
+            resumed: false,
+          };
+        }),
+      checkWorktreeBase: () => Effect.void,
+      isNonGitProject: () => Effect.succeed(false),
+      childWorktreeRepositories: () => Effect.undefined,
+      resolveClientWorkspaceStrategy: () => Effect.succeed({ type: "root" }),
+      retryPreparation: () => Effect.die(new Error("unused")),
+      prepareRun: () => Effect.void,
+    } as unknown as ThreadLaunchService.ThreadLaunchService["Service"]),
+  );
+  const folders = Layer.succeed(
+    ManagedProjectFolders.ManagedProjectFolders,
+    ManagedProjectFolders.ManagedProjectFolders.of({
+      scratchRoot: Effect.succeedSome("/tmp/turn-memory-scratch"),
+      settledScratchRoot: Effect.succeedSome("/tmp/turn-memory-scratch"),
+      relocateScratchProject: Effect.void,
+      ensureScratchProject: Effect.succeed({
+        projectId: ProjectId.make("project:turn-memory-test"),
+      }),
+      isScratchProject: () => Effect.succeed(true),
+      folderForThread: () => Effect.succeedNone,
+      namedProjectsRoot: "/tmp/turn-memory-projects",
+      createNamedProject: () => Effect.die(new Error("unused")),
+    } as never),
+  );
+  const scheduler = Layer.succeed(
+    Scheduler.Scheduler,
+    Scheduler.Scheduler.of({ register: () => Effect.void }),
+  );
+  const hooks = BotRuntimeLayer.layerBotUpstreamHooks.pipe(
+    Layer.provide(runtime),
+    Layer.provide(environment),
+    Layer.provide(NodeServices.layer),
+  );
+  const base = Layer.mergeAll(
+    runtime,
+    environment,
+    threads,
+    launch,
+    folders,
+    scheduler,
+    ProviderRegistryMock.layer([provider]),
+    hooks,
+  ).pipe(Layer.provide(NodeServices.layer));
+  return options.peerLinks === undefined
+    ? base
+    : Layer.mergeAll(
+        base,
+        Layer.succeed(
+          PeerLinks.PeerLinks,
+          options.peerLinks as unknown as PeerLinks.PeerLinks["Service"],
+        ),
+      );
+};
+
+type TurnMemoryServices = Layer.Success<ReturnType<typeof makeTurnMemoryApp>>;
+
+const withTurnMemoryRuntime = <A, E>(
+  options: Parameters<typeof makeTurnMemoryApp>[1],
+  use: (stateDir: string) => Effect.Effect<A, E, TurnMemoryServices>,
+): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-turn-memory-" });
+    return yield* use(stateDir).pipe(
+      Effect.provide(makeTurnMemoryApp(stateDir, options).pipe(Layer.orDie)),
       Effect.ensuring(cleanupStateDir(stateDir)),
       Effect.provideService(Path.Path, path),
     );
@@ -4159,4 +4279,892 @@ it.live(
           assert.include(prompts[1] ?? "", "AFTER-SENTINEL selection");
         }),
     ),
+);
+
+it.live(
+  "runtime turn context reads authority-scoped sources and injects tracked changes and removals",
+  () => {
+    const contextProvider = {
+      ...provider,
+      skills: [
+        {
+          name: "machine-wide-skill",
+          path: "/Users/owner/.claude/skills/machine-wide/SKILL.md",
+          enabled: true,
+          scope: "user",
+        },
+      ],
+      workspaceSnapshots: [
+        {
+          cwd: "/projects/linked-context",
+          checkedAt: provider.checkedAt,
+          slashCommands: [],
+          skills: [
+            {
+              name: "linked-review",
+              path: "/projects/linked-context/.claude/skills/linked-review/SKILL.md",
+              enabled: true,
+              scope: "project",
+            },
+            {
+              name: "linked-user-scope",
+              path: "/Users/owner/.claude/skills/linked-user-scope/SKILL.md",
+              enabled: true,
+              scope: "user",
+            },
+            {
+              name: "linked-disabled",
+              path: "/projects/linked-context/.claude/skills/linked-disabled/SKILL.md",
+              enabled: false,
+              scope: "project",
+            },
+          ],
+        },
+        {
+          cwd: "/projects/unrelated-context",
+          checkedAt: provider.checkedAt,
+          slashCommands: [],
+          skills: [
+            {
+              name: "unrelated-skill",
+              path: "/projects/unrelated-context/.claude/skills/unrelated/SKILL.md",
+              enabled: true,
+              scope: "project",
+            },
+          ],
+        },
+      ],
+    } as typeof provider;
+
+    return withConversationRuntime(
+      () =>
+        Effect.gen(function* () {
+          const conversation = yield* BotConversationService.BotConversationService;
+          const hook = yield* BotUpstreamHooks.BotTurnContextHook;
+          const bots = yield* BotService.BotService;
+          const repository = yield* BotRepository.BotRepository;
+          const database = yield* BotDatabase.BotDatabase;
+          const projects = yield* ProjectStore.ProjectStoreV2;
+          const connectors = yield* LocalConnectorHostService.LocalConnectorHostService;
+          const threadControl = yield* ThreadControlStore.ThreadControlStore;
+          const at = "2026-01-01T00:00:00.000Z";
+          const linkedProjectId = ProjectId.make("project-context-linked");
+          yield* projects.apply({
+            sequence: 1,
+            eventId: EventId.make("event-context-linked-project"),
+            aggregateKind: "project",
+            aggregateId: linkedProjectId,
+            occurredAt: at,
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "project.created",
+            payload: {
+              projectId: linkedProjectId,
+              title: "Linked context project",
+              workspaceRoot: "/projects/linked-context",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: at,
+              updatedAt: at,
+            },
+          });
+          yield* projects.apply({
+            sequence: 2,
+            eventId: EventId.make("event-context-unrelated-project"),
+            aggregateKind: "project",
+            aggregateId: ProjectId.make("project-context-unrelated"),
+            occurredAt: at,
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "project.created",
+            payload: {
+              projectId: ProjectId.make("project-context-unrelated"),
+              title: "Unrelated context project",
+              workspaceRoot: "/projects/unrelated-context",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: at,
+              updatedAt: at,
+            },
+          });
+
+          const created = yield* conversation.createBot({
+            name: "Context Runtime Bot",
+            soulContent: "# Soul\nRead the current state.",
+            projectBindings: [{ projectId: String(linkedProjectId) }],
+          });
+          const botId = created.bot.botId;
+          const homeChatId = created.homeChat.chat.chatId;
+          const homeThreadId = created.homeChat.threadId;
+          assert.isNotNull(homeThreadId);
+          if (homeThreadId === null) return;
+
+          yield* bots.writeHomeFile({
+            botId,
+            path: "SOUL.md",
+            content: "# Soul\nRead the current state.\n- forgotten worker rule\n",
+          });
+          yield* bots.writeHomeFile({
+            botId,
+            path: "MEMORY.md",
+            content: "# Memory\n- public worker fact\n- forgotten worker fact\n",
+          });
+          yield* bots.writeHomeFile({
+            botId,
+            path: "skills/own-guide/SKILL.md",
+            content: "# Own guide\n",
+          });
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                const first = BotMemoryState.addMemoryTombstone(
+                  BotMemoryState.emptyBotMemoryState(),
+                  "forgotten worker rule",
+                  Date.parse("2027-02-06T10:00:00.000Z"),
+                  "forget-context-worker-rule",
+                );
+                const second = BotMemoryState.addMemoryTombstone(
+                  first.state,
+                  "forgotten worker fact",
+                  Date.parse("2027-02-06T10:00:00.000Z"),
+                  "forget-context-worker-fact",
+                );
+                yield* BotMemoryState.writeBotMemoryState(
+                  sql,
+                  botId,
+                  second.state,
+                  "2027-02-06T10:00:00.000Z",
+                );
+              }),
+            ),
+          );
+          const item = yield* repository.createItem({
+            botId,
+            title: "Ship dynamic context",
+            status: "working",
+          });
+          yield* conversation.openSideChat({ botId, title: "Side cache chat" });
+          const workerThreadId = ThreadId.make("thread:context-worker");
+          const workerBindingId = "binding-context-worker";
+          const workerControl = yield* threadControl.bindToBot(
+            environmentId,
+            workerThreadId,
+            botId,
+            workerBindingId,
+            0,
+          );
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                INSERT INTO bot_workers (
+                  worker_id, idempotency_key, bot_id, item_id, chat_id, origin_chat_id,
+                  worker_environment_id, worker_thread_id, target_environment_id, dispatch_id,
+                  project_id, workspace_root, command_id, command_type, binding_id,
+                  outbox_action_id, bot_epoch, control_version, dispatch_status,
+                  created_at, updated_at, payload_json
+                ) VALUES (
+                  'context-worker-1', 'context-worker-1', ${botId}, ${item.itemId}, ${homeChatId}, ${homeChatId},
+                  ${String(environmentId)}, ${String(workerThreadId)}, ${String(environmentId)},
+                  'dispatch-context-worker', NULL, NULL, 'command:context-worker', 'worker.dispatch',
+                  ${workerBindingId}, 'outbox-context-worker', 1, ${workerControl.controlVersion},
+                  'launched', ${at}, ${at}, '{}'
+                )
+              `,
+            ),
+          );
+          yield* connectors.connectAccount({
+            accountId: "context-paired",
+            botId,
+            platform: "telegram",
+            externalAccountId: "tg-context-paired",
+            displayName: "Owner Telegram",
+            config: { botToken: "123:paired-token" },
+          });
+          yield* connectors.connectAccount({
+            accountId: "context-configured",
+            botId,
+            platform: "telegram",
+            externalAccountId: "tg-context-configured",
+            displayName: "Configured Telegram",
+          });
+          yield* connectors.connectAccount({
+            accountId: "context-revoked",
+            botId,
+            platform: "telegram",
+            externalAccountId: "tg-context-revoked",
+            displayName: "Revoked Telegram",
+            config: { botToken: "123:revoked-token" },
+          });
+          yield* connectors.disconnectAccount("context-revoked");
+
+          const providerSessionId = ProviderSessionId.make(`session-context-${botId}`);
+          const providerThreadId = ProviderThreadId.make("provider-thread-context");
+          const resolve = (runId: string, isFreshSession: boolean) =>
+            hook.resolveTurnContext({
+              threadId: homeThreadId,
+              runId: RunId.make(runId),
+              providerInstanceId,
+              providerSessionId,
+              providerThreadId,
+              isFreshSession,
+              firstRunEligible: false,
+            });
+          const delivered = (runId: string) =>
+            hook.onTurnContextDelivered({
+              threadId: homeThreadId,
+              runId: RunId.make(runId),
+              providerInstanceId,
+              providerSessionId,
+              providerThreadId,
+            });
+
+          const first = yield* resolve("run-context-first", true);
+          assert.isString(first);
+          if (first === null) return;
+          assert.include(first, "Ship dynamic context");
+          assert.include(first, "context-worker-1");
+          assert.include(first, "Side cache chat");
+          assert.include(first, "Owner Telegram");
+          assert.include(first, "own-guide");
+          assert.include(first, "linked-review (linked project)");
+          assert.notInclude(first, "Configured Telegram");
+          assert.notInclude(first, "Revoked Telegram");
+          assert.notInclude(first, "machine-wide-skill");
+          assert.notInclude(first, "linked-user-scope");
+          assert.notInclude(first, "linked-disabled");
+          assert.notInclude(first, "unrelated-skill");
+          assert.notInclude(first, homeChatId);
+          assert.notInclude(first, "forgotten worker");
+          assert.include(first, "public worker fact");
+          yield* delivered("run-context-first");
+
+          const workerPrompt = yield* hook.resolveTurnContext({
+            threadId: workerThreadId,
+            runId: RunId.make("run-context-worker"),
+            providerInstanceId,
+            providerSessionId: ProviderSessionId.make(`session-context-worker-${botId}`),
+            providerThreadId: ProviderThreadId.make("provider-thread-context-worker"),
+            isFreshSession: true,
+          });
+          assert.isString(workerPrompt);
+          if (workerPrompt !== null) {
+            assert.include(workerPrompt, "running as a delegated worker");
+            assert.include(workerPrompt, "public worker fact");
+            assert.notInclude(workerPrompt, "forgotten worker");
+          }
+
+          yield* repository.updateItem({ itemId: item.itemId, status: "done" });
+          yield* connectors.disconnectAccount("context-paired");
+
+          const changed = yield* resolve("run-context-second", false);
+          assert.isString(changed);
+          if (changed === null) return;
+          assert.include(changed, "bot state changed");
+          assert.include(changed, "active items now");
+          assert.include(changed, "(no active items)");
+          assert.include(changed, "connected chat apps now");
+          assert.include(changed, "(no connected chat apps)");
+          assert.notInclude(changed, "active workers now");
+          assert.notInclude(changed, "associated skills now");
+          assert.notInclude(changed, "You are Context Runtime Bot");
+          yield* delivered("run-context-second");
+
+          const settled = yield* resolve("run-context-third", false);
+          assert.isNull(settled);
+        }),
+      { provider: contextProvider },
+    );
+  },
+);
+
+it.live(
+  "turn-end memory attributes connector, automation and worker edits, enforces guards and honors owner words",
+  () => {
+    const nativeTurns = new Map<
+      string,
+      {
+        readonly runs: ReadonlyArray<Record<string, unknown>>;
+        readonly messages: ReadonlyArray<Record<string, unknown>>;
+      }
+    >();
+    const recordTurn = (input: {
+      readonly threadId: ThreadId;
+      readonly runId: string;
+      readonly messageId: string;
+      readonly userText: string;
+      readonly assistantText: string;
+      readonly owner: boolean;
+    }) => {
+      nativeTurns.set(String(input.threadId), {
+        runs: [
+          {
+            id: RunId.make(input.runId),
+            threadId: input.threadId,
+            userMessageId: input.messageId,
+            status: "completed",
+          },
+        ],
+        messages: [
+          {
+            id: input.messageId,
+            threadId: input.threadId,
+            runId: RunId.make(input.runId),
+            role: "user",
+            text: input.userText,
+            streaming: false,
+            createdAt: DateTime.makeUnsafe(Date.parse("2027-02-06T10:00:00.000Z")),
+            createdBy: input.owner ? "user" : "agent",
+            creationSource: input.owner ? "web" : "server",
+          },
+          {
+            id: `${input.runId}-assistant`,
+            threadId: input.threadId,
+            runId: RunId.make(input.runId),
+            role: "assistant",
+            text: input.assistantText,
+            streaming: false,
+            createdAt: DateTime.makeUnsafe(Date.parse("2027-02-06T10:00:01.000Z")),
+            createdBy: "agent",
+            creationSource: "provider",
+          },
+        ],
+      });
+    };
+    const threadManagement = {
+      getThreadProjection: (threadId: ThreadId) =>
+        Effect.succeed((nativeTurns.get(String(threadId)) ?? { runs: [], messages: [] }) as never),
+      dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+    } as unknown as ThreadManagementService.ThreadManagementService["Service"];
+
+    return withTurnMemoryRuntime({ threads: threadManagement }, () =>
+      Effect.gen(function* () {
+        const conversation = yield* BotConversationService.BotConversationService;
+        const hook = yield* BotUpstreamHooks.BotTurnContextHook;
+        const bots = yield* BotService.BotService;
+        const repository = yield* BotRepository.BotRepository;
+        const database = yield* BotDatabase.BotDatabase;
+        const snapshot = yield* BotHomeSnapshot.BotHomeSnapshot;
+        const threadControl = yield* ThreadControlStore.ThreadControlStore;
+        const now = Date.parse("2027-02-06T10:00:00.000Z");
+        const created = yield* conversation.createBot({
+          name: "Memory Turn Bot",
+          soulContent: "# Soul\nRemember carefully.",
+        });
+        const botId = created.bot.botId;
+        const homeThreadId = created.homeChat.threadId;
+        assert.isNotNull(homeThreadId);
+        if (homeThreadId === null) return;
+        const initial = "# Memory\n- 2026-12-01 existing fact\n";
+        yield* bots.writeHomeFile({
+          botId,
+          path: "MEMORY.md",
+          content: initial,
+          baseVersion: 0,
+          clientRequestId: "seed-memory-turn-end",
+        });
+        const seeded = yield* bots.readHomeFile(botId, "MEMORY.md");
+        const revisionsBeforeModel = yield* bots.listMemoryRevisions(botId, {
+          path: "MEMORY.md",
+        });
+        const modelBaseVersion = seeded.revision;
+        const tidiedLine = "- 2026-12-02 deploy on Friday";
+        const forgottenFact = "forgotten secret code";
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              const tombstoned = BotMemoryState.addMemoryTombstone(
+                BotMemoryState.emptyBotMemoryState(),
+                forgottenFact,
+                now,
+                "forget-turn-end",
+              ).state;
+              const state = BotMemoryState.recordTidyUpRemovedLines(
+                tombstoned,
+                [tidiedLine],
+                now,
+                now,
+              );
+              yield* BotMemoryState.writeBotMemoryState(
+                sql,
+                botId,
+                state,
+                DateTime.formatIso(DateTime.makeUnsafe(now)),
+              );
+            }),
+          ),
+        );
+        const providerSessionId = ProviderSessionId.make(`session-memory-${botId}`);
+        const providerThreadId = ProviderThreadId.make("provider-thread-memory");
+        const resolve = (threadId: ThreadId, runId: string) =>
+          hook.resolveTurnContext({
+            threadId,
+            runId: RunId.make(runId),
+            providerInstanceId,
+            providerSessionId,
+            providerThreadId,
+            isFreshSession: false,
+          });
+        const complete = (input: {
+          readonly threadId: ThreadId;
+          readonly runId: string;
+          readonly ownerTurn: boolean;
+        }) =>
+          hook.onTurnCompleted!({
+            environmentId,
+            threadId: input.threadId,
+            runId: RunId.make(input.runId),
+            status: "completed",
+            ownerTurn: input.ownerTurn,
+            hasAssistantReply: true,
+          });
+
+        const connectorRunId = "run-memory-connector";
+        yield* resolve(homeThreadId, connectorRunId);
+        recordTurn({
+          threadId: homeThreadId,
+          runId: connectorRunId,
+          messageId: "bot-connector-message:slack:acct-memory:event-memory",
+          userText:
+            "Inbound slack message for this bot.\nSender: Dana (U123).\nOrigin chat: C1; any reply goes to message m1.\nstaging uses port 8443",
+          assistantText: "Noted.",
+          owner: false,
+        });
+        yield* repository.writeHomeFile({
+          botId,
+          path: "MEMORY.md",
+          content: `${initial}- 2026-12-02 staging uses port 8443\n${tidiedLine}\n- 2026-12-03 ${forgottenFact}\n`,
+          baseVersion: modelBaseVersion,
+          clientRequestId: "model-write-connector",
+        });
+        yield* complete({
+          threadId: homeThreadId,
+          runId: connectorRunId,
+          ownerTurn: false,
+        });
+        const afterConnector = yield* bots.readHomeFile(botId, "MEMORY.md");
+        assert.include(
+          afterConnector.content ?? "",
+          "- 2026-12-02 staging uses port 8443 · from: Slack C1, Dana",
+        );
+        assert.notInclude(afterConnector.content ?? "", "deploy on Friday");
+        assert.notInclude(afterConnector.content ?? "", forgottenFact);
+        const revisionsAfterConnector = yield* bots.listMemoryRevisions(botId, {
+          path: "MEMORY.md",
+        });
+        assert.lengthOf(revisionsAfterConnector, revisionsBeforeModel.length + 2);
+        assert.equal(
+          revisionsAfterConnector.at(-1)?.clientRequestId,
+          `turn-end:${botId}:${connectorRunId}:${modelBaseVersion + 1}`,
+        );
+        const synced = yield* snapshot.readFile(botId, "MEMORY.md");
+        assert.isTrue(Option.isSome(synced));
+        assert.equal(Option.getOrUndefined(synced)?.content, afterConnector.content ?? "");
+
+        // Re-running the same settled turn is idempotent: no new revision or intent.
+        yield* complete({
+          threadId: homeThreadId,
+          runId: connectorRunId,
+          ownerTurn: false,
+        });
+        const repeated = yield* bots.listMemoryRevisions(botId, { path: "MEMORY.md" });
+        assert.lengthOf(repeated, revisionsBeforeModel.length + 2);
+
+        const ownerRunId = "run-memory-owner";
+        yield* resolve(homeThreadId, ownerRunId);
+        recordTurn({
+          threadId: homeThreadId,
+          runId: ownerRunId,
+          messageId: "owner-memory-message",
+          userText: "please put deploy on Friday back in memory, it is true again",
+          assistantText: "Back in memory.",
+          owner: true,
+        });
+        yield* repository.writeHomeFile({
+          botId,
+          path: "MEMORY.md",
+          content: `${afterConnector.content ?? ""}${tidiedLine}\n`,
+          baseVersion: afterConnector.revision,
+          clientRequestId: "model-write-owner",
+        });
+        yield* complete({
+          threadId: homeThreadId,
+          runId: ownerRunId,
+          ownerTurn: true,
+        });
+        const afterOwner = yield* bots.readHomeFile(botId, "MEMORY.md");
+        assert.include(afterOwner.content ?? "", "deploy on Friday");
+
+        const automationRunId = "run-memory-automation";
+        yield* resolve(homeThreadId, automationRunId);
+        recordTurn({
+          threadId: homeThreadId,
+          runId: automationRunId,
+          messageId: "bot-automation-message:auto-memory-run",
+          userText: "AUTOMATION PROMPT: summarize deploys",
+          assistantText: "Automation done.",
+          owner: false,
+        });
+        yield* repository.writeHomeFile({
+          botId,
+          path: "MEMORY.md",
+          content: `${afterOwner.content ?? ""}- 2026-12-04 releases ship on Tuesday\n`,
+          baseVersion: afterOwner.revision,
+          clientRequestId: "model-write-automation",
+        });
+        yield* complete({
+          threadId: homeThreadId,
+          runId: automationRunId,
+          ownerTurn: false,
+        });
+        const afterAutomation = yield* bots.readHomeFile(botId, "MEMORY.md");
+        assert.include(
+          afterAutomation.content ?? "",
+          "- 2026-12-04 releases ship on Tuesday · from: Automation",
+        );
+
+        const workerThreadId = ThreadId.make("thread:memory-worker");
+        yield* threadControl.bindToBot(
+          environmentId,
+          workerThreadId,
+          botId,
+          "binding-memory-worker",
+          0,
+        );
+        const workerRunId = "run-memory-worker";
+        yield* resolve(workerThreadId, workerRunId);
+        recordTurn({
+          threadId: workerThreadId,
+          runId: workerRunId,
+          messageId: "worker-memory-message",
+          userText: "WORKER TASK: remember the build status.",
+          assistantText: "Reported.",
+          owner: false,
+        });
+        yield* repository.writeHomeFile({
+          botId,
+          path: "MEMORY.md",
+          content: `${afterAutomation.content ?? ""}- 2026-12-05 build pipeline is green\n`,
+          baseVersion: afterAutomation.revision,
+          clientRequestId: "model-write-worker",
+        });
+        yield* complete({
+          threadId: workerThreadId,
+          runId: workerRunId,
+          ownerTurn: false,
+        });
+        const afterWorker = yield* bots.readHomeFile(botId, "MEMORY.md");
+        assert.include(
+          afterWorker.content ?? "",
+          "- 2026-12-05 build pipeline is green · from: Worker report",
+        );
+        const finalState = yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            BotMemoryState.readBotMemoryState(sql, botId),
+          ),
+        );
+        assert.isTrue(finalState.forgotten.some((entry) => entry.requestId === "forget-turn-end"));
+        assert.lengthOf(finalState.tidyUpRemoved, 1);
+      }),
+    );
+  },
+);
+
+it.live(
+  "turn-end memory on a moved bot routes the write intent through the Home authority fence",
+  () => {
+    const nativeTurns = new Map<
+      string,
+      {
+        readonly runs: ReadonlyArray<Record<string, unknown>>;
+        readonly messages: ReadonlyArray<Record<string, unknown>>;
+      }
+    >();
+    const threadManagement = {
+      getThreadProjection: (threadId: ThreadId) =>
+        Effect.succeed((nativeTurns.get(String(threadId)) ?? { runs: [], messages: [] }) as never),
+      dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+      listProjectThreads: () => Effect.succeed([]),
+    } as unknown as ThreadManagementService.ThreadManagementService["Service"];
+    const requests: Array<{
+      readonly url: string;
+      readonly body: Readonly<Record<string, unknown>>;
+      readonly authorization: string | null;
+    }> = [];
+    const peerLinks = {
+      resolve: (target: EnvironmentId) =>
+        String(target) === "home-memory-machine"
+          ? Effect.succeed({
+              url: "http://home-memory-machine.test",
+              token: "peer-token",
+              fetchImpl: (input: string | URL | Request, init?: RequestInit) => {
+                const body = JSON.parse(String(init?.body ?? "{}")) as Readonly<
+                  Record<string, unknown>
+                >;
+                requests.push({
+                  url: String(input),
+                  body,
+                  authorization: new Headers(init?.headers as Record<string, string>).get(
+                    "authorization",
+                  ),
+                });
+                return Promise.resolve(
+                  new Response(
+                    JSON.stringify({
+                      committed: true,
+                      revision: Number(body["baseVersion"] ?? 0) + 1,
+                      replayed: false,
+                    }),
+                    {
+                      status: 200,
+                      headers: { "content-type": "application/json" },
+                    },
+                  ),
+                );
+              },
+            } as never)
+          : Effect.fail(new Error("unknown peer") as never),
+    } as Pick<PeerLinks.PeerLinks["Service"], "resolve">;
+
+    return withTurnMemoryRuntime({ threads: threadManagement, peerLinks }, () =>
+      Effect.gen(function* () {
+        const conversation = yield* BotConversationService.BotConversationService;
+        const hook = yield* BotUpstreamHooks.BotTurnContextHook;
+        const bots = yield* BotService.BotService;
+        const repository = yield* BotRepository.BotRepository;
+        const database = yield* BotDatabase.BotDatabase;
+        const snapshot = yield* BotHomeSnapshot.BotHomeSnapshot;
+        const created = yield* conversation.createBot({
+          name: "Moved Memory Bot",
+          soulContent: "# Soul\nKeep Home authoritative.",
+        });
+        const botId = created.bot.botId;
+        const homeThreadId = created.homeChat.threadId;
+        assert.isNotNull(homeThreadId);
+        if (homeThreadId === null) return;
+        const initial = "# Memory\n- 2026-12-01 existing fact\n";
+        yield* bots.writeHomeFile({
+          botId,
+          path: "MEMORY.md",
+          content: initial,
+          baseVersion: 0,
+          clientRequestId: "seed-moved-memory",
+        });
+        const seeded = yield* bots.readHomeFile(botId, "MEMORY.md");
+        const modelRevision = seeded.revision + 1;
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+                INSERT INTO bot_coordinator_state (
+                  bot_id, active_machine_id, active_epoch, status, pending_switch_id,
+                  updated_at, active_switch_id, home_machine_id
+                ) VALUES (
+                  ${botId}, ${String(environmentId)}, 2, 'active', NULL,
+                  '2026-01-01T00:00:00.000Z', 'switch-moved-memory', 'home-memory-machine'
+                )
+              `,
+          ),
+        );
+        const providerSessionId = ProviderSessionId.make(`session-moved-${botId}`);
+        const providerThreadId = ProviderThreadId.make("provider-thread-moved");
+        const runId = "run-moved-memory";
+        yield* hook.resolveTurnContext({
+          threadId: homeThreadId,
+          runId: RunId.make(runId),
+          providerInstanceId,
+          providerSessionId,
+          providerThreadId,
+          isFreshSession: false,
+        });
+        nativeTurns.set(String(homeThreadId), {
+          runs: [
+            {
+              id: RunId.make(runId),
+              threadId: homeThreadId,
+              userMessageId: "bot-automation-message:moved-auto-run",
+              status: "completed",
+            },
+          ],
+          messages: [
+            {
+              id: "bot-automation-message:moved-auto-run",
+              threadId: homeThreadId,
+              runId: RunId.make(runId),
+              role: "user",
+              text: "AUTOMATION PROMPT: remember the moved fact",
+              streaming: false,
+              createdAt: DateTime.makeUnsafe(Date.parse("2027-02-06T10:00:00.000Z")),
+              createdBy: "agent",
+              creationSource: "server",
+            },
+          ],
+        });
+        const edited = `${initial}- 2026-12-06 moved bot keeps facts\n`;
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+                UPDATE bot_home_files
+                SET content = ${edited}, revision = ${modelRevision},
+                  updated_at = '2026-12-06T00:00:00.000Z'
+                WHERE bot_id = ${botId} AND path = 'MEMORY.md'
+              `,
+          ),
+        );
+        const revisionsBefore = yield* repository.listMemoryRevisions(botId, {
+          path: "MEMORY.md",
+        });
+        yield* hook.onTurnCompleted!({
+          environmentId,
+          threadId: homeThreadId,
+          runId: RunId.make(runId),
+          status: "completed",
+          ownerTurn: false,
+          hasAssistantReply: true,
+        });
+        assert.lengthOf(requests, 1);
+        const request = requests[0]!;
+        assert.equal(request.url, "http://home-memory-machine.test/bot-switch/home-write");
+        assert.equal(request.authorization, "Bearer peer-token");
+        assert.equal(request.body["botId"], botId);
+        assert.equal(request.body["path"], "MEMORY.md");
+        assert.equal(request.body["baseVersion"], modelRevision);
+        assert.equal(request.body["executionEpoch"], 2);
+        assert.equal(request.body["switchId"], "switch-moved-memory");
+        assert.equal(
+          request.body["clientRequestId"],
+          `turn-end:${botId}:${runId}:${modelRevision}`,
+        );
+        const content = String(request.body["content"] ?? "");
+        assert.include(content, "- 2026-12-06 moved bot keeps facts · from: Automation");
+        const peerRequest = request.body["request"] as Readonly<Record<string, unknown>>;
+        assert.equal(peerRequest["purpose"], "home-write");
+        assert.equal(peerRequest["issuer"], String(environmentId));
+        assert.equal(peerRequest["targetMachineId"], "home-memory-machine");
+        assert.equal(peerRequest["epoch"], 2);
+        assert.equal(peerRequest["switchId"], "switch-moved-memory");
+        assert.equal(peerRequest["commandId"], `turn-end:${botId}:${runId}:${modelRevision}`);
+
+        const mirror = yield* repository.readHomeFile(botId, "MEMORY.md");
+        assert.equal(mirror.revision, modelRevision + 1);
+        assert.equal(mirror.content, content);
+        const revisionsAfter = yield* repository.listMemoryRevisions(botId, {
+          path: "MEMORY.md",
+        });
+        assert.lengthOf(revisionsAfter, revisionsBefore.length);
+        const intents = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly status: string; readonly committed_revision: number | null }>`
+                  SELECT status, committed_revision
+                  FROM bot_home_file_write_intents
+                  WHERE bot_id = ${botId}
+                  ORDER BY created_at ASC
+                `,
+          ),
+        );
+        assert.lengthOf(intents, 1);
+        assert.equal(intents[0]?.status, "committed");
+        assert.equal(Number(intents[0]?.committed_revision), modelRevision + 1);
+        const synced = yield* snapshot.readFile(botId, "MEMORY.md");
+        assert.isTrue(Option.isSome(synced));
+        assert.equal(Option.getOrUndefined(synced)?.content, content);
+
+        yield* hook.onTurnCompleted!({
+          environmentId,
+          threadId: homeThreadId,
+          runId: RunId.make(runId),
+          status: "completed",
+          ownerTurn: false,
+          hasAssistantReply: true,
+        });
+        assert.lengthOf(requests, 1);
+      }),
+    );
+  },
+);
+
+it.live(
+  "managed provider runs inject the current snapshot and later change notes and removals",
+  () => {
+    const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+    return withScriptedModelRuntime(
+      turns,
+      Effect.gen(function* () {
+        const conversation = yield* BotConversationService.BotConversationService;
+        const repository = yield* BotRepository.BotRepository;
+        const hook = yield* BotUpstreamHooks.BotTurnContextHook;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const created = yield* conversation.createBot({
+          name: "Managed Context Bot",
+          soulContent: "# Soul\nUse live state.",
+        });
+        const botId = created.bot.botId;
+        const homeThreadId = created.homeChat.threadId;
+        assert.isNotNull(homeThreadId);
+        if (homeThreadId === null) return;
+        const item = yield* repository.createItem({
+          botId,
+          title: "Active provider task",
+          status: "working",
+        });
+        const dispatch = (run: string, text: string) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`managed-context-${run}`),
+            threadId: homeThreadId,
+            messageId: MessageId.make(`managed-context-message-${run}`),
+            text,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+        yield* dispatch("first", "Start the work.");
+        yield* worker.drain();
+        assert.lengthOf(turns, 1);
+        const firstTurn = turns[0]!;
+        const firstPrompt = firstTurn.turn.message.text;
+        assert.include(firstPrompt, "You are Managed Context Bot");
+        assert.include(firstPrompt, "Active provider task");
+        const providerOf = (started: McpToolkitSupport.ScriptedStartedTurn) => ({
+          threadId: homeThreadId,
+          runId: started.turn.runId,
+          providerInstanceId,
+          providerSessionId: ProviderSessionId.make(
+            String(started.turn.providerThread.providerSessionId),
+          ),
+          providerThreadId: ProviderThreadId.make(String(started.turn.providerThread.id)),
+        });
+        yield* hook.onTurnContextDelivered(providerOf(firstTurn));
+        yield* finishScriptedTurn(firstTurn, homeThreadId);
+        yield* hook.onTurnCompleted!({
+          environmentId,
+          threadId: homeThreadId,
+          runId: firstTurn.turn.runId,
+          status: "completed",
+          ownerTurn: true,
+          hasAssistantReply: true,
+        });
+
+        yield* repository.updateItem({ itemId: item.itemId, status: "done" });
+        yield* dispatch("second", "Check again.");
+        yield* worker.drain();
+        assert.lengthOf(turns, 2);
+        const secondPrompt = turns[1]!.turn.message.text;
+        assert.include(secondPrompt, "bot state changed");
+        assert.include(secondPrompt, "active items now");
+        assert.include(secondPrompt, "(no active items)");
+        assert.notInclude(secondPrompt, "You are Managed Context Bot");
+        assert.notInclude(secondPrompt, "Active provider task");
+      }),
+    );
+  },
 );

@@ -51,6 +51,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ThreadControlStore from "../bots/control/ThreadControlStore.ts";
 import * as BotAutomationService from "../bots/automations/BotAutomationService.ts";
+import * as BotMemoryState from "../bots/memory/memoryState.ts";
 import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
 import * as BotMcpService from "../bots/mcp/BotMcpService.ts";
 import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
@@ -3283,6 +3284,249 @@ it.effect(
         expect((yield* snapshot.exportSnapshotManifest(botId)).version).toBe(4);
       }),
     ),
+);
+
+it.effect(
+  "searches only the bound bot's memory, forgets durably with a tombstone, and undo restores it",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const secondThreadId = ThreadId.make("thread-search-bot-two");
+        const secondSessionId = "session-search-bot-two";
+        const secondScope = threadScope(secondThreadId, secondSessionId);
+        yield* seedBot("bot-1");
+        yield* bindSession({
+          botId: "bot-1",
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        yield* seedBot("bot-2");
+        yield* bindSession({
+          botId: "bot-2",
+          threadId: secondThreadId,
+          providerSessionId: secondSessionId,
+        });
+
+        const memory = "# Memory\n- 2026-12-01 deploy at noon\n- 2026-12-02 lunch\n";
+        for (const [path, content] of [
+          ["MEMORY.md", memory],
+          ["memory/release.md", "- deploy checklist\n"],
+          ["memory/journal/nested.md", "- deploy nested\n"],
+          ["SOUL.md", "- deploy soul\n"],
+        ] as const) {
+          const written = yield* callTool(
+            "bot_memory_write",
+            { clientRequestId: `seed-${path}`, path, content, baseVersion: 0 },
+            boundScope,
+          );
+          expect(written.isError, JSON.stringify(declaredFailure(written))).toBe(false);
+        }
+        const other = yield* callTool(
+          "bot_memory_write",
+          {
+            clientRequestId: "seed-other",
+            path: "MEMORY.md",
+            content: "- deploy other bot\n",
+            baseVersion: 0,
+          },
+          secondScope,
+        );
+        expect(other.isError).toBe(false);
+
+        const all = yield* callTool("bot_memory_search", { query: "deploy" }, boundScope);
+        expect(all.isError, JSON.stringify(declaredFailure(all))).toBe(false);
+        expect(all.structuredContent).toMatchObject({
+          botId: "bot-1",
+          query: "deploy",
+          truncated: false,
+          scannedFiles: 2,
+        });
+        expect(
+          (all.structuredContent as { results: ReadonlyArray<{ path: string }> }).results.map(
+            (match) => match.path,
+          ),
+        ).toEqual(["MEMORY.md", "memory/release.md"]);
+
+        const capped = yield* callTool(
+          "bot_memory_search",
+          { query: "deploy", limit: 1 },
+          boundScope,
+        );
+        expect(capped.isError).toBe(false);
+        expect(capped.structuredContent).toMatchObject({ truncated: true });
+        expect(
+          (capped.structuredContent as { results: ReadonlyArray<unknown> }).results,
+        ).toHaveLength(1);
+
+        const preForget = yield* callTool("bot_memory_read", { path: "MEMORY.md" }, boundScope);
+        expect(preForget.structuredContent).toMatchObject({ revision: 1, content: memory });
+        const beforeForgetRevisions = yield* countRevisions("bot-1");
+        const forgotten = yield* callTool(
+          "bot_memory_forget",
+          { fact: "deploy at noon", clientRequestId: "forget-1" },
+          boundScope,
+        );
+        expect(forgotten.isError, JSON.stringify(declaredFailure(forgotten))).toBe(false);
+        const forgetContent = forgotten.structuredContent as {
+          readonly forgotten: boolean;
+          readonly removed: number;
+          readonly replayed: boolean;
+          readonly revision: number;
+          readonly content: string;
+          readonly files: ReadonlyArray<{ readonly path: string; readonly revision: number }>;
+        };
+        expect(forgetContent).toMatchObject({
+          botId: "bot-1",
+          forgotten: true,
+          removed: 1,
+          replayed: false,
+        });
+        expect(forgetContent.content).not.toContain("deploy at noon");
+        expect(forgetContent.content).toContain("lunch");
+        expect(forgetContent.files.map((file) => file.path)).toEqual(["MEMORY.md"]);
+        expect(yield* countRevisions("bot-1")).toBe(beforeForgetRevisions + 1);
+
+        const noonSearch = yield* callTool("bot_memory_search", { query: "noon" }, boundScope);
+        expect(noonSearch.isError).toBe(false);
+        expect(noonSearch.structuredContent).toMatchObject({ results: [] });
+
+        const replay = yield* callTool(
+          "bot_memory_forget",
+          { fact: "deploy at noon", clientRequestId: "forget-1" },
+          boundScope,
+        );
+        expect(replay.isError).toBe(false);
+        expect(replay.structuredContent).toMatchObject({
+          forgotten: true,
+          removed: 0,
+          replayed: true,
+          revision: forgetContent.revision,
+        });
+        expect(yield* countRevisions("bot-1")).toBe(beforeForgetRevisions + 1);
+
+        const resurrect = yield* callTool(
+          "bot_memory_write",
+          {
+            clientRequestId: "resurrect-1",
+            path: "MEMORY.md",
+            content: `${forgetContent.content}- 2026-12-03 deploy at noon\n`,
+            baseVersion: forgetContent.revision,
+          },
+          boundScope,
+        );
+        expect(resurrect.isError).toBe(true);
+        expect(declaredFailure(resurrect)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+        expect(
+          (yield* callTool("bot_memory_read", { path: "MEMORY.md" }, boundScope)).structuredContent,
+        ).toMatchObject({ content: forgetContent.content });
+
+        const undone = yield* callTool(
+          "bot_memory_undo",
+          { clientRequestId: "undo-forget-1", revision: 1 },
+          boundScope,
+        );
+        expect(undone.isError, JSON.stringify(declaredFailure(undone))).toBe(false);
+        expect(undone.structuredContent).toMatchObject({ content: memory });
+        const restored = yield* callTool("bot_memory_search", { query: "noon" }, boundScope);
+        expect(restored.isError).toBe(false);
+        expect(restored.structuredContent).toMatchObject({
+          results: [{ path: "MEMORY.md", line: 2, text: "- 2026-12-01 deploy at noon" }],
+        });
+      }).pipe(Effect.provide(layerHarness(stateDir))),
+    ),
+);
+
+it.effect("a tidy-up's removed lines stay guarded from stale MEMORY.md writes for 14 days", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* seedBot("bot-tidy-guard");
+      yield* bindSession({
+        botId: "bot-tidy-guard",
+        threadId: boundThreadId,
+        providerSessionId: boundProviderSessionId,
+      });
+      const memory = [
+        "# Memory",
+        "- 2026-12-01 09:00 Fact alpha",
+        "- 2026-12-01 10:00 Fact beta",
+        "- 2026-12-01 11:00 Fact gamma",
+        "- 2026-12-01 12:00 Fact delta",
+        "- 2026-12-01 13:00 Fact epsilon",
+      ].join("\n");
+      const seeded = yield* callTool(
+        "bot_memory_write",
+        { clientRequestId: "seed-tidy-guard", path: "MEMORY.md", content: memory, baseVersion: 0 },
+        boundScope,
+      );
+      expect(seeded.isError).toBe(false);
+      const tidiedContent = memory
+        .split("\n")
+        .filter((line) => !line.includes("Fact alpha"))
+        .join("\n");
+      const tidiedWrite = yield* callTool(
+        "bot_memory_write",
+        {
+          clientRequestId: "tidy-guard-removed",
+          path: "MEMORY.md",
+          content: tidiedContent,
+          baseVersion: 1,
+        },
+        boundScope,
+      );
+      expect(tidiedWrite.isError, JSON.stringify(declaredFailure(tidiedWrite))).toBe(false);
+      const tidyRevision = (tidiedWrite.structuredContent as { revision: number }).revision;
+      const removedLine = memory.split("\n").find((line) => line.includes("Fact alpha")) ?? "";
+      const tidyMillis = DateTime.toEpochMillis(DateTime.makeUnsafe("2027-01-01T10:00:00.000Z"));
+      const database = yield* BotDatabase.BotDatabase;
+      yield* database.transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          BotMemoryState.writeBotMemoryState(
+            sql,
+            "bot-tidy-guard",
+            BotMemoryState.recordTidyUpRemovedLines(
+              BotMemoryState.emptyBotMemoryState(),
+              [removedLine],
+              tidyMillis,
+              tidyMillis,
+            ),
+            "2027-01-01T10:00:00.000Z",
+          ),
+        ),
+      );
+
+      const stale = yield* callTool(
+        "bot_memory_write",
+        {
+          clientRequestId: "stale-readd-1",
+          path: "MEMORY.md",
+          content: memory,
+          baseVersion: tidyRevision,
+        },
+        boundScope,
+      );
+      expect(stale.isError).toBe(true);
+      expect(declaredFailure(stale)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+
+      const fresh = yield* callTool(
+        "bot_memory_write",
+        {
+          clientRequestId: "fresh-write-1",
+          path: "MEMORY.md",
+          content: `${tidiedContent}\n- 2027-01-02 14:00 Fact zeta\n`,
+          baseVersion: tidyRevision,
+        },
+        boundScope,
+      );
+      expect(fresh.isError, JSON.stringify(declaredFailure(fresh))).toBe(false);
+      expect(fresh.structuredContent).toMatchObject({ revision: tidyRevision + 1 });
+    }).pipe(Effect.provide(layerHarness(stateDir))),
+  ),
 );
 
 it.effect("opens, lists and resets chats on the bound bot", () =>
@@ -8629,6 +8873,143 @@ it.live(
           ),
         );
         expect(hRow[0]).toMatchObject({ content: "# v4", revision: 4 });
+      }),
+    ),
+);
+
+it.live(
+  "remote forget and search stay on Home, mirror back to B, and block stale resurrection",
+  () =>
+    withRemoteBotMachines(({ b, h }) =>
+      Effect.gen(function* () {
+        const botId = "bot-remote-forget-search";
+        const chatId = "chat-remote-forget-search";
+        yield* seedRemoteCoordinatorSetup({
+          b,
+          h,
+          botId,
+          chatId,
+          bind: {
+            threadId: boundThreadId,
+            providerSessionId: boundProviderSessionId,
+          },
+        });
+        const bScope: McpInvocationContext.McpInvocationScope = {
+          ...threadScope(boundThreadId, boundProviderSessionId),
+          environmentId: REMOTE_MACHINE_B,
+        };
+        const seeded = yield* b.callTool(
+          "bot_memory_write",
+          {
+            clientRequestId: "remote-search-write",
+            path: "MEMORY.md",
+            content: "# Memory\n- 2026-12-01 deploy at noon\n- 2026-12-02 keep this\n",
+            baseVersion: 0,
+          },
+          bScope,
+        );
+        expect(seeded.isError, JSON.stringify(declaredFailure(seeded))).toBe(false);
+        expect(seeded.structuredContent).toMatchObject({ revision: 1 });
+
+        const found = yield* b.callTool("bot_memory_search", { query: "deploy" }, bScope);
+        expect(found.isError, JSON.stringify(declaredFailure(found))).toBe(false);
+        expect(found.structuredContent).toMatchObject({
+          botId,
+          epoch: REMOTE_EPOCH,
+          results: [{ path: "MEMORY.md", line: 2, text: "- 2026-12-01 deploy at noon" }],
+        });
+
+        const forgotten = yield* b.callTool(
+          "bot_memory_forget",
+          { fact: "deploy at noon", clientRequestId: "remote-forget-1" },
+          bScope,
+        );
+        expect(forgotten.isError, JSON.stringify(declaredFailure(forgotten))).toBe(false);
+        const forgetContent = forgotten.structuredContent as {
+          readonly revision: number;
+          readonly content: string;
+          readonly files: ReadonlyArray<{
+            readonly path: string;
+            readonly revision: number;
+            readonly content: string;
+          }>;
+        };
+        expect(forgetContent).toMatchObject({
+          forgotten: true,
+          removed: 1,
+          replayed: false,
+          revision: 2,
+        });
+        expect(forgetContent.content).not.toContain("deploy at noon");
+        expect(forgetContent.content).toContain("keep this");
+        expect(forgetContent.files).toHaveLength(1);
+
+        const hRow = yield* h.database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly content: string; readonly revision: number }>`
+                SELECT content, revision FROM bot_home_files
+                WHERE bot_id = ${botId} AND path = 'MEMORY.md' LIMIT 1
+              `,
+          ),
+        );
+        expect(hRow[0]).toMatchObject({ content: forgetContent.content, revision: 2 });
+        const bRow = yield* b.database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly content: string; readonly revision: number }>`
+                SELECT content, revision FROM bot_home_files
+                WHERE bot_id = ${botId} AND path = 'MEMORY.md' LIMIT 1
+              `,
+          ),
+        );
+        expect(bRow[0]).toMatchObject({ content: forgetContent.content, revision: 2 });
+
+        const replay = yield* b.callTool(
+          "bot_memory_forget",
+          { fact: "deploy at noon", clientRequestId: "remote-forget-1" },
+          bScope,
+        );
+        expect(replay.isError, JSON.stringify(declaredFailure(replay))).toBe(false);
+        expect(replay.structuredContent).toMatchObject({
+          forgotten: true,
+          removed: 0,
+          replayed: true,
+          revision: 2,
+        });
+
+        const missing = yield* b.callTool("bot_memory_search", { query: "noon" }, bScope);
+        expect(missing.isError).toBe(false);
+        expect(missing.structuredContent).toMatchObject({ results: [] });
+
+        const resurrect = yield* b.callTool(
+          "bot_memory_write",
+          {
+            clientRequestId: "remote-resurrect-1",
+            path: "MEMORY.md",
+            content: `${forgetContent.content}- 2026-12-03 deploy at noon\n`,
+            baseVersion: 2,
+          },
+          bScope,
+        );
+        expect(resurrect.isError).toBe(true);
+        expect(declaredFailure(resurrect)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+        const hAfter = yield* h.database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly content: string; readonly revision: number }>`
+                SELECT content, revision FROM bot_home_files
+                WHERE bot_id = ${botId} AND path = 'MEMORY.md' LIMIT 1
+              `,
+          ),
+        );
+        expect(hAfter[0]).toMatchObject({ content: forgetContent.content, revision: 2 });
       }),
     ),
 );

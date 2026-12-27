@@ -16,6 +16,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as Home from "./BotHomeSnapshot.ts";
+import * as BotMemoryState from "../memory/memoryState.ts";
 import * as BotSwitchPeerHttp from "./BotSwitchPeerHttp.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
@@ -156,6 +157,360 @@ it.effect(
         assert.equal(nestedDirInfo.mode & 0o777, 0o555);
         const currentInfo = yield* fs.lstat(materialized.currentPath);
         assert.equal(currentInfo.type, "SymbolicLink");
+      }),
+    ),
+);
+
+it.effect(
+  "excludes internal memory guard state from snapshot manifests and materialized trees",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const repo = yield* BotRepository.BotRepository;
+        const home = yield* Home.BotHomeSnapshot;
+        const sql = yield* SqlClient.SqlClient;
+        const bot = yield* repo.createBot({ botId: "bot-guard-state", name: "Guard state" });
+        yield* writeHome(repo, bot.botId, "MEMORY.md", "- durable fact\n");
+        yield* BotMemoryState.writeBotMemoryState(
+          sql,
+          bot.botId,
+          BotMemoryState.emptyBotMemoryState(),
+          "2027-01-01T00:00:00.000Z",
+        );
+
+        const manifest = yield* home.exportSnapshotManifest(bot.botId);
+        assert.deepStrictEqual(
+          manifest.files.map((file) => file.path),
+          ["MEMORY.md"],
+        );
+        assert.equal(manifest.version, 1);
+        const materialized = yield* Home.materializeReadOnlySnapshot(
+          env.targetDir,
+          manifest,
+          home.fetchBlob,
+        );
+        assert.isFalse(
+          yield* fs.exists(
+            path.join(materialized.currentPath, BotMemoryState.BOT_MEMORY_STATE_PATH),
+          ),
+        );
+        const stateRow = yield* sql<{ readonly content: string }>`
+          SELECT content FROM bot_home_files
+          WHERE bot_id = ${bot.botId} AND path = ${BotMemoryState.BOT_MEMORY_STATE_PATH}
+        `;
+        assert.isDefined(stateRow[0]);
+      }),
+    ),
+);
+
+const memoryStateBlob = (state: BotMemoryState.BotMemoryState) => {
+  const bytes = new TextEncoder().encode(BotMemoryState.encodeBotMemoryState(state));
+  return {
+    key: Home.sha256Hex(bytes),
+    payload: Home.encodeSnapshotBlobPayload(bytes),
+  } as const;
+};
+
+const buildStaleMemoryBundle = (
+  botId: string,
+  memory: string,
+): {
+  readonly manifest: Home.BotHomeSnapshotManifest;
+  readonly blobs: Readonly<Record<string, string>>;
+} => {
+  const contents = [
+    { path: "MEMORY.md", content: memory, revision: 1 },
+    { path: "SOUL.md", content: "# Soul\n", revision: 2 },
+  ];
+  const files = contents.map((file) => {
+    const bytes = new TextEncoder().encode(file.content);
+    return {
+      path: file.path,
+      sha256: Home.sha256Hex(bytes),
+      bytes: bytes.byteLength,
+      revision: file.revision,
+    };
+  });
+  const blobs: Record<string, string> = {};
+  for (const file of contents) {
+    const bytes = new TextEncoder().encode(file.content);
+    blobs[Home.sha256Hex(bytes)] = Home.encodeSnapshotBlobPayload(bytes);
+  }
+  const stateBlob = memoryStateBlob(
+    BotMemoryState.addMemoryTombstone(
+      BotMemoryState.emptyBotMemoryState(),
+      "forgotten fact",
+      4_102_444_800_000,
+      "forget-transfer",
+    ).state,
+  );
+  blobs[stateBlob.key] = stateBlob.payload;
+  const manifest: Home.BotHomeSnapshotManifest = {
+    botId,
+    version: 2,
+    files,
+    manifestDigest: Home.computeManifestDigest({ botId, version: 2, files }),
+  };
+  return { manifest, blobs };
+};
+
+it.effect(
+  "snapshot bundle carries the internal memory guard outside the manifest and refuses forgotten plaintext",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const repo = yield* BotRepository.BotRepository;
+        const database = yield* BotPersistence.BotDatabase;
+        const home = yield* Home.BotHomeSnapshot;
+        const botId = "bot-memory-bundle";
+        const bot = yield* repo.createBot({ botId, name: "Memory Bundle" });
+        yield* writeHome(repo, bot.botId, "MEMORY.md", "# Memory\n- forgotten fact\n- keep\n");
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            BotMemoryState.writeBotMemoryState(
+              sql,
+              bot.botId,
+              BotMemoryState.addMemoryTombstone(
+                BotMemoryState.emptyBotMemoryState(),
+                "forgotten fact",
+                4_102_444_800_000,
+                "forget-bundle",
+              ).state,
+              "2027-01-01T00:00:00.000Z",
+            ),
+          ),
+        );
+
+        const bundle = yield* home.exportSnapshotBundle(bot.botId);
+        assert.deepStrictEqual(
+          bundle.manifest.files.map((file) => file.path),
+          ["MEMORY.md"],
+        );
+        const decodedState = Home.decodeTransferredBotMemoryState(bundle.blobs, bundle.manifest);
+        assert.isTrue(decodedState.ok);
+        if (decodedState.ok) {
+          assert.isDefined(decodedState.state);
+          assert.lengthOf(decodedState.state?.forgotten ?? [], 1);
+        }
+        const memoryEntry = bundle.manifest.files.find((file) => file.path === "MEMORY.md");
+        const memoryPayload = bundle.blobs[memoryEntry?.sha256 ?? ""] ?? "";
+        const memoryBytes = Home.decodeSnapshotBlobPayload(memoryPayload);
+        assert.isNotNull(memoryBytes);
+        assert.equal(
+          new TextDecoder().decode(memoryBytes ?? new Uint8Array()),
+          "# Memory\n- keep\n",
+        );
+        assert.notInclude(memoryPayload, "forgotten fact");
+
+        const received = yield* Home.receiveSnapshotBundle({
+          stateDir: path.join(env.root, "memory-bundle-received"),
+          botId: bot.botId,
+          manifest: bundle.manifest,
+          blobs: bundle.blobs,
+        });
+        assert.isFalse(
+          yield* fs.exists(
+            path.join(received.materializedDir, BotMemoryState.BOT_MEMORY_STATE_PATH),
+          ),
+        );
+        assert.equal(
+          yield* fs.readFileString(path.join(received.materializedDir, "MEMORY.md")),
+          "# Memory\n- keep\n",
+        );
+
+        const referencedBlobs = new Set(bundle.manifest.files.map((file) => file.sha256));
+        const stateKey = Object.keys(bundle.blobs).find((key) => !referencedBlobs.has(key));
+        assert.isDefined(stateKey);
+        const tampered = {
+          ...bundle.blobs,
+          [stateKey ?? ""]: Home.encodeSnapshotBlobPayload(new TextEncoder().encode("{}")),
+        };
+        const tamperedResult = yield* Effect.flip(
+          Home.receiveSnapshotBundle({
+            stateDir: path.join(env.root, "memory-bundle-tampered"),
+            botId: bot.botId,
+            manifest: bundle.manifest,
+            blobs: tampered,
+          }),
+        );
+        assert.equal(tamperedResult._tag, "BotHomeDigestMismatchError");
+        if (tamperedResult._tag === "BotHomeDigestMismatchError") {
+          assert.equal(tamperedResult.reason, "memory_state_invalid");
+        }
+        assert.isFalse(
+          yield* fs.exists(
+            path.join(env.root, "memory-bundle-tampered", "snapshots", bot.botId, "current"),
+          ),
+        );
+
+        const stale = buildStaleMemoryBundle(bot.botId, "# Memory\n- forgotten fact\n- keep\n");
+        const staleResult = yield* Effect.flip(
+          Home.receiveSnapshotBundle({
+            stateDir: path.join(env.root, "memory-bundle-stale"),
+            botId: bot.botId,
+            manifest: stale.manifest,
+            blobs: stale.blobs,
+          }),
+        );
+        assert.equal(staleResult._tag, "BotHomeDigestMismatchError");
+        if (staleResult._tag === "BotHomeDigestMismatchError") {
+          assert.equal(staleResult.reason, "forgotten_plaintext_in_snapshot");
+        }
+        assert.isFalse(
+          yield* fs.exists(
+            path.join(env.root, "memory-bundle-stale", "snapshots", bot.botId, "current"),
+          ),
+        );
+      }),
+    ),
+);
+
+it.effect(
+  "activation transfers tombstones, scrubs stale snapshot plaintext and fences stale peer activation",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const database = yield* BotPersistence.BotDatabase;
+        const botId = "bot-memory-transfer";
+        const stale = buildStaleMemoryBundle(botId, "# Memory\n- forgotten fact\n- keep\n");
+        const prepare = BotSwitchPeerHttp.makePrepareLocalCoordinator(database);
+        const prepared = yield* prepare({
+          machineId: "machine-B",
+          botId,
+          switchId: "switch-memory-transfer",
+          expectedNewEpoch: 2,
+          transfer: {
+            snapshotDigest: stale.manifest.manifestDigest,
+            materializedDir: `${env.root}/snapshots/${botId}`,
+            verifiedFiles: stale.manifest.files.length,
+          },
+          manifest: stale.manifest,
+          blobs: stale.blobs,
+          homeChatId: "home-memory-transfer",
+          homeMachineId: "machine-H",
+          leaseExpiresAt: 4_102_444_800_000,
+        });
+        assert.isTrue(prepared.prepared);
+
+        // Malformed internal state blobs fail before any prepare row is created.
+        const malformedKey = "0".repeat(64);
+        const malformed = yield* prepare({
+          machineId: "machine-B",
+          botId,
+          switchId: "switch-memory-malformed",
+          expectedNewEpoch: 2,
+          transfer: {
+            snapshotDigest: stale.manifest.manifestDigest,
+            materializedDir: `${env.root}/snapshots/${botId}`,
+            verifiedFiles: stale.manifest.files.length,
+          },
+          manifest: stale.manifest,
+          blobs: { ...stale.blobs, [malformedKey]: "utf8:{}" },
+          homeMachineId: "machine-H",
+          leaseExpiresAt: 4_102_444_800_000,
+        }).pipe(Effect.flip);
+        assert.equal(malformed._tag, "BotSwitchPeerError");
+        if (malformed._tag === "BotSwitchPeerError") {
+          assert.equal(malformed.code, "memory_state_invalid");
+        }
+
+        const activate = BotSwitchPeerHttp.makeActivateLocalCoordinator(database);
+        const activated = yield* activate({
+          machineId: "machine-B",
+          botId,
+          switchId: "switch-memory-transfer",
+          expectedNewEpoch: 2,
+          transfer: {
+            snapshotDigest: stale.manifest.manifestDigest,
+            materializedDir: `${env.root}/snapshots/${botId}`,
+            verifiedFiles: stale.manifest.files.length,
+          },
+          manifest: stale.manifest,
+          blobs: stale.blobs,
+          homeChatId: "home-memory-transfer",
+          homeMachineId: "machine-H",
+          leaseExpiresAt: 4_102_444_800_000,
+        });
+        assert.isTrue(activated.activated);
+
+        const rows = yield* sql<{ readonly path: string; readonly content: string }>`
+          SELECT path, content FROM bot_home_files
+          WHERE bot_id = ${botId} ORDER BY path ASC
+        `;
+        const byPath = new Map(rows.map((row) => [row.path, row.content]));
+        assert.equal(byPath.get("MEMORY.md"), "# Memory\n- keep\n");
+        assert.equal(byPath.get("SOUL.md"), "# Soul\n");
+        const stateRow = byPath.get(BotMemoryState.BOT_MEMORY_STATE_PATH);
+        assert.isDefined(stateRow);
+        const restoredState = BotMemoryState.decodeBotMemoryState(stateRow ?? "");
+        assert.isNotNull(restoredState);
+        assert.lengthOf(restoredState?.forgotten ?? [], 1);
+
+        // A stale peer at an older epoch or another machine at the same epoch cannot touch the
+        // transferred guard state, and a mismatched Home authority is refused before prepare.
+        for (const attempt of [
+          {
+            machineId: "machine-C",
+            expectedNewEpoch: 2,
+            switchId: "switch-memory-stale-peer",
+          },
+          {
+            machineId: "machine-B",
+            expectedNewEpoch: 1,
+            switchId: "switch-memory-stale-epoch",
+          },
+        ]) {
+          const refused = yield* activate({
+            machineId: attempt.machineId,
+            botId,
+            switchId: attempt.switchId,
+            expectedNewEpoch: attempt.expectedNewEpoch,
+            transfer: {
+              snapshotDigest: stale.manifest.manifestDigest,
+              materializedDir: `${env.root}/snapshots/${botId}`,
+              verifiedFiles: stale.manifest.files.length,
+            },
+            manifest: stale.manifest,
+            blobs: stale.blobs,
+            homeMachineId: "machine-H",
+          }).pipe(Effect.flip);
+          assert.equal(refused._tag, "BotSwitchPeerError");
+          if (refused._tag === "BotSwitchPeerError") {
+            assert.equal(refused.code, "epoch_stale");
+          }
+        }
+        const wrongHome = yield* prepare({
+          machineId: "machine-B",
+          botId,
+          switchId: "switch-memory-wrong-home",
+          expectedNewEpoch: 3,
+          transfer: {
+            snapshotDigest: stale.manifest.manifestDigest,
+            materializedDir: `${env.root}/snapshots/${botId}`,
+            verifiedFiles: stale.manifest.files.length,
+          },
+          manifest: stale.manifest,
+          blobs: stale.blobs,
+          homeMachineId: "machine-OTHER",
+          leaseExpiresAt: 4_102_444_800_000,
+        }).pipe(Effect.flip);
+        assert.equal(wrongHome._tag, "BotSwitchPeerError");
+        if (wrongHome._tag === "BotSwitchPeerError") {
+          assert.equal(wrongHome.code, "home_authority_mismatch");
+        }
+        const after = yield* sql<{ readonly path: string; readonly content: string }>`
+          SELECT path, content FROM bot_home_files
+          WHERE bot_id = ${botId} ORDER BY path ASC
+        `;
+        assert.deepStrictEqual(
+          after.map((row) => [row.path, row.content]),
+          rows.map((row) => [row.path, row.content]),
+        );
       }),
     ),
 );
@@ -695,6 +1050,198 @@ it.effect(
           );
         }
         assert.equal(committed.length, 1, "no rejected path reached the commit handler");
+      }),
+    ),
+);
+
+it.effect(
+  "H home-write authority enforces memory guards, replays and conflicts and rejects a stale peer",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const database = yield* BotPersistence.BotDatabase;
+        const repo = yield* BotRepository.BotRepository;
+        const botId = "bot-h-write-guard";
+        const bot = yield* repo.createBot({ botId, name: "H Guard" });
+        yield* repo.writeHomeFile({
+          botId: bot.botId,
+          path: "MEMORY.md",
+          content: "# Memory\n- forgotten fact\n- tidy removed line\n- keep\n",
+          clientRequestId: "seed-h-guard",
+        });
+        yield* repo.writeHomeFile({
+          botId: bot.botId,
+          path: "MEMORY.md",
+          content: "# Memory\n- keep\n",
+          baseVersion: 1,
+          clientRequestId: "trim-h-guard",
+        });
+        const activeAt = 4_102_444_800_000;
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            BotMemoryState.writeBotMemoryState(
+              sql,
+              bot.botId,
+              BotMemoryState.recordTidyUpRemovedLines(
+                BotMemoryState.addMemoryTombstone(
+                  BotMemoryState.emptyBotMemoryState(),
+                  "forgotten fact",
+                  activeAt,
+                  "forget-h-guard",
+                ).state,
+                ["- tidy removed line"],
+                activeAt,
+                activeAt,
+              ),
+              "2027-01-01T00:00:00.000Z",
+            ),
+          ),
+        );
+        yield* sql`
+          INSERT INTO bot_coordinator_state (
+            bot_id, active_machine_id, active_epoch, status, pending_switch_id,
+            updated_at, active_switch_id, home_machine_id
+          ) VALUES (
+            ${bot.botId}, 'machine-B', 2, 'active', NULL,
+            '2027-01-01T00:00:00.000Z', 'switch-h', 'machine-H'
+          )
+        `;
+        const handler = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-H",
+          snapshotTarget: { stateDir: `${env.root}/peer-h-write-state` },
+          probeLocalCapabilities: () =>
+            Effect.succeed({
+              modelAvailable: true,
+              repoMapped: true,
+              availableTools: [],
+              authValid: true,
+            }),
+          commitHomeWriteIntent: BotSwitchPeerHttp.makeCommitHomeWriteIntent({
+            localMachineId: "machine-H",
+            database,
+          }),
+        });
+        const peerB = { sessionId: "peer-b", label: "B", peerEnvironmentId: "machine-B" };
+        const peerC = { sessionId: "peer-c", label: "C", peerEnvironmentId: "machine-C" };
+        const post = (
+          body: {
+            readonly baseVersion: number;
+            readonly content: string;
+            readonly clientRequestId: string;
+            readonly executionEpoch?: number;
+          },
+          peer: typeof peerB,
+        ) =>
+          handler({
+            method: "POST",
+            path: Home.BOT_SWITCH_HOME_WRITE_PATH,
+            headers: {},
+            body: JSON.stringify({
+              targetMachineId: "machine-H",
+              botId: bot.botId,
+              path: "MEMORY.md",
+              executionEpoch: 2,
+              switchId: "switch-h",
+              ...body,
+            }),
+            authenticatedPeer: peer,
+          });
+
+        const committed = yield* post(
+          {
+            baseVersion: 2,
+            content: "# Memory\n- keep\n- fresh fact\n",
+            clientRequestId: "intent-ok",
+          },
+          peerB,
+        );
+        assert.deepStrictEqual(committed.body, {
+          committed: true,
+          revision: 3,
+          replayed: false,
+        });
+        const replay = yield* post(
+          {
+            baseVersion: 2,
+            content: "# Memory\n- keep\n- fresh fact\n",
+            clientRequestId: "intent-ok",
+          },
+          peerB,
+        );
+        assert.deepStrictEqual(replay.body, {
+          committed: true,
+          revision: 3,
+          replayed: true,
+        });
+        const conflict = yield* post(
+          {
+            baseVersion: 2,
+            content: "# Memory\n- stale overwrite\n",
+            clientRequestId: "intent-stale",
+          },
+          peerB,
+        );
+        assert.deepStrictEqual(conflict.body, {
+          committed: false,
+          reason: "version_conflict",
+          currentVersion: 3,
+          currentRevision: 3,
+          currentContent: "# Memory\n- keep\n- fresh fact\n",
+        });
+        for (const [content, code] of [
+          ["# Memory\n- keep\n- fresh fact\n- forgotten fact\n", "forgotten_fact:"],
+          ["# Memory\n- keep\n- fresh fact\n- tidy removed line\n", "tidy_up_guard:"],
+        ] as const) {
+          const refused = yield* post(
+            {
+              baseVersion: 3,
+              content,
+              clientRequestId: `intent-${code}`,
+            },
+            peerB,
+          );
+          assert.equal((refused.body as { readonly committed: boolean }).committed, false);
+          assert.equal((refused.body as { readonly reason: string }).reason, "authority_rejected");
+          assert.isTrue((refused.body as { readonly detail: string }).detail.startsWith(code));
+        }
+        const stalePeer = yield* post(
+          {
+            baseVersion: 3,
+            content: "# Memory\n- peer overwrite\n",
+            clientRequestId: "intent-stale-peer",
+          },
+          peerC,
+        );
+        assert.equal((stalePeer.body as { readonly reason: string }).reason, "authority_rejected");
+        assert.isTrue(
+          (stalePeer.body as { readonly detail: string }).detail.startsWith(
+            "coordinator_unavailable:",
+          ),
+        );
+        const wrongEpoch = yield* post(
+          {
+            baseVersion: 3,
+            content: "# Memory\n- epoch overwrite\n",
+            clientRequestId: "intent-wrong-epoch",
+            executionEpoch: 1,
+          },
+          peerB,
+        );
+        assert.isTrue(
+          (wrongEpoch.body as { readonly detail: string }).detail.startsWith("epoch_mismatch:"),
+        );
+
+        const finalFile = yield* repo.readHomeFile(bot.botId, "MEMORY.md");
+        assert.equal(finalFile.content, "# Memory\n- keep\n- fresh fact\n");
+        assert.equal(finalFile.revision, 3);
+        const state = yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            BotMemoryState.readBotMemoryState(sql, bot.botId),
+          ),
+        );
+        assert.lengthOf(state.forgotten, 1);
+        assert.lengthOf(state.tidyUpRemoved, 1);
       }),
     ),
 );

@@ -38,6 +38,8 @@ import {
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import { BotMaintenanceGate, type BotMaintenanceGateShape } from "../core/BotMaintenanceGate.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
+import * as BotMemoryGuard from "../memory/memoryGuard.ts";
+import * as BotMemoryState from "../memory/memoryState.ts";
 import * as BotMcpService from "../mcp/BotMcpService.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
@@ -80,6 +82,7 @@ import {
   BotSwitchPeerError,
   decodeBotSwitchTransferWait,
   decodeSnapshotBlobPayload,
+  decodeTransferredBotMemoryState,
   isBotSwitchPeerIdSafe,
   sha256Hex,
   validateBotHomePath,
@@ -1501,6 +1504,15 @@ export const makePrepareLocalCoordinator =
                 code: "lease_expired",
               });
             }
+            const memoryState = decodeTransferredBotMemoryState(input.blobs, input.manifest);
+            if (!memoryState.ok) {
+              return yield* new BotSwitchPeerError({
+                machineId: input.machineId,
+                operation: "prepareLocalCoordinator",
+                reason: `the transfer carries an invalid internal memory guard: ${memoryState.reason}`,
+                code: "memory_state_invalid",
+              });
+            }
             const nowIso = DateTime.formatIso(yield* DateTime.now);
             yield* sql`
               INSERT INTO bot_switch_prepares (
@@ -1711,6 +1723,15 @@ export const makeActivateLocalCoordinator =
     input: BotSwitchPeerActivateLocalCoordinatorInput,
   ): Effect.Effect<BotSwitchPeerActivateLocalCoordinatorResult, BotSwitchPeerError> =>
     Effect.gen(function* () {
+      const transferredMemoryState = decodeTransferredBotMemoryState(input.blobs, input.manifest);
+      if (!transferredMemoryState.ok) {
+        return yield* new BotSwitchPeerError({
+          machineId: input.machineId,
+          operation: "activateLocalCoordinator",
+          reason: `the transfer carries an invalid internal memory guard: ${transferredMemoryState.reason}`,
+          code: "memory_state_invalid",
+        });
+      }
       const now = yield* DateTime.now;
       const nowMs = DateTime.toEpochMillis(now);
       const nowIso = DateTime.formatIso(now);
@@ -1925,32 +1946,63 @@ export const makeActivateLocalCoordinator =
 
             // Home files first, so MEMORY.md/SOUL.md are readable the moment the bot turns here.
             let homeFilesWritten = 0;
+            const activatedFiles = new Map<
+              string,
+              { readonly sha256: string; readonly bytes: number }
+            >();
             if (yield* tableExists(sql, "bot_home_files")) {
               const columns = yield* tableColumns(sql, "bot_home_files");
+              const existingMemoryState = yield* BotMemoryState.readBotMemoryState(
+                sql,
+                input.botId,
+              );
+              // An old sender that carries no guard state keeps the receiver's local guard; a new
+              // sender's state blob is authoritative and replaces stale local tombstones.
+              const effectiveMemoryState = transferredMemoryState.state ?? existingMemoryState;
               for (const file of input.manifest.files) {
+                yield* validateBotHomePath(file.path);
                 const decoded = decodeSnapshotContent(input.blobs[file.sha256]);
                 if (decoded === null || decoded.content === null) continue;
-                yield* validateBotHomePath(file.path);
+                const filtered = BotMemoryGuard.filterForgottenLines(
+                  decoded.content,
+                  effectiveMemoryState.forgotten,
+                );
+                const content = filtered.content;
+                const bytes =
+                  filtered.removedCount > 0 ? new TextEncoder().encode(content) : decoded.bytes;
+                const sha256 = filtered.removedCount > 0 ? sha256Hex(bytes) : file.sha256;
                 yield* snapshots.upsertHomeFileSnapshot(columns, {
                   botId: input.botId,
                   path: file.path,
-                  content: decoded.content,
-                  sha256: file.sha256,
-                  bytes: decoded.bytes.byteLength,
+                  content,
+                  sha256,
+                  bytes: bytes.byteLength,
                   minimumRevision: Number(file.revision),
                   nowIso,
                 });
+                activatedFiles.set(file.path, { sha256, bytes: bytes.byteLength });
                 homeFilesWritten += 1;
               }
               const manifestPaths = new Set(input.manifest.files.map((file) => file.path));
               const existingFiles = yield* snapshots.listHomeFilePaths(input.botId);
               for (const existingPath of existingFiles) {
-                if (!manifestPaths.has(existingPath)) {
+                if (
+                  !manifestPaths.has(existingPath) &&
+                  !BotMemoryState.isBotMemoryStatePath(existingPath)
+                ) {
                   yield* snapshots.deleteHomeFileSnapshot({
                     botId: input.botId,
                     path: existingPath,
                   });
                 }
+              }
+              if (transferredMemoryState.state !== null) {
+                yield* BotMemoryState.writeBotMemoryState(
+                  sql,
+                  input.botId,
+                  effectiveMemoryState,
+                  nowIso,
+                );
               }
             }
             if (
@@ -1964,19 +2016,23 @@ export const makeActivateLocalCoordinator =
                 updatedAt: nowIso,
               });
               for (const file of input.manifest.files) {
+                const integrity = activatedFiles.get(file.path);
                 yield* snapshots.upsertHomeSnapshotFile({
                   botId: input.botId,
                   path: file.path,
                   revision: file.revision,
-                  sha256: file.sha256,
-                  bytes: file.bytes,
+                  sha256: integrity?.sha256 ?? file.sha256,
+                  bytes: integrity?.bytes ?? file.bytes,
                   updatedAt: nowIso,
                 });
               }
               const manifestPaths = new Set(input.manifest.files.map((file) => file.path));
               const staleSnapshotFiles = yield* snapshots.listHomeSnapshotFilePaths(input.botId);
               for (const stalePath of staleSnapshotFiles) {
-                if (!manifestPaths.has(stalePath)) {
+                if (
+                  !manifestPaths.has(stalePath) &&
+                  !BotMemoryState.isBotMemoryStatePath(stalePath)
+                ) {
                   yield* snapshots.deleteHomeSnapshotFile({
                     botId: input.botId,
                     path: stalePath,
@@ -3077,6 +3133,13 @@ export const makeCommitHomeWriteIntent =
               currentVersion: outcome.currentVersion,
               currentRevision: current?.revision ?? outcome.currentVersion,
               ...(current === null ? {} : { currentContent: current.content }),
+            };
+          }
+          if (outcome.status === "rejected") {
+            return {
+              committed: false as const,
+              reason: "authority_rejected" as const,
+              detail: outcome.detail,
             };
           }
           return {

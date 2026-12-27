@@ -108,6 +108,79 @@ const botClaimFields = {
   ),
 } as const;
 
+const BOT_MEMORY_SEARCH_MAX_LIMIT = 50;
+const BOT_MEMORY_SEARCH_MAX_QUERY_CHARS = 256;
+
+export const BotMemorySearchInput = Schema.Struct({
+  query: TrimmedNonEmptyString.check(
+    Schema.isMaxLength(BOT_MEMORY_SEARCH_MAX_QUERY_CHARS),
+  ).annotate({
+    description:
+      "Words to find in this bot's own `MEMORY.md` and direct `memory/<topic>.md` notes; every word must appear on the matching line.",
+  }),
+  limit: Schema.optionalKey(
+    PositiveInt.check(Schema.isLessThanOrEqualTo(BOT_MEMORY_SEARCH_MAX_LIMIT)).annotate({
+      description: `Maximum matches to return (default 10, max ${BOT_MEMORY_SEARCH_MAX_LIMIT}).`,
+    }),
+  ),
+  ...botClaimFields,
+});
+export type BotMemorySearchInput = typeof BotMemorySearchInput.Type;
+
+export const BotMemorySearchMatch = Schema.Struct({
+  path: BotMemoryPath,
+  line: PositiveInt,
+  text: Schema.String,
+});
+export type BotMemorySearchMatch = typeof BotMemorySearchMatch.Type;
+
+export const BotMemorySearchResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  query: Schema.String,
+  results: Schema.Array(BotMemorySearchMatch),
+  truncated: Schema.Boolean,
+  scannedFiles: NonNegativeInt,
+  scannedBytes: NonNegativeInt,
+});
+export type BotMemorySearchResult = typeof BotMemorySearchResult.Type;
+
+export const BotMemoryForgetInput = Schema.Struct({
+  clientRequestId: Schema.optionalKey(
+    OrchestratorMcpClientRequestId.annotate({
+      description:
+        "Optional idempotency key; retry with the same key and fact to replay the same forget without another revision.",
+    }),
+  ),
+  fact: TrimmedNonEmptyString.check(Schema.isMaxLength(2_000)).annotate({
+    description:
+      "The fact's words to remove from this bot's `MEMORY.md` and `memory/*.md` notes. Chaos records only a fingerprint tombstone, never the forgotten text.",
+  }),
+  ...botClaimFields,
+});
+export type BotMemoryForgetInput = typeof BotMemoryForgetInput.Type;
+
+export const BotMemoryForgetFile = Schema.Struct({
+  path: BotMemoryPath,
+  revision: PositiveInt,
+  content: Schema.String,
+});
+export type BotMemoryForgetFile = typeof BotMemoryForgetFile.Type;
+
+export const BotMemoryForgetResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  forgotten: Schema.Boolean,
+  alreadyForgotten: Schema.Boolean,
+  removed: NonNegativeInt,
+  replayed: Schema.Boolean,
+  path: BotMemoryPath,
+  revision: NonNegativeInt,
+  content: Schema.NullOr(Schema.String),
+  files: Schema.Array(BotMemoryForgetFile),
+});
+export type BotMemoryForgetResult = typeof BotMemoryForgetResult.Type;
+
 const JsonObject = Schema.Record(Schema.String, Schema.Unknown);
 
 export const BotChatId = TrimmedNonEmptyString.check(Schema.isMaxLength(256));

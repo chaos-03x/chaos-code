@@ -19,8 +19,12 @@ import {
   BotItemListResult,
   BotItemUpdateInput,
   BotItemUpdateResult,
+  BotMemoryForgetInput,
+  BotMemoryForgetResult,
   BotMemoryReadInput,
   BotMemoryReadResult,
+  BotMemorySearchInput,
+  BotMemorySearchResult,
   BotMemoryUndoInput,
   BotMemoryUndoResult,
   BotMemoryWriteInput,
@@ -89,6 +93,30 @@ const BotMemoryUndoTool = Tool.make("bot_memory_undo", {
   .annotate(Tool.Title, "Undo bot memory revision")
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const BotMemorySearchTool = Tool.make("bot_memory_search", {
+  ...shared,
+  description:
+    "Search this bot's own `MEMORY.md` and direct `memory/<topic>.md` notes with bounded results. Forgotten facts are never returned, and other bots' notes are never searched.",
+  parameters: BotMemorySearchInput,
+  success: BotMemorySearchResult,
+})
+  .annotate(Tool.Title, "Search bot memory")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const BotMemoryForgetTool = Tool.make("bot_memory_forget", {
+  ...shared,
+  description:
+    "Forget a fact from this bot's `MEMORY.md` and `memory/*.md` notes. Removes matching lines and records a durable fingerprint tombstone so stale turns, automation or search cannot bring the forgotten text back. Retry with the same `clientRequestId` to replay.",
+  parameters: BotMemoryForgetInput,
+  success: BotMemoryForgetResult,
+})
+  .annotate(Tool.Title, "Forget bot memory fact")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, true)
   .annotate(Tool.Idempotent, true);
 
 const BotChatListTool = Tool.make("bot_chat_list", {
@@ -287,6 +315,8 @@ export const BotToolkit = Toolkit.make(
   BotMemoryReadTool,
   BotMemoryWriteTool,
   BotMemoryUndoTool,
+  BotMemorySearchTool,
+  BotMemoryForgetTool,
   BotChatListTool,
   BotChatOpenTool,
   BotChatResetTool,

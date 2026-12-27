@@ -13,9 +13,11 @@ import * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { BOT_TEMPLATE_SKILL_TEXT } from "../catalog/botTemplateSkills.ts";
+import * as BotMemoryState from "../memory/memoryState.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotSchema from "../store/BotSchema.ts";
+import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotService from "./BotService.ts";
@@ -453,6 +455,280 @@ it.effect(
           }),
         );
       }),
+    ),
+);
+
+it.effect(
+  "owner manual Home writes reject forgotten facts and reserved paths, allow tidy re-adds, and undo lifts protection",
+  () =>
+    withTempDir((stateDir) =>
+      withBotRuntime(
+        stateDir,
+        Effect.gen(function* () {
+          const bots = yield* BotService.BotService;
+          const repository = yield* BotRepository.BotRepository;
+          const database = yield* BotPersistence.BotDatabase;
+          const bot = yield* bots.createBotBlank({ name: "Manual Guard Bot" });
+          const botId = bot.bot.botId;
+          const initial = "# Memory\n- keep\n- forgotten fact\n";
+          yield* bots.writeHomeFile({ botId, path: "MEMORY.md", content: initial });
+          yield* bots.writeHomeFile({
+            botId,
+            path: "MEMORY.md",
+            content: "# Memory\n- keep\n",
+          });
+          const readState = () =>
+            database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                BotMemoryState.readBotMemoryState(sql, botId),
+              ),
+            );
+          const writeState = (state: BotMemoryState.BotMemoryState) =>
+            database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                BotMemoryState.writeBotMemoryState(sql, botId, state, "2027-01-01T00:00:00.000Z"),
+              ),
+            );
+          const activeAt = 4_102_444_800_000;
+          const seeded = BotMemoryState.recordTidyUpRemovedLines(
+            BotMemoryState.addMemoryTombstone(
+              BotMemoryState.emptyBotMemoryState(),
+              "forgotten fact",
+              activeAt,
+              "forget-manual",
+            ).state,
+            ["- tidy removed line"],
+            activeAt,
+            activeAt,
+          );
+          yield* writeState(seeded);
+
+          const rejected = yield* Effect.flip(
+            bots.writeHomeFile({
+              botId,
+              path: "MEMORY.md",
+              content: "# Memory\n- keep\n- forgotten fact\n",
+              baseVersion: 2,
+              clientRequestId: "manual-forgotten",
+            }),
+          );
+          assert.equal(rejected._tag, "BotValidationError");
+          assert.include(rejected.message, "forgotten");
+          assert.equal(
+            (yield* repository.readHomeFile(botId, "MEMORY.md")).content,
+            "# Memory\n- keep\n",
+          );
+
+          const reserved = yield* Effect.flip(
+            bots.writeHomeFile({
+              botId,
+              path: BotMemoryState.BOT_MEMORY_STATE_PATH,
+              content: "{}",
+            }),
+          );
+          assert.equal(reserved._tag, "BotValidationError");
+          const reservedRead = yield* Effect.flip(
+            bots.readHomeFile(botId, BotMemoryState.BOT_MEMORY_STATE_PATH),
+          );
+          assert.equal(reservedRead._tag, "BotValidationError");
+
+          const readded = yield* bots.writeHomeFile({
+            botId,
+            path: "MEMORY.md",
+            content: "# Memory\n- keep\n- tidy removed line\n",
+            baseVersion: 2,
+            clientRequestId: "manual-tidy-readd",
+          });
+          assert.equal(readded.revision, 3);
+          const afterReadd = yield* readState();
+          assert.lengthOf(afterReadd.forgotten, 1);
+          assert.lengthOf(afterReadd.tidyUpRemoved, 0);
+
+          const undone = yield* bots.undoMemoryRevision({
+            botId,
+            revision: 1,
+            clientRequestId: "undo-forgotten-fact",
+          });
+          assert.equal(undone.content, initial);
+          assert.equal(undone.revision, 4);
+          assert.lengthOf((yield* readState()).forgotten, 0);
+
+          // A replay of the already-applied undo must not lift a tombstone added after that undo.
+          yield* writeState(
+            BotMemoryState.addMemoryTombstone(
+              BotMemoryState.emptyBotMemoryState(),
+              "forgotten fact",
+              4_102_444_800_001,
+              "forget-again",
+            ).state,
+          );
+          const replay = yield* bots.undoMemoryRevision({
+            botId,
+            revision: 1,
+            clientRequestId: "undo-forgotten-fact",
+          });
+          assert.isTrue(replay.replayed);
+          assert.lengthOf((yield* readState()).forgotten, 1);
+        }),
+      ),
+    ),
+);
+
+it.effect(
+  "local Home write-intent retry rejects guarded content terminally and replays a committed write",
+  () =>
+    withTempDir((stateDir) =>
+      withBotRuntime(
+        stateDir,
+        Effect.gen(function* () {
+          const bots = yield* BotService.BotService;
+          const repository = yield* BotRepository.BotRepository;
+          const database = yield* BotPersistence.BotDatabase;
+          const bot = yield* bots.createBotBlank({ name: "Intent Retry Bot" });
+          const botId = bot.bot.botId;
+          yield* bots.writeHomeFile({
+            botId,
+            path: "MEMORY.md",
+            content: "# Memory\n- keep\n",
+          });
+          const activeAt = 4_102_444_800_000;
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              BotMemoryState.writeBotMemoryState(
+                sql,
+                botId,
+                BotMemoryState.addMemoryTombstone(
+                  BotMemoryState.emptyBotMemoryState(),
+                  "forgotten fact",
+                  activeAt,
+                  "forget-intent-retry",
+                ).state,
+                "2027-01-01T00:00:00.000Z",
+              ),
+            ),
+          );
+          const recordIntent = (clientRequestId: string, content: string) =>
+            database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                BotHomeWriteIntent.recordBotHomeWriteIntent(sql, {
+                  botId,
+                  path: "MEMORY.md",
+                  baseVersion: 1,
+                  content,
+                  clientRequestId,
+                  executionEnvironmentId: "local",
+                  executionEpoch: 1,
+                  source: "local",
+                }),
+              ),
+            );
+          const rejectedIntent = yield* recordIntent(
+            "intent-local-forgotten",
+            "# Memory\n- keep\n- forgotten fact\n",
+          );
+          const rejected = yield* bots.retryHomeWriteIntent({
+            botId,
+            intentId: rejectedIntent.intentId,
+          });
+          assert.equal(rejected.status, "rejected");
+          assert.isTrue((rejected.lastError ?? "").startsWith("forgotten_fact:"));
+          const retriedRejected = yield* bots.retryHomeWriteIntent({
+            botId,
+            intentId: rejectedIntent.intentId,
+          });
+          assert.equal(retriedRejected.status, "rejected");
+          assert.equal(retriedRejected.attemptCount, rejected.attemptCount);
+
+          const validIntent = yield* recordIntent(
+            "intent-local-valid",
+            "# Memory\n- keep\n- fresh fact\n",
+          );
+          const committed = yield* bots.retryHomeWriteIntent({
+            botId,
+            intentId: validIntent.intentId,
+          });
+          assert.equal(committed.status, "committed");
+          assert.equal(committed.committedRevision, 2);
+          const retriedCommitted = yield* bots.retryHomeWriteIntent({
+            botId,
+            intentId: validIntent.intentId,
+          });
+          assert.equal(retriedCommitted.status, "committed");
+          assert.equal(retriedCommitted.committedRevision, 2);
+          assert.equal(
+            (yield* repository.readHomeFile(botId, "MEMORY.md")).content,
+            "# Memory\n- keep\n- fresh fact\n",
+          );
+        }),
+      ),
+    ),
+);
+
+it.effect(
+  "copyBot excludes internal memory guard state and filters forgotten facts from copied memory",
+  () =>
+    withTempDir((stateDir) =>
+      withBotRuntime(
+        stateDir,
+        Effect.gen(function* () {
+          const bots = yield* BotService.BotService;
+          const repository = yield* BotRepository.BotRepository;
+          const database = yield* BotPersistence.BotDatabase;
+          const source = yield* bots.createBotBlank({ name: "Private Guard Source" });
+          const sourceId = source.bot.botId;
+          yield* repository.writeHomeFile({
+            botId: sourceId,
+            path: "MEMORY.md",
+            content: "# Memory\n- forgotten fact\n- keep\n",
+          });
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              BotMemoryState.writeBotMemoryState(
+                sql,
+                sourceId,
+                BotMemoryState.addMemoryTombstone(
+                  BotMemoryState.emptyBotMemoryState(),
+                  "forgotten fact",
+                  4_102_444_800_000,
+                  "forget-copy",
+                ).state,
+                "2027-01-01T00:00:00.000Z",
+              ),
+            ),
+          );
+
+          const copied = yield* bots.copyBot({
+            sourceBotId: sourceId,
+            name: "Guard-free Copy",
+            includeMemory: true,
+            clientRequestId: "copy-private-guard",
+          });
+          const copiedId = copied.bot.botId;
+          assert.equal(
+            (yield* repository.readHomeFile(copiedId, "MEMORY.md")).content,
+            "# Memory\n- keep\n",
+          );
+          const copiedStateRows = yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly path: string }>`
+              SELECT path FROM bot_home_files
+              WHERE bot_id = ${copiedId} AND path = ${BotMemoryState.BOT_MEMORY_STATE_PATH}
+            `,
+            ),
+          );
+          assert.lengthOf(copiedStateRows, 0);
+          const reservedRead = yield* Effect.flip(
+            bots.readHomeFile(copiedId, BotMemoryState.BOT_MEMORY_STATE_PATH),
+          );
+          assert.equal(reservedRead._tag, "BotValidationError");
+          assert.equal(
+            (yield* repository.readHomeFile(sourceId, "MEMORY.md")).content,
+            "# Memory\n- forgotten fact\n- keep\n",
+          );
+        }),
+      ),
     ),
 );
 

@@ -220,6 +220,9 @@ export type BotHomeWriteAttemptResult =
 const PERMANENT_HOME_WRITE_REFUSAL_CODES: ReadonlySet<string> = new Set([
   "not_home",
   "bot_archived",
+  "forgotten_fact",
+  "tidy_up_guard",
+  "reserved_path",
 ]);
 
 /** A transient authority refusal stops retrying an intent once this many attempts have failed. */
