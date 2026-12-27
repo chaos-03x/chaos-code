@@ -834,9 +834,41 @@ jobs:
                       file=sys.stderr,
                   )
                   sys.exit(1)
+              extra = cfg.get("extra") or {}
+              eas = extra.get("eas") or {}
+              if eas.get("projectId") is not None:
+                  print(
+                      f"::error::Embedded Expo config extra.eas.projectId must be absent for Chaos, got {eas.get('projectId')!r}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              observe = eas.get("observe") or {}
+              observe_endpoint = observe.get("endpointUrl")
+              if observe_endpoint != "https://observe.invalid":
+                  print(
+                      f"::error::Embedded Expo config extra.eas.observe.endpointUrl is {observe_endpoint!r}, expected 'https://observe.invalid'",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              sentinel = b"ObservabilityManager disabled: extra.eas.projectId is not configured."
+              dex_entries = [
+                  name for name in names if name.startswith("classes") and name.endswith(".dex")
+              ]
+              sentinel_dex = next(
+                  (name for name in dex_entries if sentinel in archive.read(name)),
+                  None,
+              )
+              if sentinel_dex is None:
+                  print(
+                      "::error::Patched expo-observe sentinel missing from APK classes*.dex; expo-observe was not built from patched source",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              print(f"Verified patched expo-observe sentinel in {sentinel_dex}")
               print(
                   f"Verified embedded Expo config: appVariant={app_variant} "
-                  f"version={version} updates.enabled={updates_enabled}"
+                  f"version={version} updates.enabled={updates_enabled} "
+                  f"eas.projectId={eas.get('projectId')!r} observe.endpointUrl={observe_endpoint}"
               )
           PY
           sdk_root="${ANDROID_HOME:-}"

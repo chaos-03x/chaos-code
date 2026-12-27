@@ -14,6 +14,9 @@ vi.mock("../../scripts/lib/public-config.ts", () => ({
     ...(process.env.T3CODE_MOBILE_VERSION === undefined
       ? {}
       : { T3CODE_MOBILE_VERSION: process.env.T3CODE_MOBILE_VERSION }),
+    ...(process.env.T3CODE_RELAY_URL === undefined
+      ? {}
+      : { T3CODE_RELAY_URL: process.env.T3CODE_RELAY_URL }),
   }),
 }));
 
@@ -102,6 +105,16 @@ it("builds Chaos as a production-mode standalone app without upstream updates", 
   expect(serialized).not.toContain("clerk.t3.codes");
   expect(serialized).not.toContain("pingdotgg");
   expect(serialized).not.toContain("ARK85ZXQ4Z");
+});
+
+it("keeps Chaos observe disabled and omits the EAS project id even when a relay is configured", async () => {
+  vi.resetModules();
+  vi.stubEnv("APP_VARIANT", "chaos");
+  vi.stubEnv("T3CODE_RELAY_URL", "https://relay.t3.codes");
+  const config = (await import("./app.config.ts")).default;
+  expect(config.extra?.relay?.url).toBe("https://relay.t3.codes");
+  expect(config.extra?.eas?.observe).toEqual({ endpointUrl: "https://observe.invalid" });
+  expect(config.extra?.eas?.projectId).toBeUndefined();
 });
 
 it("uses CHAOS_CODE_APPLE_TEAM_ID for Chaos when set", async () => {
