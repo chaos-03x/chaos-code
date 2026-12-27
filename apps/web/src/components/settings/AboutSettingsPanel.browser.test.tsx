@@ -1,4 +1,5 @@
 import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts/ipc";
+import { CHAOS_VERSION, formatChaosUpstreamLabel } from "@t3tools/shared/chaosRelease";
 import { expect, it } from "vite-plus/test";
 
 import "~/index.css";
@@ -24,7 +25,7 @@ const upToDateNightly: DesktopUpdateState = {
 };
 
 // This build carries the Stable package version, as a custom frontend does.
-it("reports the running Nightly app, not the custom frontend's Stable build version", async () => {
+it("shows the Chaos version and upstream base with the running update track", async () => {
   using _bridge = stubGlobal("desktopBridge", {
     getAppBranding: () => null,
     getLocalEnvironmentBootstraps: () => [],
@@ -40,6 +41,8 @@ it("reports the running Nightly app, not the custom frontend's Stable build vers
   await expect
     .element(screen.getByRole("combobox", { name: "Update track" }))
     .toHaveTextContent("Nightly");
-  expect.soft(screen.container.textContent).toContain(upToDateNightly.currentVersion);
+  expect.soft(screen.container.textContent).toContain(`Chaos ${CHAOS_VERSION}`);
+  expect.soft(screen.container.textContent).toContain(`Based on ${formatChaosUpstreamLabel()}`);
+  expect.soft(screen.container.textContent).not.toContain(upToDateNightly.currentVersion);
   expect.soft(screen.container.textContent).not.toContain("still runs Stable");
 });

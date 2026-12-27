@@ -4,6 +4,7 @@ import {
   type ServerNpmRelease,
 } from "@t3tools/contracts/server";
 import { npmReleaseDatabaseMigration } from "@t3tools/shared/cliRelease";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
@@ -28,6 +29,27 @@ const decodeError = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ error: Schema.Struct({ code: Schema.String }) })),
 );
 const decodeInput = Schema.decodeUnknownEffect(ServerNpmReleaseInput);
+
+const CHAOS_NPM_UPDATE_REGISTRY_ENV = "CHAOS_CODE_NPM_UPDATE_REGISTRY";
+export const CHAOS_NPM_UPDATE_DISABLED_REASON =
+  "Chaos does not poll the upstream T3 Code npm package. Set CHAOS_CODE_NPM_UPDATE_REGISTRY to a custom registry to enable npm update lookups.";
+
+type RegistryConfig =
+  | { readonly _tag: "missing" }
+  | { readonly _tag: "invalid" }
+  | { readonly _tag: "ok"; readonly url: string };
+
+const parseRegistry = (raw: string | undefined): RegistryConfig => {
+  const trimmed = raw?.trim();
+  if (trimmed === undefined || trimmed === "") return { _tag: "missing" };
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { _tag: "invalid" };
+    return { _tag: "ok", url: trimmed.replace(/\/+$/, "") };
+  } catch {
+    return { _tag: "invalid" };
+  }
+};
 
 export class NpmRelease extends Context.Service<
   NpmRelease,
@@ -59,12 +81,17 @@ function toRelease(spec: string, json: string) {
 export const make = Effect.fn("NpmRelease.make")(function* () {
   const runner = yield* ProcessRunner.ProcessRunner;
   const http = yield* HttpClient.HttpClient;
-  const lookupPublic = Effect.fn("NpmRelease.lookupPublic")(function* (spec: string) {
+  const environment = yield* HostProcess.Environment;
+  const registry = parseRegistry(environment[CHAOS_NPM_UPDATE_REGISTRY_ENV]);
+  const lookupPublic = Effect.fn("NpmRelease.lookupPublic")(function* (
+    spec: string,
+    registryUrl: string,
+  ) {
     const unreachable = new ServerNpmReleaseError({
-      reason: "npm is not installed and the public npm registry could not be reached.",
+      reason: "npm is not installed and the configured npm registry could not be reached.",
     });
     const json = yield* Effect.gen(function* () {
-      const response = yield* http.get(`https://registry.npmjs.org/t3/${spec}`);
+      const response = yield* http.get(`${registryUrl}/t3/${spec}`);
       if (response.status === 404) return Option.none<string>();
       if (response.status < 200 || response.status >= 300) return yield* unreachable;
       return Option.some(yield* response.text);
@@ -78,15 +105,32 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
   const npmPermits = yield* Semaphore.make(2);
   const cache = yield* Cache.makeWith(
     Effect.fn("NpmRelease.lookup")(function* (spec: string) {
-      // Without npm there is no configured registry to honor, so use the public one.
+      if (registry._tag === "missing") {
+        return yield* new ServerNpmReleaseError({ reason: CHAOS_NPM_UPDATE_DISABLED_REASON });
+      }
+      if (registry._tag === "invalid") {
+        return yield* new ServerNpmReleaseError({
+          reason: `${CHAOS_NPM_UPDATE_REGISTRY_ENV} must be an http(s) registry URL.`,
+        });
+      }
+      const registryUrl = registry.url;
+      // Without npm, query the configured registry over HTTP.
       const npmPath = yield* resolveCommandPath("npm");
-      if (npmPath === null) return yield* lookupPublic(spec);
+      if (npmPath === null) return yield* lookupPublic(spec, registryUrl);
       const output = yield* npmPermits
         .withPermits(1)(
           runner.run({
             command: npmPath,
             // Named fields keep the output small; the full package document grows with every release.
-            args: ["view", "--global", "--json", `t3@${spec}`, "version", "t3code"],
+            args: [
+              "view",
+              "--global",
+              "--json",
+              `--registry=${registryUrl}`,
+              `t3@${spec}`,
+              "version",
+              "t3code",
+            ],
             timeout: Duration.seconds(15),
             maxOutputBytes: 256 * 1024,
           }),

@@ -6,7 +6,12 @@ import assetLinks from "../web/public/.well-known/assetlinks.json";
 
 // Keep config parsing independent of local env files and build credentials.
 vi.mock("../../scripts/lib/public-config.ts", () => ({
-  loadRepoEnv: () => ({ APP_VARIANT: process.env.APP_VARIANT }),
+  loadRepoEnv: () => ({
+    APP_VARIANT: process.env.APP_VARIANT,
+    ...(process.env.T3CODE_MOBILE_VERSION === undefined
+      ? {}
+      : { T3CODE_MOBILE_VERSION: process.env.T3CODE_MOBILE_VERSION }),
+  }),
 }));
 
 afterEach(() => {
@@ -63,6 +68,11 @@ it.each([
 it("builds Chaos as a production-mode standalone app without upstream updates", async () => {
   const config = await loadConfig("chaos");
   expect(config.extra?.appVariant).toBe("chaos");
+  expect(config.version).toBe("0.2.0-rc.3");
+  expect(config.ios?.buildNumber).toBe("2");
+  expect(config.android?.versionCode).toBe(2);
+  expect(config.ios?.associatedDomains).not.toContain("applinks:app.t3.codes");
+  expect(config.android?.intentFilters).toBeUndefined();
   expect(config.updates).toEqual({ enabled: false });
   expect(config.updates?.url).toBeUndefined();
   expect(config.extra?.eas?.projectId).toBeUndefined();
@@ -71,6 +81,19 @@ it("builds Chaos as a production-mode standalone app without upstream updates", 
   expect(
     config.plugins?.find((plugin) => Array.isArray(plugin) && plugin[0] === "expo-notifications"),
   ).toEqual(["expo-notifications", expect.objectContaining({ mode: "production" })]);
+  const serialized = JSON.stringify(config);
+  expect(serialized).not.toContain("T3 Code");
+  expect(serialized).not.toContain("app.t3.codes");
+  expect(serialized).not.toContain("t3tools");
+  expect(serialized).not.toContain("pingdotgg");
+});
+
+it("allows overriding the Chaos version for local builds", async () => {
+  vi.resetModules();
+  vi.stubEnv("APP_VARIANT", "chaos");
+  vi.stubEnv("T3CODE_MOBILE_VERSION", "0.2.0-rc.4");
+  const config = (await import("./app.config.ts")).default;
+  expect(config.version).toBe("0.2.0-rc.4");
 });
 
 it("keeps Chaos identifiers distinct from the official apps", async () => {

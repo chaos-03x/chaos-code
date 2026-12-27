@@ -222,7 +222,8 @@
     "./assistantInsights": "./src/assistantInsights.ts",
     "./hostRequest": "./src/hostRequest.ts",
     "./turnFoldReplies": "./src/turnFoldReplies.ts",
-    "./botQuietResult": "./src/botQuietResult.ts"
+    "./botQuietResult": "./src/botQuietResult.ts",
+    "./chaosRelease": "./src/chaosRelease.ts"
   },
   "dependencies": {
     "@noble/curves": "catalog:",

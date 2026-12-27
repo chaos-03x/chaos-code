@@ -1,5 +1,6 @@
 {
   "eb8939d7f18bd058": "T3 Code kunde inte starta",
+  "9edf25238445b7bd": "This Chaos home is unavailable",
   "eb7a98801da6a8d7": "Den här T3-hemkatalogen är inte tillgänglig",
   "a296e790f9a214aa": ["Byt till ", ["requestedApp"], "?"],
   "0ce4afa127b42905": ["Vid bytet stängs ", ["runningApp"], ". Kommandon i lokala terminaler stoppas, och agenter som körs kan avbrytas."],

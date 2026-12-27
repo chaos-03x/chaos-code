@@ -28,6 +28,7 @@ import {
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import {
+  CHAOS_UPSTREAM_UPDATE_DISABLED_REASON,
   repointLauncher,
   resolveMirrorVersion,
   resolveNewestVersion,
@@ -103,7 +104,7 @@ it.effect("authenticates each release page until the requested channel is found"
     const httpClient = HttpClient.make((request) => {
       const url = new URL(request.url);
       assert.equal(url.origin, "https://api.github.com");
-      assert.equal(url.pathname, "/repos/pingdotgg/t3code/releases");
+      assert.equal(url.pathname, "/repos/chaos-labs/chaos-code/releases");
       assert.equal(request.headers.accept, "application/vnd.github+json");
       assert.equal(request.headers.authorization, "Bearer gh-token");
       const page = url.searchParams.get("page") ?? "";
@@ -112,11 +113,33 @@ it.effect("authenticates each release page until the requested channel is found"
       return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json([{ tag_name }])));
     });
     const version = yield* resolveNewestVersion("stable").pipe(
-      Effect.provideService(HostProcess.Environment, { GH_TOKEN: "gh-token" }),
+      Effect.provideService(HostProcess.Environment, {
+        GH_TOKEN: "gh-token",
+        CHAOS_CODE_UPDATE_REPOSITORY: "chaos-labs/chaos-code",
+      }),
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
     assert.equal(version, "1.2.3");
     assert.deepStrictEqual(pages, ["1/20", "1/100", "2/100"]);
+  }),
+);
+
+it.effect("refuses to poll the upstream repository without an explicit repository override", () =>
+  Effect.gen(function* () {
+    let requests = 0;
+    const error = yield* resolveNewestVersion("stable").pipe(
+      Effect.flip,
+      Effect.provideService(HostProcess.Environment, {}),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make(() => {
+          requests += 1;
+          return Effect.die("unexpected upstream release lookup");
+        }),
+      ),
+    );
+    assert.equal(error.reason, CHAOS_UPSTREAM_UPDATE_DISABLED_REASON);
+    assert.equal(requests, 0);
   }),
 );
 
@@ -247,6 +270,46 @@ it.layer(NodeServices.layer)("t3 update under a managed policy", (it) => {
       assert.include(error.message, "from Example Corp's update mirror");
       assert.deepStrictEqual(requested, ["https://updates.example.com"]);
     }),
+  );
+});
+
+it.layer(NodeServices.layer)("t3 update upstream cutoff", (it) => {
+  it.effect("refuses upstream updates without a mirror or explicit override", () =>
+    Effect.gen(function* () {
+      const requests: string[] = [];
+      const error = yield* runUpdate({
+        baseDir: "/unused",
+        logsDir: "/unused",
+        databasePath: "/unused",
+        serverRuntimeStatePath: "/unused",
+        channel: undefined,
+        requestedVersion: "1.2.0",
+        allowDowngrade: false,
+        assumeYes: true,
+      }).pipe(
+        Effect.flip,
+        Effect.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            emptyBootServiceLayer({ baseDir: "/unused", logsDir: "/unused" }),
+            unusedProcessRunnerLayer,
+            Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make((request) => {
+                requests.push(request.url);
+                return Effect.die("unexpected upstream release request");
+              }),
+            ),
+          ),
+        ),
+      );
+      assert.equal(error.message, CHAOS_UPSTREAM_UPDATE_DISABLED_REASON);
+      assert.deepStrictEqual(requests, []);
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provideService(HostProcess.Architecture, "x64"),
+      Effect.provideService(HostProcess.Environment, { PATH: "" }),
+    ),
   );
 });
 
@@ -724,7 +787,10 @@ it.layer(NodeServices.layer)("t3 update checks the database before switching", (
       ]);
     }).pipe(
       Effect.provideService(HostProcess.Platform, "linux"),
-      Effect.provideService(HostProcess.Environment, { PATH: "" }),
+      Effect.provideService(HostProcess.Environment, {
+        PATH: "",
+        CHAOS_CODE_UPDATE_REPOSITORY: "chaos-labs/chaos-code",
+      }),
     ),
   );
 

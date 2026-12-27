@@ -11,6 +11,7 @@ import {
   type ServerTelemetryStatus,
 } from "@t3tools/contracts/server";
 import {
+  DEFAULT_TELEMETRY_TIER,
   isTelemetryTierBelow,
   type ServerSettingsError,
   type TelemetryTier,
@@ -114,15 +115,44 @@ function retryDelayMs(failures: number, random: number): number {
 }
 
 const TelemetryEnvConfig = Config.all({
-  ingestHost: Config.String("T3CODE_TELEMETRY_HOST").pipe(
-    Config.withDefault("https://ingest.t3.codes"),
-  ),
+  chaosIngestHost: Config.String("CHAOS_CODE_TELEMETRY_HOST").pipe(Config.option),
+  t3IngestHost: Config.String("T3CODE_TELEMETRY_HOST").pipe(Config.option),
   flushBatchSize: Config.Number("T3CODE_TELEMETRY_FLUSH_BATCH_SIZE").pipe(Config.withDefault(20)),
   maxBufferedEvents: Config.Number("T3CODE_TELEMETRY_MAX_BUFFERED_EVENTS").pipe(
     Config.withDefault(1_000),
   ),
   wslDistroName: Config.String("WSL_DISTRO_NAME").pipe(Config.option),
 });
+
+const CHAOS_TELEMETRY_DISABLED_LOCK_DETAIL =
+  "Chaos telemetry delivery is disabled (set CHAOS_CODE_TELEMETRY_HOST to a custom host)";
+
+/** Whether a telemetry host points at upstream T3 Code or is not a usable http(s) URL. */
+const isBlockedTelemetryHost = (host: string): boolean => {
+  try {
+    const parsed = new URL(host.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return true;
+    const hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    return hostname === "t3.codes" || hostname.endsWith(".t3.codes");
+  } catch {
+    return true;
+  }
+};
+
+const resolveTelemetryIngestHost = (config: {
+  readonly chaosIngestHost: Option.Option<string>;
+  readonly t3IngestHost: Option.Option<string>;
+}): string | undefined => {
+  const chaosHost = Option.getOrUndefined(config.chaosIngestHost)?.trim();
+  const candidate =
+    chaosHost !== undefined && chaosHost !== ""
+      ? chaosHost
+      : Option.getOrUndefined(config.t3IngestHost)?.trim();
+  if (candidate === undefined || candidate === "" || isBlockedTelemetryHost(candidate)) {
+    return undefined;
+  }
+  return candidate;
+};
 
 // Users name or import their own distros, so only well-known families are reported.
 const WSL_DISTRO_FAMILIES = [
@@ -219,6 +249,7 @@ function serverOsFromNodePlatform(platform: string): ClientOs {
 /** @public */
 export const make = Effect.gen(function* () {
   const telemetryConfig = yield* TelemetryEnvConfig;
+  const ingestHost = resolveTelemetryIngestHost(telemetryConfig);
   // Desktop shell discovery updates this record in place, so it is read again for each status.
   const hostEnvironment = yield* HostProcess.Environment;
   // A managed policy can switch analytics off over the environment, never on.
@@ -234,6 +265,14 @@ export const make = Effect.gen(function* () {
       ),
   });
   const resolveStatus = (configuredTier: TelemetryTier | undefined): ServerTelemetryStatus => {
+    if (ingestHost === undefined) {
+      return {
+        effectiveTier: "off",
+        configuredTier: configuredTier ?? DEFAULT_TELEMETRY_TIER,
+        lockedBy: "environment",
+        lockDetail: CHAOS_TELEMETRY_DISABLED_LOCK_DETAIL,
+      };
+    }
     const status = resolveTelemetryStatus({ env: hostEnvironment, configuredTier, deniedByPolicy });
     // A cached PATH does not establish consent from the current login shell.
     return hostEnvironment.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING === "1" &&
@@ -356,9 +395,13 @@ export const make = Effect.gen(function* () {
     yield* Stream.runForEach(changes, () => applySavedTier).pipe(Effect.forkScoped);
   }
 
-  const postEvents = (tier: SendingTier, events: ReadonlyArray<BufferedAnalyticsEvent>) => {
+  const postEvents = (
+    tier: SendingTier,
+    events: ReadonlyArray<BufferedAnalyticsEvent>,
+    host: string,
+  ) => {
     const installId = events[0]?.installId ?? null;
-    return HttpClientRequest.post(`${telemetryConfig.ingestHost}/v2/events`).pipe(
+    return HttpClientRequest.post(`${host}/v2/events`).pipe(
       HttpClientRequest.bodyJson({
         schemaVersion: 2,
         tier,
@@ -396,14 +439,14 @@ export const make = Effect.gen(function* () {
   // Back off even after dropping rejected batches so a bad payload cannot drain the queue in a tight loop.
   const flush: AnalyticsService["Service"]["flush"] = Effect.gen(function* () {
     while (true) {
-      if ((yield* sendingTier) === "off") return;
+      if (ingestHost === undefined || (yield* sendingTier) === "off") return;
       const delivery = yield* Ref.get(deliveryRef);
       const batch = delivery.failedBatch.length > 0 ? delivery.failedBatch : yield* takeBatch;
       const first = batch[0];
       if (first === undefined) return;
 
       const before = { ...revoked };
-      const sent = yield* Effect.result(postEvents(first.tier, batch));
+      const sent = yield* Effect.result(postEvents(first.tier, batch, ingestHost));
       if (Result.isSuccess(sent)) {
         yield* Ref.set(deliveryRef, IDLE_DELIVERY);
         continue;

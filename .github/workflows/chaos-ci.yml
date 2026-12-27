@@ -323,6 +323,9 @@ jobs:
           cache: true
           run-install: false
 
+      - name: Check Chaos identity and upstream drift
+        run: node scripts/check-chaos-identity.mjs
+
       - name: Install dependencies
         run: vp install --frozen-lockfile
 

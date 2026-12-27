@@ -200,6 +200,9 @@ function AboutVersionSection() {
   const checkProviderUpdates = useCheckProviderUpdates();
 
   const hasDesktopBridge = typeof window !== "undefined" && Boolean(window.desktopBridge);
+  const desktopUpdatesUnavailable =
+    hasDesktopBridge &&
+    (updateState === null || !updateState.enabled || updateState.status === "disabled");
   const selectedUpdateChannel = updateState?.channel ?? "latest";
   // The desktop updates this machine, whose policy the primary environment reports.
   const primaryPolicy = usePrimaryManagedPolicy();
@@ -336,99 +339,103 @@ function AboutVersionSection() {
         description={description}
         managed={updatesDenial}
         control={
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={buttonDisabled || isUpdateActionPending}
-                  onClick={handleButtonClick}
-                >
-                  {buttonLabel}
-                </Button>
-              }
-            />
-            {buttonTooltip ? <TooltipPopup>{buttonTooltip}</TooltipPopup> : null}
-          </Tooltip>
+          desktopUpdatesUnavailable ? undefined : (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={buttonDisabled || isUpdateActionPending}
+                    onClick={handleButtonClick}
+                  >
+                    {buttonLabel}
+                  </Button>
+                }
+              />
+              {buttonTooltip ? <TooltipPopup>{buttonTooltip}</TooltipPopup> : null}
+            </Tooltip>
+          )
         }
       />
       {hasDesktopBridge ? (
-        <SettingsRow
-          {...setting("update-track")}
-          description={
-            nightlyDeniedBy !== undefined ? (
-              selectedUpdateChannel === "nightly" ? (
-                gt`${{ policy: managedUpdatesMessage(nightlyDeniedBy, messages) }} Nightly builds are not available; switch to Stable to keep getting updates.`
+        desktopUpdatesUnavailable ? null : (
+          <SettingsRow
+            {...setting("update-track")}
+            description={
+              nightlyDeniedBy !== undefined ? (
+                selectedUpdateChannel === "nightly" ? (
+                  gt`${{ policy: managedUpdatesMessage(nightlyDeniedBy, messages) }} Nightly builds are not available; switch to Stable to keep getting updates.`
+                ) : (
+                  gt`${{ policy: managedUpdatesMessage(nightlyDeniedBy, messages) }} Nightly builds are not available.`
+                )
+              ) : unswitchedMachines > 0 ? (
+                <>
+                  {gt`${plural(
+                    { count: unswitchedMachines },
+                    {
+                      one: part`${{ count: unswitchedMachines }} machine still runs ${{
+                        track: channelSwitchLabel(
+                          selectedUpdateChannel === "nightly" ? "latest" : "nightly",
+                          messages,
+                        ),
+                      }}.`,
+                      other: part`${{ count: unswitchedMachines }} machines still run ${{
+                        track: channelSwitchLabel(
+                          selectedUpdateChannel === "nightly" ? "latest" : "nightly",
+                          messages,
+                        ),
+                      }}.`,
+                    },
+                  )}`}{" "}
+                  {/* The dialog moves what it can and says why it skips the rest. */}
+                  <Button
+                    size="xs"
+                    variant="link"
+                    disabled={updateRun !== null}
+                    onClick={() => setSwitchChannel(selectedUpdateChannel)}
+                  >
+                    <T>Review</T>
+                  </Button>
+                </>
               ) : (
-                gt`${{ policy: managedUpdatesMessage(nightlyDeniedBy, messages) }} Nightly builds are not available.`
+                gt`Switches this app and every connected machine whose database the target release supports.`
               )
-            ) : unswitchedMachines > 0 ? (
-              <>
-                {gt`${plural(
-                  { count: unswitchedMachines },
-                  {
-                    one: part`${{ count: unswitchedMachines }} machine still runs ${{
-                      track: channelSwitchLabel(
-                        selectedUpdateChannel === "nightly" ? "latest" : "nightly",
-                        messages,
-                      ),
-                    }}.`,
-                    other: part`${{ count: unswitchedMachines }} machines still run ${{
-                      track: channelSwitchLabel(
-                        selectedUpdateChannel === "nightly" ? "latest" : "nightly",
-                        messages,
-                      ),
-                    }}.`,
-                  },
-                )}`}{" "}
-                {/* The dialog moves what it can and says why it skips the rest. */}
-                <Button
-                  size="xs"
-                  variant="link"
-                  disabled={updateRun !== null}
-                  onClick={() => setSwitchChannel(selectedUpdateChannel)}
-                >
-                  <T>Review</T>
-                </Button>
-              </>
-            ) : (
-              gt`Switches this app and every connected machine whose database the target release supports.`
-            )
-          }
-          managed={updatesDenial}
-          control={
-            <Select
-              value={selectedUpdateChannel}
-              onValueChange={(value) => {
-                if (value !== selectedUpdateChannel) {
-                  setSwitchChannel(value as DesktopUpdateChannel);
-                }
-              }}
-            >
-              <SelectTrigger
-                size="sm"
-                className="w-full sm:w-40"
-                aria-label={gt`Update track`}
-                disabled={switchChannel !== null || updateRun !== null}
+            }
+            managed={updatesDenial}
+            control={
+              <Select
+                value={selectedUpdateChannel}
+                onValueChange={(value) => {
+                  if (value !== selectedUpdateChannel) {
+                    setSwitchChannel(value as DesktopUpdateChannel);
+                  }
+                }}
               >
-                <SelectValue>{channelSwitchLabel(selectedUpdateChannel, messages)}</SelectValue>
-              </SelectTrigger>
-              <SelectPopup align="end" alignItemWithTrigger={false}>
-                <SelectItem hideIndicator value="latest">
-                  <T>Stable</T>
-                </SelectItem>
-                <SelectItem
-                  hideIndicator
-                  value="nightly"
-                  disabled={nightlyDeniedBy !== undefined && selectedUpdateChannel !== "nightly"}
+                <SelectTrigger
+                  size="sm"
+                  className="w-full sm:w-40"
+                  aria-label={gt`Update track`}
+                  disabled={switchChannel !== null || updateRun !== null}
                 >
-                  <T>Nightly</T>
-                </SelectItem>
-              </SelectPopup>
-            </Select>
-          }
-        />
+                  <SelectValue>{channelSwitchLabel(selectedUpdateChannel, messages)}</SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  <SelectItem hideIndicator value="latest">
+                    <T>Stable</T>
+                  </SelectItem>
+                  <SelectItem
+                    hideIndicator
+                    value="nightly"
+                    disabled={nightlyDeniedBy !== undefined && selectedUpdateChannel !== "nightly"}
+                  >
+                    <T>Nightly</T>
+                  </SelectItem>
+                </SelectPopup>
+              </Select>
+            }
+          />
+        )
       ) : selectedHostedAppChannel ? (
         <SettingsRow
           {...setting("update-track")}

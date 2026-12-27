@@ -12,8 +12,13 @@ import {
   newestCliReleaseVersion,
 } from "@t3tools/shared/cliRelease";
 import { compareSemverVersions } from "@t3tools/shared/semver";
+import Constants from "expo-constants";
 import { getMessages, msg } from "gt-react-native";
 import * as Schema from "effect/Schema";
+
+function isChaosMobileVariant(): boolean {
+  return Constants?.expoConfig?.extra?.appVariant === "chaos";
+}
 
 export function canMaintainEnvironment(session: AuthSessionState | null, connected: boolean) {
   return (
@@ -26,6 +31,7 @@ export function canMaintainEnvironment(session: AuthSessionState | null, connect
 export function supportsEnvironmentUpdate(
   capabilities: Pick<ExecutionEnvironmentCapabilities, "serverSelfUpdate" | "desktopAppUpdate">,
 ) {
+  if (isChaosMobileVariant()) return false;
   return (
     capabilities.serverSelfUpdate !== undefined &&
     (capabilities.serverSelfUpdate !== "desktop-managed" || capabilities.desktopAppUpdate === true)
@@ -67,6 +73,7 @@ async function fetchReleases(url: string, accept: string, signal: AbortSignal) {
 }
 
 export async function findEnvironmentUpdate(currentVersion: string, signal: AbortSignal) {
+  if (isChaosMobileVariant()) return null;
   const channel = cliReleaseChannelOf(currentVersion);
   // Public release pages avoid the anonymous API quota shared by devices on the same network.
   const response = await fetchReleases(

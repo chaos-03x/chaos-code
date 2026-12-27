@@ -12,10 +12,12 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Path from "effect/Path";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { fromYaml } from "@t3tools/shared/schemaYaml";
+import { CHAOS_VERSION } from "@t3tools/shared/chaosRelease";
 
 import {
   buildDesktopBundles,
@@ -30,6 +32,7 @@ import {
   resolveMacFileExclusions,
   resolveMacWebAuthnEntitlements,
   resolveMacPasskeySigningConfiguration,
+  resolveBuildOptions,
   resolveMergedStageDependencies,
   StagePackageMutationOutsideStageError,
   stageWslRuntimeArchive,
@@ -236,6 +239,43 @@ const makeLinuxPackagedAppFixture = Effect.fn("test.makeLinuxPackagedAppFixture"
 );
 
 it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
+  it.effect(
+    "defaults the desktop artifact version to the Chaos release and honors explicit overrides",
+    () =>
+      Effect.gen(function* () {
+        const baseInput = {
+          platform: Option.some("mac" as const),
+          target: Option.none<string>(),
+          arch: Option.some("arm64" as const),
+          buildVersion: Option.none<string>(),
+          outputDir: Option.none<string>(),
+          skipBuild: Option.none<boolean>(),
+          keepStage: Option.none<boolean>(),
+          signed: Option.none<boolean>(),
+          verbose: Option.none<boolean>(),
+          mockUpdates: Option.none<boolean>(),
+          mockUpdateServerPort: Option.none<number>(),
+          wslRuntime: Option.none<string>(),
+        };
+        const resolve = (input: typeof baseInput = baseInput, env: Record<string, string> = {}) =>
+          resolveBuildOptions(input).pipe(
+            Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+            Effect.provideService(HostProcess.Platform, "darwin"),
+            Effect.provideService(HostProcess.Architecture, "arm64"),
+          );
+        assert.equal(CHAOS_VERSION, "0.2.0-rc.3");
+        assert.equal((yield* resolve()).version, CHAOS_VERSION);
+        assert.equal(
+          (yield* resolve({ ...baseInput, buildVersion: Option.some("9.9.9") })).version,
+          "9.9.9",
+        );
+        assert.equal(
+          (yield* resolve(baseInput, { T3CODE_DESKTOP_VERSION: "8.8.8" })).version,
+          "8.8.8",
+        );
+      }),
+  );
+
   it.effect(
     "builds web, server and desktop with the resolved version, restores changed manifests and preserves edits to matching ones",
     () =>

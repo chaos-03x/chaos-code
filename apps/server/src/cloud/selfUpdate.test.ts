@@ -62,6 +62,11 @@ const alwaysOnHistory = new TextEncoder().encode(
 );
 
 const archiveBytes = new TextEncoder().encode("not really a tarball");
+const mirrorPolicy: ManagedPolicyDocument = {
+  schemaVersion: 1,
+  organization: "Example Corp",
+  limits: { updates: { mode: "auto", feedUrl: "https://updates.example.com/" } },
+};
 const releaseHttpClient = (
   order: string[],
   urls: string[],
@@ -224,6 +229,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
         let failDownload = true;
         const downloadFailed = yield* Deferred.make<void>();
         const { selfUpdate, order, baseDir } = yield* makeHarness({
+          policy: mirrorPolicy,
           httpClient: releaseHttpClient([], []).pipe(
             HttpClient.transform((response, request) => {
               if (!failDownload || request.url.endsWith("/SHA256SUMS") !== (asset === "checksums"))
@@ -262,6 +268,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
   it.effect("names its launcher's protocol to the staged preflight, not its own", () =>
     Effect.gen(function* () {
       const { selfUpdate, preflightProtocols, baseDir } = yield* makeHarness({
+        policy: mirrorPolicy,
         launcherProtocol: 3,
       });
       yield* TestClock.setTime(5_000);
@@ -369,6 +376,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       const requested = yield* Deferred.make<void>();
       const accepted = yield* Deferred.make<string>();
       const { selfUpdate } = yield* makeHarness({
+        policy: mirrorPolicy,
         requestUpdate: () =>
           Deferred.succeed(requested, undefined).pipe(Effect.andThen(Deferred.await(accepted))),
       });
@@ -386,7 +394,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
 
   it.effect("stages the runtime without asking the launcher to restart", () =>
     Effect.gen(function* () {
-      const { selfUpdate, order } = yield* makeHarness();
+      const { selfUpdate, order } = yield* makeHarness({ policy: mirrorPolicy });
       expect(yield* selfUpdate.update({ targetVersion: "1.1.0", stageOnly: true })).toEqual({
         targetVersion: "1.1.0",
         method: "boot-service",
@@ -530,6 +538,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       const markerPublished = yield* Deferred.make<void>();
       const fs = yield* FileSystem.FileSystem;
       const { selfUpdate, order } = yield* makeHarness({
+        policy: mirrorPolicy,
         beforeDownload: Deferred.await(releaseDownload),
         requestUpdate: () =>
           Effect.sync(() => {
@@ -577,6 +586,29 @@ it.layer(NodeServices.layer)("server self update", (it) => {
         "A server update is already in progress.",
       );
       yield* Deferred.await(markerPublished);
+    }),
+  );
+
+  it.effect("does not stage or download upstream releases without a mirror", () =>
+    Effect.gen(function* () {
+      const { selfUpdate, refusedUpdates, order, urls } = yield* makeHarness();
+      yield* TestClock.adjust("1 minute");
+      yield* TestClock.adjust("1 hour");
+      expect(urls).toEqual([]);
+      expect(order).toEqual([]);
+      expect(yield* SubscriptionRef.get(refusedUpdates)).toEqual([]);
+
+      for (const input of [
+        { targetVersion: "1.1.0" },
+        { targetVersion: "1.1.0", stageOnly: true },
+      ]) {
+        const error = yield* selfUpdate.update(input).pipe(Effect.flip);
+        expect(error.reason).toBe(
+          "Chaos updates are distributed as Chaos builds; upstream T3 Code auto-updates are disabled.",
+        );
+      }
+      expect(urls).toEqual([]);
+      expect(order).toEqual([]);
     }),
   );
 });

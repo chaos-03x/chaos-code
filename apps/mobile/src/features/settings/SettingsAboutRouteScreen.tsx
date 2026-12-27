@@ -1,5 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
 import { storeReviewUrl } from "@t3tools/client-runtime/app-store";
+import {
+  CHAOS_MOBILE_BUILD_NUMBER,
+  CHAOS_VERSION,
+  formatChaosUpstreamLabel,
+} from "@t3tools/shared/chaosRelease";
 import { T, useGT } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
@@ -58,15 +63,17 @@ function AppSettingsSection() {
   const updateInFlight = useRef(false);
   const hiddenUpdateTapCount = useRef(0);
 
-  const version = Constants.expoConfig?.version ?? "0.0.0";
   // Match app.config.ts's production fallback to avoid mislabeling builds as development.
   const variant = (Constants.expoConfig?.extra?.appVariant as string | undefined) ?? "production";
-  const variantLabel = variant === "production" ? "" : capitalize(variant);
+  const isChaosVariant = variant === "chaos";
+  const version = isChaosVariant ? CHAOS_VERSION : (Constants.expoConfig?.version ?? "0.0.0");
+  const variantLabel = variant === "production" || isChaosVariant ? "" : capitalize(variant);
   // EAS assigns build numbers remotely; only the installed binary knows its own.
-  const build = Application.nativeBuildVersion;
+  const build = isChaosVariant ? String(CHAOS_MOBILE_BUILD_NUMBER) : Application.nativeBuildVersion;
   const versionWithBuild = build ? `${version} (${build})` : version;
   const versionLabel = variantLabel ? `${versionWithBuild} · ${variantLabel}` : versionWithBuild;
-  const updateCheckAvailable = isAppUpdateCheckAvailable();
+  const updateCheckAvailable = !isChaosVariant && isAppUpdateCheckAvailable();
+  const visibleStoreUpdate = isChaosVariant ? null : storeUpdate;
   const busy =
     updateState === "checking" || updateState === "downloading" || updateState === "restarting";
 
@@ -107,7 +114,7 @@ function AppSettingsSection() {
           ? gt`Update ready`
           : updateState === "restarting"
             ? gt`Restarting…`
-            : updateState === "current" && storeUpdate === null
+            : updateState === "current" && visibleStoreUpdate === null
               ? gt`Up to date`
               : null;
 
@@ -132,20 +139,40 @@ function AppSettingsSection() {
     </View>
   );
 
+  const upstreamRow = isChaosVariant ? (
+    <View className="flex-row items-center gap-4 p-4">
+      <SymbolView
+        name="arrow.triangle.branch"
+        size={22}
+        tintColorClassName="accent-icon"
+        type="monochrome"
+        weight="regular"
+      />
+      <Text className="shrink-0 text-lg text-foreground">
+        <T>Upstream base</T>
+      </Text>
+      <Text className="flex-1 text-right text-sm text-foreground-muted">
+        {formatChaosUpstreamLabel()}
+      </Text>
+    </View>
+  ) : null;
+
   return (
     <SettingsSection title={gt({ context: "settings section about this mobile app" })`App`}>
-      {storeUpdate === null ? null : (
+      {isChaosVariant || visibleStoreUpdate === null ? null : (
         <SettingsRow
           icon="arrow.down.circle"
           label={gt`Update available`}
           onPress={openStorePage}
         />
       )}
-      <SettingsRow
-        icon="star"
-        label={gt`Rate T3 Code`}
-        onPress={() => void tryOpenExternalUrl(storeReviewUrl(storePlatform))}
-      />
+      {isChaosVariant ? null : (
+        <SettingsRow
+          icon="star"
+          label={gt`Rate T3 Code`}
+          onPress={() => void tryOpenExternalUrl(storeReviewUrl(storePlatform))}
+        />
+      )}
       <SettingsRow icon="internaldrive" label={gt`Client Storage`} target="SettingsClientStorage" />
       <SettingsRow icon="stethoscope" label={gt`Diagnostics`} target="SettingsDiagnostics" />
       <SettingsRow
@@ -166,6 +193,7 @@ function AppSettingsSection() {
       ) : (
         versionRow
       )}
+      {upstreamRow}
     </SettingsSection>
   );
 }

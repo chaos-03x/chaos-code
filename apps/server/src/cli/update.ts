@@ -2,7 +2,6 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   CLI_RELEASE_BASE_URL_ENV,
   CLI_RELEASE_CHANNELS,
-  cliReleaseIndexPageUrl,
   cliReleaseChannelOf,
   newestCliReleaseVersion,
   releaseAssetUrl,
@@ -79,8 +78,16 @@ const decodeReleaseIndex = Schema.decodeUnknownEffect(Schema.fromJsonString(Rele
 
 const RELEASE_INDEX_TIMEOUT = Duration.seconds(30);
 const RELEASE_INDEX_MAX_PAGES = 10;
+const CHAOS_UPDATE_REPOSITORY_ENV = "CHAOS_CODE_UPDATE_REPOSITORY";
+const GITHUB_REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+export const CHAOS_UPSTREAM_UPDATE_DISABLED_REASON =
+  "Chaos updates are distributed as Chaos builds; upstream T3 Code auto-updates are disabled.";
 
 const isPinnedRuntimeInstallError = Schema.is(PinnedRuntimeInstallError);
+
+const updateReleaseIndexPageUrl = (repository: string, page: number, pageSize = 100) =>
+  `https://api.github.com/repos/${repository}/releases?per_page=${pageSize}&page=${page}`;
 
 const resolveGithubToken = (
   explicitToken: string | undefined,
@@ -90,6 +97,19 @@ const resolveGithubToken = (
   environment.GH_TOKEN?.trim() ||
   environment.GITHUB_TOKEN?.trim() ||
   undefined;
+
+const parseUpdateRepository = Effect.fn("cli.update.parse_update_repository")(function* (
+  environment: Readonly<Record<string, string | undefined>>,
+) {
+  const configured = environment[CHAOS_UPDATE_REPOSITORY_ENV]?.trim();
+  if (configured === undefined || configured === "") return undefined;
+  if (!GITHUB_REPOSITORY_PATTERN.test(configured)) {
+    return yield* new CliUpdateError({
+      reason: `${CHAOS_UPDATE_REPOSITORY_ENV} must be a GitHub owner/repo pair.`,
+    });
+  }
+  return configured;
+});
 
 const buildAuthenticatedUpdateCommand = (input: {
   readonly requestedVersion?: string | undefined;
@@ -116,12 +136,19 @@ export const resolveNewestVersion = Effect.fn("cli.update.resolve_newest")(funct
 ) {
   const httpClient = yield* HttpClient.HttpClient;
   const environment = yield* HostProcess.Environment;
+  const repository = yield* parseUpdateRepository(environment);
+  if (repository === undefined) {
+    return yield* new CliUpdateError({ reason: CHAOS_UPSTREAM_UPDATE_DISABLED_REASON });
+  }
   const githubToken = resolveGithubToken(explicitGithubToken, environment);
   // GitHub includes every asset and release note. Try a short first page for frequent
   // background checks, then restart at page one at full size to avoid skipping releases.
   const recentCount = channel === "nightly" ? 5 : 20;
   for (let page = channel === "preview" ? 1 : 0; page <= RELEASE_INDEX_MAX_PAGES; page += 1) {
-    const url = page === 0 ? cliReleaseIndexPageUrl(1, recentCount) : cliReleaseIndexPageUrl(page);
+    const url =
+      page === 0
+        ? updateReleaseIndexPageUrl(repository, 1, recentCount)
+        : updateReleaseIndexPageUrl(repository, page);
     const request = HttpClientRequest.get(url).pipe(
       HttpClientRequest.setHeader("Accept", "application/vnd.github+json"),
     );
@@ -169,7 +196,7 @@ export const resolveNewestVersion = Effect.fn("cli.update.resolve_newest")(funct
       reason:
         githubToken === undefined
           ? `No published preview release was found. If it's behind auth, run \`${command}\`.`
-          : "No preview release was found. Make sure your GitHub token has access to pingdotgg/t3code.",
+          : `No preview release was found. Make sure your GitHub token has access to ${repository}.`,
     });
   }
   return yield* new CliUpdateError({ reason: `No published ${channel} release was found.` });
@@ -475,7 +502,14 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
   const httpClient = yield* HttpClient.HttpClient;
   const service = yield* BootService.BootService;
   const policy = yield* ManagedPolicy.ManagedPolicy;
-  const mirror = managedUpdateMirror(policy.document);
+  const managedMirror = managedUpdateMirror(policy.document);
+  const managedMirrorFeedUrl = managedMirror?.feedUrl.trim();
+  const mirror =
+    managedMirror !== undefined && managedMirrorFeedUrl !== undefined && managedMirrorFeedUrl !== ""
+      ? { organization: managedMirror.organization, feedUrl: managedMirrorFeedUrl }
+      : undefined;
+  const configuredReleaseBaseUrl = environment[CLI_RELEASE_BASE_URL_ENV]?.trim() || undefined;
+  const customRepository = yield* parseUpdateRepository(environment);
   const githubToken = resolveGithubToken(input.githubToken, environment);
 
   const currentVersion = packageJson.version;
@@ -486,6 +520,13 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
   );
   if (refusal !== undefined) {
     return yield* new CliUpdateError({ reason: refusal });
+  }
+  if (
+    mirror === undefined &&
+    configuredReleaseBaseUrl === undefined &&
+    customRepository === undefined
+  ) {
+    return yield* new CliUpdateError({ reason: CHAOS_UPSTREAM_UPDATE_DISABLED_REASON });
   }
   if (input.requestedVersion !== undefined && !isExactServiceVersion(input.requestedVersion)) {
     return yield* new CliUpdateError({
@@ -609,7 +650,11 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
   }
 
   const releaseBaseUrl =
-    mirror?.feedUrl ?? (environment[CLI_RELEASE_BASE_URL_ENV]?.trim() || undefined);
+    mirror?.feedUrl ??
+    configuredReleaseBaseUrl ??
+    (customRepository === undefined
+      ? undefined
+      : `https://github.com/${customRepository}/releases/download`);
   const runtime = yield* ensurePinnedRuntimeInstalled({
     onProgress: progress.report,
     baseDir: input.baseDir,
@@ -681,7 +726,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
       }
       return Effect.fail(
         new CliUpdateError({
-          reason: `No release archive was found for t3@${targetVersion}. Make sure the release exists and your GitHub token has access to pingdotgg/t3code.`,
+          reason: `No release archive was found for t3@${targetVersion}. Make sure the release exists and your GitHub token has access to ${customRepository ?? "the configured repository"}.`,
         }),
       );
     }),

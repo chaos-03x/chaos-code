@@ -45,6 +45,7 @@ const decodeSentBatch = Schema.decodeSync(SentBatch);
 
 interface Harness {
   readonly env?: NodeJS.ProcessEnv;
+  readonly configEnv?: Readonly<Record<string, string>>;
   readonly policy?: ManagedPolicyDocument;
   readonly settings?: Partial<Pick<Settings, "telemetryTier" | "telemetryTierUpdatedAt">>;
   /** The status the endpoint answers each send with, in order; the last one repeats. */
@@ -58,7 +59,7 @@ const sentBy = <E>(
   program: (
     analytics: AnalyticsService.AnalyticsService["Service"],
   ) => Effect.Effect<void, E, never>,
-  { env = {}, policy, settings = {}, statuses = [204], holdFirstSend }: Harness = {},
+  { env = {}, configEnv, policy, settings = {}, statuses = [204], holdFirstSend }: Harness = {},
 ) =>
   Effect.gen(function* () {
     const requests: Array<HttpClientRequest.HttpClientRequest> = [];
@@ -71,19 +72,18 @@ const sentBy = <E>(
         return HttpClientResponse.fromWeb(request, new Response(null, { status }));
       }),
     );
+    const telemetryEnv = configEnv ?? {
+      T3CODE_TELEMETRY_HOST: "http://localhost",
+      // A name its user chose; only the family may leave the machine.
+      WSL_DISTRO_NAME: "Acme-Client-Secret-Ubuntu",
+    };
     yield* Effect.flatMap(AnalyticsService.AnalyticsService, program).pipe(
       Effect.provide(
         AnalyticsService.layer.pipe(
           Layer.provide(
             Layer.mergeAll(
               ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "t3-telemetry-" }),
-              ConfigProvider.layer(
-                ConfigProvider.fromUnknown({
-                  T3CODE_TELEMETRY_HOST: "http://localhost",
-                  // A name its user chose; only the family may leave the machine.
-                  WSL_DISTRO_NAME: "Acme-Client-Secret-Ubuntu",
-                }),
-              ),
+              ConfigProvider.layer(ConfigProvider.fromUnknown(telemetryEnv)),
               Layer.succeed(HostProcess.Environment, env),
               Layer.succeed(HostProcess.Platform, "linux"),
               Layer.succeed(HostProcess.Architecture, "arm64"),
@@ -448,6 +448,67 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
         "appVersion",
         "channel",
       ]);
+    }),
+  );
+
+  it.effect("never delivers events to the default upstream ingest host", () =>
+    Effect.gen(function* () {
+      const batches = yield* sentBy(
+        (analytics) =>
+          Effect.gen(function* () {
+            const status = yield* analytics.status;
+            assert.equal(status.effectiveTier, "off");
+            assert.equal(sendingTelemetryTier(status), "off");
+            assert.isFalse(yield* analytics.record("feature.used", { feature: "terminal.open" }));
+            yield* analytics.recordOwners(
+              [{ source: "device", ownerId: "a".repeat(64) }],
+              "client",
+            );
+            yield* analytics.flush;
+          }),
+        {
+          configEnv: {},
+          env: { T3CODE_TELEMETRY_ENABLED: "true" },
+          settings: { telemetryTier: "full" },
+        },
+      );
+      assert.deepEqual(batches, []);
+    }),
+  );
+
+  it.effect("blocks t3.codes hosts but honors a custom CHAOS_CODE_TELEMETRY_HOST", () =>
+    Effect.gen(function* () {
+      const record = (analytics: AnalyticsService.AnalyticsService["Service"]) =>
+        Effect.gen(function* () {
+          yield* analytics.record("feature.used", { feature: "terminal.open" });
+          yield* analytics.flush;
+        });
+      const blocked = yield* sentBy(record, {
+        configEnv: { T3CODE_TELEMETRY_HOST: "https://ingest.t3.codes" },
+        env: { T3CODE_TELEMETRY_ENABLED: "true" },
+        settings: { telemetryTier: "full" },
+      });
+      assert.deepEqual(blocked, []);
+
+      const blockedChaos = yield* sentBy(record, {
+        configEnv: {
+          CHAOS_CODE_TELEMETRY_HOST: "https://ingest.t3.codes",
+          T3CODE_TELEMETRY_HOST: "http://localhost",
+        },
+        env: { T3CODE_TELEMETRY_ENABLED: "true" },
+        settings: { telemetryTier: "full" },
+      });
+      assert.deepEqual(blockedChaos, []);
+
+      const custom = yield* sentBy(record, {
+        configEnv: {
+          CHAOS_CODE_TELEMETRY_HOST: "http://localhost",
+          T3CODE_TELEMETRY_HOST: "https://ingest.t3.codes",
+        },
+        env: { T3CODE_TELEMETRY_ENABLED: "true" },
+        settings: { telemetryTier: "full" },
+      });
+      assert.deepEqual(custom.map(eventNames), [["feature.used"]]);
     }),
   );
 

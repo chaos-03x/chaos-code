@@ -35,6 +35,9 @@ const makeService = Effect.fnUntraced(function* (
   run: ProcessRunner.ProcessRunner["Service"]["run"],
   publicRegistry: HttpClient.HttpClient = noPublicRegistry,
   npmInstalled = true,
+  environment: Readonly<Record<string, string | undefined>> = {
+    CHAOS_CODE_NPM_UPDATE_REGISTRY: "https://registry.example.test",
+  },
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -48,6 +51,7 @@ const makeService = Effect.fnUntraced(function* (
     Effect.provideService(HostProcess.Environment, {
       PATH: npmInstalled ? npmBin : "",
       PATHEXT: ".CMD",
+      ...environment,
     }),
   );
 }, Effect.provide(NodeServices.layer));
@@ -80,7 +84,15 @@ it.effect.each([
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({
       command: expect.stringMatching(/[/\\]npm(?:\.cmd)?$/i),
-      args: ["view", "--global", "--json", `t3@${fixture.spec}`, "version", "t3code"],
+      args: [
+        "view",
+        "--global",
+        "--json",
+        "--registry=https://registry.example.test",
+        `t3@${fixture.spec}`,
+        "version",
+        "t3code",
+      ],
       maxOutputBytes: 256 * 1024,
     });
     yield* TestClock.adjust("1 minute");
@@ -146,10 +158,37 @@ it.effect("falls back to public npm only when npm is not installed", () =>
     yield* TestClock.adjust("15 seconds");
     expect(Result.isFailure(yield* Fiber.join(stalled))).toBe(true);
     expect(urls).toEqual([
-      "https://registry.npmjs.org/t3/nightly",
-      "https://registry.npmjs.org/t3/9.9.9",
-      "https://registry.npmjs.org/t3/latest",
+      "https://registry.example.test/t3/nightly",
+      "https://registry.example.test/t3/9.9.9",
+      "https://registry.example.test/t3/latest",
     ]);
+  }),
+);
+
+it.effect("refuses upstream npm lookups without an explicit registry", () =>
+  Effect.gen(function* () {
+    let spawned = false;
+    let fetched = false;
+    const service = yield* makeService(
+      () => {
+        spawned = true;
+        return Effect.die("npm must not be spawned for upstream lookups");
+      },
+      HttpClient.make(() => {
+        fetched = true;
+        return Effect.die("public npm must not be fetched for upstream lookups");
+      }),
+      true,
+      {},
+    );
+    const found = yield* service.get({ spec: "latest" }).pipe(Effect.result);
+    expect(Result.isFailure(found)).toBe(true);
+    if (Result.isFailure(found)) {
+      expect(found.failure).toBeInstanceOf(ServerNpmReleaseError);
+      expect(found.failure.reason).toBe(NpmRelease.CHAOS_NPM_UPDATE_DISABLED_REASON);
+    }
+    expect(spawned).toBe(false);
+    expect(fetched).toBe(false);
   }),
 );
 

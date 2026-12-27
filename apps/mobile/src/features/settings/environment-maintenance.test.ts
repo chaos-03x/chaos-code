@@ -1,9 +1,31 @@
+/* oxlint-disable t3code/no-mock-soup-in-tests -- expo-constants pulls react-native's Flow sources, which Node unit tests cannot parse; mock the native boundary to cover both absent and Chaos expoConfig */
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { canMaintainEnvironment, findEnvironmentUpdate } from "./environment-maintenance";
+import {
+  canMaintainEnvironment,
+  findEnvironmentUpdate,
+  supportsEnvironmentUpdate,
+} from "./environment-maintenance";
 
-afterEach(() => vi.unstubAllGlobals());
+const expoState = vi.hoisted(() => ({
+  appVariant: undefined as string | undefined,
+}));
+
+vi.mock("expo-constants", () => ({
+  default: {
+    get expoConfig() {
+      return expoState.appVariant === undefined
+        ? undefined
+        : { extra: { appVariant: expoState.appVariant } };
+    },
+  },
+}));
+
+afterEach(() => {
+  expoState.appVariant = undefined;
+  vi.unstubAllGlobals();
+});
 
 describe("environment maintenance access", () => {
   it("requires a connected authenticated session with operate permission", () => {
@@ -85,5 +107,17 @@ describe("environment release checks", () => {
       "1.0.0-preview.20260924.3",
     );
     expect(await findEnvironmentUpdate("1.0.0-preview.20260925.1", signal)).toBeNull();
+  });
+
+  it("never checks the upstream release feed from the Chaos mobile app", async () => {
+    expoState.appVariant = "chaos";
+    const fetchMock = vi.fn(async () => {
+      throw new Error("Chaos must not fetch upstream releases");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(supportsEnvironmentUpdate({ serverSelfUpdate: "respawn" })).toBe(false);
+    expect(await findEnvironmentUpdate("1.0.0-nightly.20260923.1", signal)).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

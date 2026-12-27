@@ -32,7 +32,7 @@ import {
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
-import { resolveMirrorVersion, resolveNewestVersion } from "../cli/update.ts";
+import { resolveMirrorVersion, CHAOS_UPSTREAM_UPDATE_DISABLED_REASON } from "../cli/update.ts";
 import * as ServerConfig from "../config.ts";
 import * as DesktopAppUpdate from "../desktopUpdate/DesktopAppUpdate.ts";
 import * as DesktopUpdateMarker from "../desktopUpdate/DesktopUpdateMarker.ts";
@@ -179,10 +179,17 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   const platform = yield* HostProcess.Platform;
   const arch = yield* HostProcess.Architecture;
   const httpClient = yield* HttpClient.HttpClient;
-  const mirror = managedUpdateMirror(policy.document);
-  const releaseBaseUrl =
-    mirror?.feedUrl ??
-    Option.getOrUndefined(yield* Config.String(CLI_RELEASE_BASE_URL_ENV).pipe(Config.option));
+  const managedMirror = managedUpdateMirror(policy.document);
+  const managedMirrorFeedUrl = managedMirror?.feedUrl.trim();
+  const mirror =
+    managedMirror !== undefined && managedMirrorFeedUrl !== undefined && managedMirrorFeedUrl !== ""
+      ? { organization: managedMirror.organization, feedUrl: managedMirrorFeedUrl }
+      : undefined;
+  const envReleaseBaseUrl = Option.getOrUndefined(
+    yield* Config.String(CLI_RELEASE_BASE_URL_ENV).pipe(Config.option),
+  );
+  const releaseBaseUrl = mirror?.feedUrl ?? (envReleaseBaseUrl?.trim() || undefined);
+  const upstreamUpdatesBlocked = releaseBaseUrl === undefined;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const installing = yield* Ref.make(false);
   const refusedUpdates = yield* RefusedUpdates;
@@ -228,6 +235,9 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       return yield* failWith(
         "This server is managed by the T3 Code desktop app on its machine; update the desktop app to update it.",
       );
+    }
+    if (upstreamUpdatesBlocked) {
+      return yield* failWith(CHAOS_UPSTREAM_UPDATE_DISABLED_REASON);
     }
     // The target must accept the launcher that will run it, which can be older than this server.
     const launcherProtocol = launcher.protocol;
@@ -331,6 +341,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
 
   const channel = cliReleaseChannelOf(packageJson.version);
   if (
+    mirror !== undefined &&
     capability === "boot-service" &&
     launcher.protocol !== undefined &&
     serverConfig.devUrl === undefined &&
@@ -355,11 +366,10 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       ),
     );
     const stageLatest = Effect.fn("cloud.server_self_update.stage_latest")(function* () {
+      if (mirror === undefined) return;
       if ((yield* readAlwaysOn(secrets)) !== true) return;
       if (yield* Ref.get(installing)) return;
-      const targetVersion = yield* mirror === undefined
-        ? resolveNewestVersion(channel)
-        : resolveMirrorVersion(mirror, channel);
+      const targetVersion = yield* resolveMirrorVersion(mirror, channel);
       if (
         !isExactServiceVersion(targetVersion) ||
         targetVersion === refused ||
