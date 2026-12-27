@@ -19,7 +19,6 @@ import {
   useBotMascotEventCoordinator,
   useBotMascotReducedMotion,
 } from "./BotMascot";
-import { ChaosBrandMascot } from "./ChaosBrandMascot";
 import {
   BotCreateDialog,
   type BotCreateModelOption,
@@ -332,19 +331,6 @@ export function BotSidebarSection({
           ) : null}
         </button>
       </div>
-      {bots.view === "projects" &&
-      controller.shell.bots.length === 0 &&
-      controller.status !== "loading" &&
-      controller.status !== "unavailable" &&
-      controller.status !== "error" &&
-      !controller.disabled ? (
-        <div
-          data-testid="bot-sidebar-empty-brand"
-          className="flex items-center justify-center px-2 py-2"
-        >
-          <ChaosBrandMascot size={28} className="opacity-80" />
-        </div>
-      ) : null}
       {bots.view === "projects" ? projectsHeader : null}
       <BotCreateDialog
         open={bots.ui.createDialogOpen}
