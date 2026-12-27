@@ -1,4 +1,5 @@
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { useGT } from "gt-react";
 import { previewRuntimeTabId } from "../../browser/previewRuntimeTabId";
 import { usePreviewPanelInlineSize } from "../../hooks/usePreviewPanelInlineSize";
 import { useThreadPreviewState } from "../../previewStateStore";
@@ -30,6 +31,7 @@ type ChatRightPanelProps = Omit<
  * than in ChatView so frequent updates stay localized to the panel.
  */
 export function ChatRightPanel(props: ChatRightPanelProps) {
+  const gt = useGT();
   const {
     threadRef,
     sheet,
@@ -65,7 +67,8 @@ export function ChatRightPanel(props: ChatRightPanelProps) {
   return (
     <RightPanelSheet
       animationDurationMs={sheetAnimationDurationMs}
-      fullWidthOnMobile={activeSurface?.kind === "bot_home"}
+      fullWidthOnNarrow={activeSurface?.kind === "bot_home"}
+      title={activeSurface?.kind === "bot_home" ? gt`Bot home` : undefined}
       open={tabs.open === true}
       onClose={onCloseSheet}
     >

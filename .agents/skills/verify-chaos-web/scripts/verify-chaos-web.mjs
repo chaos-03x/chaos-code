@@ -1241,6 +1241,9 @@ async function createBotFromDialog({
   purpose = null,
   showApp = true,
   openMascotPicker = false,
+  templateSearch = null,
+  onBlankDialog = null,
+  onTemplatePreview = null,
   dialogScreenshot = "bot-01-create-dialog",
   chipScreenshot = "bot-02-chip-created",
 }) {
@@ -1248,25 +1251,46 @@ async function createBotFromDialog({
   await page.getByTestId("bots-create-button").click();
   const dialog = page.getByTestId("bot-create-dialog");
   await dialog.waitFor({ state: "visible", timeout: 30_000 });
-  await page
-    .locator('[data-testid="bot-create-template-blank"]')
-    .waitFor({ state: "visible", timeout: 30_000 })
-    .catch(() => {});
+  await page.getByTestId("bot-create-mode-blank").waitFor({ state: "visible", timeout: 30_000 });
+  if (onBlankDialog !== null) await onBlankDialog();
 
   let templatePrefill = null;
   if (templateId !== null) {
-    const templateButton = page.locator(`[data-testid="bot-create-template-${templateId}"]`);
-    if (!(await templateButton.isVisible().catch(() => false))) {
-      await page.getByTestId("bot-create-template-more").click();
+    await page.getByTestId("bot-create-mode-templates").click();
+    await page
+      .getByTestId("bot-create-template-search")
+      .waitFor({ state: "visible", timeout: 15_000 });
+    if (templateSearch !== null) {
+      await fillInputWithReadback({
+        locator: page.getByTestId("bot-create-template-search"),
+        value: templateSearch,
+        label: `${prefix}create dialog: template search`,
+        checks,
+      });
     }
+    const templateButton = page.locator(`[data-testid="bot-create-template-${templateId}"]`);
     await templateButton.waitFor({ state: "visible", timeout: 15_000 });
     await templateButton.click();
+    await page.getByTestId("bot-template-preview").waitFor({ state: "visible", timeout: 15_000 });
     check(
       checks,
-      `${prefix}create dialog: template ${templateId} is selected`,
-      (await templateButton.getAttribute("aria-checked")) === "true",
+      `${prefix}create dialog: template ${templateId} is previewed`,
+      (await templateButton.getAttribute("aria-pressed")) === "true",
       templateId,
     );
+    const previewText = await page.getByTestId("bot-template-preview").innerText();
+    const previewUpper = previewText.toUpperCase();
+    check(
+      checks,
+      `${prefix}create dialog: template preview shows purpose, schedules and integrations`,
+      previewUpper.includes("FIRST CHAT") &&
+        previewUpper.includes("PAUSED SCHEDULES") &&
+        previewUpper.includes("INTEGRATIONS"),
+      previewText.replace(/\s+/gu, " ").slice(0, 180),
+    );
+    if (onTemplatePreview !== null) await onTemplatePreview();
+    await page.getByTestId("bot-create-use-template").click();
+    await page.locator("#bot-create-name").waitFor({ state: "visible", timeout: 15_000 });
     templatePrefill = await page.locator("#bot-create-name").inputValue();
     check(
       checks,
@@ -1483,36 +1507,52 @@ async function openBotThreadAndAssertChatFirst({
   return opened;
 }
 
-/** Enters the Bot settings Drawer (via the Home panel's settings button) and selects a tab. */
+/** Enters the Bot settings dock (via the Home panel's settings button) and selects a tab. */
 async function openBotWorkspaceSection({ page, botName, binding, section, checks, label }) {
-  const drawer = page.getByTestId("bot-settings-drawer");
-  if (!(await drawer.isVisible().catch(() => false))) {
-    const onBotThread =
-      (await page
-        .getByTestId("composer-editor")
-        .isVisible()
-        .catch(() => false)) &&
-      (await page
-        .getByTestId("bot-home-panel")
-        .isVisible()
-        .catch(() => false));
-    if (!onBotThread) {
-      const opened = await openHomeThreadFromBotWorkspace(page, binding, botName);
-      check(
-        checks,
-        `${label}: chip opens the bound native thread directly`,
-        opened.onBoundThread,
-        opened.threadUrl,
-      );
-    }
-    await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
+  const panel = page.getByTestId("bot-home-panel");
+  const dockSettings = async () => {
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="bot-home-panel"]')?.getAttribute("data-dock-view") ===
+        "settings",
+      undefined,
+      { timeout: 30_000 },
+    );
+  };
+  if (!(await panel.isVisible().catch(() => false))) {
+    const opened = await openHomeThreadFromBotWorkspace(page, binding, botName);
+    check(
+      checks,
+      `${label}: chip opens the bound native thread directly`,
+      opened.onBoundThread,
+      opened.threadUrl,
+    );
+  }
+  await panel.waitFor({ state: "visible", timeout: 60_000 });
+  if ((await panel.getAttribute("data-dock-view")) !== "settings") {
     await page.getByTestId("bot-home-settings").click();
-    await drawer.waitFor({ state: "visible", timeout: 30_000 });
+    await dockSettings();
   }
   if (section !== null && section !== undefined) {
-    const tab = page
-      .getByRole("tablist", { name: "Bot settings sections" })
-      .getByRole("tab", { name: section, exact: true });
+    const sectionIds = {
+      General: "general",
+      Organization: "organization",
+      Machine: "machine",
+      "Memory & SOUL": "memory",
+      "SOUL & Memory": "memory",
+      Automations: "automations",
+      Connectors: "connectors",
+      Groups: "groups",
+      "Backup & Templates": "backup",
+      "Backup & Import": "backup",
+    };
+    const sectionId = sectionIds[section];
+    const tab =
+      sectionId === undefined
+        ? page
+            .getByRole("tablist", { name: "Bot settings sections" })
+            .getByRole("tab", { name: section, exact: true })
+        : page.getByTestId(`bot-dock-settings-tab-${sectionId}`);
     await tab.click();
     await page.waitForFunction(
       (name) => {
@@ -1527,26 +1567,26 @@ async function openBotWorkspaceSection({ page, botName, binding, section, checks
   }
 }
 
-async function assertBotSettingsDrawer(page, checks, label) {
-  const drawer = page.getByTestId("bot-settings-drawer");
-  const visible = await drawer
+async function assertBotSettingsDock(page, checks, label) {
+  const panel = page.getByTestId("bot-home-panel");
+  const visible = await panel
     .waitFor({ state: "visible", timeout: 30_000 })
     .then(() => true)
     .catch(() => false);
-  const widthAttr = visible ? await drawer.getAttribute("data-width") : null;
-  const box = visible ? await drawer.boundingBox() : null;
-  const role = visible ? await drawer.getAttribute("role") : null;
-  const modal = visible ? await drawer.getAttribute("aria-modal") : null;
-  const width = box?.width ?? 0;
+  const dockView = visible ? await panel.getAttribute("data-dock-view") : null;
+  const backVisible = await page
+    .getByTestId("bot-settings-back")
+    .isVisible()
+    .catch(() => false);
+  const composerVisible = await page
+    .getByTestId("composer-editor")
+    .isVisible()
+    .catch(() => false);
   check(
     checks,
-    `${label}: settings opens the 580px modal Drawer`,
-    visible &&
-      widthAttr === "580" &&
-      role === "dialog" &&
-      modal === "true" &&
-      Math.abs(width - 580) <= 1,
-    `width=${width.toFixed(1)} attr=${String(widthAttr)} role=${String(role)} modal=${String(modal)}`,
+    `${label}: settings opens in the right dock with chat still visible`,
+    visible && dockView === "settings" && backVisible && composerVisible,
+    `dock=${String(dockView)} back=${String(backVisible)} chat=${String(composerVisible)}`,
   );
   return visible;
 }
@@ -2169,9 +2209,9 @@ async function runMemoryFlow({
     await pageB.close().catch(() => {});
   }
 
-  // Restore the first MEMORY.md revision (oldest row, last Restore button) and prove the undo
+  // Revert to the first MEMORY.md revision (oldest row, last Revert button) and prove the undo
   // lands as a new revision.
-  const restoreButtons = panel.getByRole("button", { name: "Restore", exact: true });
+  const restoreButtons = panel.getByRole("button", { name: "Revert", exact: true });
   await restoreButtons.last().waitFor({ state: "visible", timeout: 30_000 });
   await restoreButtons.last().click();
   await confirmAlertDialog(page, checks, `${prefix}restore revision ${String(rev1)}`);
@@ -2668,10 +2708,11 @@ async function runAutomationsGroupsConnectorsFlow({
   await automationsPanel.waitFor({ state: "visible", timeout: 30_000 });
   await captureState(page, artifactsDir, "workspace-05-automations-empty", shots, checks);
 
+  await page.getByTestId("bot-automation-new").click();
   const automationTitle = `Verification automation ${runSuffix}`;
   const automationPrompt = `Summarize the verification marker ${runSuffix} in one short sentence.`;
   await fillInputWithReadback({
-    locator: page.getByLabel("Automation title"),
+    locator: page.getByTestId("bot-automation-title"),
     value: automationTitle,
     label: `${prefix}automation title`,
     checks,
@@ -2692,7 +2733,7 @@ async function runAutomationsGroupsConnectorsFlow({
     checks,
   });
   await fillInputWithReadback({
-    locator: page.getByLabel("Automation prompt"),
+    locator: page.getByTestId("bot-automation-prompt"),
     value: automationPrompt,
     label: `${prefix}automation prompt`,
     checks,
@@ -2823,13 +2864,13 @@ async function runAutomationsGroupsConnectorsFlow({
   const groupName = `Verification group ${runSuffix}`;
   const groupDescription = "Group flow verification";
   await fillInputWithReadback({
-    locator: groupsPanel.getByLabel("Group name"),
+    locator: groupsPanel.getByPlaceholder("Group name"),
     value: groupName,
     label: `${prefix}group name`,
     checks,
   });
   await fillInputWithReadback({
-    locator: groupsPanel.getByLabel("Group description"),
+    locator: groupsPanel.getByPlaceholder("Description (optional)"),
     value: groupDescription,
     label: `${prefix}group description`,
     checks,
@@ -2893,7 +2934,7 @@ async function runAutomationsGroupsConnectorsFlow({
 
   const groupThreadTitle = `Room ${runSuffix}`;
   await fillInputWithReadback({
-    locator: groupsPanel.getByLabel("Group thread title"),
+    locator: groupsPanel.getByPlaceholder("Thread title (optional)"),
     value: groupThreadTitle,
     label: `${prefix}group thread title`,
     checks,
@@ -2929,7 +2970,7 @@ async function runAutomationsGroupsConnectorsFlow({
 
   const groupMessage = `Hello room ${runSuffix}`;
   await fillInputWithReadback({
-    locator: groupsPanel.getByLabel("Group message text"),
+    locator: groupsPanel.getByPlaceholder("Message text (use @ to mention a member)"),
     value: groupMessage,
     label: `${prefix}group message`,
     checks,
@@ -3018,6 +3059,8 @@ async function runAutomationsGroupsConnectorsFlow({
   await captureState(page, artifactsDir, "workspace-14-connectors-empty", shots, checks);
 
   const accountId = `verify-connector-${runSuffix}`;
+  await page.getByTestId("bot-connector-add-telegram").click();
+  await page.getByTestId("bot-connector-add-flow").waitFor({ state: "visible", timeout: 15_000 });
   await fillInputWithReadback({
     locator: page.getByTestId("bot-connector-account-id"),
     value: accountId,
@@ -3102,17 +3145,90 @@ async function runAutomationsGroupsConnectorsFlow({
   };
 }
 
-/** The eight captures the visual audit expects, in order; the manifest lists exactly these. */
+/** The Batch 2 visual audit captures, in order; the manifest lists exactly these. */
 const BOTS_FULL_SHOTS = [
-  "01-bot-create",
-  "01b-bot-created",
-  "02-bot-home-panel",
-  "03-bot-workspace-automations",
-  "04-bot-workspace-machine",
-  "04b-bot-workspace-write-intents",
-  "05-bot-workers-list",
-  "06-bot-mobile-viewport",
+  "01-create-blank",
+  "02-template-preview",
+  "03-created-template-thread",
+  "04-pinned-grouped-bots",
+  "05-settings-drill-in-transcript",
+  "06-identity-saved",
+  "07-identity-dirty-confirm",
+  "07b-switch-nonprofile-confirm",
+  "08-machine",
+  "09-restore-confirm",
+  "10-automation-overview",
+  "11-connector-apps",
+  "12-connector-add-flow",
+  "13-locale-zh-automation",
+  "14-locale-zh-memory",
+  "15-desktop-light",
+  "16-desktop-dark",
+  "17-narrow-light",
+  "18-narrow-dark",
+  "19-narrow-return",
 ];
+
+async function waitForAppReady(page) {
+  await page.waitForFunction(
+    () => {
+      for (const id of ["bot-top-bar", "bot-home-panel", "composer-editor"]) {
+        const element = document.querySelector(`[data-testid="${id}"]`);
+        if (element === null) continue;
+        const rect = element.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) return true;
+      }
+      return false;
+    },
+    undefined,
+    { timeout: 90_000 },
+  );
+}
+
+async function setWebLanguage(page, language) {
+  await page.evaluate((nextLanguage) => {
+    const key = "t3code:client-settings:v1";
+    let current = {};
+    try {
+      current = JSON.parse(window.localStorage.getItem(key) ?? "{}") ?? {};
+    } catch {
+      current = {};
+    }
+    current.language = nextLanguage;
+    window.localStorage.setItem(key, JSON.stringify(current));
+  }, language);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await waitForAppReady(page);
+}
+
+async function setWebTheme(page, theme) {
+  await page.evaluate((nextTheme) => {
+    window.localStorage.setItem("t3code:theme", nextTheme);
+    window.localStorage.removeItem("t3code:theme-follow-system");
+    window.localStorage.removeItem("t3code:theme-appearance-mode");
+  }, theme);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await waitForAppReady(page);
+}
+
+async function findTranscriptScroll(page) {
+  return page.evaluate(() => {
+    const bubble = document.querySelector("[data-user-message-bubble]");
+    let node = bubble?.parentElement ?? null;
+    while (node !== null) {
+      const style = window.getComputedStyle(node);
+      if (/(auto|scroll)/u.test(style.overflowY) && node.scrollHeight > node.clientHeight + 4) {
+        return {
+          scrollTop: node.scrollTop,
+          scrollHeight: node.scrollHeight,
+          clientHeight: node.clientHeight,
+        };
+      }
+      node = node.parentElement;
+    }
+    return null;
+  });
+}
 
 /**
  * Runs one RPC batch from inside the signed-in page. Seeding reuses the app's own authenticated
@@ -3178,337 +3294,10 @@ async function callBotRpcFromPage(page, requests) {
 }
 
 /**
- * The worker threads launch through the app's own WS API so the client snapshot lists them.
- * Read the Bot's real home thread row for the project and model selection those launches need.
- */
-async function readHomeThreadLaunchMetadata(home, homeThreadId) {
-  const { DatabaseSync } = await import("node:sqlite");
-  const dbPath = NodePath.join(home, "userdata", "statev2.sqlite");
-  if (!NodeFS.existsSync(dbPath)) {
-    throw new Error(`statev2.sqlite was not found at ${dbPath}`);
-  }
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const source = db
-      .prepare(
-        `SELECT project_id, default_provider, provider_instance_id, runtime_mode,
-                interaction_mode, payload_json
-           FROM orchestration_v2_projection_threads
-          WHERE thread_id = ?
-          LIMIT 1`,
-      )
-      .get(homeThreadId);
-    if (source === undefined) {
-      throw new Error(`Home thread ${homeThreadId} is missing from statev2.sqlite`);
-    }
-    const payload = JSON.parse(source.payload_json);
-    const providerInstanceId =
-      source.provider_instance_id ?? source.default_provider ?? payload.providerInstanceId;
-    return {
-      projectId: source.project_id,
-      providerInstanceId,
-      modelSelection: payload.modelSelection ?? {
-        instanceId: providerInstanceId,
-        model: "default",
-      },
-      runtimeMode: payload.runtimeMode ?? source.runtime_mode,
-      interactionMode: payload.interactionMode ?? source.interaction_mode,
-    };
-  } finally {
-    try {
-      db.close();
-    } catch {
-      // A closed handle must not fail the seed.
-    }
-  }
-}
-
-/**
- * Give each launched worker thread a running projection run and nest it under the home thread
- * like a subagent, so the Home panel lists it as active without cluttering the sidebar thread list.
- */
-async function finalizeWorkerThreads(home, { homeThreadId, threadIds }) {
-  const { DatabaseSync } = await import("node:sqlite");
-  const dbPath = NodePath.join(home, "userdata", "statev2.sqlite");
-  if (!NodeFS.existsSync(dbPath)) {
-    throw new Error(`statev2.sqlite was not found at ${dbPath}`);
-  }
-  const db = new DatabaseSync(dbPath);
-  try {
-    db.exec("PRAGMA busy_timeout = 5000");
-    const source = db
-      .prepare(
-        `SELECT default_provider, provider_instance_id, runtime_mode, interaction_mode, payload_json
-           FROM orchestration_v2_projection_threads
-          WHERE thread_id = ?
-          LIMIT 1`,
-      )
-      .get(homeThreadId);
-    if (source === undefined) {
-      throw new Error(`Home thread ${homeThreadId} is missing from statev2.sqlite`);
-    }
-    const baseThreadPayload = JSON.parse(source.payload_json);
-    const providerInstanceId =
-      source.provider_instance_id ??
-      source.default_provider ??
-      baseThreadPayload.providerInstanceId;
-    const sourceRun =
-      db
-        .prepare(
-          `SELECT provider, payload_json
-             FROM orchestration_v2_projection_runs
-            WHERE thread_id = ?
-            ORDER BY ordinal DESC, run_id DESC
-            LIMIT 1`,
-        )
-        .get(homeThreadId) ??
-      db
-        .prepare(
-          `SELECT provider, payload_json
-             FROM orchestration_v2_projection_runs
-            ORDER BY requested_at DESC, run_id DESC
-            LIMIT 1`,
-        )
-        .get();
-    const now = new Date().toISOString();
-    const insertRun = db.prepare(
-      `INSERT OR REPLACE INTO orchestration_v2_projection_runs (
-         run_id, thread_id, ordinal, provider, provider_instance_id, provider_thread_id, status,
-         requested_at, completed_at, payload_json
-       ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?)`,
-    );
-    const updateThread = db.prepare(
-      `UPDATE orchestration_v2_projection_threads
-          SET payload_json = ?, updated_at = ?
-        WHERE thread_id = ?`,
-    );
-    for (const threadId of threadIds) {
-      const runId = `run:${threadId}`;
-      const runPayload =
-        sourceRun === undefined
-          ? {
-              id: runId,
-              threadId,
-              ordinal: 1,
-              providerInstanceId,
-              modelSelection: baseThreadPayload.modelSelection ?? {
-                instanceId: providerInstanceId,
-                model: "default",
-              },
-              providerThreadId: null,
-              userMessageId: `${threadId}:seed-message`,
-              rootNodeId: null,
-              activeAttemptId: null,
-              status: "running",
-              requestedAt: now,
-              startedAt: now,
-              completedAt: null,
-              checkpointId: null,
-              contextHandoffId: null,
-              workStartedAt: now,
-            }
-          : {
-              ...JSON.parse(sourceRun.payload_json),
-              id: runId,
-              threadId,
-              ordinal: 1,
-              providerInstanceId,
-              providerThreadId: null,
-              rootNodeId: null,
-              activeAttemptId: null,
-              status: "running",
-              requestedAt: now,
-              startedAt: now,
-              completedAt: null,
-              workStartedAt: now,
-              checkpointId: null,
-              contextHandoffId: null,
-            };
-      insertRun.run(
-        runId,
-        threadId,
-        1,
-        providerInstanceId,
-        providerInstanceId,
-        "running",
-        now,
-        JSON.stringify(runPayload),
-      );
-      const threadRow = db
-        .prepare(`SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?`)
-        .get(threadId);
-      if (threadRow !== undefined) {
-        const payload = JSON.parse(threadRow.payload_json);
-        payload.lineage = {
-          parentThreadId: homeThreadId,
-          relationshipToParent: "subagent",
-          rootThreadId: homeThreadId,
-        };
-        payload.updatedAt = now;
-        updateThread.run(JSON.stringify(payload), now, threadId);
-      }
-    }
-  } finally {
-    try {
-      db.close();
-    } catch {
-      // A closed handle must not fail the seed.
-    }
-  }
-}
-
-/**
- * Inserts the visual rows no user-facing call creates: two workers and their thread control, one
- * result whose delivery never confirmed, and one pending Home write intent. Everything is written
- * into this run's throwaway bots.sqlite, never the live install.
- */
-async function seedVisualRows(home, { botId, chatId, environmentId, runSuffix, homeThreadId }) {
-  const now = new Date().toISOString();
-  const managedThreadId = `thread:visual-managed-${runSuffix}`;
-  const takeoverThreadId = `thread:visual-takeover-${runSuffix}`;
-  const itemId = `item:visual-worker-${runSuffix}`;
-  const outcomeId = `outcome:visual-${runSuffix}`;
-  const intentId = `intent:visual-${runSuffix}`;
-  const intentContent = "# MEMORY.md\n- Seeded write intent for the visual audit\n";
-  const seeded = await queryBots(home, (db) => {
-    db.exec("PRAGMA busy_timeout = 5000");
-    const insertWorker = db.prepare(
-      `INSERT OR REPLACE INTO bot_workers (
-         worker_id, idempotency_key, bot_id, item_id, chat_id, worker_environment_id,
-         target_environment_id, dispatch_id, worker_thread_id, command_id, command_type,
-         binding_id, outbox_action_id, bot_epoch, control_version, payload_json, created_at,
-         updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    insertWorker.run(
-      `worker:visual-managed-${runSuffix}`,
-      `visual-managed-${runSuffix}`,
-      botId,
-      itemId,
-      chatId,
-      environmentId,
-      environmentId,
-      `dispatch:visual-managed-${runSuffix}`,
-      managedThreadId,
-      `command:visual-managed-${runSuffix}`,
-      "bot.worker.dispatch",
-      `binding:visual-managed-${runSuffix}`,
-      `outbox:visual-managed-${runSuffix}`,
-      1,
-      1,
-      "{}",
-      now,
-      now,
-    );
-    insertWorker.run(
-      `worker:visual-takeover-${runSuffix}`,
-      `visual-takeover-${runSuffix}`,
-      botId,
-      itemId,
-      chatId,
-      environmentId,
-      environmentId,
-      `dispatch:visual-takeover-${runSuffix}`,
-      takeoverThreadId,
-      `command:visual-takeover-${runSuffix}`,
-      "bot.worker.dispatch",
-      `binding:visual-takeover-${runSuffix}`,
-      `outbox:visual-takeover-${runSuffix}`,
-      1,
-      2,
-      "{}",
-      now,
-      now,
-    );
-    const insertControl = db.prepare(
-      `INSERT OR REPLACE INTO bot_thread_control (
-         environment_id, thread_id, state, bot_id, binding_id, control_version, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    );
-    insertControl.run(
-      environmentId,
-      managedThreadId,
-      "bot_managed",
-      botId,
-      `binding:visual-managed-${runSuffix}`,
-      1,
-      now,
-    );
-    insertControl.run(
-      environmentId,
-      takeoverThreadId,
-      "user_taken_over",
-      botId,
-      `binding:visual-takeover-${runSuffix}`,
-      2,
-      now,
-    );
-    db.prepare(
-      `INSERT OR REPLACE INTO bot_automation_suggestions (
-         suggestion_id, bot_id, run_id, title, why, ask, link, source, status, created_at,
-         resolved_at
-       ) VALUES (?, ?, NULL, ?, ?, ?, NULL, ?, 'open', ?, NULL)`,
-    ).run(
-      `suggestion:visual-${runSuffix}`,
-      botId,
-      "Draft a release note for the 2.4 update",
-      "Three dependency PRs merged since the last release note.",
-      "Summarize the three merged dependency PRs in one paragraph.",
-      "look_around",
-      now,
-    );
-    db.prepare(
-      `INSERT OR REPLACE INTO bot_run_outcomes (
-         outcome_id, bot_id, environment_id, thread_id, command_id, consumer_kind,
-         consumer_ref_json, result_state, final_text, created_at, updated_at, settled_at,
-         run_wait_started_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      outcomeId,
-      botId,
-      environmentId,
-      managedThreadId,
-      `command:visual-outcome-${runSuffix}`,
-      "automation",
-      '{"kind":"automation"}',
-      "failed",
-      "The scheduled release check finished but its chat could not be reached.",
-      now,
-      now,
-      now,
-      now,
-    );
-    db.prepare(
-      `INSERT OR REPLACE INTO bot_home_file_write_intents (
-         intent_id, bot_id, path, base_version, content, content_sha256, client_request_id,
-         execution_environment_id, execution_epoch, source, status, attempt_count, created_at,
-         updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      intentId,
-      botId,
-      "MEMORY.md",
-      1,
-      intentContent,
-      sha256Hex(intentContent),
-      `visual-intent-${runSuffix}`,
-      environmentId,
-      1,
-      "local",
-      "pending",
-      0,
-      now,
-      now,
-    );
-    return { managedThreadId, takeoverThreadId, itemId, outcomeId, intentId };
-  });
-  const launch = await readHomeThreadLaunchMetadata(home, homeThreadId);
-  return { ...seeded, launch };
-}
-
-/**
- * The visual audit surface: one Bot whose Home panel, Automations editor, machine/authority panels
- * and Workers list are populated, captured as six PNGs plus screenshots-manifest.json.
+ * The Batch 2 visual audit surface: blank + searchable template preview, pinned/grouped Bots,
+ * transcript + settings dock drill-in, one-save identity and dirty confirms, machine separation,
+ * restore confirmation, automation overview, app-led connectors, Chinese locale, light/dark
+ * desktop and narrow samples, and narrow return preserving the chat draft and scroll.
  */
 async function runBotsFullFlow({
   page,
@@ -3543,264 +3332,507 @@ async function runBotsFullFlow({
     templateId: "dependency-updates",
     purpose: "Keeps dependencies current and reports back.",
     showApp: true,
-    openMascotPicker: true,
-    dialogScreenshot: "01-bot-create",
-    chipScreenshot: "01b-bot-created",
+    templateSearch: "dependency",
+    onBlankDialog: async () => {
+      await capture("01-create-blank");
+    },
+    onTemplatePreview: async () => {
+      const previewText = await page.getByTestId("bot-template-preview").innerText();
+      check(
+        checks,
+        `${prefix}template preview includes first-chat purpose, paused job and integration`,
+        previewText.includes("Lists outdated and vulnerable packages") &&
+          previewText.includes("New advisories and major versions") &&
+          previewText.includes("github"),
+        previewText.replace(/\s+/gu, " ").slice(0, 220),
+      );
+      await capture("02-template-preview");
+    },
+    dialogScreenshot: "aux-create-configure",
+    chipScreenshot: "aux-bot-a-chip",
   });
-  viewports.set("01-bot-create", { width: 1440, height: 900 });
-  viewports.set("01b-bot-created", { width: 1440, height: 900 });
   const bot = created.snapshot.bot;
   const binding = created.binding;
+  check(checks, `${prefix}template bot exists in bots.sqlite`, bot !== null, JSON.stringify(bot));
+  if (bot === null) throw new Error("Template bot was not created.");
+  const templateDetails = await queryBots(home, (db) => ({
+    bot: queryOne(
+      db,
+      `SELECT bot_id, name, template_id, default_time_zone, kickoff_source
+         FROM bots WHERE bot_id = ?`,
+      bot.bot_id,
+    ),
+    automation: queryOne(
+      db,
+      `SELECT automation_id, name, schedule, time_zone, enabled, status
+         FROM automations WHERE bot_id = ? ORDER BY created_at ASC LIMIT 1`,
+      bot.bot_id,
+    ),
+  }));
+  check(
+    checks,
+    `${prefix}template Bot records template, device zone and paused schedule`,
+    templateDetails.bot?.template_id === "dependency-updates" &&
+      templateDetails.bot?.default_time_zone === timeZone &&
+      templateDetails.bot?.kickoff_source === "template" &&
+      templateDetails.automation?.name === "New advisories and major versions" &&
+      templateDetails.automation?.schedule === "0 9 * * 1" &&
+      templateDetails.automation?.time_zone === timeZone &&
+      Number(templateDetails.automation?.enabled) === 0 &&
+      templateDetails.automation?.status === "paused",
+    JSON.stringify(templateDetails),
+  );
 
-  // Items and the owner ask go through the page's own socket; the rows only a real model or a
-  // handoff creates go straight into this run's throwaway bots.sqlite.
-  const seededRpc = await callBotRpcFromPage(page, [
-    {
+  await openHomeThreadFromBotWorkspace(page, binding, botName);
+  await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
+  const botThreadUrl = page.url();
+  const seededItems = await callBotRpcFromPage(
+    page,
+    Array.from({ length: 10 }, (_, index) => ({
       tag: "bots.items.create",
       payload: {
         botId: bot.bot_id,
-        title: "Review the three open dependency PRs",
+        title: `Batch 2 scroll item ${index + 1}`,
         status: "working",
-        clientRequestId: `visual-working-${runSuffix}`,
+        clientRequestId: `batch2-scroll-item-${index + 1}-${runSuffix}`,
       },
-    },
-    {
-      tag: "bots.items.create",
-      payload: {
-        botId: bot.bot_id,
-        title: "Waiting on CI for the 2.4 release",
-        status: "waiting",
-        clientRequestId: `visual-waiting-${runSuffix}`,
-      },
-    },
-    {
-      tag: "bots.items.create",
-      payload: {
-        botId: bot.bot_id,
-        title: "Approve the release note draft",
-        status: "needs_you",
-        clientRequestId: `visual-needs-${runSuffix}`,
-      },
-    },
-    {
-      tag: "bots.waits.upsert",
-      payload: { botId: bot.bot_id, kind: "decision", reason: "Open the release PR now?" },
-    },
-  ]);
-  for (const entry of seededRpc) {
+    })),
+  );
+  for (const entry of seededItems) {
     check(checks, `${prefix}seed ${entry.tag}`, entry.ok, entry.error ?? "ok");
   }
-
-  let seeded = null;
-  try {
-    seeded = await seedVisualRows(home, {
-      botId: bot.bot_id,
-      chatId: binding.chat_id,
-      environmentId: binding.environment_id,
-      runSuffix,
-      homeThreadId: binding.thread_id,
-    });
-    check(
-      checks,
-      `${prefix}seeded workers, thread control, an undelivered result and a write intent`,
-      true,
-      `${seeded.managedThreadId}, ${seeded.takeoverThreadId}`,
-    );
-    const workerThreadSeeds = [
-      {
-        suffix: "managed",
-        threadId: seeded.managedThreadId,
-        title: "Fix the login state regression",
-      },
-      {
-        suffix: "takeover",
-        threadId: seeded.takeoverThreadId,
-        title: "Check payment callback timeouts",
-      },
-    ];
-    const launched = await callBotRpcFromPage(
-      page,
-      workerThreadSeeds.map((entry) => ({
-        tag: "orchestration.launchThread",
-        payload: {
-          commandId: `visual-worker-thread-${entry.suffix}-${runSuffix}`,
-          threadId: entry.threadId,
-          projectId: seeded.launch.projectId,
-          title: entry.title,
-          generateTitle: false,
-          modelSelection: seeded.launch.modelSelection,
-          runtimeMode: seeded.launch.runtimeMode,
-          interactionMode: seeded.launch.interactionMode,
-          workspaceStrategy: { type: "root" },
-        },
-      })),
-    );
-    for (const entry of launched) {
-      check(checks, `${prefix}launch worker thread ${entry.tag}`, entry.ok, entry.error ?? "ok");
-    }
-    if (launched.every((entry) => entry.ok)) {
-      await finalizeWorkerThreads(home, {
-        homeThreadId: binding.thread_id,
-        threadIds: workerThreadSeeds.map((entry) => entry.threadId),
-      });
-    }
-  } catch (cause) {
-    check(
-      checks,
-      `${prefix}seeded workers, thread control, an undelivered result and a write intent`,
-      false,
-      String(cause instanceof Error ? cause.message : cause),
-    );
-  }
-
-  // Reload so every panel reads the seeded rows back from the server, the way a second visit does.
-  await page.reload({ waitUntil: "domcontentloaded" });
-  await page.getByTestId("bot-top-bar").waitFor({ state: "visible", timeout: 90_000 });
-  await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 90_000 });
-  check(checks, `${prefix}home panel renders after the seeded reload`, true, page.url());
-  const botThreadUrl = page.url();
-
-  const botChip = page.locator('[data-testid^="bot-chip-"]').filter({ hasText: botName }).first();
-  const dockRendered = await Promise.all([
-    page
-      .getByTestId("bots-chips")
-      .waitFor({ state: "visible", timeout: 30_000 })
-      .then(() => true)
-      .catch(() => false),
-    page
-      .getByTestId("bots-dock-create")
-      .waitFor({ state: "visible", timeout: 30_000 })
-      .then(() => true)
-      .catch(() => false),
-    botChip
-      .waitFor({ state: "visible", timeout: 30_000 })
-      .then(() => true)
-      .catch(() => false),
-  ]);
-  const dockVisible = dockRendered.every(Boolean);
   check(
     checks,
-    `${prefix}Ceramic Bot Dock renders the bot chip and New tile`,
-    dockVisible,
-    `chips=${String(dockRendered[0])} new=${String(dockRendered[1])} chip=${String(dockRendered[2])}`,
-  );
-  const sidebarTabs = page.getByRole("tablist", { name: "Sidebar view" });
-  const projectsTab = sidebarTabs.getByRole("tab", { name: "Projects", exact: true });
-  const projectsSelected = (await projectsTab.getAttribute("aria-selected")) === "true";
-  const flushTabs =
-    (await sidebarTabs.evaluate((node) => node.className.includes("border-b"))) &&
-    (await projectsTab.evaluate((node) => node.className.includes("border-b-2")));
-  check(
-    checks,
-    `${prefix}Projects | Workers uses flush underline tabs with Projects selected`,
-    projectsSelected && flushTabs,
-    `selected=${String(projectsSelected)} flush=${String(flushTabs)}`,
-  );
-  const chatFirstComposerVisible = await page
-    .getByTestId("composer-editor")
-    .isVisible()
-    .catch(() => false);
-  check(
-    checks,
-    `${prefix}Chat-first: the native thread composer is the primary chat surface`,
-    chatFirstComposerVisible,
+    `${prefix}chat-first thread stays beside the Bot home panel`,
+    (await page.getByTestId("composer-editor").isVisible()) &&
+      (await page.getByTestId("bot-home-panel").isVisible()),
     botThreadUrl,
   );
-  const homeBox = await page.getByTestId("bot-home-panel").boundingBox();
-  const composerBox = await page.getByTestId("composer-editor").boundingBox();
-  const homeBesideChat =
-    homeBox !== null &&
-    composerBox !== null &&
-    homeBox.x > composerBox.x &&
-    homeBox.width > 0 &&
-    homeBox.height > 0;
+  await capture("03-created-template-thread");
+
+  // A second blank Bot gives the list a folder group; Bot A is pinned.
+  const secondName = `Visual Second ${runSuffix}`;
+  const second = await createBotFromDialog({
+    page,
+    origin,
+    artifactsDir,
+    checks,
+    shots,
+    home,
+    botName: secondName,
+    timeZone,
+    state,
+    prefix: `${prefix}second bot: `,
+    templateId: null,
+    purpose: "Handles the second Bot slot.",
+    showApp: false,
+    dialogScreenshot: "aux-second-create",
+    chipScreenshot: "aux-second-chip",
+  });
+  const secondBot = second.snapshot.bot;
+  if (secondBot === null) throw new Error("Second Bot was not created.");
+
+  await openBotWorkspaceSection({
+    page,
+    botName: secondName,
+    binding: second.binding,
+    section: "Organization",
+    checks,
+    label: "full second",
+  });
+  await page.getByTestId("bot-folders-panel").waitFor({ state: "visible", timeout: 30_000 });
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-folder-new-name"),
+    value: "Work",
+    label: `${prefix}folder name`,
+    checks,
+  });
+  await page.getByTestId("bot-folder-create").click();
+  const folderWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(db, "SELECT folder_id, name FROM bot_folders WHERE name = ? LIMIT 1", "Work"),
+      ),
+    (row) => row !== null,
+    15_000,
+  );
+  const folder = folderWait.value;
   check(
     checks,
-    `${prefix}right Bot Home panel renders beside the native chat`,
-    homeBesideChat,
-    JSON.stringify({
-      homeX: homeBox === null ? null : Math.round(homeBox.x),
-      homeWidth: homeBox === null ? null : Math.round(homeBox.width),
-      composerX: composerBox === null ? null : Math.round(composerBox.x),
-    }),
+    `${prefix}folder Work is created through the Organization panel`,
+    !folderWait.timedOut && folder !== null,
+    JSON.stringify(folder),
+  );
+  if (folder === null) throw new Error("Work folder was not created.");
+  await page.getByTestId("bot-bot-folder-select").click();
+  await page.getByRole("option", { name: "Work", exact: true }).click();
+  const movedToFolder = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(db, "SELECT folder_id FROM bots WHERE bot_id = ?", secondBot.bot_id),
+      ),
+    (row) => row?.folder_id === folder.folder_id,
+    15_000,
+  );
+  check(
+    checks,
+    `${prefix}second Bot is assigned to folder Work`,
+    !movedToFolder.timedOut,
+    JSON.stringify(movedToFolder.value),
   );
 
-  // Worker titles come from the native thread projection; visiting Workers runs that scan.
-  await sidebarTabs.getByRole("tab", { name: /^Workers\b/ }).click();
-  await page
-    .waitForFunction(
-      (expected) =>
-        document
-          .querySelector('[data-testid^="bot-home-worker-"]')
-          ?.textContent?.includes(expected) === true,
-      "Fix the login state regression",
-      { timeout: 15_000 },
-    )
-    .catch(() => {});
-  await projectsTab.click();
-
-  // The workspace snapshot loads after the panel's first paint; wait for the seeded item before reading.
-  await page
-    .waitForFunction(
-      () =>
-        document
-          .querySelector('[data-testid="bot-home-in-progress"]')
-          ?.textContent?.includes("Review the three open dependency PRs") === true,
-      undefined,
-      { timeout: 60_000 },
-    )
-    .catch(() => {});
-
-  const needsText = await page
-    .getByTestId("bot-home-needs-you")
-    .innerText()
-    .catch(() => "");
-  check(
-    checks,
-    `${prefix}Needs you lists the seeded ask and wait`,
-    needsText.includes("Approve the release note draft") &&
-      needsText.includes("Open the release PR now?"),
-    needsText.replace(/\s+/gu, " ").slice(0, 180),
-  );
-  const progressText = await page
-    .getByTestId("bot-home-in-progress")
-    .innerText()
-    .catch(() => "");
-  check(
-    checks,
-    `${prefix}In progress lists the seeded working item`,
-    progressText.includes("Review the three open dependency PRs"),
-    progressText.replace(/\s+/gu, " ").slice(0, 180),
-  );
-  check(
-    checks,
-    `${prefix}In progress lists meaningful seeded worker titles`,
-    progressText.includes("Fix the login state regression") &&
-      progressText.includes("Check payment callback timeouts") &&
-      !progressText.includes("Bot task"),
-    progressText.replace(/\s+/gu, " ").slice(0, 180),
-  );
-  const waitingRendered = (await page.getByTestId("bot-home-waiting").count()) > 0;
-  const waitingText = waitingRendered ? await page.getByTestId("bot-home-waiting").innerText() : "";
-  check(
-    checks,
-    `${prefix}Waiting lists the seeded CI wait`,
-    waitingRendered && waitingText.includes("Waiting on CI for the 2.4 release"),
-    waitingRendered ? waitingText.replace(/\s+/gu, " ").slice(0, 180) : "waiting section absent",
-  );
-  await capture("02-bot-home-panel");
-
-  await page.getByTestId("bot-home-settings").click();
-  await assertBotSettingsDrawer(page, checks, "full");
+  await openHomeThreadFromBotWorkspace(page, binding, botName);
   await openBotWorkspaceSection({
     page,
     botName,
     binding,
-    section: "Automations",
+    section: "Organization",
     checks,
     label: "full",
   });
-  await page.getByTestId("bot-proactive-panel").waitFor({ state: "visible", timeout: 30_000 });
+  await page.getByTestId("bot-pin-toggle").click();
+  const pinnedWait = await waitForValue(
+    () =>
+      queryBots(home, (db) => queryOne(db, "SELECT pinned FROM bots WHERE bot_id = ?", bot.bot_id)),
+    (row) => Number(row?.pinned) === 1,
+    15_000,
+  );
+  check(
+    checks,
+    `${prefix}first Bot is pinned through the Organization panel`,
+    !pinnedWait.timedOut,
+    JSON.stringify(pinnedWait.value),
+  );
+  await page.getByTestId("bot-settings-back").click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="bot-home-panel"]')?.getAttribute("data-dock-view") !==
+      "settings",
+    undefined,
+    { timeout: 15_000 },
+  );
+  const pinnedGroupText = await page
+    .getByTestId("bot-group-pinned")
+    .innerText()
+    .catch(() => "");
+  const folderGroupText = await page
+    .getByTestId(`bot-folder-group-${folder.folder_id}`)
+    .innerText()
+    .catch(() => "");
+  check(
+    checks,
+    `${prefix}sidebar groups pinned Bot and folder Bot separately`,
+    pinnedGroupText.includes(botName) &&
+      !pinnedGroupText.includes(secondName) &&
+      folderGroupText.includes(secondName) &&
+      !folderGroupText.includes(botName),
+    JSON.stringify({
+      pinned: pinnedGroupText.replace(/\s+/gu, " ").slice(0, 100),
+      folder: folderGroupText.replace(/\s+/gu, " ").slice(0, 100),
+    }),
+  );
+  await capture("04-pinned-grouped-bots");
+
+  // Transcript + settings drill-in keeps the native chat visible in the right dock.
+  await openHomeThreadFromBotWorkspace(page, binding, botName);
+  const transcriptMessage = `Transcript stays visible ${runSuffix}`;
+  await sendBasicNativeTurn({
+    page,
+    home,
+    threadId: binding.thread_id,
+    message: transcriptMessage,
+    checks,
+    label: `${prefix}transcript`,
+  });
+  await sendBasicNativeTurn({
+    page,
+    home,
+    threadId: binding.thread_id,
+    message: `Transcript scroll line two ${runSuffix}`,
+    checks,
+    label: `${prefix}transcript two`,
+  });
+  await sendBasicNativeTurn({
+    page,
+    home,
+    threadId: binding.thread_id,
+    message: `Transcript scroll line three ${runSuffix}`,
+    checks,
+    label: `${prefix}transcript three`,
+  });
+  await page.getByTestId("bot-home-settings").click();
+  await assertBotSettingsDock(page, checks, "full");
+  const transcriptVisible = await page
+    .locator("[data-user-message-bubble]")
+    .filter({ hasText: transcriptMessage })
+    .first()
+    .isVisible()
+    .catch(() => false);
+  const composerVisible = await page
+    .getByTestId("composer-editor")
+    .isVisible()
+    .catch(() => false);
+  const settingsBodyVisible = await page
+    .getByTestId("bot-settings-body-general")
+    .isVisible()
+    .catch(() => false);
+  check(
+    checks,
+    `${prefix}settings drill-in keeps the chat transcript and composer visible`,
+    transcriptVisible && composerVisible && settingsBodyVisible,
+    `transcript=${String(transcriptVisible)} composer=${String(composerVisible)} settings=${String(settingsBodyVisible)}`,
+  );
+  await capture("05-settings-drill-in-transcript");
+
+  // Identity: one Save changes writes name, mascot and purpose; dirty edits confirm.
+  const renamed = `${botName} Renamed`;
+  const purposeText = "Keeps dependencies current and reports back.";
+  await fillInputWithReadback({
+    locator: page.locator("#bot-general-name"),
+    value: renamed,
+    label: `${prefix}profile name`,
+    checks,
+  });
+  await fillInputWithReadback({
+    locator: page.locator("#bot-general-purpose"),
+    value: purposeText,
+    label: `${prefix}profile purpose`,
+    checks,
+  });
+  await page.getByTestId("bot-general-save").click();
+  const savedNotice = await page
+    .getByTestId("bot-general-saved")
+    .waitFor({ state: "visible", timeout: 30_000 })
+    .then(() => true)
+    .catch(() => false);
+  const savedProfile = await waitForValue(
+    () =>
+      queryBots(home, (db) => ({
+        name: queryOne(db, "SELECT name FROM bots WHERE bot_id = ?", bot.bot_id)?.name ?? null,
+        soul:
+          queryOne(
+            db,
+            "SELECT content FROM bot_home_files WHERE bot_id = ? AND path = 'SOUL.md'",
+            bot.bot_id,
+          )?.content ?? null,
+      })),
+    (value) => value.name === renamed && (value.soul ?? "").includes(purposeText),
+    15_000,
+  );
+  check(
+    checks,
+    `${prefix}one Save changes persists name and purpose together`,
+    savedNotice && !savedProfile.timedOut,
+    JSON.stringify(savedProfile.value),
+  );
+  await capture("06-identity-saved");
+
+  await fillInputWithReadback({
+    locator: page.locator("#bot-general-name"),
+    value: "Unsaved draft",
+    label: `${prefix}unsaved profile name`,
+    checks,
+  });
+  await page.getByTestId("bot-dock-settings-tab-automations").click();
+  const dirtyDialog = page.getByRole("alertdialog");
+  await dirtyDialog.waitFor({ state: "visible", timeout: 10_000 });
+  const dirtyText = await dirtyDialog.innerText();
+  check(
+    checks,
+    `${prefix}dirty profile change asks before discarding`,
+    dirtyText.includes("Discard unsaved profile changes?"),
+    dirtyText.replace(/\s+/gu, " ").slice(0, 160),
+  );
+  await page.waitForTimeout(250);
+  await capture("07-identity-dirty-confirm");
+  await dirtyDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dirtyDialog.waitFor({ state: "hidden", timeout: 10_000 });
+  check(
+    checks,
+    `${prefix}canceling the dirty prompt keeps the profile draft and section`,
+    (await page.getByTestId("bot-settings-body-general").isVisible()) &&
+      (await page.locator("#bot-general-name").inputValue()) === "Unsaved draft",
+    "general section retained",
+  );
+
+  await page.getByTestId("bot-dock-settings-tab-automations").click();
+  await dirtyDialog.waitFor({ state: "visible", timeout: 10_000 });
+  await dirtyDialog.getByRole("button", { name: "Confirm", exact: true }).click();
+  await page.getByTestId("bot-automations-panel").waitFor({ state: "visible", timeout: 30_000 });
+  await page.getByTestId("bot-automation-new").click();
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-automation-title"),
+    value: "Draft automation",
+    label: `${prefix}automation draft`,
+    checks,
+  });
+  await page.getByTestId(`bot-chip-${secondBot.bot_id}`).click();
+  await dirtyDialog.waitFor({ state: "visible", timeout: 10_000 });
+  const switchPromptText = await dirtyDialog.innerText();
+  check(
+    checks,
+    `${prefix}switching Bots with a non-profile draft uses the general Bot prompt`,
+    switchPromptText.includes("Discard unsaved Bot changes?") &&
+      !switchPromptText.includes("profile"),
+    switchPromptText.replace(/\s+/gu, " ").slice(0, 160),
+  );
+  await page.waitForTimeout(250);
+  await capture("07b-switch-nonprofile-confirm");
+  await dirtyDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dirtyDialog.waitFor({ state: "hidden", timeout: 10_000 });
+  check(
+    checks,
+    `${prefix}canceling the Bot switch keeps the automation draft`,
+    (await page.getByTestId("bot-automation-title").inputValue()) === "Draft automation",
+    "automation draft retained",
+  );
+  await page
+    .getByTestId("bot-automation-editor")
+    .getByRole("button", { name: "Cancel", exact: true })
+    .click();
+  await dirtyDialog.waitFor({ state: "visible", timeout: 10_000 });
+  await dirtyDialog.getByRole("button", { name: "Confirm", exact: true }).click();
+  await page
+    .getByTestId("bot-automation-editor")
+    .waitFor({ state: "hidden", timeout: 10_000 })
+    .catch(() => {});
+
+  // Machine settings stay separate from profile/diagnostics; Diagnostics is collapsed.
+  await page.getByTestId("bot-dock-settings-tab-machine").click();
+  await page.getByTestId("bot-machine-panel").waitFor({ state: "visible", timeout: 30_000 });
+  const machineVisible = await page.getByTestId("bot-machine-panel").isVisible();
+  const selectedMachineTab = await page
+    .getByRole("tablist", { name: "Bot settings sections" })
+    .locator('[role="tab"][aria-selected="true"]')
+    .innerText()
+    .catch(() => "");
+  const generalVisible = await page
+    .getByTestId("bot-general-panel")
+    .isVisible()
+    .catch(() => false);
+  const diagnosticsOpen = await page
+    .getByTestId("bot-diagnostics")
+    .evaluate((node) => node.hasAttribute("open"))
+    .catch(() => true);
+  check(
+    checks,
+    `${prefix}Machine tab shows machine controls without profile and keeps Diagnostics folded`,
+    machineVisible &&
+      selectedMachineTab.trim() === "Machine" &&
+      !generalVisible &&
+      !diagnosticsOpen,
+    `machine=${String(machineVisible)} selected=${selectedMachineTab.trim()} general=${String(generalVisible)} diagnosticsOpen=${String(diagnosticsOpen)}`,
+  );
+  await capture("08-machine");
+
+  // Backup restore requires verify + ack + exact-path confirmation.
+  await page.getByTestId("bot-dock-settings-tab-backup").click();
+  await page.getByTestId("bot-backup-panel").waitFor({ state: "visible", timeout: 30_000 });
+  const backupDir = NodePath.join(home, "batch2-backups");
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-backup-output-dir"),
+    value: backupDir,
+    label: `${prefix}backup output directory`,
+    checks,
+  });
+  await page.getByTestId("bot-backup-create").click();
+  const backupCreated = await page
+    .getByTestId("bot-backup-manifest")
+    .waitFor({ state: "visible", timeout: 30_000 })
+    .then(() => true)
+    .catch(() => false);
+  check(checks, `${prefix}backup created for restore confirmation`, backupCreated, backupDir);
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-backup-dir"),
+    value: backupDir,
+    label: `${prefix}backup verify directory`,
+    checks,
+  });
+  await page.getByTestId("bot-backup-verify").click();
+  const verified = await page
+    .getByTestId("bot-backup-verification")
+    .waitFor({ state: "visible", timeout: 30_000 })
+    .then(() => true)
+    .catch(() => false);
+  const verificationText = await page
+    .getByTestId("bot-backup-verification")
+    .innerText()
+    .catch(() => "");
+  check(
+    checks,
+    `${prefix}exact backup path is verified before restore is enabled`,
+    verified && verificationText.includes(backupDir),
+    verificationText.replace(/\s+/gu, " ").slice(0, 180),
+  );
+  await page.getByTestId("bot-backup-restore-ack").click();
+  await page.getByTestId("bot-backup-restore-open").click();
+  const restoreConfirm = page.getByTestId("bot-backup-restore-confirm");
+  const confirmVisible = await restoreConfirm
+    .waitFor({ state: "visible", timeout: 10_000 })
+    .then(() => true)
+    .catch(() => false);
+  const confirmText = confirmVisible ? await restoreConfirm.innerText() : "";
+  check(
+    checks,
+    `${prefix}restore confirmation names the exact verified path before writing`,
+    confirmVisible && confirmText.includes(backupDir),
+    confirmText.replace(/\s+/gu, " ").slice(0, 180),
+  );
+  await capture("09-restore-confirm");
+  await page.getByTestId("bot-backup-restore-cancel").click();
+  await restoreConfirm.waitFor({ state: "hidden", timeout: 10_000 }).catch(() => {});
+
+  // Save a MEMORY.md revision before switching to Chinese so its date can be checked.
+  await page.getByTestId("bot-dock-settings-tab-memory").click();
+  await page.getByTestId("bot-memory-panel").waitFor({ state: "visible", timeout: 30_000 });
+  const memoryTextarea = page.locator('textarea[aria-label="MEMORY.md"]');
+  await page.waitForFunction(
+    () => {
+      const area = document.querySelector('textarea[aria-label="MEMORY.md"]');
+      return area !== null && !area.disabled;
+    },
+    undefined,
+    { timeout: 30_000 },
+  );
+  await fillInputWithReadback({
+    locator: memoryTextarea,
+    value: `# Memory\n\n- Batch 2 verification ${runSuffix}\n`,
+    label: `${prefix}MEMORY.md content`,
+    checks,
+  });
+  await page
+    .getByTestId("bot-memory-panel")
+    .getByRole("button", { name: "Save changes", exact: true })
+    .click();
+  const memorySaved = await waitForValue(
+    () =>
+      queryBots(home, (db) => ({
+        content:
+          queryOne(
+            db,
+            "SELECT content FROM bot_home_files WHERE bot_id = ? AND path = 'MEMORY.md'",
+            bot.bot_id,
+          )?.content ?? null,
+        revisions: queryAll(
+          db,
+          "SELECT revision, kind FROM bot_memory_revisions WHERE bot_id = ? AND path = 'MEMORY.md' ORDER BY revision ASC",
+          bot.bot_id,
+        ),
+      })),
+    (value) =>
+      (value.content ?? "").includes(`Batch 2 verification ${runSuffix}`) &&
+      value.revisions.length >= 1,
+    30_000,
+  );
+  check(
+    checks,
+    `${prefix}MEMORY.md saved before the locale check`,
+    !memorySaved.timedOut,
+    JSON.stringify(memorySaved.value),
+  );
+
+  // Automation overview keeps the paused template schedule and explicit zone visible.
+  await page.getByTestId("bot-dock-settings-tab-automations").click();
   await page.getByTestId("bot-automations-panel").waitFor({ state: "visible", timeout: 30_000 });
   await page
     .waitForFunction(
@@ -3813,261 +3845,299 @@ async function runBotsFullFlow({
     )
     .catch(() => {});
   const automationsText = await page.getByTestId("bot-automations-panel").innerText();
+  const scheduleLabelText = await page
+    .locator('[data-testid^="bot-automation-schedule-label-"]')
+    .first()
+    .innerText()
+    .catch(() => "");
+  const proactiveVisible = await page
+    .getByTestId("bot-proactive-panel")
+    .isVisible()
+    .catch(() => false);
   check(
     checks,
-    `${prefix}the template's paused automation is listed`,
+    `${prefix}automation overview lists the paused template job with its schedule and zone`,
     automationsText.includes("New advisories and major versions") &&
-      automationsText.includes("Paused"),
-    automationsText.replace(/\s+/gu, " ").slice(0, 180),
+      automationsText.includes("Paused") &&
+      scheduleLabelText.includes("China Time") &&
+      scheduleLabelText.includes("9:00") &&
+      proactiveVisible,
+    `${scheduleLabelText.replace(/\s+/gu, " ").slice(0, 120)} proactive=${String(proactiveVisible)}`,
   );
-  const proactiveText = await page.getByTestId("bot-proactive-panel").innerText();
-  check(
-    checks,
-    `${prefix}Proactive shows Look Around and Memory Upkeep with schedules`,
-    proactiveText.includes("Look Around") && proactiveText.includes("Memory Upkeep"),
-    proactiveText.replace(/\s+/gu, " ").slice(0, 180),
-  );
-  await page
-    .getByTestId("bot-automations-panel")
-    .scrollIntoViewIfNeeded()
-    .catch(() => {});
-  await capture("03-bot-workspace-automations");
+  await capture("10-automation-overview");
 
-  await openBotWorkspaceSection({
-    page,
-    botName,
-    binding,
-    section: "Machine",
+  // Connectors are app-led; All apps asks before discarding a typed setup.
+  await page.getByTestId("bot-dock-settings-tab-connectors").click();
+  await page.getByTestId("bot-connector-apps").waitFor({ state: "visible", timeout: 30_000 });
+  const telegramAppVisible = await page.getByTestId("bot-connector-app-telegram").isVisible();
+  const larkAppVisible = await page.getByTestId("bot-connector-app-lark").isVisible();
+  const githubAppAbsent = (await page.getByTestId("bot-connector-app-github").count()) === 0;
+  check(
     checks,
-    label: "full",
+    `${prefix}connector catalog is app-led with Telegram and Lark only`,
+    telegramAppVisible && larkAppVisible && githubAppAbsent,
+    `telegram=${String(telegramAppVisible)} lark=${String(larkAppVisible)} githubAbsent=${String(githubAppAbsent)}`,
+  );
+  await capture("11-connector-apps");
+  await page.getByTestId("bot-connector-add-telegram").click();
+  await page.getByTestId("bot-connector-add-flow").waitFor({ state: "visible", timeout: 15_000 });
+  const addFlowText = await page.getByTestId("bot-connector-add-flow").innerText();
+  check(
+    checks,
+    `${prefix}Telegram add flow shows app-specific setup guidance`,
+    addFlowText.includes("@BotFather") && addFlowText.includes("Bot token"),
+    addFlowText.replace(/\s+/gu, " ").slice(0, 160),
+  );
+  await capture("12-connector-add-flow");
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-account-id"),
+    value: "batch2-draft",
+    label: `${prefix}connector draft account`,
+    checks,
   });
-  await page
-    .getByTestId("bot-machine-authority-panel")
-    .waitFor({ state: "visible", timeout: 30_000 });
-  await page.getByTestId("bot-undelivered-results").waitFor({ state: "visible", timeout: 30_000 });
-  await page.getByTestId("bot-undelivered-results").scrollIntoViewIfNeeded();
-  const undeliveredText = await page.getByTestId("bot-undelivered-results").innerText();
+  await page.getByTestId("bot-connector-back").click();
+  await dirtyDialog.waitFor({ state: "visible", timeout: 10_000 });
+  const connectorPrompt = await dirtyDialog.innerText();
   check(
     checks,
-    `${prefix}Undelivered lists the seeded stranded result`,
-    undeliveredText.includes("scheduled release check"),
-    undeliveredText.replace(/\s+/gu, " ").slice(0, 180),
+    `${prefix}All apps asks before discarding a connector draft`,
+    connectorPrompt.includes("Discard unsaved connector setup?"),
+    connectorPrompt.replace(/\s+/gu, " ").slice(0, 160),
   );
-  const authorityPresent = (await page.getByTestId("bot-home-authority-panel").count()) > 0;
+  await dirtyDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dirtyDialog.waitFor({ state: "hidden", timeout: 10_000 });
   check(
     checks,
-    `${prefix}Home authority panel renders`,
-    authorityPresent,
-    authorityPresent ? "present" : "missing",
+    `${prefix}canceling All apps keeps the connector draft`,
+    (await page.getByTestId("bot-connector-account-id").inputValue()) === "batch2-draft",
+    "connector draft retained",
   );
-  const machinePanelPresent = await page
-    .getByTestId("bot-machine-panel")
-    .isVisible()
-    .catch(() => false);
-  const generalPanelPresent = await page
-    .getByTestId("bot-general-panel")
-    .isVisible()
-    .catch(() => false);
-  check(
-    checks,
-    `${prefix}Machine & Recovery opens General and Machine panels in the Drawer`,
-    machinePanelPresent && generalPanelPresent,
-    `general=${String(generalPanelPresent)} machine=${String(machinePanelPresent)}`,
-  );
-  await capture("04-bot-workspace-machine");
+  await page.getByTestId("bot-connector-back").click();
+  await dirtyDialog.waitFor({ state: "visible", timeout: 10_000 });
+  await dirtyDialog.getByRole("button", { name: "Confirm", exact: true }).click();
+  await page.getByTestId("bot-connector-apps").waitFor({ state: "visible", timeout: 15_000 });
 
-  // Pending Home writes live inside the Memory & SOUL drawer tab.
-  await openBotWorkspaceSection({
-    page,
-    botName,
-    binding,
-    section: "Memory & SOUL",
-    checks,
-    label: "full",
-  });
-  await page.getByTestId("bot-memory-panel").waitFor({ state: "visible", timeout: 30_000 });
-  await page
-    .waitForFunction(
+  // Chinese locale: localized schedule summary/zone and revision dates.
+  await setWebLanguage(page, "zh");
+  await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
+  if ((await page.getByTestId("bot-home-panel").getAttribute("data-dock-view")) !== "settings") {
+    await page.getByTestId("bot-home-settings").click();
+    await page.waitForFunction(
       () =>
-        [...document.querySelectorAll('[data-testid="bot-home-write-intents"]')].some(
-          (node) => node.textContent?.includes("Seeded write intent") === true,
-        ),
+        document.querySelector('[data-testid="bot-home-panel"]')?.getAttribute("data-dock-view") ===
+        "settings",
       undefined,
       { timeout: 30_000 },
-    )
-    .catch(() => {});
-  const intentsPanel = page
-    .getByTestId("bot-home-write-intents")
-    .filter({ hasText: "Seeded write intent" })
-    .first();
-  const intentsFound = (await intentsPanel.count()) > 0;
-  if (intentsFound) await intentsPanel.scrollIntoViewIfNeeded();
-  const intentsText = intentsFound ? await intentsPanel.innerText() : "";
-  check(
-    checks,
-    `${prefix}Write intents lists the seeded pending Home write`,
-    intentsText.includes("Seeded write intent") || intentsText.includes("MEMORY.md"),
-    intentsText.replace(/\s+/gu, " ").slice(0, 180),
-  );
-  viewports.set(
-    "04b-bot-workspace-write-intents",
-    page.viewportSize() ?? { width: 1440, height: 900 },
-  );
-  try {
-    await screenshot(page, artifactsDir, "04b-bot-workspace-write-intents", shots, 8_000);
-    await assertNoHorizontalOverflow(page, checks, "04b-bot-workspace-write-intents");
-  } catch (cause) {
-    check(
-      checks,
-      `${prefix}04b-bot-workspace-write-intents screenshot captured`,
-      false,
-      String(cause instanceof Error ? cause.message.split("\n")[0] : cause),
     );
   }
-
-  // Reload back to the Bot thread so the Workers view is read from a clean page, not a drawer.
-  await page.goto(botThreadUrl, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("bot-top-bar").waitFor({ state: "visible", timeout: 90_000 });
-  const workersTab = page.getByRole("tab", { name: /^Workers\b/ });
-  await workersTab.click();
-  await page.getByTestId("bot-worker-list").waitFor({ state: "visible", timeout: 60_000 });
-  const workersSelected = (await workersTab.getAttribute("aria-selected")) === "true";
-  const workersUnderlined = await workersTab.evaluate((node) =>
-    node.className.includes("border-b-2"),
-  );
-  const workersFlush = await page
-    .getByRole("tablist", { name: "Sidebar view" })
-    .evaluate((node) => node.className.includes("border-b"));
+  await page.getByTestId("bot-dock-settings-tab-memory").click();
+  await page.getByTestId("bot-memory-panel").waitFor({ state: "visible", timeout: 30_000 });
+  await page
+    .locator('[data-testid^="bot-memory-revert-"]')
+    .first()
+    .waitFor({ state: "visible", timeout: 30_000 });
+  const zhMemoryText = await page.getByTestId("bot-memory-panel").innerText();
+  const zhRevisionDateOk = /\d{4}年\d{1,2}月\d{1,2}日/u.test(zhMemoryText);
   check(
     checks,
-    `${prefix}Workers tab is selected with the flush underline switcher`,
-    workersSelected && workersUnderlined && workersFlush,
-    `selected=${String(workersSelected)} underline=${String(workersUnderlined)} flush=${String(workersFlush)}`,
+    `${prefix}Chinese locale formats memory revision dates with Intl`,
+    zhRevisionDateOk,
+    zhMemoryText.replace(/\s+/gu, " ").slice(-220),
   );
-  if (seeded !== null) {
-    const group = page.getByTestId(`worker-group-${bot.bot_id}`);
-    await group.waitFor({ state: "visible", timeout: 60_000 }).catch(() => {});
-    const groupVisible = await group.isVisible().catch(() => false);
-    const groupHeaderText = groupVisible
-      ? await group
-          .locator("header")
-          .first()
-          .innerText()
-          .catch(() => "")
-      : "";
-    check(
-      checks,
-      `${prefix}Workers groups rows under the Bot header`,
-      groupVisible && groupHeaderText.includes(botName),
-      groupHeaderText.replace(/\s+/gu, " ").slice(0, 120) || "group missing",
-    );
-    const managedRow = page.getByTestId(`worker-row-${seeded.managedThreadId}`);
-    const takeoverRow = page.getByTestId(`worker-row-${seeded.takeoverThreadId}`);
-    await managedRow.waitFor({ state: "visible", timeout: 60_000 }).catch(() => {});
-    await takeoverRow.waitFor({ state: "visible", timeout: 60_000 }).catch(() => {});
-    const managedTwoLine = await managedRow
-      .evaluate((node) => {
-        const rows = [...node.children].filter((child) => child.tagName === "DIV");
-        return rows.length >= 2 && rows.every((row) => row.getBoundingClientRect().height > 0);
-      })
-      .catch(() => false);
-    const takeoverTwoLine = await takeoverRow
-      .evaluate((node) => {
-        const rows = [...node.children].filter((child) => child.tagName === "DIV");
-        return rows.length >= 2 && rows.every((row) => row.getBoundingClientRect().height > 0);
-      })
-      .catch(() => false);
-    check(
-      checks,
-      `${prefix}Workers rows keep a calm two-line title and meta layout`,
-      managedTwoLine && takeoverTwoLine,
-      `managed=${String(managedTwoLine)} takeover=${String(takeoverTwoLine)}`,
-    );
-    check(
-      checks,
-      `${prefix}Workers shows a Bot-managed row with Take over`,
-      await managedRow
-        .getByRole("button", { name: "Take over", exact: true })
-        .isVisible()
-        .catch(() => false),
-      (await managedRow.innerText().catch(() => "")).replace(/\s+/gu, " ").slice(0, 160),
-    );
-    check(
-      checks,
-      `${prefix}Workers shows a taken-over row with Hand back`,
-      await takeoverRow
-        .getByRole("button", { name: "Hand back", exact: true })
-        .isVisible()
-        .catch(() => false),
-      (await takeoverRow.innerText().catch(() => "")).replace(/\s+/gu, " ").slice(0, 160),
-    );
-  }
-  await capture("05-bot-workers-list");
-
-  // The same Bot at phone width, so the panel and workspace layouts are audited there too.
-  // Keep the current client state so the worker titles loaded by the Workers scan stay in place.
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page
-    .getByTestId("bot-top-bar")
-    .waitFor({ state: "visible", timeout: 90_000 })
-    .catch(() => {});
-  await page
-    .getByTestId("bot-home-panel")
-    .waitFor({ state: "visible", timeout: 45_000 })
-    .catch(() => {});
-  // The panel paints its loading placeholder before the workspace snapshot selects this Bot.
-  await page
-    .waitForFunction(
-      () => {
-        const loading = document.querySelector('[data-testid="bot-home-loading"]');
-        return loading === null || loading.offsetParent === null;
-      },
-      undefined,
-      { timeout: 45_000 },
-    )
-    .catch(() => {});
-  if (
-    !(await page
-      .getByTestId("bot-home-panel")
-      .isVisible()
-      .catch(() => false))
-  ) {
-    await openHomeThreadFromBotWorkspace(page, binding, botName).catch(() => {});
-  }
-  const mobileRendered =
-    (await page
-      .getByTestId("bot-home-panel")
-      .isVisible()
-      .catch(() => false)) ||
-    (await page
-      .getByTestId("bot-workspace")
-      .isVisible()
-      .catch(() => false));
-  check(
-    checks,
-    `${prefix}mobile viewport renders Bot Home or the Bot workspace`,
-    mobileRendered,
-    page.url(),
-  );
-  await page
-    .getByTestId("bot-home-panel")
-    .waitFor({ state: "visible", timeout: 30_000 })
-    .catch(() => {});
-  const mobileHomeText = await page
-    .getByTestId("bot-home-panel")
+  await capture("14-locale-zh-memory");
+  await page.getByTestId("bot-dock-settings-tab-automations").click();
+  await page.getByTestId("bot-automations-panel").waitFor({ state: "visible", timeout: 30_000 });
+  const zhScheduleLabel = await page
+    .locator('[data-testid^="bot-automation-schedule-label-"]')
+    .first()
     .innerText()
     .catch(() => "");
   check(
     checks,
-    `${prefix}mobile Home lists meaningful seeded worker titles`,
-    mobileHomeText.includes("Fix the login state regression") &&
-      mobileHomeText.includes("Check payment callback timeouts") &&
-      !mobileHomeText.includes("Bot task"),
-    mobileHomeText.replace(/\s+/gu, " ").slice(0, 180),
+    `${prefix}Chinese locale localizes weekday and explicit time zone`,
+    zhScheduleLabel.includes("周一") &&
+      zhScheduleLabel.includes("中国时间") &&
+      !zhScheduleLabel.includes("0 9"),
+    zhScheduleLabel.replace(/\s+/gu, " ").slice(0, 160),
   );
-  viewports.set("06-bot-mobile-viewport", { width: 390, height: 844 });
-  await screenshot(page, artifactsDir, "06-bot-mobile-viewport", shots);
+  await capture("13-locale-zh-automation");
+  await setWebLanguage(page, "en");
+
+  // Light/dark desktop and narrow samples.
   await page.setViewportSize({ width: 1440, height: 900 });
+  await setWebTheme(page, "light");
+  await page.goto(botThreadUrl, { waitUntil: "domcontentloaded" });
+  await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
+  check(
+    checks,
+    `${prefix}light theme is applied for the desktop sample`,
+    !(await page.evaluate(() => document.documentElement.classList.contains("dark"))),
+    "light",
+  );
+  await capture("15-desktop-light");
+  await setWebTheme(page, "dark");
+  check(
+    checks,
+    `${prefix}dark theme is applied for the desktop sample`,
+    await page.evaluate(() => document.documentElement.classList.contains("dark")),
+    "dark",
+  );
+  await capture("16-desktop-dark");
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await setWebTheme(page, "light");
+  await page.goto(botThreadUrl, { waitUntil: "domcontentloaded" });
+  await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
+  await capture("17-narrow-light");
+  await setWebTheme(page, "dark");
+  await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
+  await capture("18-narrow-dark");
+
+  // Narrow return: settings drill-in returns to the same overview scroll position, and closing
+  // the full-width Bot sheet returns to the chat draft and transcript scroll.
+  await setWebTheme(page, "light");
+  await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
+  const overviewScrollBefore = await page.evaluate(() => {
+    const panel = document.querySelector('[data-testid="bot-home-panel"]');
+    if (panel === null) return null;
+    const scroller = [...panel.querySelectorAll("div")].find((node) => {
+      const style = window.getComputedStyle(node);
+      return /(auto|scroll)/u.test(style.overflowY) && node.scrollHeight > node.clientHeight + 4;
+    });
+    if (scroller === undefined) return null;
+    scroller.scrollTop = Math.min(72, scroller.scrollHeight - scroller.clientHeight);
+    scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+    return {
+      scrollTop: scroller.scrollTop,
+      scrollHeight: scroller.scrollHeight,
+      clientHeight: scroller.clientHeight,
+    };
+  });
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+  await page.getByTestId("bot-home-settings").click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="bot-home-panel"]')?.getAttribute("data-dock-view") ===
+      "settings",
+    undefined,
+    { timeout: 30_000 },
+  );
+  await page.getByTestId("bot-settings-back").click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="bot-home-panel"]')?.getAttribute("data-dock-view") !==
+      "settings",
+    undefined,
+    { timeout: 15_000 },
+  );
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="bot-home-settings"]') !== null,
+    undefined,
+    { timeout: 15_000 },
+  );
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+  const overviewScrollAfter = await page.evaluate(() => {
+    const panel = document.querySelector('[data-testid="bot-home-panel"]');
+    if (panel === null) return null;
+    const scroller = [...panel.querySelectorAll("div")].find((node) => {
+      const style = window.getComputedStyle(node);
+      return /(auto|scroll)/u.test(style.overflowY) && node.scrollHeight > node.clientHeight + 4;
+    });
+    if (scroller === undefined) return null;
+    return { scrollTop: scroller.scrollTop };
+  });
+  check(
+    checks,
+    `${prefix}narrow settings drill-in return preserves overview scroll`,
+    overviewScrollBefore !== null &&
+      overviewScrollAfter !== null &&
+      Math.abs(overviewScrollBefore.scrollTop - overviewScrollAfter.scrollTop) <= 2,
+    JSON.stringify({ before: overviewScrollBefore, after: overviewScrollAfter }),
+  );
+
+  await page.getByTestId("bot-home-back").click();
+  await page.getByTestId("composer-editor").waitFor({ state: "visible", timeout: 30_000 });
+  await page
+    .getByTestId("bot-home-panel")
+    .waitFor({ state: "hidden", timeout: 15_000 })
+    .catch(() => {});
+  const composer = page.getByTestId("composer-editor");
+  await composer.click();
+  const draft = `Narrow draft stays ${runSuffix}`;
+  await page.keyboard.type(draft, { delay: 5 });
+  const draftBefore = collapseWhitespace(await composer.innerText());
+  check(
+    checks,
+    `${prefix}narrow chat keeps the typed draft before reopening the Bot sheet`,
+    draftBefore.includes(collapseWhitespace(draft)),
+    draftBefore.slice(0, 120),
+  );
+  await page.evaluate(() => {
+    const bubble = document.querySelector("[data-user-message-bubble]");
+    let node = bubble?.parentElement ?? null;
+    while (node !== null) {
+      const style = window.getComputedStyle(node);
+      if (/(auto|scroll)/u.test(style.overflowY) && node.scrollHeight > node.clientHeight + 4) {
+        node.scrollTop = Math.min(48, node.scrollHeight - node.clientHeight);
+        node.dispatchEvent(new Event("scroll", { bubbles: true }));
+        break;
+      }
+      node = node.parentElement;
+    }
+  });
+  const scrollBefore = await findTranscriptScroll(page);
+  const toggleSidebar = page.locator('[data-sidebar="trigger"]').first();
+  await toggleSidebar.click();
+  const narrowChip = page.getByTestId(`bot-chip-${bot.bot_id}`);
+  await narrowChip.waitFor({ state: "visible", timeout: 15_000 });
+  await narrowChip.click();
+  const sheetReopened = await page
+    .getByTestId("bot-home-panel")
+    .waitFor({ state: "visible", timeout: 8_000 })
+    .then(() => true)
+    .catch(() => false);
+  if (sheetReopened) {
+    await page.getByTestId("bot-home-back").click();
+    await page.getByTestId("composer-editor").waitFor({ state: "visible", timeout: 30_000 });
+    await page
+      .getByTestId("bot-home-panel")
+      .waitFor({ state: "hidden", timeout: 15_000 })
+      .catch(() => {});
+  } else {
+    const otherChip = page.getByTestId(`bot-chip-${secondBot.bot_id}`);
+    if (await otherChip.isVisible().catch(() => false)) {
+      await otherChip.click();
+      await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 30_000 });
+      await page.getByTestId("bot-home-back").click();
+      await toggleSidebar.click().catch(() => {});
+      await narrowChip.waitFor({ state: "visible", timeout: 15_000 });
+      await narrowChip.click();
+      await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 30_000 });
+      await page.getByTestId("bot-home-back").click();
+      await page.getByTestId("composer-editor").waitFor({ state: "visible", timeout: 30_000 });
+    }
+  }
+  const draftAfter = collapseWhitespace(await composer.innerText());
+  const scrollAfter = await findTranscriptScroll(page);
+  check(
+    checks,
+    `${prefix}narrow return preserves the chat draft`,
+    draftAfter.includes(collapseWhitespace(draft)),
+    draftAfter.slice(0, 120),
+  );
+  check(
+    checks,
+    `${prefix}narrow return preserves transcript scroll position`,
+    scrollBefore !== null &&
+      scrollAfter !== null &&
+      Math.abs(scrollBefore.scrollTop - scrollAfter.scrollTop) <= 2,
+    JSON.stringify({ before: scrollBefore, after: scrollAfter }),
+  );
+  await capture("19-narrow-return");
 
   const manifestShots = BOTS_FULL_SHOTS.flatMap((label) => {
     const shot = shots.find((entry) => entry.label === label);
@@ -4092,7 +4162,7 @@ async function runBotsFullFlow({
   );
   check(
     checks,
-    `${prefix}screenshots-manifest.json lists all eight captures`,
+    `${prefix}screenshots-manifest.json lists all ${BOTS_FULL_SHOTS.length} captures`,
     manifestShots.length === BOTS_FULL_SHOTS.length,
     `${manifestShots.length}/${BOTS_FULL_SHOTS.length} at ${manifestPath}`,
   );
@@ -4101,7 +4171,7 @@ async function runBotsFullFlow({
     check(checks, `${prefix}${shot.label}.png is a non-empty capture`, bytes > 0, `${bytes} bytes`);
   }
 
-  return { created, seeded, shots: manifestShots, manifestPath };
+  return { created, second, shots: manifestShots, manifestPath };
 }
 
 async function main() {

@@ -7,7 +7,6 @@ import {
   botIsApprovalWaitKind,
   botMascotAvatarKey,
   botWaitKindLabel,
-  isBotWorkerActiveRunStatus,
   safeSuggestionLink,
   suggestionLinkLabel,
   type BotMascotActivity,
@@ -16,8 +15,8 @@ import {
 import { useGT } from "gt-react";
 import {
   ArchiveIcon,
+  ArrowLeftIcon,
   CheckIcon,
-  ChevronDownIcon,
   ChevronRightIcon,
   CircleAlertIcon,
   ClockIcon,
@@ -26,26 +25,23 @@ import {
   ListTodoIcon,
   MessageSquareIcon,
   PlayIcon,
+  PlugIcon,
   PlusIcon,
   RotateCcwIcon,
   SendIcon,
-  ServerIcon,
   SettingsIcon,
   SquareIcon,
   UsersIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useState, type ComponentProps } from "react";
+import { useEffect, useRef, useState, type ComponentProps } from "react";
 
-import { requestConfirmDialog } from "~/confirmDialog";
 import { readThreadTurnItems } from "~/state/entities";
 import { cn } from "~/lib/utils";
-import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Spinner } from "../ui/spinner";
 import {
@@ -62,6 +58,13 @@ import {
 } from "./BotMascot";
 import { ChaosBrandMascot } from "./ChaosBrandMascot";
 import { workerDisplayStatus } from "./BotWorkerList";
+import { botChatDisplayTitle } from "./botChatLabel";
+import { confirmDiscardBotDraft, hasNonProfileBotDraft } from "./botDraftGuard";
+import {
+  BOT_SETTINGS_SECTIONS,
+  BotSettingsContent,
+  botSettingsSectionLabel,
+} from "./settings/BotSettingsContent";
 import {
   botChatThreadRef,
   botThreadBindingBelongsToHome,
@@ -70,441 +73,16 @@ import {
   type BotGroupView,
   type BotMachineOption,
   type BotsControllerState,
-  type BotSettingsDrawerTab,
+  type BotWorkspaceSection,
   findBotThreadBinding,
   hasBotThreadId,
   useBotsSelector,
   useBotsStore,
 } from "./useBotsController";
 
-const RECONFIRM_SENTINEL_MACHINE_IDS = new Set(["restore-pending", "revoked-superseded"]);
-
 export { safeSuggestionLink };
-
-/** Reconfirmation always targets a real environment, never a recovery sentinel. */
-export const resolveReconfirmTargetMachineId = (input: {
-  readonly activeMachineId: string;
-  readonly localEnvironmentId: EnvironmentId | null;
-  readonly selectedTargetEnvironmentId: string;
-}): EnvironmentId | null => {
-  const active = input.activeMachineId.trim();
-  if (!RECONFIRM_SENTINEL_MACHINE_IDS.has(active)) {
-    return active.length === 0 ? null : (active as EnvironmentId);
-  }
-  const selected = input.selectedTargetEnvironmentId.trim();
-  if (selected.length > 0 && !RECONFIRM_SENTINEL_MACHINE_IDS.has(selected)) {
-    return selected as EnvironmentId;
-  }
-  if (input.localEnvironmentId !== null && String(input.localEnvironmentId).trim().length > 0) {
-    return input.localEnvironmentId;
-  }
-  return null;
-};
-
-export function BotMachineSwitcher({
-  controller,
-  botId,
-  machines,
-  compact = false,
-  variant = "default",
-}: {
-  readonly controller: BotsControllerState;
-  readonly botId: BotId;
-  readonly machines: ReadonlyArray<BotMachineOption>;
-  readonly compact?: boolean;
-  readonly variant?: "default" | "inline";
-}) {
-  const gt = useGT();
-  const [busy, setBusy] = useState<string | null>(null);
-  const [moveError, setMoveError] = useState<string | null>(null);
-  const [lastTarget, setLastTarget] = useState<EnvironmentId | null>(null);
-  const [inlineOpen, setInlineOpen] = useState(false);
-  const [pendingTarget, setPendingTarget] = useState<EnvironmentId | null>(null);
-
-  const coordinator =
-    controller.coordinatorState?.botId === botId ? controller.coordinatorState : null;
-  const activeMachineId =
-    coordinator?.activeMachineId ??
-    controller.selectedBot?.defaultMachine ??
-    controller.environmentId ??
-    "";
-  const selectedMachine = machines.find((machine) => machine.environmentId === activeMachineId);
-  const activeWorkers = controller.shell.workers.filter((worker) => {
-    if (worker.botId !== botId) return false;
-    const run = controller.workerRuns[`${worker.environmentId}:${worker.threadId}`];
-    const status =
-      run?.runStatus !== undefined && run.runStatus !== "unknown" ? run.runStatus : worker.status;
-    return isBotWorkerActiveRunStatus(status) || worker.status === "needs_you";
-  });
-  const isRecovering = coordinator?.status === "recovering";
-  const pendingSwitchId =
-    coordinator?.status === "paused_switching" ? coordinator.pendingSwitchId : null;
-  const reconfirmTarget = isRecovering
-    ? resolveReconfirmTargetMachineId({
-        activeMachineId: coordinator.activeMachineId,
-        localEnvironmentId: controller.environmentId,
-        selectedTargetEnvironmentId: activeMachineId,
-      })
-    : null;
-  const canSwitch = busy === null && (coordinator === null || coordinator.status === "active");
-
-  const machineItems = machines.map((machine) => ({
-    value: machine.environmentId,
-    label: machine.connected ? machine.label : `${machine.label} (${gt`offline`})`,
-  }));
-
-  const validateMoveTarget = (target: EnvironmentId): boolean => {
-    if (busy !== null || target.length === 0 || target === activeMachineId) return false;
-    const targetMachine = machines.find((machine) => machine.environmentId === target);
-    if (targetMachine !== undefined && !targetMachine.connected) {
-      setMoveError(gt`That machine is offline. Choose a connected machine.`);
-      setLastTarget(null);
-      return false;
-    }
-    return true;
-  };
-
-  const performMove = async (target: EnvironmentId) => {
-    setBusy("move");
-    setMoveError(null);
-    setLastTarget(target);
-    const result = await useBotsStore.getState().moveBot(botId, {
-      targetEnvironmentId: target,
-      expectedEpoch: coordinator?.activeEpoch ?? null,
-    });
-    if (!result.ok) {
-      setMoveError(result.error.message);
-    } else if (variant === "inline") {
-      setPendingTarget(null);
-      setInlineOpen(false);
-    }
-    setBusy(null);
-  };
-
-  const moveTo = async (target: EnvironmentId) => {
-    if (!validateMoveTarget(target)) return;
-    if (activeWorkers.length > 0) {
-      const confirmed =
-        (await requestConfirmDialog(
-          gt`This Bot has active work. Moving it may pause that work until the move finishes. Move anyway?`,
-          { variant: "destructive" },
-        )) === true;
-      if (!confirmed) return;
-    }
-    await performMove(target);
-  };
-
-  const requestInlineMove = (target: EnvironmentId) => {
-    if (!validateMoveTarget(target)) return;
-    if (activeWorkers.length > 0) {
-      setPendingTarget(target);
-      setMoveError(null);
-      return;
-    }
-    void performMove(target);
-  };
-
-  const cancel = async () => {
-    if (busy !== null || pendingSwitchId === null) return;
-    setBusy("cancel");
-    setMoveError(null);
-    const result = await useBotsStore.getState().cancelSwitch(botId, pendingSwitchId);
-    if (!result.ok) setMoveError(result.error.message);
-    setBusy(null);
-  };
-
-  const reconfirm = async () => {
-    if (busy !== null || reconfirmTarget === null || coordinator === null) return;
-    setBusy("reconfirm");
-    setMoveError(null);
-    const result = await useBotsStore.getState().reconfirmCoordinator(botId, {
-      targetEnvironmentId: reconfirmTarget,
-      expectedEpoch: coordinator.activeEpoch,
-    });
-    if (!result.ok) setMoveError(result.error.message);
-    setBusy(null);
-  };
-
-  const moveErrorBlock =
-    moveError !== null ? (
-      <div
-        data-testid="bot-machine-move-error"
-        className="flex flex-wrap items-center gap-1.5 text-destructive text-2xs"
-      >
-        <CircleAlertIcon aria-hidden className="size-3 shrink-0" />
-        <span>
-          {gt`Could not move this Bot.`} {moveError}
-        </span>
-        {lastTarget !== null ? (
-          <Button
-            type="button"
-            size="micro"
-            variant="outline"
-            disabled={busy !== null}
-            onClick={() => {
-              if (variant === "inline") requestInlineMove(lastTarget);
-              else void moveTo(lastTarget);
-            }}
-          >
-            {gt`Retry`}
-          </Button>
-        ) : null}
-      </div>
-    ) : null;
-
-  const recoveringBlock =
-    isRecovering && coordinator !== null ? (
-      <div
-        data-testid="bot-switch-recovering"
-        className="flex flex-wrap items-center gap-1.5 rounded-md border border-warning/30 bg-warning/10 px-2 py-1.5 text-2xs"
-      >
-        <span className="min-w-0 flex-1 text-warning-foreground">
-          {gt`This Bot needs to be reconfirmed on its machine before it can continue.`}
-        </span>
-        {reconfirmTarget !== null ? (
-          <Button
-            type="button"
-            size="micro"
-            variant="outline"
-            data-testid="bot-switch-reconfirm"
-            disabled={busy !== null}
-            onClick={() => void reconfirm()}
-          >
-            {busy === "reconfirm" ? <Spinner size="xs" /> : null}
-            {gt`Reconfirm`}
-          </Button>
-        ) : (
-          <span className="text-muted-foreground text-2xs">{gt`Choose a real machine first.`}</span>
-        )}
-      </div>
-    ) : null;
-
-  const pausedBlock =
-    pendingSwitchId !== null ? (
-      <div
-        data-testid="bot-switch-paused"
-        className="flex flex-wrap items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-1.5 text-2xs"
-      >
-        <span className="min-w-0 flex-1 text-muted-foreground">
-          {gt`A machine move is paused. Cancel it to keep using the Bot on its machine.`}
-        </span>
-        <Button
-          type="button"
-          size="micro"
-          variant="outline"
-          data-testid="bot-switch-cancel"
-          disabled={busy !== null}
-          onClick={() => void cancel()}
-        >
-          {busy === "cancel" ? <Spinner size="xs" /> : null}
-          {gt`Cancel switch`}
-        </Button>
-      </div>
-    ) : null;
-
-  if (variant === "inline") {
-    const selectedLabel = selectedMachine?.label ?? gt`Choose a machine`;
-    const pendingMachine =
-      pendingTarget === null
-        ? null
-        : (machines.find((machine) => machine.environmentId === pendingTarget) ?? null);
-    return (
-      <span data-testid="bot-machine-switcher-wrap" className="inline-flex min-w-0">
-        <Popover
-          open={inlineOpen}
-          onOpenChange={(open) => {
-            setInlineOpen(open);
-            if (!open) {
-              setPendingTarget(null);
-              setMoveError(null);
-            }
-          }}
-        >
-          <PopoverTrigger
-            render={
-              <button
-                type="button"
-                data-testid="bot-machine-switcher"
-                aria-label={gt`Run on machine`}
-                disabled={machines.length === 0}
-                className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-0.5 rounded-md px-1 py-0.5 font-medium text-muted-foreground text-xs transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60 aria-expanded:bg-accent aria-expanded:text-foreground"
-              />
-            }
-          >
-            <span className="truncate">{selectedLabel}</span>
-            {busy === "move" ? (
-              <Spinner size="xs" tone="muted" />
-            ) : (
-              <ChevronDownIcon aria-hidden className="size-3 shrink-0 opacity-70" />
-            )}
-          </PopoverTrigger>
-          <PopoverPopup
-            side="bottom"
-            align="start"
-            sideOffset={6}
-            width="md"
-            padding="compact"
-            aria-label={gt`Switch machine`}
-          >
-            <div className="flex flex-col gap-1.5" data-testid="bot-machine-switcher-popover">
-              <div className="flex flex-col gap-0.5 px-1.5 pt-0.5">
-                <span className="font-medium text-2xs text-muted-foreground uppercase tracking-wide">
-                  {gt`Run on`}
-                </span>
-                <span className="font-semibold text-xs">{gt`Switch machine`}</span>
-              </div>
-              <div
-                role="radiogroup"
-                aria-label={gt`Choose a machine`}
-                className="flex flex-col gap-0.5"
-              >
-                {machines.map((machine) => {
-                  const current = machine.environmentId === activeMachineId;
-                  const isPending = pendingTarget === machine.environmentId;
-                  return (
-                    <button
-                      key={machine.environmentId}
-                      type="button"
-                      role="radio"
-                      aria-checked={current}
-                      data-testid={`bot-machine-option-${machine.environmentId}`}
-                      disabled={!canSwitch || !machine.connected || busy !== null}
-                      onClick={() => {
-                        if (current) {
-                          setInlineOpen(false);
-                          return;
-                        }
-                        requestInlineMove(machine.environmentId);
-                      }}
-                      className={cn(
-                        "flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-left text-xs transition-colors hover:bg-accent disabled:cursor-default disabled:opacity-50 sm:min-h-10",
-                        current && "bg-muted/60",
-                        isPending && "bg-primary/10 ring-1 ring-primary/30",
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          "flex size-7 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground",
-                          current && "bg-primary/10 text-primary",
-                        )}
-                      >
-                        <EnvironmentMachineIcon kind={machine.machine} className="size-3.5" />
-                      </span>
-                      <span className="min-w-0 flex-1 truncate font-medium">{machine.label}</span>
-                      <span className="shrink-0 text-2xs text-muted-foreground">
-                        {current ? (
-                          <CheckIcon aria-hidden className="size-3.5 text-primary" />
-                        ) : !machine.connected ? (
-                          gt`Offline`
-                        ) : (
-                          gt`Switch`
-                        )}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-              {activeWorkers.length > 0 && canSwitch ? (
-                <Alert variant="warning" size="compact" data-testid="bot-machine-activity-warning">
-                  <CircleAlertIcon />
-                  <AlertDescription>
-                    {gt`This Bot has active work. Moving it may pause that work until the move finishes.`}
-                  </AlertDescription>
-                </Alert>
-              ) : null}
-              {moveErrorBlock}
-              {recoveringBlock}
-              {pausedBlock}
-              {pendingTarget !== null && pendingMachine !== null && canSwitch ? (
-                <div
-                  data-testid="bot-machine-inline-confirm"
-                  className="flex items-center justify-end gap-1.5 px-1 pb-0.5"
-                >
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost-muted"
-                    disabled={busy !== null}
-                    onClick={() => setPendingTarget(null)}
-                  >
-                    {gt`Cancel`}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="default"
-                    data-testid="bot-machine-inline-confirm-move"
-                    disabled={busy !== null}
-                    onClick={() => {
-                      if (pendingTarget !== null) void performMove(pendingTarget);
-                    }}
-                  >
-                    {busy === "move" ? <Spinner size="xs" /> : null}
-                    {gt`Move to ${{ machine: pendingMachine.label }}`}
-                  </Button>
-                </div>
-              ) : null}
-            </div>
-          </PopoverPopup>
-        </Popover>
-      </span>
-    );
-  }
-
-  return (
-    <div className="flex min-w-0 flex-col gap-1.5" data-testid="bot-machine-switcher-wrap">
-      <div className="flex min-w-0 items-center gap-1.5">
-        <span className="shrink-0 text-muted-foreground text-xs">{gt`Run on:`}</span>
-        <Select
-          items={machineItems}
-          value={selectedMachine?.environmentId ?? null}
-          onValueChange={(value) => {
-            if (typeof value === "string" && value.length > 0) {
-              void moveTo(value as EnvironmentId);
-            }
-          }}
-        >
-          <SelectTrigger
-            size="xs"
-            data-testid="bot-machine-switcher"
-            aria-label={gt`Run on machine`}
-            disabled={!canSwitch || machines.length === 0}
-            className={cn("h-7 min-w-0", compact ? "max-w-56" : "max-w-48")}
-          >
-            <ServerIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
-            <SelectValue placeholder={gt`Choose a machine`} />
-            {busy === "move" ? <Spinner size="xs" tone="muted" /> : null}
-          </SelectTrigger>
-          <SelectPopup align="end" alignItemWithTrigger={false}>
-            {machines.map((machine) => (
-              <SelectItem
-                key={machine.environmentId}
-                value={machine.environmentId}
-                disabled={!machine.connected}
-              >
-                <EnvironmentMachineIcon kind={machine.machine} className="size-3.5 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">{machine.label}</span>
-                {!machine.connected ? (
-                  <span className="text-muted-foreground text-2xs">{gt`Offline`}</span>
-                ) : null}
-              </SelectItem>
-            ))}
-          </SelectPopup>
-        </Select>
-      </div>
-
-      {activeWorkers.length > 0 && canSwitch ? (
-        <p data-testid="bot-machine-activity-warning" className="text-warning-foreground text-2xs">
-          {gt`This Bot has active work. Moving it may pause that work until the move finishes.`}
-        </p>
-      ) : null}
-
-      {moveErrorBlock}
-      {recoveringBlock}
-      {pausedBlock}
-    </div>
-  );
-}
+export { resolveReconfirmTargetMachineId } from "./BotMachineSwitcher";
+import { BotMachineSwitcher } from "./BotMachineSwitcher";
 
 function summaryForBinding(
   controller: BotsControllerState,
@@ -690,6 +268,10 @@ export function BotHomePanel({
   const binding = findBotThreadBinding(controller.threadBindings, threadRef);
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [groupsOpen, setGroupsOpen] = useState(false);
+  const [dockView, setDockView] = useState<"overview" | "settings">("overview");
+  const [settingsSection, setSettingsSection] = useState<BotWorkspaceSection>("general");
+  const overviewScrollRef = useRef<HTMLDivElement | null>(null);
+  const overviewScrollTopRef = useRef(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [showAllNeeds, setShowAllNeeds] = useState(false);
@@ -711,6 +293,13 @@ export function BotHomePanel({
     void useBotsStore.getState().loadGroups();
   }, []);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores the overview scroll position when the settings drill-in returns
+  useEffect(() => {
+    if (dockView !== "overview") return;
+    const node = overviewScrollRef.current;
+    if (node !== null) node.scrollTop = overviewScrollTopRef.current;
+  }, [dockView]);
+
   const boundBotId = binding?.botId ?? null;
   const boundThreadKey = `${String(threadRef.environmentId)}:${String(threadRef.threadId)}`;
   const noticeScope = `${boundBotId ?? ""}:${boundThreadKey}`;
@@ -731,6 +320,8 @@ export function BotHomePanel({
     setGroupsOpen(false);
     setMenuOpen(false);
     setResetConfirmOpen(false);
+    setDockView("overview");
+    setSettingsSection("general");
   }
   if (
     currentBoundKey !== null &&
@@ -1083,12 +674,48 @@ export function BotHomePanel({
       ? controller.chatHistory
       : [];
 
-  const openSettings = (tab: BotSettingsDrawerTab = "memory") => {
-    if (onOpenSettings !== undefined) {
-      onOpenSettings();
-      return;
-    }
-    useBotsStore.getState().openSettingsDrawer(tab);
+  const discardDraftConfirmed = (): Promise<boolean> => {
+    const scope = { environmentId: controller.environmentId, botId };
+    return confirmDiscardBotDraft(
+      hasNonProfileBotDraft(scope)
+        ? gt`Discard unsaved Bot changes?`
+        : gt`Discard unsaved profile changes?`,
+      scope,
+    );
+  };
+
+  const openSettings = (section: BotWorkspaceSection = "general") => {
+    void (async () => {
+      if (!(await discardDraftConfirmed())) return;
+      if (onOpenSettings !== undefined) {
+        onOpenSettings();
+        return;
+      }
+      setSettingsSection(section);
+      setDockView("settings");
+    })();
+  };
+
+  const backToOverview = () => {
+    void (async () => {
+      if (!(await discardDraftConfirmed())) return;
+      setDockView("overview");
+    })();
+  };
+
+  const closeDock = () => {
+    void (async () => {
+      if (!(await discardDraftConfirmed())) return;
+      onCloseTab?.();
+    })();
+  };
+
+  const selectSettingsSection = (section: BotWorkspaceSection) => {
+    if (section === settingsSection) return;
+    void (async () => {
+      if (!(await discardDraftConfirmed())) return;
+      setSettingsSection(section);
+    })();
   };
 
   const toggleArchivedHistory = () => {
@@ -1139,8 +766,8 @@ export function BotHomePanel({
       onOpenGroup(groupId);
       return;
     }
-    useBotsStore.getState().openWorkspace("groups");
     void useBotsStore.getState().selectGroup(groupId);
+    openSettings("groups");
   };
 
   const openThreadRef = (ref: ScopedThreadRef | null) => {
@@ -1321,6 +948,114 @@ export function BotHomePanel({
   };
   const touchButtonClass = "min-h-11 sm:min-h-0";
   const machineResetKey = `${String(homeMachineId)}|${coordinator?.status ?? ""}|${coordinator?.pendingSwitchId ?? ""}`;
+  const reloadSettings = async () => {
+    await useBotsStore.getState().reload();
+    const selected = useBotsStore.getState().controller.selectedBotId;
+    if (selected !== null) await useBotsStore.getState().refreshSelectedBot();
+  };
+  if (dockView === "settings") {
+    const selectedRecord = controller.selectedBot?.botId === botId ? controller.selectedBot : null;
+    return (
+      <section
+        data-testid="bot-home-panel"
+        data-dock-view="settings"
+        aria-label={gt`Bot settings`}
+        className="flex h-full min-h-0 w-full min-w-0 flex-col bg-background text-foreground"
+      >
+        <header className="flex min-h-14 shrink-0 items-center gap-2 border-border/60 border-b bg-background px-2.5 py-2">
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost-muted"
+            data-testid="bot-settings-back"
+            aria-label={gt`Back to Bot overview`}
+            onClick={backToOverview}
+          >
+            <ArrowLeftIcon />
+            {gt`Back`}
+          </Button>
+          <BotMascot
+            botId={botId}
+            mascot={bot.mascot ?? null}
+            name={bot.name}
+            status={bot.status}
+            size={26}
+            className="shrink-0"
+          />
+          <div className="flex min-w-0 flex-1 flex-col">
+            <span className="truncate font-semibold text-sm leading-tight">{gt`Settings`}</span>
+            <span className="truncate text-muted-foreground text-2xs">{bot.name}</span>
+          </div>
+        </header>
+        <nav
+          role="tablist"
+          aria-label={gt`Bot settings sections`}
+          className="flex shrink-0 gap-0.5 overflow-x-auto border-border border-b bg-muted/20 px-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
+          {BOT_SETTINGS_SECTIONS.map((section) => {
+            const active = settingsSection === section;
+            return (
+              <button
+                key={section}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-testid={`bot-dock-settings-tab-${section}`}
+                className={cn(
+                  "flex h-9 shrink-0 cursor-pointer items-center border-b-2 px-2 font-medium text-xs transition-colors",
+                  active
+                    ? "border-foreground text-foreground"
+                    : "border-transparent text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => selectSettingsSection(section)}
+              >
+                {botSettingsSectionLabel(gt, section)}
+              </button>
+            );
+          })}
+        </nav>
+        {controller.notice !== null ? (
+          <div className="px-3 pt-2">
+            <Alert variant="info" size="compact" data-testid="bot-home-notice">
+              <CircleAlertIcon />
+              <AlertDescription>{controller.notice}</AlertDescription>
+              <AlertAction>
+                <Button
+                  type="button"
+                  size="icon-micro"
+                  variant="ghost-muted"
+                  aria-label={gt`Dismiss notice`}
+                  onClick={() => useBotsStore.getState().setNotice(null)}
+                >
+                  <XIcon />
+                </Button>
+              </AlertAction>
+            </Alert>
+          </div>
+        ) : null}
+        <div
+          className="min-h-0 flex-1 overflow-y-auto px-3 py-3"
+          data-testid={`bot-settings-body-${settingsSection}`}
+        >
+          {selectedRecord !== null ? (
+            <BotSettingsContent
+              controller={controller}
+              bot={selectedRecord}
+              environmentId={controller.environmentId}
+              section={settingsSection}
+              machines={machineOptions}
+              onReload={reloadSettings}
+            />
+          ) : (
+            <div className="flex items-center gap-2 py-4 text-muted-foreground text-xs">
+              <Spinner size="xs" tone="muted" />
+              <span>{gt`Loading Bot…`}</span>
+            </div>
+          )}
+        </div>
+      </section>
+    );
+  }
   return (
     <section
       data-testid="bot-home-panel"
@@ -1335,6 +1070,17 @@ export function BotHomePanel({
         className="flex h-full min-h-0 w-full min-w-0 flex-1 flex-col"
       >
         <header className="flex shrink-0 items-center gap-2 border-border/60 border-b bg-background px-2.5 py-2 pl-3.5 sm:min-h-16">
+          <Button
+            type="button"
+            size="icon-sm"
+            variant="ghost-muted"
+            aria-label={gt`Back to chat`}
+            data-testid="bot-home-back"
+            className="shrink-0 min-[981px]:hidden"
+            onClick={closeDock}
+          >
+            <ArrowLeftIcon />
+          </Button>
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <BotMascot
               botId={botId}
@@ -1381,7 +1127,7 @@ export function BotHomePanel({
                   aria-label={gt`Bot settings`}
                   data-testid="bot-home-settings"
                   className="shrink-0"
-                  onClick={() => openSettings("memory")}
+                  onClick={() => openSettings("general")}
                 >
                   <SettingsIcon />
                 </Button>
@@ -1528,7 +1274,13 @@ export function BotHomePanel({
           </div>
         ) : null}
 
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-5">
+        <div
+          ref={overviewScrollRef}
+          onScroll={(event) => {
+            overviewScrollTopRef.current = event.currentTarget.scrollTop;
+          }}
+          className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-5"
+        >
           {controller.notice !== null || actionError !== null || suggestionNotice !== null ? (
             <div className="flex flex-col gap-2 py-2">
               {controller.notice !== null ? (
@@ -2254,7 +2006,9 @@ export function BotHomePanel({
                             aria-hidden
                             className="size-3.5 shrink-0 text-primary"
                           />
-                          <span className="min-w-0 flex-1 truncate font-medium">{gt`Home chat`}</span>
+                          <span className="min-w-0 flex-1 truncate font-medium">
+                            {botChatDisplayTitle(homeChat.title) ?? gt`Home chat`}
+                          </span>
                           <span className="shrink-0 text-2xs text-primary">{gt`Current`}</span>
                         </button>
                       </li>
@@ -2363,6 +2117,29 @@ export function BotHomePanel({
                       ) : null}
                     </div>
                   ) : null}
+                </section>
+                <section className="flex flex-col gap-1 py-3" data-testid="bot-home-manage">
+                  <h2 className="px-2 pb-1 font-medium text-muted-foreground text-xs">{gt`Manage`}</h2>
+                  <button
+                    type="button"
+                    data-testid="bot-home-connectors"
+                    onClick={() => openSettings("connectors")}
+                    className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-xl px-2 py-2 text-left text-xs outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:min-h-9"
+                  >
+                    <PlugIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <span className="truncate font-medium">{gt`Connectors`}</span>
+                      <span className="truncate text-2xs text-muted-foreground">
+                        {controller.connectors.length > 0
+                          ? gt`${{ count: controller.connectors.length }} connected`
+                          : gt`Connect Telegram or Lark`}
+                      </span>
+                    </span>
+                    <ChevronRightIcon
+                      aria-hidden
+                      className="size-3.5 shrink-0 text-muted-foreground/60"
+                    />
+                  </button>
                 </section>
               </div>
             </>

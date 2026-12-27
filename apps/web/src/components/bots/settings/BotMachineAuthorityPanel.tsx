@@ -36,7 +36,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { requestConfirmDialog } from "~/confirmDialog";
 import { cn } from "~/lib/utils";
 import { useEnvironmentScope } from "~/state/session";
-import { Alert, AlertDescription } from "../../ui/alert";
+import { Alert, AlertAction, AlertDescription } from "../../ui/alert";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
 import {
@@ -52,8 +52,10 @@ import { Label } from "../../ui/label";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../../ui/select";
 import { Switch } from "../../ui/switch";
 import { toastManager } from "../../ui/toast";
+import { Spinner } from "../../ui/spinner";
 import { Textarea } from "../../ui/textarea";
-import { BotMachineSwitcher, resolveReconfirmTargetMachineId } from "../BotHomePanel";
+import { useBotDraftDiscard, useBotDraftRegistration } from "../botDraftGuard";
+import { BotMachineSwitcher, resolveReconfirmTargetMachineId } from "../BotMachineSwitcher";
 import {
   BotMascot,
   botMascotGlazeLabel,
@@ -62,7 +64,7 @@ import {
 } from "../BotMascot";
 import { ChaosBrandMascot } from "../ChaosBrandMascot";
 import {
-  makeDefaultBotRpcInvoker,
+  resolveBotRpcInvoker,
   useBotsSelector,
   useBotsStore,
   type BotMachineOption,
@@ -180,8 +182,7 @@ function MascotPicker({
   );
 }
 
-function GeneralPanel({
-  controller,
+export function BotGeneralPanel({
   bot,
   environmentId,
   pendingAction,
@@ -189,76 +190,214 @@ function GeneralPanel({
   onCopy,
   onDelete,
 }: {
-  readonly controller: BotsControllerState;
   readonly bot: BotRecord;
   readonly environmentId: EnvironmentId | null;
   readonly pendingAction: string | null;
-  readonly onPause: () => void;
+  readonly onPause?: (() => void) | undefined;
   readonly onCopy?: (() => void) | undefined;
   readonly onDelete?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const [name, setName] = useState(bot.name);
+  const [savedName, setSavedName] = useState(bot.name);
   const [mascot, setMascot] = useState(bot.mascot ?? "");
+  const [savedMascot, setSavedMascot] = useState(bot.mascot ?? "");
   const [purpose, setPurpose] = useState("");
+  const [savedPurpose, setSavedPurpose] = useState("");
   const [soulContent, setSoulContent] = useState<string | null>(null);
   const [soulRevision, setSoulRevision] = useState<number | null>(null);
-  const [purposeDirty, setPurposeDirty] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<string | null>(null);
+  const [partialNotice, setPartialNotice] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [copyOpen, setCopyOpen] = useState(false);
   const [copyName, setCopyName] = useState(`${bot.name} copy`);
   const [copyIncludeMemory, setCopyIncludeMemory] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
+  const dirty =
+    name.trim() !== savedName || mascot.trim() !== savedMascot.trim() || purpose !== savedPurpose;
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads SOUL.md to show the Bot purpose for editing
   useEffect(() => {
     if (environmentId === null) return;
     let cancelled = false;
-    void makeDefaultBotRpcInvoker(environmentId)
+    void resolveBotRpcInvoker(environmentId)
       .homeFileRead(bot.botId, "SOUL.md")
       .then((result) => {
         if (cancelled) return;
         if (result.ok) {
           setSoulContent(result.value.content);
           setSoulRevision(result.value.revision);
-          setPurpose(soulGoal(result.value.content));
+          const goal = soulGoal(result.value.content);
+          setPurpose(goal);
+          setSavedPurpose(goal);
         } else if (result.error.kind !== "not_found") setError(result.error.message);
       });
     return () => {
       cancelled = true;
     };
   }, [bot.botId, environmentId]);
-  const saveDetails = async () => {
-    const nextName = name.trim();
-    if (nextName.length === 0 || busy !== null || environmentId === null) return;
-    setBusy("details");
+
+  useBotDraftRegistration({
+    environmentId,
+    botId: bot.botId,
+    kind: "profile",
+    dirty,
+  });
+  useBotDraftDiscard(environmentId, bot.botId, () => {
+    setName(savedName);
+    setMascot(savedMascot);
+    setPurpose(savedPurpose);
+    setConflict(null);
+    setPartialNotice(null);
     setError(null);
-    const result = await useBotsStore.getState().updateBot({
-      botId: bot.botId,
-      name: nextName,
-      mascot: mascot.trim().length === 0 ? null : mascot.trim(),
-    });
-    setBusy(null);
-    if (!result.ok) setError(result.error.message);
-  };
-  const savePurpose = async () => {
-    if (environmentId === null || busy !== null || !purposeDirty) return;
-    setBusy("purpose");
+    setSavedNotice(null);
+    setCopyError(null);
+  });
+
+  const reloadPurpose = async () => {
+    if (environmentId === null || busy !== null) return;
+    setBusy("reload-purpose");
     setError(null);
-    const result = await makeDefaultBotRpcInvoker(environmentId).homeFileWrite(bot.botId, {
-      path: "SOUL.md",
-      content: withSoulGoal(soulContent, purpose),
-      ...(soulRevision === null ? {} : { baseVersion: soulRevision }),
-    });
+    setConflict(null);
+    setPartialNotice(null);
+    setSavedNotice(null);
+    const result = await resolveBotRpcInvoker(environmentId).homeFileRead(bot.botId, "SOUL.md");
     setBusy(null);
     if (!result.ok) {
+      if (result.error.kind === "not_found") {
+        setSoulContent(null);
+        setSoulRevision(null);
+        setPurpose("");
+        setSavedPurpose("");
+        return;
+      }
       setError(result.error.message);
       return;
     }
     setSoulContent(result.value.content);
     setSoulRevision(result.value.revision);
-    setPurposeDirty(false);
+    const goal = soulGoal(result.value.content);
+    setPurpose(goal);
+    setSavedPurpose(goal);
   };
+
+  const saveAll = async () => {
+    if (busy !== null || environmentId === null || !dirty) return;
+    const nextName = name.trim();
+    if (nextName.length === 0) {
+      setError(gt`Name is required.`);
+      return;
+    }
+    setBusy("save");
+    setError(null);
+    setConflict(null);
+    setPartialNotice(null);
+    setSavedNotice(null);
+    const nextMascot = mascot.trim().length === 0 ? null : mascot.trim();
+    const profileChanged = nextName !== savedName || (nextMascot ?? "") !== savedMascot;
+    const purposeChanged = purpose !== savedPurpose;
+    let profileSaved = false;
+    let purposeSaved = false;
+    let purposeFailure: { readonly kind: string; readonly message: string } | null = null;
+    if (profileChanged) {
+      const result = await useBotsStore.getState().updateBot({
+        botId: bot.botId,
+        name: nextName,
+        mascot: nextMascot,
+      });
+      if (!result.ok) {
+        setBusy(null);
+        setError(gt`Could not save profile. ${{ message: result.error.message }}`);
+        return;
+      }
+      profileSaved = true;
+      setSavedName(result.value.name);
+      setName(result.value.name);
+      setSavedMascot(result.value.mascot ?? "");
+      setMascot(result.value.mascot ?? "");
+    }
+    if (purposeChanged) {
+      const result = await resolveBotRpcInvoker(environmentId).homeFileWrite(bot.botId, {
+        path: "SOUL.md",
+        content: withSoulGoal(soulContent, purpose),
+        ...(soulRevision === null ? {} : { baseVersion: soulRevision }),
+      });
+      if (!result.ok) {
+        purposeFailure = result.error;
+      } else {
+        purposeSaved = true;
+        setSoulContent(result.value.content);
+        setSoulRevision(result.value.revision);
+        setSavedPurpose(purpose);
+      }
+    }
+    setBusy(null);
+    if (purposeFailure !== null) {
+      if (purposeFailure.kind === "conflict") setConflict(purposeFailure.message);
+      else setError(purposeFailure.message);
+      if (profileSaved) {
+        setPartialNotice(
+          gt`Profile saved, but the purpose was not. Your purpose draft is kept below.`,
+        );
+        toastManager.add({
+          type: "warning",
+          title: gt`Profile saved`,
+          description: gt`Purpose still has unsaved changes.`,
+        });
+      } else {
+        toastManager.add({
+          type: "error",
+          title: gt`Could not save Bot`,
+          description: purposeFailure.message,
+        });
+      }
+      return;
+    }
+    if (profileSaved || purposeSaved) {
+      setSavedNotice(gt`Changes saved.`);
+      toastManager.add({
+        type: "success",
+        title: gt`Bot updated`,
+        description: gt`Your changes to ${{ name: nextName }} were saved.`,
+      });
+    }
+  };
+
+  const togglePaused = async () => {
+    if (onPause !== undefined) {
+      onPause();
+      return;
+    }
+    if (busy !== null) return;
+    const nextStatus = bot.status === "active" ? "paused" : "active";
+    setBusy("toggle-status");
+    setError(null);
+    const result = await useBotsStore.getState().updateBot({
+      botId: bot.botId,
+      status: nextStatus,
+    });
+    setBusy(null);
+    if (!result.ok) {
+      setError(result.error.message);
+      toastManager.add({
+        type: "error",
+        title: nextStatus === "paused" ? gt`Could not pause Bot` : gt`Could not resume Bot`,
+        description: result.error.message,
+      });
+      return;
+    }
+    toastManager.add({
+      type: "success",
+      title: nextStatus === "paused" ? gt`Bot paused` : gt`Bot resumed`,
+      description:
+        nextStatus === "paused"
+          ? gt`${{ name: bot.name }} will not start new work while paused.`
+          : gt`${{ name: bot.name }} can start work again.`,
+    });
+  };
+
   const openCopy = () => {
     if (onCopy !== undefined) {
       onCopy();
@@ -279,9 +418,19 @@ function GeneralPanel({
     setBusy(null);
     if (!result.ok) {
       setCopyError(result.error.message);
+      toastManager.add({
+        type: "error",
+        title: gt`Could not copy Bot`,
+        description: result.error.message,
+      });
       return;
     }
     setCopyOpen(false);
+    toastManager.add({
+      type: "success",
+      title: gt`Bot copied`,
+      description: gt`${{ name: nextName }} is ready.`,
+    });
   };
   const deleteBot = async () => {
     if (onDelete !== undefined) {
@@ -292,8 +441,11 @@ function GeneralPanel({
       gt`Delete ${{ name: bot.name }}? This removes its home chat, items, memory and worker bindings.`,
     );
     if (!confirmed) return;
+    setBusy("delete");
     const result = await useBotsStore.getState().deleteBot(bot.botId);
+    setBusy(null);
     if (!result.ok) {
+      setError(result.error.message);
       toastManager.add({
         type: "error",
         title: gt`Could not delete Bot`,
@@ -301,6 +453,11 @@ function GeneralPanel({
       });
       return;
     }
+    toastManager.add({
+      type: "success",
+      title: gt`Bot deleted`,
+      description: gt`${{ name: bot.name }} was removed.`,
+    });
     useBotsStore.getState().closeWorkspace();
   };
   const disabled = pendingAction !== null || busy !== null;
@@ -308,13 +465,27 @@ function GeneralPanel({
     // prettier-ignore
     <div className="flex flex-col gap-4" data-testid="bot-general-panel">
       <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
-        <h2 className="font-medium text-sm">{gt`General`}</h2>
-        {error !== null ? <Alert variant="error" size="compact"><AlertDescription>{error}</AlertDescription></Alert> : null}
-        <MascotPicker mascot={mascot} disabled={disabled} onSelect={setMascot} />
+        <h2 className="font-medium text-sm">{gt`Profile`}</h2>
+        {error !== null ? <Alert variant="error" size="compact" data-testid="bot-general-error"><AlertDescription>{error}</AlertDescription></Alert> : null}
+        {partialNotice !== null ? <Alert variant="warning" size="compact" data-testid="bot-general-partial-save"><AlertDescription>{partialNotice}</AlertDescription></Alert> : null}
+        {conflict !== null ? (
+          <Alert variant="error" size="compact" data-testid="bot-general-purpose-conflict">
+            <AlertDescription>
+              {gt`This file changed elsewhere. Your purpose draft was kept and was not overwritten.`}
+              <span className="block text-2xs">{conflict}</span>
+            </AlertDescription>
+            <AlertAction>
+              <Button size="micro" variant="outline" disabled={disabled} data-testid="bot-general-purpose-reload" onClick={() => void reloadPurpose()}>{gt`Reload latest`}</Button>
+            </AlertAction>
+          </Alert>
+        ) : null}
+        {savedNotice !== null ? <p className="text-muted-foreground text-xs" data-testid="bot-general-saved">{savedNotice}</p> : null}
+        <MascotPicker mascot={mascot} disabled={disabled} onSelect={(next) => { setMascot(next); setSavedNotice(null); }} />
         <div className="grid gap-2 sm:grid-cols-2">
-          <div className="flex flex-col gap-1.5"><Label htmlFor="bot-general-name">{gt`Name`}</Label><Input id="bot-general-name" value={name} disabled={disabled} maxLength={64} onChange={(event) => setName(event.currentTarget.value)} /></div>
+          <div className="flex flex-col gap-1.5"><Label htmlFor="bot-general-name">{gt`Name`}</Label><Input id="bot-general-name" value={name} disabled={disabled} maxLength={64} onChange={(event) => { setName(event.currentTarget.value); setSavedNotice(null); }} /></div>
           <div className="flex flex-col gap-1.5"><Label htmlFor="bot-general-mascot">{gt`Custom emoji`}</Label><Input id="bot-general-mascot" value={parseBotMascot(mascot, bot.botId).customEmoji ?? ""} disabled={disabled} maxLength={32} placeholder={gt`Optional emoji`} onChange={(event) => {
             const next = event.currentTarget.value;
+            setSavedNotice(null);
             if (next.trim().length === 0) {
               const appearance = parseBotMascot(mascot, bot.botId);
               setMascot(serializeBotMascot({ kind: appearance.kind, shape: appearance.shape, glaze: appearance.glaze }));
@@ -323,16 +494,16 @@ function GeneralPanel({
             setMascot(next);
           }} /></div>
         </div>
+        <div className="flex flex-col gap-1.5"><Label htmlFor="bot-general-purpose">{gt`Purpose`}</Label><Textarea id="bot-general-purpose" rows={3} value={purpose} disabled={disabled} placeholder={gt`What is this bot responsible for?`} onChange={(event) => { setPurpose(event.currentTarget.value); setSavedNotice(null); }} /></div>
         <div className="flex flex-wrap items-center gap-2">
-          {btn(gt`Save details`, () => void saveDetails(), { v: "default", d: disabled || name.trim().length === 0 })}
-          {btn(bot.status === "active" ? gt`Pause` : gt`Resume`, onPause, { d: disabled })}
-          {btn(gt`Copy`, openCopy, { d: disabled })}
-          {btn(gt`Delete`, () => void deleteBot(), { v: "ghost-destructive", d: disabled })}
+          {btn(gt`Save changes`, () => void saveAll(), { v: "default", t: "bot-general-save", d: disabled || !dirty || name.trim().length === 0 })}
+          {busy === "save" || busy === "reload-purpose" ? <Spinner size="xs" tone="muted" /> : null}
+          <span className="min-w-0 flex-1" />
+          {btn(bot.status === "active" ? gt`Pause` : gt`Resume`, () => void togglePaused(), { t: "bot-general-toggle-status", d: disabled })}
+          {btn(gt`Copy`, openCopy, { t: "bot-general-copy", d: disabled })}
+          {btn(gt`Delete`, () => void deleteBot(), { t: "bot-general-delete", v: "ghost-destructive", d: disabled })}
         </div>
-        <div className="flex flex-col gap-1.5"><Label htmlFor="bot-general-purpose">{gt`Purpose`}</Label><Textarea id="bot-general-purpose" rows={3} value={purpose} disabled={disabled} placeholder={gt`What is this bot responsible for?`} onChange={(event) => { setPurpose(event.currentTarget.value); setPurposeDirty(true); }} /></div>
-        <div className="self-start">{btn(gt`Save purpose`, () => void savePurpose(), { d: disabled || !purposeDirty })}</div>
       </section>
-      <BotOrganizationPanel controller={controller} bot={bot} disabled={disabled} />
       <Dialog open={copyOpen} onOpenChange={(open) => !busy && setCopyOpen(open)}>
         <DialogPopup className="max-w-md">
           <DialogHeader><DialogTitle>{gt`Copy Bot`}</DialogTitle><DialogDescription>{gt`Create an independent copy of ${{ name: bot.name }}.`}</DialogDescription></DialogHeader>
@@ -341,14 +512,14 @@ function GeneralPanel({
             <Input id="bot-copy-name" value={copyName} disabled={busy === "copy"} onChange={(event) => setCopyName(event.currentTarget.value)} />
             <label className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2 text-sm"><span>{gt`Include memory`}</span><Switch checked={copyIncludeMemory} disabled={busy === "copy"} onCheckedChange={setCopyIncludeMemory} /></label>
           </div>
-          <DialogFooter>{btn(gt`Cancel`, () => setCopyOpen(false), { d: busy === "copy" })}{btn(gt`Create copy`, () => void submitCopy(), { v: "default", d: busy === "copy" || copyName.trim().length === 0 })}</DialogFooter>
+          <DialogFooter>{btn(gt`Cancel`, () => setCopyOpen(false), { d: busy === "copy" })}{btn(gt`Create copy`, () => void submitCopy(), { v: "default", t: "bot-copy-submit", d: busy === "copy" || copyName.trim().length === 0 })}</DialogFooter>
         </DialogPopup>
       </Dialog>
     </div>
   );
 }
 
-function BotOrganizationPanel({
+export function BotOrganizationPanel({
   controller,
   bot,
   disabled,
@@ -432,7 +603,8 @@ function BotOrganizationPanel({
   return (
     // prettier-ignore
     <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4" data-testid="bot-folders-panel">
-      <div className="flex items-center gap-2"><FolderIcon aria-hidden className="size-4 text-muted-foreground" /><h2 className="font-medium text-sm">{gt`Folders & pinning`}</h2></div>
+      <div className="flex items-center gap-2"><FolderIcon aria-hidden className="size-4 text-muted-foreground" /><h2 className="font-medium text-sm">{gt`Organization`}</h2></div>
+      <p className="text-muted-foreground text-2xs">{gt`Pin this Bot or group it in a folder in the sidebar.`}</p>
       {error !== null ? <Alert variant="error" size="compact"><AlertDescription>{error}</AlertDescription></Alert> : null}
       <div className="flex flex-wrap items-center gap-2">
         <Button size="sm" variant={pinned ? "default" : "outline"} disabled={isBusy} data-testid="bot-pin-toggle" onClick={() => void setPinned(!pinned)}><PinIcon />{pinned ? gt`Pinned` : gt`Pin`}</Button>
@@ -777,6 +949,83 @@ export function DiagnosticsDisclosure({
   );
 }
 
+export function BotMachineSection({
+  controller,
+  bot,
+  environmentId,
+  machines,
+  pendingAction = null,
+  includeAuthority = true,
+  includeDiagnostics = true,
+  includeUndelivered = true,
+}: {
+  readonly controller: BotsControllerState;
+  readonly bot: BotRecord;
+  readonly environmentId: EnvironmentId | null;
+  readonly machines: ReadonlyArray<BotMachineOption>;
+  readonly pendingAction?: string | null;
+  readonly includeAuthority?: boolean;
+  readonly includeDiagnostics?: boolean;
+  readonly includeUndelivered?: boolean;
+}) {
+  const gt = useGT();
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [rebindOpen, setRebindOpen] = useState(false);
+  const coordinator =
+    controller.coordinatorState?.botId === bot.botId ? controller.coordinatorState : null;
+  const recovering = coordinator?.status === "recovering";
+  const confirmRecovery = async () => {
+    if (coordinator === null || busy !== null) return;
+    const target = resolveReconfirmTargetMachineId({
+      activeMachineId: coordinator.activeMachineId,
+      localEnvironmentId: controller.environmentId,
+      selectedTargetEnvironmentId: coordinator.activeMachineId,
+    });
+    if (target === null) return;
+    setBusy("reconfirm");
+    setError(null);
+    const result = await useBotsStore.getState().reconfirmCoordinator(bot.botId, {
+      targetEnvironmentId: target,
+      expectedEpoch: coordinator.activeEpoch,
+    });
+    setBusy(null);
+    if (!result.ok) setError(result.error.message);
+  };
+  const cancelRecovery = async () => {
+    if (coordinator === null || coordinator.pendingSwitchId === null || busy !== null) return;
+    setBusy("cancel");
+    setError(null);
+    const result = await useBotsStore
+      .getState()
+      .cancelSwitch(bot.botId, coordinator.pendingSwitchId);
+    setBusy(null);
+    if (!result.ok) setError(result.error.message);
+  };
+  return (
+    // prettier-ignore
+    <div className="flex flex-col gap-4" data-testid="bot-machine-section">
+      <MachinePanel controller={controller} botId={bot.botId} machines={machines} />
+      {recovering && coordinator !== null ? (
+        <section data-testid="bot-recovering-card" className="flex flex-col gap-2 rounded-xl border border-warning/40 bg-warning/10 p-3 text-xs">
+          <div className="flex items-center gap-2"><CircleAlertIcon aria-hidden className="size-4 text-warning-foreground" /><h3 className="font-medium text-xs">{gt`Recovering: confirm before this Bot continues`}</h3></div>
+          <p className="text-muted-foreground text-2xs">{gt`A move to ${{ machine: coordinator.activeMachineId }} is waiting for your confirmation.`}</p>
+          {error === null ? null : <p className="text-destructive text-2xs">{error}</p>}
+          <div className="flex flex-wrap gap-2">
+            {btn(gt`Confirm recovery`, () => void confirmRecovery(), { t: "bot-recovering-confirm", v: "default", d: busy !== null })}
+            {btn(gt`Cancel switch`, () => void cancelRecovery(), { t: "bot-recovering-cancel", d: busy !== null || coordinator.pendingSwitchId === null })}
+            {btn(gt`Re-bind Home`, () => setRebindOpen(true), { t: "bot-recovering-rebind", d: busy !== null })}
+          </div>
+        </section>
+      ) : null}
+      {includeAuthority ? <div className={cn(rebindOpen && "rounded-xl ring-1 ring-foreground/20")}><HomeAuthorityPanel controller={controller} botId={bot.botId} environmentId={environmentId} machines={machines} /></div> : null}
+      {includeUndelivered ? <UndeliveredResultsPanel controller={controller} /> : null}
+      {includeDiagnostics ? <DiagnosticsDisclosure controller={controller} botId={bot.botId} /> : null}
+      {pendingAction === null ? null : <span className="sr-only">{pendingAction}</span>}
+    </div>
+  );
+}
+
 export function BotMachineAuthorityPanel({
   controller,
   bot,
@@ -802,84 +1051,37 @@ export function BotMachineAuthorityPanel({
   readonly includeDiagnostics?: boolean;
   readonly includeUndelivered?: boolean;
 }) {
-  const gt = useGT();
   const storeMachines = useBotsSelector((state) => state.machines);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [rebindOpen, setRebindOpen] = useState(false);
   const selectedBot = bot ?? controller.selectedBot;
   if (selectedBot === null) return null;
   const resolvedEnvironmentId =
     environmentId === undefined ? controller.environmentId : environmentId;
   const resolvedMachines = machines ?? storeMachines;
-  const coordinator =
-    controller.coordinatorState?.botId === selectedBot.botId ? controller.coordinatorState : null;
-  const recovering = coordinator?.status === "recovering";
-  const pauseOrResume = () => {
-    if (onPause !== undefined) {
-      onPause();
-      return;
-    }
-    if (busy !== null) return;
-    setBusy("toggle-status");
-    void useBotsStore
-      .getState()
-      .updateBot({
-        botId: selectedBot.botId,
-        status: selectedBot.status === "active" ? "paused" : "active",
-      })
-      .then((result) => {
-        setBusy(null);
-        if (!result.ok) setError(result.error.message);
-      });
-  };
-  const confirmRecovery = async () => {
-    if (coordinator === null || busy !== null) return;
-    const target = resolveReconfirmTargetMachineId({
-      activeMachineId: coordinator.activeMachineId,
-      localEnvironmentId: controller.environmentId,
-      selectedTargetEnvironmentId: coordinator.activeMachineId,
-    });
-    if (target === null) return;
-    setBusy("reconfirm");
-    setError(null);
-    const result = await useBotsStore.getState().reconfirmCoordinator(selectedBot.botId, {
-      targetEnvironmentId: target,
-      expectedEpoch: coordinator.activeEpoch,
-    });
-    setBusy(null);
-    if (!result.ok) setError(result.error.message);
-  };
-  const cancelRecovery = async () => {
-    if (coordinator === null || coordinator.pendingSwitchId === null || busy !== null) return;
-    setBusy("cancel");
-    setError(null);
-    const result = await useBotsStore
-      .getState()
-      .cancelSwitch(selectedBot.botId, coordinator.pendingSwitchId);
-    setBusy(null);
-    if (!result.ok) setError(result.error.message);
-  };
   return (
-    // prettier-ignore
     <div className="flex flex-col gap-4" data-testid="bot-machine-authority-panel">
-      <GeneralPanel controller={controller} bot={selectedBot} environmentId={resolvedEnvironmentId} pendingAction={busy ?? pendingAction} onPause={pauseOrResume} onCopy={onCopy} onDelete={onDelete} />
-      <MachinePanel controller={controller} botId={selectedBot.botId} machines={resolvedMachines} />
-      {recovering && coordinator !== null ? (
-        <section data-testid="bot-recovering-card" className="flex flex-col gap-2 rounded-xl border border-warning/40 bg-warning/10 p-3 text-xs">
-          <div className="flex items-center gap-2"><CircleAlertIcon aria-hidden className="size-4 text-warning-foreground" /><h3 className="font-medium text-xs">{gt`Recovering: confirm before this Bot continues`}</h3></div>
-          <p className="text-muted-foreground text-2xs">{gt`A move to ${{ machine: coordinator.activeMachineId }} is waiting for your confirmation.`}</p>
-          {error === null ? null : <p className="text-destructive text-2xs">{error}</p>}
-          <div className="flex flex-wrap gap-2">
-            {btn(gt`Confirm recovery`, () => void confirmRecovery(), { t: "bot-recovering-confirm", v: "default", d: busy !== null })}
-            {btn(gt`Cancel switch`, () => void cancelRecovery(), { t: "bot-recovering-cancel", d: busy !== null || coordinator.pendingSwitchId === null })}
-            {btn(gt`Re-bind Home`, () => setRebindOpen(true), { t: "bot-recovering-rebind", d: busy !== null })}
-          </div>
-        </section>
-      ) : null}
-      {includeAuthority ? <div className={cn(rebindOpen && "rounded-xl ring-1 ring-foreground/20")}><HomeAuthorityPanel controller={controller} botId={selectedBot.botId} environmentId={resolvedEnvironmentId} machines={resolvedMachines} /></div> : null}
-      {includeUndelivered ? <UndeliveredResultsPanel controller={controller} /> : null}
-      {includeDiagnostics ? <DiagnosticsDisclosure controller={controller} botId={selectedBot.botId} /> : null}
+      <BotGeneralPanel
+        bot={selectedBot}
+        environmentId={resolvedEnvironmentId}
+        pendingAction={pendingAction}
+        onPause={onPause}
+        onCopy={onCopy}
+        onDelete={onDelete}
+      />
+      <BotOrganizationPanel
+        controller={controller}
+        bot={selectedBot}
+        disabled={pendingAction !== null}
+      />
+      <BotMachineSection
+        controller={controller}
+        bot={selectedBot}
+        environmentId={resolvedEnvironmentId}
+        machines={resolvedMachines}
+        pendingAction={pendingAction}
+        includeAuthority={includeAuthority}
+        includeDiagnostics={includeDiagnostics}
+        includeUndelivered={includeUndelivered}
+      />
     </div>
   );
 }

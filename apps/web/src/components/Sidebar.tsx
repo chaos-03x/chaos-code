@@ -281,6 +281,7 @@ import {
 } from "./sidebar/SidebarThreadGroup";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
 import { BotSidebarSection, BotSidebarWorkers } from "./bots/BotSidebarSection";
+import { confirmDiscardBotDraft, hasNonProfileBotDraft } from "./bots/botDraftGuard";
 import { useBotsStore } from "./bots/useBotsController";
 import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
 import { onNavigationBlocked } from "../lib/navigationBlockers";
@@ -1743,40 +1744,60 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   })();
 
   const navigateToThread = (threadRef: ScopedThreadRef, state?: HistoryState) => {
-    const store = useBotsStore.getState();
-    const binding = store.controller.threadBindings[scopedThreadKey(threadRef)];
-    if (store.ui.workspaceOpen) store.closeWorkspace();
-    if (store.ui.preparingBotId !== null) store.clearPreparingBot();
-    if (binding === undefined) {
-      if (store.controller.selectedBotId !== null) void store.selectBot(null);
-    } else if (store.controller.selectedBotId !== binding.botId) {
-      void store.selectBot(binding.botId);
-    }
-    if (useThreadSelectionStore.getState().selectedThreadKeys.size > 0) {
-      clearSelection();
-    }
-    if (isMobile) {
-      setOpenMobile(false);
-    }
-    return router.navigate({
-      to: "/$environmentId/$threadId",
-      params: buildThreadRouteParams(threadRef),
-      ...(state ? { state } : {}),
-    });
+    return (async () => {
+      if (
+        !(await confirmDiscardBotDraft(
+          hasNonProfileBotDraft()
+            ? gt`Discard unsaved Bot changes?`
+            : gt`Discard unsaved profile changes?`,
+        ))
+      )
+        return;
+      const store = useBotsStore.getState();
+      const binding = store.controller.threadBindings[scopedThreadKey(threadRef)];
+      if (store.ui.workspaceOpen) store.closeWorkspace();
+      if (store.ui.preparingBotId !== null) store.clearPreparingBot();
+      if (binding === undefined) {
+        if (store.controller.selectedBotId !== null) void store.selectBot(null);
+      } else if (store.controller.selectedBotId !== binding.botId) {
+        void store.selectBot(binding.botId);
+      }
+      if (useThreadSelectionStore.getState().selectedThreadKeys.size > 0) {
+        clearSelection();
+      }
+      if (isMobile) {
+        setOpenMobile(false);
+      }
+      return router.navigate({
+        to: "/$environmentId/$threadId",
+        params: buildThreadRouteParams(threadRef),
+        ...(state ? { state } : {}),
+      });
+    })();
   };
 
   const navigateToDraft = (draftId: DraftId, state?: HistoryState) => {
-    const store = useBotsStore.getState();
-    if (store.controller.selectedBotId !== null) void store.selectBot(null);
-    clearSelection();
-    if (isMobile) {
-      setOpenMobile(false);
-    }
-    return router.navigate({
-      to: "/draft/$draftId",
-      params: { draftId },
-      ...(state ? { state } : {}),
-    });
+    return (async () => {
+      if (
+        !(await confirmDiscardBotDraft(
+          hasNonProfileBotDraft()
+            ? gt`Discard unsaved Bot changes?`
+            : gt`Discard unsaved profile changes?`,
+        ))
+      )
+        return;
+      const store = useBotsStore.getState();
+      if (store.controller.selectedBotId !== null) void store.selectBot(null);
+      clearSelection();
+      if (isMobile) {
+        setOpenMobile(false);
+      }
+      return router.navigate({
+        to: "/draft/$draftId",
+        params: { draftId },
+        ...(state ? { state } : {}),
+      });
+    })();
   };
 
   const handleFileDrop = async (target: ScopedThreadRef | DraftId, files: File[]) => {

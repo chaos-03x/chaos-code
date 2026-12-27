@@ -342,6 +342,7 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
               key={bot.id}
               size="micro"
               variant={memberBotIds.includes(bot.id) ? "default" : "outline"}
+              aria-pressed={memberBotIds.includes(bot.id)}
               disabled={busy !== null}
               onClick={() => toggleMember(bot.id)}
             >
@@ -368,6 +369,7 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
               <button
                 type="button"
                 data-testid={`bot-group-${group.id}`}
+                aria-pressed={selectedGroupId === group.id}
                 onClick={() => {
                   void useBotsStore.getState().selectGroup(group.id);
                   void useBotsStore.getState().loadGroupMembers(group.id);

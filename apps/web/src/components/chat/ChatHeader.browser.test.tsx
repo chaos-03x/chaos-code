@@ -1,4 +1,6 @@
+import { BotId } from "@t3tools/contracts/botMcp";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
@@ -26,6 +28,7 @@ vi.mock(import("~/hooks/useThreadActionMenu"), () => ({
 }));
 
 import { render } from "../../../test/render";
+import { useBotsStore } from "../bots/useBotsController";
 import { ChatHeader } from "./ChatHeader";
 
 function header(title: string) {
@@ -118,4 +121,51 @@ it("does not open the current thread's menu when the parent is right-clicked", a
     .getByRole("button", { name: "Thread actions for Child thread" })
     .click({ button: "right" });
   expect(openMenu).toHaveBeenLastCalledWith("thread");
+});
+
+it("names a Bot-bound chat by its Bot and chat title", async () => {
+  const environmentId = EnvironmentId.make("environment");
+  const threadId = ThreadId.make("thread");
+  const botId = BotId.make("bot-release");
+  const previous = useBotsStore.getState().controller;
+  useBotsStore.setState({
+    controller: {
+      ...previous,
+      threadBindings: {
+        ...previous.threadBindings,
+        [scopedThreadKey(scopeThreadRef(environmentId, threadId))]: {
+          environmentId,
+          threadId,
+          botId,
+          chatId: "chat-home",
+          chatKind: "home",
+          title: "Home",
+        },
+      },
+      shell: {
+        ...previous.shell,
+        bots: [
+          {
+            id: botId,
+            name: "Release helper",
+            status: "active",
+            needsYou: 0,
+            working: 0,
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      },
+    },
+  });
+  try {
+    await using screen = await render(header("Release helper home"));
+    await expect.element(screen.getByText("Release helper", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Home chat", { exact: true })).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Thread actions for Home chat" }).element(),
+    ).toBeTruthy();
+  } finally {
+    useBotsStore.setState({ controller: previous });
+  }
 });

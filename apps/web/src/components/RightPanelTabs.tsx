@@ -693,7 +693,7 @@ function surfaceTitle(
     case "linked-thread":
       return linkedThreadTitle(surface, resolve(msg`Thread on ${{ label: surface.label }}`));
     case "bot_home":
-      return resolve(msg("Bot"));
+      return resolve(msg("Bot home"));
     case "preview": {
       const snapshot = surface.resourceId ? sessions[surface.resourceId] : null;
       if (!snapshot || snapshot.navStatus._tag === "Idle") return resolve(msg("Browser"));

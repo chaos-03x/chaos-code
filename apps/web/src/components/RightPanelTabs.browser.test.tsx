@@ -8,6 +8,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
 import type { RightPanelSurface } from "~/rightPanelStore";
 import { act, render } from "../../test/render";
+import { RightPanelSheet } from "./RightPanelSheet";
 import { RightPanelTabs, type RightPanelTabsProps } from "./RightPanelTabs";
 import { subscribePreviewAction } from "./preview/previewActionBus";
 
@@ -298,4 +299,24 @@ it("closes the tab even when the pointer moves past the drag threshold", async (
   });
   expect(onMoveSurfaces).not.toHaveBeenCalled();
   expect(onCloseSurface).toHaveBeenCalledExactlyOnceWith(DIFF_SURFACE);
+});
+
+describe("narrow Bot dock stack", () => {
+  it("renders a full-width sheet with a Back-capable title on narrow layouts", async () => {
+    await using _screen = await render(
+      <RightPanelSheet
+        open
+        animationDurationMs={0}
+        onClose={() => {}}
+        fullWidthOnNarrow
+        title="Bot home"
+      >
+        <div data-testid="bot-dock-content" />
+      </RightPanelSheet>,
+    );
+    const popup = document.querySelector('[data-slot="sheet-popup"]');
+    expect(popup?.className).toContain("max-[980px]:w-screen");
+    expect(popup?.textContent).toContain("Bot home");
+    expect(page.getByTestId("bot-dock-content")).toBeTruthy();
+  });
 });

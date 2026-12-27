@@ -2,7 +2,6 @@ import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 
 import { BotWorkspaceView } from "../components/bots/BotWorkspaceView";
-import { BotSettingsDrawer } from "../components/bots/settings/BotSettingsDrawer";
 import { ThreadRouteView } from "../components/ThreadRouteView";
 import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
@@ -19,7 +18,6 @@ function ChatRouteLayout() {
   useBotCapabilityMirror();
   const workspaceOpen = useBotsStore((state) => state.ui.workspaceOpen);
   const preparingBotId = useBotsStore((state) => state.ui.preparingBotId);
-  const settingsDrawerOpen = useBotsStore((state) => state.ui.settingsDrawerOpen);
   const botsSupported = useBotsStore(
     (state) => state.botCapableEnvironmentIds !== null && state.botCapableEnvironmentIds.length > 0,
   );
@@ -39,7 +37,6 @@ function ChatRouteLayout() {
     const state = useBotsStore.getState();
     if (state.ui.workspaceOpen) state.closeWorkspace();
     if (state.ui.preparingBotId !== null) state.clearPreparingBot();
-    if (state.ui.settingsDrawerOpen) state.closeSettingsDrawer();
   }, [routeKey]);
   return (
     <>
@@ -57,7 +54,6 @@ function ChatRouteLayout() {
         {modalOpen ? <Outlet /> : null}
       </div>
       {showBotWorkspace ? <BotWorkspaceView /> : null}
-      {settingsDrawerOpen && botsSupported ? <BotSettingsDrawer /> : null}
       <GlobalVoiceInputIndicator hidden={modalOpen} />
     </>
   );

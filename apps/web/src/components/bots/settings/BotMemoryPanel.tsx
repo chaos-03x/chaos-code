@@ -16,7 +16,7 @@ import {
   botHomeWriteIntentStatusLabel,
   botHomeWriteIntentUnverifiedCommitNotice,
 } from "@t3tools/client-runtime/bots";
-import { useGT, useMessages } from "gt-react";
+import { useGT, useLocale, useMessages } from "gt-react";
 import {
   BrainIcon,
   ChevronDownIcon,
@@ -31,6 +31,7 @@ import { useEffect, useReducer, useState, type ReactNode } from "react";
 import { requestConfirmDialog } from "~/confirmDialog";
 import { cn, randomUUID } from "~/lib/utils";
 import { useEnvironmentScope } from "~/state/session";
+import { useBotDraftDiscard, useBotDraftRegistration } from "../botDraftGuard";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../../ui/alert";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
@@ -38,8 +39,8 @@ import { Spinner } from "../../ui/spinner";
 import { Textarea } from "../../ui/textarea";
 import {
   createMemoryEditorState,
-  makeDefaultBotRpcInvoker,
   reduceMemoryEditorState,
+  resolveBotRpcInvoker,
   useBotsStore,
   type BotsControllerState,
 } from "../useBotsController";
@@ -48,6 +49,18 @@ function confirmAction(message: string): Promise<boolean> {
   return Promise.resolve(requestConfirmDialog(message, { variant: "destructive" })).then(
     (answer) => answer === true,
   );
+}
+
+function formatBotTimestamp(iso: string, locale: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  try {
+    return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(
+      date,
+    );
+  } catch {
+    return iso;
+  }
 }
 
 function PanelAlert({
@@ -116,6 +129,7 @@ export function BotMemoryPanel({
   readonly environmentId: EnvironmentId | null;
 }) {
   const gt = useGT();
+  const locale = useLocale();
   const [memory, dispatch] = useReducer(
     reduceMemoryEditorState,
     "MEMORY.md" as BotMemoryPath,
@@ -126,12 +140,17 @@ export function BotMemoryPanel({
   const [topicPaths, setTopicPaths] = useState<ReadonlyArray<BotMemoryPath>>([]);
   const memoryPath = memory.path;
 
+  useBotDraftRegistration({ environmentId, botId, kind: "memory", dirty: memory.dirty });
+  useBotDraftDiscard(environmentId, botId, () => {
+    dispatch({ type: "discard-edits" });
+  });
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the selected memory file and revision history from the environment RPC
   useEffect(() => {
     if (environmentId === null) return;
     let cancelled = false;
     const attempt = reloadToken;
-    const invoker = makeDefaultBotRpcInvoker(environmentId);
+    const invoker = resolveBotRpcInvoker(environmentId);
     dispatch({ type: "load-started" });
     void Promise.all([
       invoker.homeFileRead(botId, memoryPath),
@@ -169,7 +188,7 @@ export function BotMemoryPanel({
   useEffect(() => {
     if (environmentId === null) return;
     let cancelled = false;
-    void makeDefaultBotRpcInvoker(environmentId)
+    void resolveBotRpcInvoker(environmentId)
       .memoryRevisionsList(botId)
       .then((result) => {
         if (cancelled || !result.ok) return;
@@ -186,10 +205,7 @@ export function BotMemoryPanel({
 
   const reloadRevisions = async () => {
     if (environmentId === null) return;
-    const result = await makeDefaultBotRpcInvoker(environmentId).memoryRevisionsList(
-      botId,
-      memoryPath,
-    );
+    const result = await resolveBotRpcInvoker(environmentId).memoryRevisionsList(botId, memoryPath);
     if (result.ok) {
       dispatch({ type: "revisions-loaded", revisions: result.value.revisions });
       setRevisionError(null);
@@ -203,7 +219,7 @@ export function BotMemoryPanel({
     if (environmentId === null || memory.baseRevision === null || memory.saving) return;
     const clientRequestId = memory.pendingClientRequestId ?? randomUUID();
     dispatch({ type: "save-started", clientRequestId });
-    const result = await makeDefaultBotRpcInvoker(environmentId).homeFileWrite(botId, {
+    const result = await resolveBotRpcInvoker(environmentId).homeFileWrite(botId, {
       path: memory.path,
       content: memory.content,
       baseVersion: memory.baseRevision,
@@ -225,7 +241,7 @@ export function BotMemoryPanel({
   const undoRevision = async (revision: number) => {
     if (environmentId === null || memory.saving) return;
     dispatch({ type: "undo-started" });
-    const result = await makeDefaultBotRpcInvoker(environmentId).memoryRevisionUndo(botId, {
+    const result = await resolveBotRpcInvoker(environmentId).memoryRevisionUndo(botId, {
       revision,
       clientRequestId: randomUUID(),
     });
@@ -249,6 +265,7 @@ export function BotMemoryPanel({
       if (!confirmed) return;
     }
     setRevisionError(null);
+    if (memory.dirty) dispatch({ type: "discard-edits" });
     dispatch({ type: "load-started" });
     setReloadToken((value) => value + 1);
   };
@@ -439,7 +456,7 @@ export function BotMemoryPanel({
                   {gt`Revision ${{ revision: revision.revision }}`}
                 </span>
                 <span className="min-w-0 flex-1 text-muted-foreground text-2xs">
-                  {new Date(revision.createdAt).toLocaleString()}
+                  {formatBotTimestamp(revision.createdAt, locale)}
                 </span>
                 <Button
                   size="micro"
@@ -478,6 +495,7 @@ export function BotHomeWriteIntentsPanel({
   readonly environmentId: EnvironmentId | null;
 }) {
   const gt = useGT();
+  const locale = useLocale();
   const resolve = useMessages();
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const intents = controller.homeWriteIntents;
@@ -547,7 +565,7 @@ export function BotHomeWriteIntentsPanel({
     setBusyIntentId(intent.intentId);
     setActionError(null);
     setActionNotice(null);
-    const result = await makeDefaultBotRpcInvoker(environmentId).homeFileRead(botId, intent.path);
+    const result = await resolveBotRpcInvoker(environmentId).homeFileRead(botId, intent.path);
     setBusyIntentId(null);
     if (!result.ok) {
       setActionError(result.error.message);
@@ -817,7 +835,7 @@ export function BotHomeWriteIntentsPanel({
                       </PanelAlert>
                     ) : null}
                     <p className="text-muted-foreground text-2xs">
-                      {gt`Updated: ${{ time: new Date(intent.updatedAt).toLocaleString() }}`}
+                      {gt`Updated: ${{ time: formatBotTimestamp(intent.updatedAt, locale) }}`}
                     </p>
                   </li>
                 );

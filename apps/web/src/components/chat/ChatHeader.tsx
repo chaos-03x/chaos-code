@@ -2,7 +2,7 @@ import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { contextMenuSourceOf } from "~/contextMenuSource";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   resolveProjectDisplayTitle,
@@ -53,6 +53,9 @@ import { textDirection } from "~/textDirection";
 import { useClientSettings } from "../../hooks/useSettings";
 import { GuestShareIndicator } from "./GuestShareControls";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { botChatDisplayTitle } from "../bots/botChatLabel";
+import { BotAvatar } from "../bots/BotTopBar";
+import { useBotsStore } from "../bots/useBotsController";
 
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
@@ -117,6 +120,41 @@ export const ChatHeader = memo(function ChatHeader({
   const breadcrumbContainerRef = useRef<HTMLDivElement>(null);
   const [collapseParentTitle, setCollapseParentTitle] = useState(false);
   const activeThreadRef = scopeThreadRef(activeThreadEnvironmentId, activeThreadId);
+  const activeBotThreadKey = scopedThreadKey(activeThreadRef);
+  const botBinding = useBotsStore(
+    (state) => state.controller.threadBindings[activeBotThreadKey] ?? null,
+  );
+  const botSummaries = useBotsStore((state) => state.controller.shell.bots);
+  const botRecords = useBotsStore((state) => state.controller.botRecords);
+  const botSummary =
+    botBinding === null
+      ? null
+      : (botSummaries.find((bot) => String(bot.id) === String(botBinding.botId)) ??
+        (() => {
+          const record = botRecords.find(
+            (candidate) => String(candidate.botId) === String(botBinding.botId),
+          );
+          return record === undefined
+            ? null
+            : {
+                id: record.botId,
+                name: record.name,
+                status: record.status,
+                ...(record.mascot === null ? {} : { mascot: record.mascot }),
+                needsYou: 0,
+                working: 0,
+                createdAt: record.createdAt,
+                updatedAt: record.updatedAt,
+              };
+        })());
+  const botLabel = botSummary?.name ?? gt`Bot`;
+  const botChatLabel =
+    botBinding === null
+      ? null
+      : (botChatDisplayTitle(botBinding.title) ??
+        (botBinding.chatKind === "home" ? gt`Home chat` : gt`Chat`));
+  const displayedThreadTitle =
+    botBinding !== null && botChatLabel !== null ? botChatLabel : activeThreadTitle;
   const canOperateThread = useEnvironmentScope(
     activeThreadEnvironmentId,
     AuthOrchestrationOperateScope,
@@ -331,7 +369,24 @@ export const ChatHeader = memo(function ChatHeader({
         ariaLabel={gt`Thread breadcrumb`}
         className="flex-1 overflow-clip [overflow-clip-margin:2px]"
       >
-        {activeProject ? (
+        {botBinding !== null ? (
+          <>
+            <WorkspaceBreadcrumbItem className="shrink">
+              <span
+                data-testid="chat-header-bot"
+                className="inline-flex min-w-0 max-w-full items-center gap-1.5 text-muted-foreground"
+              >
+                {botSummary !== null ? (
+                  <BotAvatar bot={botSummary} size={16} className="shrink-0" />
+                ) : null}
+                <WorkspaceBreadcrumbText>{botLabel}</WorkspaceBreadcrumbText>
+              </span>
+            </WorkspaceBreadcrumbItem>
+            <WorkspaceBreadcrumbSeparator>
+              <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
+            </WorkspaceBreadcrumbSeparator>
+          </>
+        ) : activeProject ? (
           <>
             <WorkspaceBreadcrumbItem className="shrink">
               {onNewThreadInProject === undefined ? (
@@ -435,17 +490,17 @@ export const ChatHeader = memo(function ChatHeader({
                 <button
                   ref={titleButtonRef}
                   type="button"
-                  aria-label={gt`Thread actions for ${{ title: activeThreadTitle }}`}
+                  aria-label={gt`Thread actions for ${{ title: displayedThreadTitle }}`}
                   aria-haspopup="menu"
                   onClick={openMenuFromTitle}
                   onDoubleClick={canOperateThread ? handleTitleDoubleClick : undefined}
                   className="group/thread-title inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1 rounded-sm text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 />
               }
-              label={<div dir={textDirection(activeThreadTitle)}>{activeThreadTitle}</div>}
+              label={<div dir={textDirection(displayedThreadTitle)}>{displayedThreadTitle}</div>}
             >
-              <h2 className="min-w-0" dir={textDirection(activeThreadTitle)}>
-                <WorkspaceBreadcrumbText>{activeThreadTitle}</WorkspaceBreadcrumbText>
+              <h2 className="min-w-0" dir={textDirection(displayedThreadTitle)}>
+                <WorkspaceBreadcrumbText>{displayedThreadTitle}</WorkspaceBreadcrumbText>
               </h2>
               <ChevronDownIcon
                 aria-hidden
@@ -457,14 +512,14 @@ export const ChatHeader = memo(function ChatHeader({
             <SharedTooltipTrigger
               render={
                 <h2
-                  aria-label={activeThreadTitle}
+                  aria-label={displayedThreadTitle}
                   className="min-w-0 flex-1"
-                  dir={textDirection(activeThreadTitle)}
+                  dir={textDirection(displayedThreadTitle)}
                 />
               }
-              label={<div dir={textDirection(activeThreadTitle)}>{activeThreadTitle}</div>}
+              label={<div dir={textDirection(displayedThreadTitle)}>{displayedThreadTitle}</div>}
             >
-              <WorkspaceBreadcrumbText>{activeThreadTitle}</WorkspaceBreadcrumbText>
+              <WorkspaceBreadcrumbText>{displayedThreadTitle}</WorkspaceBreadcrumbText>
             </SharedTooltipTrigger>
           )}
           {renamingTitle === null && activeThreadLinkOrigin ? (

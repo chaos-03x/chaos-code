@@ -1,16 +1,18 @@
 import type { BotId } from "@t3tools/contracts/botMcp";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { BotProactiveKind, BotProactiveSettingsView } from "@t3tools/contracts/rpc";
 import {
   botItemStatusLabel,
-  friendlyTimeZoneLabel,
-  humanizeBotSchedule,
+  humanizeBotScheduleLocalized,
+  localizedBotTimeZoneLabel,
 } from "@t3tools/client-runtime/bots";
-import { useGT } from "gt-react";
-import { CircleAlertIcon, InboxIcon, RefreshCwIcon } from "lucide-react";
+import { useGT, useLocale, useMessages } from "gt-react";
+import { CircleAlertIcon, InboxIcon, RefreshCwIcon, WorkflowIcon } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
 import { cn } from "~/lib/utils";
+import { useBotDraftDiscard, useBotDraftRegistration } from "../botDraftGuard";
 import { Alert, AlertDescription } from "../../ui/alert";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
@@ -22,6 +24,7 @@ import { Textarea } from "../../ui/textarea";
 import { ScheduleEditor, type ScheduleKind } from "./BotBackupImportPanel";
 import {
   botItemSummaryStatusToServer,
+  defaultAutomationTimeZone,
   effectiveBotTimeZone,
   useBotsStore,
   type BotsControllerState,
@@ -122,9 +125,11 @@ function picker(
 function ProactivePanel({
   controller,
   botId,
+  environmentId,
 }: {
   readonly controller: BotsControllerState;
   readonly botId: BotId;
+  readonly environmentId?: EnvironmentId | null | undefined;
 }) {
   const gt = useGT();
   const controllerSettings =
@@ -151,6 +156,32 @@ function ProactivePanel({
       ? controller.selectedBot
       : (controller.botRecords.find((record) => record.botId === botId) ?? null);
   const proactiveZone = effectiveBotTimeZone(bot);
+  const draftEnvironmentId = environmentId === undefined ? controller.environmentId : environmentId;
+  useBotDraftRegistration({
+    environmentId: draftEnvironmentId,
+    botId,
+    kind: "proactive",
+    dirty,
+  });
+  useBotDraftDiscard(draftEnvironmentId, botId, () => {
+    if (settings !== null) {
+      setLookEnabled(settings.lookAround.enabled);
+      setLookSchedule(settings.lookAround.schedule);
+      setLookFocus(settings.lookAround.focus);
+      setTidyEnabled(settings.tidyUp.enabled);
+      setTidySchedule(settings.tidyUp.schedule);
+    } else {
+      setLookEnabled(false);
+      setLookSchedule("0 9 * * *");
+      setLookFocus("");
+      setTidyEnabled(false);
+      setTidySchedule("0 3 * * *");
+    }
+    setDirty(false);
+    setError(null);
+    setNotice(null);
+    setConfirmingUndo(false);
+  });
   const [synced, setSynced] = useState<BotProactiveSettingsView | null>(settings);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads persisted proactive settings when the panel mounts
   useEffect(() => {
@@ -373,6 +404,36 @@ function automationSchedule(automation: BotAutomationView): string {
   );
 }
 
+interface AutomationFormValues {
+  readonly title: string;
+  readonly prompt: string;
+  readonly schedule: string;
+  readonly timeZone: string;
+  readonly delivery: string;
+}
+
+function defaultAutomationForm(timeZone: string): AutomationFormValues {
+  return { title: "", prompt: "", schedule: "0 9 * * *", timeZone, delivery: "" };
+}
+
+function automationFormValues(automation: BotAutomationView): AutomationFormValues {
+  return {
+    title: automation.name,
+    prompt: typeof automation.config.prompt === "string" ? automation.config.prompt : "",
+    schedule: automationSchedule(automation),
+    timeZone: automation.timeZone,
+    delivery:
+      automation.config.resultsTo === "none"
+        ? "none"
+        : typeof automation.config.deliveryChatId === "string" &&
+            automation.config.deliveryChatId.length > 0
+          ? automation.config.deliveryChatId
+          : automation.config.resultsTo === "chat"
+            ? "home"
+            : "",
+  };
+}
+
 function runStatusLabel(gt: ReturnType<typeof useGT>, status: string): string {
   if (status === "pending") return gt`Pending`;
   if (status === "dispatching" || status === "dispatched") return gt`Running`;
@@ -381,23 +442,225 @@ function runStatusLabel(gt: ReturnType<typeof useGT>, status: string): string {
   return status.startsWith("skipped") ? gt`Skipped` : gt`Needs attention`;
 }
 
-export function BotAutomationsPanel({
+function PrWatchSection({
   controller,
   botId,
+  environmentId,
 }: {
   readonly controller: BotsControllerState;
   readonly botId: BotId;
+  readonly environmentId?: EnvironmentId | null | undefined;
 }) {
   const gt = useGT();
+  const [repo, setRepo] = useState("");
+  const [branch, setBranch] = useState("");
+  const [event, setEvent] = useState("pr.changed");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const draftEnvironmentId = environmentId === undefined ? controller.environmentId : environmentId;
+  const draftDirty = repo.trim().length > 0 || branch.trim().length > 0;
+  useBotDraftRegistration({
+    environmentId: draftEnvironmentId,
+    botId,
+    kind: "pr-watch",
+    dirty: draftDirty,
+  });
+  useBotDraftDiscard(draftEnvironmentId, botId, () => {
+    setRepo("");
+    setBranch("");
+    setEvent("pr.changed");
+    setError(null);
+  });
+  const watches = controller.automations.filter(
+    (automation) =>
+      automation.eventSource === "github" ||
+      automation.schedule?.trim().toLowerCase() === "event:github",
+  );
+  const eventItems = [
+    { value: "pr.changed", label: gt`PR changes` },
+    { value: "pr.approved", label: gt`PR approved` },
+    { value: "ci.failed", label: gt`CI fails` },
+  ];
+  const addWatch = async () => {
+    const repository = repo.trim();
+    if (repository.length === 0 || busy !== null) return;
+    setBusy("add");
+    setError(null);
+    const prefix = branch.trim().length === 0 ? "" : ` on ${branch.trim()}`;
+    const result = await useBotsStore.getState().upsertAutomation(botId, {
+      title: gt`PR watch: ${{ repository }}`,
+      prompt: gt`Watch ${{ repository }}${{ prefix }} for ${{ event }} and report when something needs attention.`,
+      schedule: "event:github",
+      timeZone: defaultAutomationTimeZone(),
+      status: "active",
+    });
+    setBusy(null);
+    if (!result.ok) {
+      setError(result.error.message);
+      return;
+    }
+    setRepo("");
+    setBranch("");
+    void useBotsStore.getState().loadAutomations(botId);
+  };
+  const removeWatch = async (automationId: string) => {
+    if (busy !== null) return;
+    setBusy(`remove:${automationId}`);
+    setError(null);
+    const result = await useBotsStore
+      .getState()
+      .deleteAutomation(automationId, controller.selectedBot?.activeEpoch);
+    setBusy(null);
+    if (!result.ok) setError(result.error.message);
+  };
+  return (
+    <section
+      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+      data-testid="bot-pr-watches"
+    >
+      <div className="flex items-center gap-2">
+        <WorkflowIcon aria-hidden className="size-4 text-muted-foreground" />
+        <h2 className="font-medium text-sm">{gt`GitHub PR watch`}</h2>
+        <Badge size="sm" variant="secondary">
+          {gt`Event trigger`}
+        </Badge>
+      </div>
+      <p className="text-muted-foreground text-2xs">
+        {gt`Wake this Bot when a pull request changes, is approved, or CI fails.`}
+      </p>
+      {error === null ? null : (
+        <Alert variant="error" size="compact">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+      {watches.length === 0 ? (
+        <p className="text-muted-foreground text-xs">{gt`No watched repositories yet.`}</p>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {watches.map((watch) => (
+            <li
+              key={watch.automationId}
+              data-testid={`bot-pr-watch-${watch.automationId}`}
+              className="flex flex-wrap items-center gap-2 rounded-lg border border-border/80 bg-background/50 px-2.5 py-2 text-xs"
+            >
+              <span className="min-w-0 flex-1 truncate font-medium">{watch.name}</span>
+              <Button
+                type="button"
+                size="micro"
+                variant="ghost-destructive"
+                disabled={busy !== null}
+                data-testid={`bot-pr-watch-remove-${watch.automationId}`}
+                onClick={() => void removeWatch(watch.automationId)}
+              >
+                {gt`Remove`}
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="grid gap-2 sm:grid-cols-2">
+        <Input
+          size="compact"
+          value={repo}
+          disabled={busy !== null}
+          placeholder={gt`owner/repository`}
+          data-testid="bot-pr-watch-repo"
+          onChange={(event) => setRepo(event.currentTarget.value)}
+        />
+        <Input
+          size="compact"
+          value={branch}
+          disabled={busy !== null}
+          placeholder={gt`Branch or baseline (optional)`}
+          data-testid="bot-pr-watch-branch"
+          onChange={(event) => setBranch(event.currentTarget.value)}
+        />
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Select
+          items={eventItems}
+          value={event}
+          onValueChange={(value) => typeof value === "string" && setEvent(value)}
+        >
+          <SelectTrigger size="xs" data-testid="bot-pr-watch-event">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectPopup>
+            {eventItems.map((item) => (
+              <SelectItem key={item.value} value={item.value}>
+                {item.label}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+        <Button
+          type="button"
+          size="micro"
+          disabled={busy !== null || repo.trim().length === 0}
+          data-testid="bot-pr-watch-add"
+          onClick={() => void addWatch()}
+        >
+          <WorkflowIcon />
+          {gt`Add PR watch`}
+        </Button>
+      </div>
+    </section>
+  );
+}
+
+export function BotAutomationsPanel({
+  controller,
+  botId,
+  environmentId,
+}: {
+  readonly controller: BotsControllerState;
+  readonly botId: BotId;
+  readonly environmentId?: EnvironmentId | null | undefined;
+}) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const locale = useLocale();
   const defaultZone = effectiveBotTimeZone(controller.selectedBot);
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
   const [schedule, setSchedule] = useState("0 9 * * *");
   const [timeZone, setTimeZone] = useState(defaultZone);
   const [delivery, setDelivery] = useState("");
+  const [baseline, setBaseline] = useState<AutomationFormValues>(() =>
+    defaultAutomationForm(defaultZone),
+  );
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editorOpen, setEditorOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const draftEnvironmentId = environmentId === undefined ? controller.environmentId : environmentId;
+  const editorDirty =
+    editorOpen &&
+    (title !== baseline.title ||
+      prompt !== baseline.prompt ||
+      schedule !== baseline.schedule ||
+      timeZone !== baseline.timeZone ||
+      delivery !== baseline.delivery);
+  const resetForm = () => {
+    setEditingId(null);
+    setEditorOpen(false);
+    setTitle("");
+    setPrompt("");
+    setSchedule("0 9 * * *");
+    setTimeZone(defaultZone);
+    setDelivery("");
+    setBaseline(defaultAutomationForm(defaultZone));
+  };
+  useBotDraftRegistration({
+    environmentId: draftEnvironmentId,
+    botId,
+    kind: "automation",
+    dirty: editorDirty,
+  });
+  useBotDraftDiscard(draftEnvironmentId, botId, () => {
+    resetForm();
+    setError(null);
+  });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads persisted automations and runs from the environment RPC
   useEffect(() => {
@@ -412,30 +675,31 @@ export function BotAutomationsPanel({
     await action();
     setBusy(null);
   };
-  const resetForm = () => {
-    setEditingId(null);
-    setTitle("");
-    setPrompt("");
-    setSchedule("0 9 * * *");
-    setTimeZone(defaultZone);
-    setDelivery("");
+  const startNew = async () => {
+    if (busy !== null) return;
+    if (editorDirty && !(await confirmAction(gt`Discard unsaved automation changes?`))) return;
+    resetForm();
+    setError(null);
+    setEditorOpen(true);
   };
-  const startEditing = (automation: BotAutomationView) => {
+  const startEditing = async (automation: BotAutomationView) => {
+    if (busy !== null) return;
+    if (editorDirty && !(await confirmAction(gt`Discard unsaved automation changes?`))) return;
+    const next = automationFormValues(automation);
     setEditingId(automation.automationId);
-    setTitle(automation.name);
-    setPrompt(typeof automation.config.prompt === "string" ? automation.config.prompt : "");
-    setSchedule(automationSchedule(automation));
-    setTimeZone(automation.timeZone);
-    setDelivery(
-      automation.config.resultsTo === "none"
-        ? "none"
-        : typeof automation.config.deliveryChatId === "string" &&
-            automation.config.deliveryChatId.length > 0
-          ? automation.config.deliveryChatId
-          : automation.config.resultsTo === "chat"
-            ? "home"
-            : "",
-    );
+    setEditorOpen(true);
+    setTitle(next.title);
+    setPrompt(next.prompt);
+    setSchedule(next.schedule);
+    setTimeZone(next.timeZone);
+    setDelivery(next.delivery);
+    setBaseline(next);
+    setError(null);
+  };
+  const cancelEdit = async () => {
+    if (busy !== null) return;
+    if (editorDirty && !(await confirmAction(gt`Discard unsaved automation changes?`))) return;
+    resetForm();
     setError(null);
   };
   const submit = () => {
@@ -498,7 +762,6 @@ export function BotAutomationsPanel({
 
   return (
     <div className="flex flex-col gap-4">
-      <ProactivePanel controller={controller} botId={botId} />
       <section className={cardClass} data-testid="bot-automations-panel">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -507,17 +770,31 @@ export function BotAutomationsPanel({
               {controller.automations.length}
             </Badge>
           </div>
-          <Button
-            size="icon-xs"
-            variant="ghost-muted"
-            disabled={busy !== null}
-            onClick={() => {
-              void useBotsStore.getState().loadAutomations(botId);
-              void useBotsStore.getState().loadAutomationRuns({ botId, limit: 20 });
-            }}
-          >
-            <RefreshCwIcon />
-          </Button>
+          <div className="flex items-center gap-1">
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost-muted"
+              aria-label={gt`Refresh automations`}
+              disabled={busy !== null}
+              onClick={() => {
+                void useBotsStore.getState().loadAutomations(botId);
+                void useBotsStore.getState().loadAutomationRuns({ botId, limit: 20 });
+              }}
+            >
+              <RefreshCwIcon />
+            </Button>
+            <Button
+              type="button"
+              size="micro"
+              variant="default"
+              data-testid="bot-automation-new"
+              disabled={busy !== null}
+              onClick={() => void startNew()}
+            >
+              {gt`New automation`}
+            </Button>
+          </div>
         </div>
         {error === null ? null : (
           <Alert variant="error" size="compact">
@@ -525,14 +802,16 @@ export function BotAutomationsPanel({
           </Alert>
         )}
         {controller.automations.length === 0 ? (
-          <p className="text-muted-foreground text-sm">{gt`No automations yet.`}</p>
+          <p className="text-muted-foreground text-sm">
+            {gt`No automations yet. Create one to let this Bot work on a schedule or event.`}
+          </p>
         ) : (
-          <ul className="flex flex-col gap-2">
+          <ul className="flex flex-col gap-1.5">
             {controller.automations.map((automation) => (
               <li
                 key={automation.automationId}
                 data-testid={`bot-automation-${automation.automationId}`}
-                className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3"
+                className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-2.5"
               >
                 <div className="flex items-start gap-2">
                   <span className="min-w-0 flex-1 truncate font-medium text-sm">
@@ -550,91 +829,132 @@ export function BotAutomationsPanel({
                   data-testid={`bot-automation-schedule-label-${automation.automationId}`}
                   className="truncate text-2xs text-muted-foreground"
                 >
-                  {humanizeBotSchedule(automationSchedule(automation), automation.timeZone, {
-                    includeTimeZone: false,
-                  })}
-                  {friendlyTimeZoneLabel(automation.timeZone)
-                    ? ` · ${friendlyTimeZoneLabel(automation.timeZone)}`
+                  {humanizeBotScheduleLocalized(
+                    automationSchedule(automation),
+                    automation.timeZone,
+                    { includeTimeZone: false, resolve, locale },
+                  )}
+                  {localizedBotTimeZoneLabel(automation.timeZone, locale)
+                    ? ` · ${localizedBotTimeZoneLabel(automation.timeZone, locale)}`
                     : ""}
                 </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {btn(automation.enabled ? gt`Pause` : gt`Resume`, () => toggle(automation), {
-                    d: busy !== null,
-                  })}
-                  {btn(gt`Run now`, () => runNow(automation.automationId), {
-                    d: busy !== null,
-                  })}
-                  {btn(gt`Edit`, () => startEditing(automation), {
-                    v: "ghost-muted",
-                    d: busy !== null,
-                  })}
-                  <button
-                    key={`bot-automation-delete-${automation.automationId}`}
+                <div className="flex flex-wrap gap-1">
+                  <Button
                     type="button"
+                    size="micro"
+                    variant="outline"
+                    data-testid={`bot-automation-toggle-${automation.automationId}`}
                     disabled={busy !== null}
-                    className="inline-flex h-5 shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-sm border border-transparent px-1.5 font-medium text-xs text-destructive outline-none transition-colors hover:bg-accent hover:text-destructive focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-64"
+                    onClick={() => toggle(automation)}
+                  >
+                    {automation.enabled ? gt`Pause` : gt`Resume`}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="micro"
+                    variant="outline"
+                    data-testid={`bot-automation-run-${automation.automationId}`}
+                    disabled={busy !== null}
+                    onClick={() => runNow(automation.automationId)}
+                  >
+                    {gt`Run now`}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="micro"
+                    variant="ghost-muted"
+                    data-testid={`bot-automation-edit-${automation.automationId}`}
+                    disabled={busy !== null}
+                    onClick={() => void startEditing(automation)}
+                  >
+                    {gt`Edit`}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="micro"
+                    variant="ghost-destructive"
                     data-testid={`bot-automation-delete-${automation.automationId}`}
+                    disabled={busy !== null}
                     onClick={() => removeAutomation(automation)}
                   >
                     {gt`Delete`}
-                  </button>
+                  </Button>
                 </div>
               </li>
             ))}
           </ul>
         )}
-        <div className="flex flex-col gap-2 rounded-lg border border-dashed border-border p-3">
-          <span className="font-medium text-xs">
-            {editingId === null ? gt`New automation` : gt`Edit automation`}
-          </span>
-          {field(title, setTitle, { d: busy !== null, p: gt`Automation title` })}
-          <ScheduleEditor
-            key={editingId ?? "new"}
-            value={schedule}
-            timeZone={timeZone}
-            defaultTimeZone={defaultZone}
-            testIdPrefix="bot-automation-schedule"
-            disabled={busy !== null}
-            onChange={setSchedule}
-            onTimeZoneChange={setTimeZone}
-          />
-          {picker(deliveryItems, delivery, setDelivery)}
-          <Textarea
-            rows={2}
-            value={prompt}
-            disabled={busy !== null}
-            placeholder={gt`Prompt for the Bot`}
-            onChange={(event) => setPrompt(event.currentTarget.value)}
-          />
-          <div className="flex flex-wrap gap-2">
-            <Button
-              size="sm"
-              disabled={
-                busy !== null ||
-                title.trim().length === 0 ||
-                prompt.trim().length === 0 ||
-                schedule.trim().length === 0 ||
-                timeZone.trim().length === 0
-              }
-              onClick={submit}
-            >
-              {editingId === null ? gt`Create automation` : gt`Update automation`}
-            </Button>
-            {editingId === null ? null : btn(gt`Cancel`, resetForm, { d: busy !== null })}
+        {editorOpen ? (
+          <div
+            className="flex flex-col gap-2 rounded-lg border border-dashed border-border p-3"
+            data-testid="bot-automation-editor"
+          >
+            <span className="font-medium text-xs">
+              {editingId === null ? gt`New automation` : gt`Edit automation`}
+            </span>
+            {field(title, setTitle, {
+              d: busy !== null,
+              p: gt`Automation title`,
+              t: "bot-automation-title",
+            })}
+            <ScheduleEditor
+              key={editingId ?? "new"}
+              value={schedule}
+              timeZone={timeZone}
+              defaultTimeZone={defaultZone}
+              testIdPrefix="bot-automation-schedule"
+              disabled={busy !== null}
+              onChange={setSchedule}
+              onTimeZoneChange={setTimeZone}
+            />
+            {picker(deliveryItems, delivery, setDelivery)}
+            <Textarea
+              rows={2}
+              value={prompt}
+              disabled={busy !== null}
+              placeholder={gt`Prompt for the Bot`}
+              data-testid="bot-automation-prompt"
+              onChange={(event) => setPrompt(event.currentTarget.value)}
+            />
+            <div className="flex flex-wrap gap-1.5">
+              <Button
+                size="sm"
+                data-testid="bot-automation-submit"
+                disabled={
+                  busy !== null ||
+                  title.trim().length === 0 ||
+                  prompt.trim().length === 0 ||
+                  schedule.trim().length === 0 ||
+                  timeZone.trim().length === 0
+                }
+                onClick={submit}
+              >
+                {editingId === null ? gt`Create automation` : gt`Update automation`}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost-muted"
+                disabled={busy !== null}
+                onClick={() => void cancelEdit()}
+              >
+                {gt`Cancel`}
+              </Button>
+            </div>
           </div>
-        </div>
+        ) : null}
       </section>
-      <section className={cardClass} data-testid="bot-automation-runs">
-        <div className="flex items-center gap-2">
-          <h2 className="font-medium text-sm">{gt`Runs`}</h2>
+      <details className={cardClass} data-testid="bot-automation-runs">
+        <summary className="flex cursor-pointer list-none items-center gap-2 [&::-webkit-details-marker]:hidden">
+          <h2 className="font-medium text-sm">{gt`Run history`}</h2>
           <Badge size="sm" variant="secondary">
             {runs.length}
           </Badge>
-        </div>
+          <span className="ml-auto text-muted-foreground text-2xs">{gt`Show history`}</span>
+        </summary>
         {runs.length === 0 ? (
           <p className="text-muted-foreground text-xs">{gt`No runs recorded yet.`}</p>
         ) : (
-          <ul className="flex flex-col gap-2">
+          <ul className="flex flex-col gap-1.5">
             {runs.map((run) => {
               const cancellable =
                 run.status === "pending" ||
@@ -654,7 +974,7 @@ export function BotAutomationsPanel({
                 <li
                   key={run.runId}
                   data-testid={`bot-automation-run-${run.runId}`}
-                  className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs"
+                  className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 px-2.5 py-1.5 text-xs"
                 >
                   <span className="min-w-0 flex-1 truncate font-medium">{name}</span>
                   <Badge size="sm" variant="outline">
@@ -671,7 +991,9 @@ export function BotAutomationsPanel({
             })}
           </ul>
         )}
-      </section>
+      </details>
+      <PrWatchSection controller={controller} botId={botId} environmentId={draftEnvironmentId} />
+      <ProactivePanel controller={controller} botId={botId} environmentId={draftEnvironmentId} />
     </div>
   );
 }

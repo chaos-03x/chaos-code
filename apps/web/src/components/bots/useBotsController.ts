@@ -2909,6 +2909,7 @@ export type MemoryEditorAction =
     }
   | { readonly type: "load-failed"; readonly failure: BotFailureInfo }
   | { readonly type: "edited"; readonly content: string }
+  | { readonly type: "discard-edits" }
   | { readonly type: "save-started"; readonly clientRequestId: string }
   | {
       readonly type: "save-succeeded";
@@ -2971,6 +2972,15 @@ export function reduceMemoryEditorState(
         dirty: action.content !== state.loadedContent,
         pendingClientRequestId: null,
       };
+    case "discard-edits":
+      return {
+        ...state,
+        content: state.loadedContent,
+        dirty: false,
+        conflict: null,
+        error: null,
+        pendingClientRequestId: null,
+      };
     case "save-started":
       return {
         ...state,
@@ -3031,6 +3041,9 @@ function parseTemplate(template: {
   readonly skills: ReadonlyArray<string>;
   readonly connectors: ReadonlyArray<string>;
   readonly scheduleCount: number;
+  readonly firstChat?: string | undefined;
+  readonly schedules?: ReadonlyArray<{ readonly when: string; readonly what: string }> | undefined;
+  readonly needsSetup?: string | undefined;
 }): BotTemplateSummary | null {
   const category = normalizeTemplateCategory(template.category);
   if (category === null) return null;
@@ -3043,6 +3056,16 @@ function parseTemplate(template: {
     skills: [...template.skills],
     connectors: [...template.connectors],
     scheduleCount: template.scheduleCount,
+    ...(template.firstChat === undefined ? {} : { firstChat: template.firstChat }),
+    ...(template.schedules === undefined
+      ? {}
+      : {
+          schedules: template.schedules.map((schedule) => ({
+            when: schedule.when,
+            what: schedule.what,
+          })),
+        }),
+    ...(template.needsSetup === undefined ? {} : { needsSetup: template.needsSetup }),
   };
 }
 
@@ -3879,6 +3902,8 @@ export interface BotCreateFormInput {
 
 export type BotWorkspaceSection =
   | "general"
+  | "organization"
+  | "machine"
   | "memory"
   | "automations"
   | "connectors"
@@ -3900,7 +3925,7 @@ export interface HandoffFormInput {
   readonly targetChatId?: string | null;
 }
 
-export type BotSettingsDrawerTab = "memory" | "automations" | "connectors" | "machine" | "backup";
+export type BotSettingsDrawerTab = BotWorkspaceSection;
 
 export interface BotsUiState {
   readonly view: "projects" | "workers";
@@ -4216,8 +4241,11 @@ export function setBotRpcInvokerFactoryForTest(
   botRpcInvokerFactoryForTest = factory;
 }
 
-const defaultInvokerFor = (environmentId: EnvironmentId): BotRpcInvoker =>
+/** Resolves the invoker panels use, honoring the test factory without affecting direct default construction. */
+export const resolveBotRpcInvoker = (environmentId: EnvironmentId): BotRpcInvoker =>
   botRpcInvokerFactoryForTest?.(environmentId) ?? makeDefaultBotRpcInvoker(environmentId);
+
+const defaultInvokerFor = resolveBotRpcInvoker;
 
 const noEnvironmentFailure = (): { readonly ok: false; readonly error: BotFailureInfo } => ({
   ok: false,

@@ -61,6 +61,7 @@ import { useLogicalProjectEnvironments } from "../hooks/useLogicalProjectEnviron
 import { useStableCallback } from "../hooks/useStableCallback";
 import { useProjectScriptEditing } from "./chat/useProjectScriptEditing";
 import { useBotsStore } from "./bots/useBotsController";
+import { confirmDiscardBotDraft, hasNonProfileBotDraft } from "./bots/botDraftGuard";
 import {
   ThreadDetailsPanelHost,
   ThreadFilePreviewDialogHost,
@@ -3422,10 +3423,24 @@ export default function ChatView(props: ChatViewProps) {
   });
 
   const rightPanelTabsRef = useRef<RightPanelTabsHandle>(null);
+  const guardBotDraftThen = (action: () => void) => {
+    void (async () => {
+      const message = hasNonProfileBotDraft()
+        ? messages(msg("Discard unsaved Bot changes?"))
+        : messages(msg("Discard unsaved changes to this Bot's profile?"));
+      if (!(await confirmDiscardBotDraft(message))) return;
+      action();
+    })();
+  };
+  const guardedToggleRightPanelStable = useStableCallback(() => {
+    guardBotDraftThen(toggleRightPanelStable);
+  });
   const turnNavigationRef = useRef<TimelineTurnNavigation>(null);
   const closeActiveRightPanelSurfaceStable = useStableCallback(() => {
-    if (rightPanelTabsRef.current?.closeSelectedTabs()) return;
-    if (activeRightPanelSurface) closeRightPanelSurface(activeRightPanelSurface);
+    guardBotDraftThen(() => {
+      if (rightPanelTabsRef.current?.closeSelectedTabs()) return;
+      if (activeRightPanelSurface) closeRightPanelSurface(activeRightPanelSurface);
+    });
   });
 
   const findStepRef = useChatShortcuts({
@@ -3447,6 +3462,9 @@ export default function ChatView(props: ChatViewProps) {
       ...terminalShortcuts,
       ...rightPanelShortcuts,
       ...threadLifecycleShortcuts,
+      "rightPanel.toggle": () => {
+        guardedToggleRightPanelStable();
+      },
       "rightPanel.close": ({ event }) => {
         if (!activeRightPanelSurface) return false;
         if (!event.repeat) closeActiveRightPanelSurfaceStable();
@@ -3525,7 +3543,7 @@ export default function ChatView(props: ChatViewProps) {
   useEffect(() => {
     if (embedded || backgroundThread || poppedOut) return;
     return window.desktopBridge?.onMenuAction((action) => {
-      if (action === "rightPanel.toggle") toggleRightPanelStable();
+      if (action === "rightPanel.toggle") guardedToggleRightPanelStable();
       else if (action === "rightPanel.toggleMaximized") toggleRightPanelMaximizedStable();
       else if (action === "rightPanel.close") closeActiveRightPanelSurfaceStable();
       else if (action === "thread.copyReference" && !isCommandPaletteOpen()) {
@@ -3536,7 +3554,7 @@ export default function ChatView(props: ChatViewProps) {
     embedded,
     backgroundThread,
     poppedOut,
-    toggleRightPanelStable,
+    guardedToggleRightPanelStable,
     toggleRightPanelMaximizedStable,
     closeActiveRightPanelSurfaceStable,
     copyActiveThreadReferenceStable,
@@ -4188,7 +4206,7 @@ export default function ChatView(props: ChatViewProps) {
     rightPanelShortcutLabel: shortcutLabelForCommand(keybindings, "rightPanel.toggle"),
     onToggleTerminal: toggleTerminalVisibilityStable,
     onToggleThreadPanel: toggleThreadPanelStable,
-    onToggleRightPanel: toggleRightPanelStable,
+    onToggleRightPanel: guardedToggleRightPanelStable,
   } satisfies PanelLayoutControlsProps;
   const rightPanelMaximizeShortcutLabel = shortcutLabelForCommand(
     keybindings,
@@ -4983,7 +5001,7 @@ export default function ChatView(props: ChatViewProps) {
             settings.sharedPanelWidth ? undefined : `t3code:preview-panel-width:${activeThreadKey}`
           }
           sheetAnimationDurationMs={panelAnimationsActive ? panelAnimationDurationMs : 0}
-          onCloseSheet={closePreviewPanelStable}
+          onCloseSheet={() => guardBotDraftThen(closePreviewPanelStable)}
           open={rightPanelOpen}
           keybindings={keybindings}
           getShortcutContext={getShortcutContextStable}
@@ -5006,10 +5024,17 @@ export default function ChatView(props: ChatViewProps) {
           activeSurfaceId={renderedRightPanelSurface?.id ?? null}
           pendingSurfaceIds={pendingFileSurfaceIds}
           terminalLabelsById={activeTerminalLabelsById}
-          onActivate={activateRightPanelSurfaceStable}
+          onActivate={(surface) => {
+            if (surface.id === (renderedRightPanelSurface?.id ?? null)) return;
+            guardBotDraftThen(() => activateRightPanelSurfaceStable(surface));
+          }}
           onKeepFile={keepFileSurfaceStable}
-          onCloseSurface={closeRightPanelSurfaceStable}
-          onCloseSelectedSurfaces={closeSelectedRightPanelSurfaces}
+          onCloseSurface={(surface) =>
+            guardBotDraftThen(() => closeRightPanelSurfaceStable(surface))
+          }
+          onCloseSelectedSurfaces={(surfaces) =>
+            guardBotDraftThen(() => closeSelectedRightPanelSurfaces(surfaces))
+          }
           onOpenInMainView={openSurfaceInMainView}
           onRenameDevice={(surfaceId, title) => {
             if (activeThreadRef)
@@ -5022,22 +5047,32 @@ export default function ChatView(props: ChatViewProps) {
                   messages(msg({ context: "a simulator or emulator" })`Device`),
                 );
           }}
-          onCloseOtherSurfaces={closeOtherRightPanelSurfacesStable}
-          onCloseSurfacesToRight={closeRightPanelSurfacesToRightStable}
-          onCloseAllSurfaces={closeAllRightPanelSurfacesStable}
+          onCloseOtherSurfaces={(surface) =>
+            guardBotDraftThen(() => closeOtherRightPanelSurfacesStable(surface))
+          }
+          onCloseSurfacesToRight={(surface) =>
+            guardBotDraftThen(() => closeRightPanelSurfacesToRightStable(surface))
+          }
+          onCloseAllSurfaces={() => guardBotDraftThen(closeAllRightPanelSurfacesStable)}
           onMoveSurfaces={moveRightPanelSurfacesStable}
           onCopyFilePath={copyRightPanelFilePathStable}
-          onAddBrowser={() => createBrowserSurface()}
-          onAddBrowserInProfile={createBrowserSurfaceStable}
-          onDuplicateBrowser={duplicateBrowserSurfaceStable}
-          onAddTerminal={addTerminalSurfaceStable}
-          onAddDiff={addDiffSurfaceStable}
-          onAddFiles={addFilesSurfaceStable}
-          onAddPullRequest={addPullRequestSurfaceStable}
-          onAddPullRequests={addPullRequestsSurfaceStable}
-          onAddDevice={addDeviceSurfaceStable}
-          onAddSubagents={isServerThread ? addSubagentsSurfaceStable : undefined}
-          onAddSideChat={sideChatsOffered ? openSideChatStable : undefined}
+          onAddBrowser={() => guardBotDraftThen(() => createBrowserSurface())}
+          onAddBrowserInProfile={(profileId) =>
+            guardBotDraftThen(() => createBrowserSurfaceStable(profileId))
+          }
+          onDuplicateBrowser={(surface) =>
+            guardBotDraftThen(() => duplicateBrowserSurfaceStable(surface))
+          }
+          onAddTerminal={() => guardBotDraftThen(addTerminalSurfaceStable)}
+          onAddDiff={() => guardBotDraftThen(addDiffSurfaceStable)}
+          onAddFiles={() => guardBotDraftThen(addFilesSurfaceStable)}
+          onAddPullRequest={() => guardBotDraftThen(addPullRequestSurfaceStable)}
+          onAddPullRequests={() => guardBotDraftThen(addPullRequestsSurfaceStable)}
+          onAddDevice={() => guardBotDraftThen(addDeviceSurfaceStable)}
+          onAddSubagents={
+            isServerThread ? () => guardBotDraftThen(addSubagentsSurfaceStable) : undefined
+          }
+          onAddSideChat={sideChatsOffered ? () => guardBotDraftThen(openSideChatStable) : undefined}
           browserAvailable={canOperatePreview && browserAvailable}
           terminalAvailable={activeProject !== null && canOperateTerminal}
           diffAvailable={diffAvailable}

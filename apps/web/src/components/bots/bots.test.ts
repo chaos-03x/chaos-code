@@ -51,7 +51,7 @@ import {
   schedulePresetToCron,
   sortBotsForHeader,
 } from "@t3tools/client-runtime/bots";
-import { act, createElement } from "react";
+import { act, createElement, Fragment } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -59,8 +59,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { OwnerWindowContext } from "../../lib/ownerWindow";
 import { useRightPanelStore } from "../../rightPanelStore";
 import { environmentSession } from "../../state/session";
+import { ConfirmDialogHost } from "../ConfirmDialogHost";
 import { PortalContainerContext } from "../ui/portal-container";
 import { BotCreateDialog, type BotCreateSubmitInput } from "./BotCreateDialog";
+import { submitBotCreateOnce } from "./botCreateFlow";
+import {
+  clearBotProfileDraftDirty,
+  confirmDiscardBotDraft,
+  isBotProfileDraftDirty,
+} from "./botDraftGuard";
 import { BotHomePanel, botHomeSelectionTarget, safeSuggestionLink } from "./BotHomePanel";
 import {
   BotMascot,
@@ -4561,7 +4568,7 @@ describe("desktop Bot R3 race and calmness regressions", () => {
       onDelete: noop,
       onReload: async () => {},
     };
-    const renderSection = (activeSection: "general" | "memory"): string => {
+    const renderSection = (activeSection: "general" | "memory" | "machine"): string => {
       const session = {
         authenticated: true,
         permissions: [AuthOrchestrationOperateScope],
@@ -4595,12 +4602,18 @@ describe("desktop Bot R3 race and calmness regressions", () => {
     const general = renderSection("general");
     expect(count(general, "bot-general-panel")).toBe(1);
     expect(count(general, "bot-memory-panel")).toBe(0);
-    expect(count(general, "bot-home-authority-panel")).toBe(1);
+    expect(count(general, "bot-home-authority-panel")).toBe(0);
 
     const memory = renderSection("memory");
     expect(count(memory, "bot-memory-panel")).toBe(1);
     expect(count(memory, "bot-general-panel")).toBe(0);
-    expect(count(memory, "bot-home-authority-panel")).toBe(1);
+    expect(count(memory, "bot-home-authority-panel")).toBe(0);
+
+    const machine = renderSection("machine");
+    expect(count(machine, "bot-machine-section")).toBe(1);
+    expect(count(machine, "bot-general-panel")).toBe(0);
+    expect(count(machine, "bot-home-authority-panel")).toBe(1);
+    expect(count(machine, "bot-diagnostics")).toBe(1);
 
     const otherKeys = Object.values(botWorkspacePanelKeys(OTHER_BOT_ID));
     expect(new Set(otherKeys).size).toBe(otherKeys.length);
@@ -5396,13 +5409,9 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(html).not.toContain("America/Los_Angeles");
     expect(html).not.toContain("0 18 * * 1,3,5");
     expect(html).toContain('data-testid="bot-automation-schedule-label-auto-1"');
-    expect(html).toContain('data-testid="bot-automation-schedule-preset-daily"');
-    expect(html).toContain('data-testid="bot-automation-schedule-preset-weekdays"');
-    expect(html).toContain('data-testid="bot-automation-schedule-preset-weekly"');
-    expect(html).toContain('data-testid="bot-automation-schedule-preset-hourly"');
-    expect(html).toContain('data-testid="bot-automation-schedule-preset-event"');
-    expect(html).toContain('data-testid="bot-automation-schedule-preset-once"');
-    expect(html).toContain('data-testid="bot-automation-schedule-advanced"');
+    expect(html).toContain('data-testid="bot-automation-new"');
+    expect(html).not.toContain('data-testid="bot-automation-editor"');
+    expect(html).toContain('data-testid="bot-automation-runs"');
     expect(html).toContain("<details");
     expect(html).toContain('data-testid="bot-proactive-panel"');
     expect(html).toContain('data-testid="bot-proactive-look-now"');
@@ -5432,13 +5441,8 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     );
     expect(focusedHtml).toContain("Every day at 9:00 AM PT");
     expect(focusedHtml).toContain("Every day at 3:00 AM PT");
-    expect(focusedHtml).toContain('data-testid="bot-automation-schedule-timezone"');
-    expect(
-      focusedHtml.replace(
-        /<input[^>]*data-testid="bot-automation-schedule-timezone"[^>]*\/>/gu,
-        "",
-      ),
-    ).not.toContain("America/Los_Angeles");
+    expect(focusedHtml).toContain('data-testid="bot-automation-new"');
+    expect(focusedHtml).not.toContain("America/Los_Angeles");
     expect(effectiveBotTimeZone(botRecord({ timeZone: "America/Los_Angeles" }))).toBe(
       "America/Los_Angeles",
     );
@@ -5925,14 +5929,12 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(panelHtml).toContain('data-testid="bot-connectors-panel"');
     expect(panelHtml).toContain('data-testid="bot-connector-tg-1"');
     expect(panelHtml).toContain("Telegram Bot");
-    expect(panelHtml).toContain('data-testid="bot-connector-token"');
-    expect(panelHtml).toContain('type="password"');
-    expect(panelHtml).toContain('autoComplete="off"');
-    expect(panelHtml).toContain("Create a bot with @BotFather and paste its token here.");
-    expect(panelHtml).toContain('data-testid="bot-connector-advanced"');
-    expect(panelHtml).toContain("Short label used in the webhook URL path.");
-    expect(panelHtml).toContain('placeholder="my-lark-bot"');
-    expect(panelHtml).toContain('data-testid="bot-connector-reset"');
+    expect(panelHtml).toContain('data-testid="bot-connector-apps"');
+    expect(panelHtml).toContain('data-testid="bot-connector-app-telegram"');
+    expect(panelHtml).toContain('data-testid="bot-connector-app-lark"');
+    expect(panelHtml).toContain('data-testid="bot-connector-add-telegram"');
+    expect(panelHtml).toContain('data-testid="bot-connector-add-lark"');
+    expect(panelHtml).not.toContain('data-testid="bot-pr-watches"');
     expect(panelHtml).not.toContain("&lt;accountId&gt;");
     expect(panelHtml).not.toContain("write-only-secret-token");
     expect(panelHtml).not.toContain("bad-secret-token");
@@ -5961,16 +5963,24 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(
       layout.folders.map((group) => [group.folder.folderId, group.bots.map((bot) => bot.id)]),
     ).toEqual([
-      ["folder-1", [OTHER_BOT_ID, BOT_ID]],
+      ["folder-1", [BOT_ID]],
       ["folder-2", []],
     ]);
-    expect(layout.folders[0]?.bots).toHaveLength(2);
+    expect(layout.folders[0]?.bots).toHaveLength(1);
     expect(layout.ungrouped.map((bot) => bot.id)).toEqual([THIRD_BOT_ID]);
 
     const searched = groupBotsForHeader(bots, folders, "alpha");
     expect(searched.pinned).toEqual([]);
     expect(searched.folders[0]?.bots.map((bot) => bot.id)).toEqual([BOT_ID]);
     expect(searched.ungrouped).toEqual([]);
+
+    const searchedByChat = groupBotsForHeader(
+      bots,
+      folders,
+      "release notes",
+      new Map([[String(BOT_ID), "Release notes"]]),
+    );
+    expect(searchedByChat.folders[0]?.bots.map((bot) => bot.id)).toEqual([BOT_ID]);
 
     const baseTopBarProps = {
       activeBotId: null,
@@ -5996,13 +6006,17 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
       createElement(BotTopBar, { ...baseTopBarProps, bots, folders }),
     );
     expect(groupedHtml).toContain('data-testid="bots-chips"');
-    expect(groupedHtml).toContain('data-testid="bot-folder-pill-all"');
-    expect(groupedHtml).toContain('data-testid="bot-folder-pill-folder-1"');
-    expect(groupedHtml).toContain('data-testid="bot-folder-pill-folder-2"');
+    expect(groupedHtml).toContain('data-testid="bot-list-search"');
+    expect(groupedHtml).toContain('data-testid="bot-group-pinned"');
+    expect(groupedHtml).toContain('data-testid="bot-folder-group-folder-1"');
+    expect(groupedHtml).toContain('data-testid="bot-folder-group-folder-2"');
+    expect(groupedHtml).toContain('data-testid="bot-folder-toggle-folder-1"');
     expect(groupedHtml).toContain('data-testid="bots-dock-create"');
     expect(groupedHtml).toContain('data-testid="bot-chip-bot-2"');
     expect(groupedHtml).toContain('data-testid="bot-chip-bot-1"');
     expect(groupedHtml).toContain('data-testid="bot-chip-bot-3"');
+    expect(groupedHtml).toContain('data-testid="bot-chat-label-bot-1"');
+    expect(groupedHtml).toContain("Home chat");
     expect(groupedHtml.match(/data-testid="bot-chip-bot-2"/g)?.length).toBe(1);
     expect(groupedHtml).toContain('role="img"');
     expect(groupedHtml).toContain('aria-label="1 working"');
@@ -6014,7 +6028,7 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
         folders: [folderFixture({ collapsed: true })],
       }),
     );
-    expect(collapsedHtml).toContain('data-testid="bot-folder-pill-folder-1"');
+    expect(collapsedHtml).toContain('data-testid="bot-folder-group-folder-1"');
     expect(collapsedHtml).toContain('data-testid="bot-folder-toggle-folder-1"');
     expect(collapsedHtml).not.toContain('data-testid="bot-chip-bot-1"');
     expect(collapsedHtml).toContain('data-testid="bot-chip-bot-2"');
@@ -6023,7 +6037,7 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
       createElement(BotTopBar, { ...baseTopBarProps, bots, folders: [] }),
     );
     expect(compactHtml).toContain('data-testid="bots-chips"');
-    expect(compactHtml).not.toContain('data-testid="bot-folder-pill-folder-1"');
+    expect(compactHtml).not.toContain('data-testid="bot-folder-group-folder-1"');
 
     const folderInputs: unknown[] = [];
     const deleteInputs: unknown[] = [];
@@ -6151,12 +6165,9 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(html).toContain("Every 2 hours");
     expect(html).not.toContain("One-shot");
 
-    // Regular automations still offer event and one-shot presets and an editable time zone.
-    for (const kind of ["daily", "weekdays", "weekly", "hourly", "event", "once", "custom"]) {
-      expect(html).toContain(`data-testid="bot-automation-schedule-preset-${kind}"`);
-    }
-    expect(html).toContain('data-testid="bot-automation-schedule-timezone"');
-    expect(html).toContain('data-testid="bot-automation-schedule-custom"');
+    // Regular automations are list-first: the editor opens on demand.
+    expect(html).toContain('data-testid="bot-automation-new"');
+    expect(html).not.toContain('data-testid="bot-automation-editor"');
 
     // Recurring presets round-trip through the shared helpers the controls use.
     const presets = [
@@ -6470,7 +6481,7 @@ describe("desktop Bot settings drawer and modular panels", () => {
     }
   };
 
-  it("renders the 580px drawer with five underline tabs and every settings panel", () => {
+  it("renders inline settings with every section and no scrim overlay", () => {
     const controller: BotsControllerState = {
       ...createInitialBotsControllerState(),
       environmentId: ENVIRONMENT_ID,
@@ -6482,27 +6493,6 @@ describe("desktop Bot settings drawer and modular panels", () => {
       connectors: [],
       groups: [],
       customTemplates: [],
-      homeWriteIntents: [
-        {
-          intentId: "intent-pending",
-          botId: BOT_ID,
-          path: "MEMORY.md",
-          baseVersion: 2,
-          content: "pending memory",
-          clientRequestId: "req-pending",
-          status: "pending",
-          source: "mcp",
-          attemptCount: 1,
-          conflictReason: null,
-          lastError: null,
-          committedRevision: null,
-          executionEnvironmentId: ENVIRONMENT_ID,
-          executionEpoch: 1,
-          createdAt: T0,
-          updatedAt: T0,
-          committedAt: null,
-        },
-      ],
     };
     useBotsStore.setState({
       controller,
@@ -6513,26 +6503,32 @@ describe("desktop Bot settings drawer and modular panels", () => {
       },
     });
     const memoryHtml = renderWithSession(createElement(BotSettingsDrawer));
-    expect(memoryHtml).toContain("w-[min(580px,100vw)]");
-    expect(memoryHtml).toContain('data-width="580"');
-    expect(memoryHtml).toContain("bm-mascot");
-    expect(memoryHtml).toContain('data-testid="bot-settings-drawer-close"');
-    expect(memoryHtml).toContain('data-testid="bot-settings-tab-memory"');
-    expect(memoryHtml).toContain('data-testid="bot-settings-tab-automations"');
-    expect(memoryHtml).toContain('data-testid="bot-settings-tab-connectors"');
-    expect(memoryHtml).toContain('data-testid="bot-settings-tab-machine"');
-    expect(memoryHtml).toContain('data-testid="bot-settings-tab-backup"');
-    expect(memoryHtml).toContain("Memory &amp; SOUL");
-    expect(memoryHtml).toContain('data-testid="bot-settings-tab-machine"');
-    expect(memoryHtml).toContain(">Machine</button>");
-    expect(memoryHtml).toContain("Backup &amp; Templates");
+    expect(memoryHtml).toContain('data-testid="bot-settings-drawer"');
+    expect(memoryHtml).not.toContain("bot-settings-scrim");
+    expect(memoryHtml).not.toContain("aria-modal");
+    for (const section of [
+      "general",
+      "organization",
+      "machine",
+      "memory",
+      "automations",
+      "connectors",
+      "groups",
+      "backup",
+    ] as const) {
+      expect(memoryHtml).toContain(`data-testid="bot-settings-tab-${section}"`);
+    }
     expect(memoryHtml).toContain('data-testid="bot-settings-body-memory"');
     expect(memoryHtml).toContain('data-testid="bot-memory-panel"');
-    expect(memoryHtml).toContain("memory/archive.md");
-    expect(memoryHtml).toContain('data-testid="bot-home-write-intents"');
-    expect(memoryHtml).toContain("Refresh from Home");
 
-    const tabs = ["automations", "connectors", "machine", "backup"] as const;
+    const tabs = [
+      "general",
+      "organization",
+      "machine",
+      "automations",
+      "connectors",
+      "backup",
+    ] as const;
     for (const tab of tabs) {
       useBotsStore.setState((state) => ({
         ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: tab },
@@ -6541,16 +6537,24 @@ describe("desktop Bot settings drawer and modular panels", () => {
       expect(html).toContain(`data-testid="bot-settings-body-${tab}"`);
     }
     useBotsStore.setState((state) => ({
+      ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "general" },
+    }));
+    expect(renderWithSession(createElement(BotSettingsDrawer))).toContain(
+      'data-testid="bot-general-panel"',
+    );
+    useBotsStore.setState((state) => ({
+      ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "organization" },
+    }));
+    expect(renderWithSession(createElement(BotSettingsDrawer))).toContain(
+      'data-testid="bot-folders-panel"',
+    );
+    useBotsStore.setState((state) => ({
       ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "machine" },
     }));
     const machineHtml = renderWithSession(createElement(BotSettingsDrawer));
-    expect(machineHtml).toContain('data-testid="bot-general-panel"');
-    expect(machineHtml).toContain('data-testid="bot-machine-panel"');
+    expect(machineHtml).toContain('data-testid="bot-machine-section"');
     expect(machineHtml).toContain('data-testid="bot-home-authority-panel"');
     expect(machineHtml).toContain('data-testid="bot-diagnostics"');
-    expect(machineHtml.match(/data-testid="bot-general-mascot-shape-/g) ?? []).toHaveLength(7);
-    expect(machineHtml.match(/data-testid="bot-general-mascot-glaze-/g) ?? []).toHaveLength(8);
-
     useBotsStore.setState((state) => ({
       ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "backup" },
     }));
@@ -6560,15 +6564,15 @@ describe("desktop Bot settings drawer and modular panels", () => {
     useBotsStore.setState((state) => ({
       ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "connectors" },
     }));
-    expect(renderWithSession(createElement(BotSettingsDrawer))).toContain(
-      'data-testid="bot-pr-watches"',
-    );
+    const connectorsHtml = renderWithSession(createElement(BotSettingsDrawer));
+    expect(connectorsHtml).toContain('data-testid="bot-connector-apps"');
+    expect(connectorsHtml).not.toContain('data-testid="bot-pr-watches"');
     useBotsStore.setState((state) => ({
       ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "automations" },
     }));
-    expect(renderWithSession(createElement(BotSettingsDrawer))).toContain(
-      'data-testid="bot-automation-runs"',
-    );
+    const automationsHtml = renderWithSession(createElement(BotSettingsDrawer));
+    expect(automationsHtml).toContain('data-testid="bot-automation-runs"');
+    expect(automationsHtml).toContain('data-testid="bot-pr-watches"');
   });
 
   it("renders cross-machine members, overlapping ceramic avatars, mentions and a user-only composer", () => {
@@ -6675,9 +6679,9 @@ describe("desktop Bot settings drawer and modular panels", () => {
     expect(html).toContain('data-testid="bot-automation-run-cancel-run-active"');
     expect(html).not.toContain('data-testid="bot-automation-run-cancel-run-done"');
     expect(html).toContain('data-testid="bot-automation-delete-auto-1"');
-    expect(html).toContain("Monthly");
-    expect(html).toContain("Cron");
-    expect(html).toContain('data-testid="bot-automation-schedule-timezone-friendly"');
+    expect(html).toContain('data-testid="bot-automation-new"');
+    expect(html).toContain('data-testid="bot-pr-watches"');
+    expect(html).not.toContain('data-testid="bot-automation-editor"');
   });
 
   it("renders selective import items and personal templates in the backup panel", () => {
@@ -7185,7 +7189,7 @@ describe("Bot pop-out window behavior", () => {
     expect(mascotClass()).not.toContain("bm-mascot--blinking");
   });
 
-  it("listens for Escape on the owner window and portals the drawer into its container", async () => {
+  it("renders settings inline without a modal scrim or portal", async () => {
     const base = createInitialBotsControllerState();
     useBotsStore.setState({
       controller: {
@@ -7219,20 +7223,14 @@ describe("Bot pop-out window behavior", () => {
       ),
     );
 
-    expect(portalTarget.querySelector('[data-testid="bot-settings-scrim"]')).not.toBeNull();
-    expect(portalTarget.querySelector('[data-testid="bot-settings-drawer"]')).not.toBeNull();
-    expect(reactRoot.querySelector('[data-testid="bot-settings-drawer"]')).toBeNull();
-
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-    });
-    expect(useBotsStore.getState().ui.settingsDrawerOpen).toBe(true);
+    expect(portalTarget.querySelector('[data-testid="bot-settings-scrim"]')).toBeNull();
+    expect(reactRoot.querySelector('[data-testid="bot-settings-drawer"]')).not.toBeNull();
+    expect(portalTarget.querySelector('[data-testid="bot-settings-drawer"]')).toBeNull();
 
     await act(async () => {
       ownerWindow.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     });
-    expect(useBotsStore.getState().ui.settingsDrawerOpen).toBe(false);
-    expect(portalTarget.querySelector('[data-testid="bot-settings-drawer"]')).toBeNull();
+    expect(useBotsStore.getState().ui.settingsDrawerOpen).toBe(true);
   });
 });
 
@@ -7610,8 +7608,10 @@ describe("Bot Home declutter layout and interactions", () => {
       expect(groupRow?.textContent).toContain("Release Room");
       await act(async () => {
         groupRow?.click();
+        await Promise.resolve();
       });
-      expect(useBotsStore.getState().ui.workspaceOpen).toBe(true);
+      expect(useBotsStore.getState().ui.workspaceOpen).toBe(false);
+      expect(panelRoot.querySelector('[data-testid="bot-settings-body-groups"]')).not.toBeNull();
     });
   });
 });
@@ -7663,17 +7663,6 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
   const clickSelector = async (selector: string): Promise<HTMLButtonElement> => {
     const element = document.querySelector<HTMLButtonElement>(selector);
     expect(element).not.toBeNull();
-    await act(async () => {
-      element?.click();
-    });
-    return element!;
-  };
-
-  const clickButtonWithText = async (text: string): Promise<HTMLButtonElement> => {
-    const element = [...document.querySelectorAll<HTMLButtonElement>("button")].find(
-      (button) => button.textContent?.trim() === text,
-    );
-    expect(element).not.toBeUndefined();
     await act(async () => {
       element?.click();
     });
@@ -7969,7 +7958,9 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
         }),
       ),
     );
+    await clickSelector('[data-testid="bot-create-mode-templates"]');
     await clickSelector('[data-testid="bot-create-template-tpl-plush"]');
+    await clickSelector('[data-testid="bot-create-use-template"]');
     await clickSelector('[data-testid="bot-create-mascot-toggle"]');
     const preset = document.querySelector<HTMLButtonElement>(
       '[data-testid="bot-mascot-preset-star-c"]',
@@ -8053,7 +8044,9 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     expect(document.querySelector("#bot-create-timezone")).toBeNull();
     expect(document.querySelector('[data-testid="bot-create-timezone"]')).toBeNull();
 
+    await clickSelector('[data-testid="bot-create-mode-templates"]');
     await clickSelector('[data-testid="bot-create-template-tpl-plain"]');
+    await clickSelector('[data-testid="bot-create-use-template"]');
     await clickSelector('[data-testid="bot-create-submit"]');
     await act(async () => {
       await Promise.resolve();
@@ -8144,7 +8137,7 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     const nameInput = document.querySelector<HTMLInputElement>("#bot-general-name");
     expect(nameInput).not.toBeNull();
     await setInputValue(nameInput!, "Renamed Alpha");
-    await clickButtonWithText("Save details");
+    await clickSelector('[data-testid="bot-general-save"]');
     await act(async () => {
       await drain();
     });
@@ -8176,7 +8169,7 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
         .querySelector('[data-testid="bot-general-mascot-material-ceramic"]')
         ?.getAttribute("aria-pressed"),
     ).toBe("false");
-    await clickButtonWithText("Save details");
+    await clickSelector('[data-testid="bot-general-save"]');
     await act(async () => {
       await drain();
     });
@@ -8433,7 +8426,9 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
         }),
       ),
     );
+    await clickSelector('[data-testid="bot-create-mode-templates"]');
     await clickSelector('[data-testid="bot-create-template-tpl-plush"]');
+    await clickSelector('[data-testid="bot-create-use-template"]');
     await clickSelector('[data-testid="bot-create-mascot-toggle"]');
     await clickSelector('[data-testid="bot-create-mascot-material-plush"]');
     await clickSelector('[data-testid="bot-create-mascot-shape-bear"]');
@@ -8489,7 +8484,9 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     expect(
       document.querySelector('[data-testid="bot-create-execution-bar"]')?.textContent,
     ).not.toContain("Alpha");
+    await clickSelector('[data-testid="bot-create-mode-templates"]');
     await clickSelector('[data-testid="bot-create-template-tpl-plush"]');
+    await clickSelector('[data-testid="bot-create-use-template"]');
     await clickSelector('[data-testid="bot-create-project-project-1"]');
     await clickSelector('[data-testid="bot-create-project-project-2"]');
     expect(
@@ -8570,7 +8567,7 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     await clickSelector('[data-testid="bot-general-mascot-material-plush"]');
     await clickSelector('[data-testid="bot-general-mascot-shape-bear"]');
     await clickSelector('[data-testid="bot-general-mascot-glaze-obsidian"]');
-    await clickButtonWithText("Save details");
+    await clickSelector('[data-testid="bot-general-save"]');
     await act(async () => {
       await drain();
     });
@@ -10072,13 +10069,10 @@ describe("desktop Bot helium visual audit fixes", () => {
     expect(html).toContain("dev");
     expect(html).toContain("break-all");
     expect(html).toContain(String(TARGET_ENVIRONMENT_ID));
-    const savePurposeStart = html.indexOf(">Save purpose<");
-    expect(savePurposeStart).toBeGreaterThan(-1);
-    const savePurposeWrapper = html.lastIndexOf('<div class="self-start">', savePurposeStart);
-    expect(savePurposeWrapper).toBeGreaterThan(-1);
-    const savePurposeMarkup = html.slice(savePurposeWrapper, savePurposeStart);
-    expect(savePurposeMarkup).toContain("<button");
-    expect(savePurposeMarkup).not.toContain("</div>");
+    expect(html).toContain('data-testid="bot-general-save"');
+    expect(html).toContain("Save changes");
+    expect(html).not.toContain(">Save purpose<");
+    expect(html).not.toContain(">Save details<");
 
     const undeliveredStart = html.indexOf('data-testid="bot-undelivered-outcome-1"');
     expect(undeliveredStart).toBeGreaterThan(-1);
@@ -10113,7 +10107,6 @@ describe("desktop Bot helium visual audit fixes", () => {
     expect(tidyNowTag).not.toMatch(/\sdisabled(?:=|\s|>)/);
     const deleteTag = tagFor(html, "bot-automation-delete-auto-1");
     expect(deleteTag).toContain("text-destructive");
-    expect(deleteTag).toContain("hover:text-destructive");
 
     const enabledHtml = renderToStaticMarkup(
       createElement(AutomationsPanel, {
@@ -10660,5 +10653,1168 @@ describe("known Bot thread cache wiring", () => {
     expect(
       isKnownBotThread(getKnownBotThreadsSnapshot(), String(ENVIRONMENT_ID), String(sideThreadId)),
     ).toBe(false);
+  });
+});
+
+describe("desktop Bot batch 2 UX flows", () => {
+  const noop = () => {};
+  const roots: Array<ReturnType<typeof createRoot>> = [];
+  const elements: HTMLElement[] = [];
+
+  const mount = async (element: ReturnType<typeof createElement>): Promise<HTMLElement> => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    elements.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(element);
+    });
+    return container;
+  };
+
+  const click = async (selector: string): Promise<HTMLButtonElement> => {
+    const element = document.querySelector<HTMLButtonElement>(selector);
+    expect(element).not.toBeNull();
+    await act(async () => {
+      element?.click();
+    });
+    return element!;
+  };
+
+  const setInputElement = async (
+    input: HTMLInputElement | HTMLTextAreaElement,
+    value: string,
+  ): Promise<void> => {
+    const prototype =
+      input instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+
+  const clickDialogButton = async (label: "Cancel" | "Confirm"): Promise<void> => {
+    const dialog = document.querySelector('[data-slot="alert-dialog-popup"]');
+    expect(dialog).not.toBeNull();
+    const button = [...(dialog?.querySelectorAll("button") ?? [])].find(
+      (candidate) => candidate.textContent?.trim() === label,
+    );
+    expect(button).not.toBeUndefined();
+    await act(async () => {
+      button?.click();
+      await drain();
+    });
+  };
+
+  const baseHomeController = (
+    overrides: Partial<BotsControllerState> = {},
+  ): BotsControllerState => {
+    const base = createInitialBotsControllerState();
+    return {
+      ...base,
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      selectedHomeChat: chatFixture({
+        environmentId: ENVIRONMENT_ID,
+        threadId: THREAD_ID,
+        generation: 1,
+        locationState: "ready",
+      }),
+      threadBindings: {
+        [`${ENVIRONMENT_ID}:${THREAD_ID}`]: {
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+          botId: BOT_ID,
+          chatId: "chat-home",
+          chatKind: "home",
+          title: "Home",
+        },
+      },
+      shell: { ...base.shell, bots: [botSummary()] },
+      ...overrides,
+    };
+  };
+
+  afterEach(async () => {
+    clearBotProfileDraftDirty();
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    for (const element of elements.splice(0)) element.remove();
+  });
+
+  it("keeps blank create separate from searchable template preview before explicit Use", async () => {
+    const submissions: BotCreateSubmitInput[] = [];
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotCreateDialog, {
+          open: true,
+          templates: [
+            template({
+              id: "tpl-release",
+              category: "releases",
+              name: "Release manager",
+              line: "Ships releases calmly",
+              skills: ["release-notes", "smoke-check"],
+              connectors: ["github", "telegram"],
+              scheduleCount: 2,
+              firstChat: "Ask me what shipped this week.",
+              schedules: [
+                { when: "Every Monday at 9:00 AM", what: "Draft release notes" },
+                { when: "Friday at 4:00 PM", what: "Weekly wrap-up" },
+              ],
+              needsSetup: "Connect GitHub before the first run.",
+            }),
+            template({
+              id: "tpl-old",
+              name: "Old template",
+              skills: [],
+              connectors: [],
+              scheduleCount: 3,
+            }),
+          ],
+          machines: [],
+          onOpenChange: noop,
+          onSubmit: async (input) => {
+            submissions.push(input);
+            return { ok: true };
+          },
+        }),
+      ),
+    );
+    expect(document.querySelector('[data-testid="bot-create-template-tpl-release"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-create-submit"]')).not.toBeNull();
+
+    await click('[data-testid="bot-create-mode-templates"]');
+    expect(document.querySelector('[data-testid="bot-create-template-search"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-create-submit"]')).toBeNull();
+    await click('[data-testid="bot-create-template-tpl-release"]');
+    const preview =
+      document.querySelector('[data-testid="bot-template-preview"]')?.textContent ?? "";
+    expect(preview).toContain("Ask me what shipped this week.");
+    expect(preview).toContain("release-notes");
+    expect(preview).toContain("Draft release notes");
+    expect(preview).toContain("Every Monday at 9:00 AM");
+    expect(preview).toContain("github");
+    expect(preview).toContain("Connect GitHub before the first run.");
+
+    const search = document.querySelector<HTMLInputElement>(
+      '[data-testid="bot-create-template-search"]',
+    )!;
+    await setInputElement(search, "old");
+    expect(document.querySelector('[data-testid="bot-create-template-tpl-release"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-create-template-tpl-old"]')).not.toBeNull();
+    await setInputElement(search, "missing");
+    expect(document.body.textContent).toContain("No templates match your search.");
+    await setInputElement(search, "");
+    await click('[data-testid="bot-create-template-tpl-old"]');
+    const oldPreview =
+      document.querySelector('[data-testid="bot-template-preview"]')?.textContent ?? "";
+    expect(oldPreview).not.toContain("First chat");
+    expect(oldPreview).toContain("3 paused schedules");
+    await click('[data-testid="bot-create-template-tpl-release"]');
+    await click('[data-testid="bot-create-use-template"]');
+    expect(document.querySelector<HTMLInputElement>("#bot-create-name")?.value).toBe(
+      "Release manager",
+    );
+    expect(document.querySelector('[data-testid="bot-create-selected-template"]')).not.toBeNull();
+    await click('[data-testid="bot-create-submit"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(submissions.at(-1)).toMatchObject({
+      templateId: "tpl-release",
+      name: "Release manager",
+    });
+  });
+
+  it("saves avatar/name/purpose once with explicit partial and conflict recovery", async () => {
+    const updates: Array<Record<string, unknown>> = [];
+    const writes: Array<Record<string, unknown>> = [];
+    let failWrites = 1;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        foldersList: async () => ({ ok: true, value: { folders: [] } }),
+        homeFileRead: async (botId, path) => ({
+          ok: true,
+          value: {
+            botId,
+            path,
+            revision: 1,
+            content: "# Soul\n\n## Goal\nOld purpose",
+            updatedAt: T0,
+          },
+        }),
+        update: async (input) => {
+          updates.push(input as unknown as Record<string, unknown>);
+          return {
+            ok: true,
+            value: {
+              bot: botRecord({ name: input.name ?? "Alpha", mascot: input.mascot ?? null }),
+            },
+          };
+        },
+        homeFileWrite: async (botId, input) => {
+          writes.push(input as unknown as Record<string, unknown>);
+          if (failWrites > 0) {
+            failWrites -= 1;
+            return {
+              ok: false,
+              error: { kind: "conflict", message: "SOUL.md changed elsewhere" },
+            };
+          }
+          return {
+            ok: true,
+            value: {
+              botId,
+              path: "SOUL.md",
+              revision: 2,
+              content: input.content,
+              createdAt: T1,
+              replayed: false,
+            },
+          };
+        },
+      }),
+    );
+    seedSelectedBot();
+    const base = useBotsStore.getState().controller;
+    const controller: BotsControllerState = {
+      ...base,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      shell: { ...base.shell, bots: [botSummary()] },
+    };
+    useBotsStore.setState({ controller });
+    await mount(
+      createElement(BotMachineAuthorityPanel, {
+        controller,
+        bot: botRecord(),
+        environmentId: ENVIRONMENT_ID,
+        machines: [],
+        includeAuthority: false,
+        includeDiagnostics: false,
+        includeUndelivered: false,
+      }),
+    );
+    await act(async () => {
+      await drain();
+    });
+    expect(document.querySelector<HTMLTextAreaElement>("#bot-general-purpose")?.value).toBe(
+      "Old purpose",
+    );
+    await setInputElement(
+      document.querySelector<HTMLInputElement>("#bot-general-name")!,
+      "Renamed",
+    );
+    await setInputElement(
+      document.querySelector<HTMLTextAreaElement>("#bot-general-purpose")!,
+      "New purpose",
+    );
+    await click('[data-testid="bot-general-save"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({ botId: BOT_ID, name: "Renamed" });
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({ path: "SOUL.md", baseVersion: 1 });
+    expect(String(writes[0]?.content)).toContain("New purpose");
+    expect(
+      document.querySelector('[data-testid="bot-general-partial-save"]')?.textContent,
+    ).toContain("Profile saved");
+    expect(
+      document.querySelector('[data-testid="bot-general-purpose-conflict"]')?.textContent,
+    ).toContain("SOUL.md changed elsewhere");
+    expect(document.querySelector<HTMLTextAreaElement>("#bot-general-purpose")?.value).toBe(
+      "New purpose",
+    );
+
+    await click('[data-testid="bot-general-save"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(updates).toHaveLength(1);
+    expect(writes).toHaveLength(2);
+    expect(document.querySelector('[data-testid="bot-general-purpose-conflict"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-general-partial-save"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-general-saved"]')?.textContent).toContain(
+      "Changes saved",
+    );
+  });
+
+  it("reloads the latest SOUL.md on conflict without overwriting the name draft", async () => {
+    let reads = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        foldersList: async () => ({ ok: true, value: { folders: [] } }),
+        homeFileRead: async (botId, path) => {
+          reads += 1;
+          return {
+            ok: true,
+            value: {
+              botId,
+              path,
+              revision: reads,
+              content:
+                reads === 1
+                  ? "# Soul\n\n## Goal\nOld purpose"
+                  : "# Soul\n\n## Goal\nLatest server purpose",
+              updatedAt: T0,
+            },
+          };
+        },
+        update: async (input) => ({
+          ok: true,
+          value: { bot: botRecord({ name: input.name ?? "Alpha" }) },
+        }),
+        homeFileWrite: async () => ({
+          ok: false,
+          error: { kind: "conflict", message: "version mismatch" },
+        }),
+      }),
+    );
+    seedSelectedBot();
+    const base = useBotsStore.getState().controller;
+    const controller: BotsControllerState = {
+      ...base,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      shell: { ...base.shell, bots: [botSummary()] },
+    };
+    useBotsStore.setState({ controller });
+    await mount(
+      createElement(BotMachineAuthorityPanel, {
+        controller,
+        bot: botRecord(),
+        environmentId: ENVIRONMENT_ID,
+        machines: [],
+        includeAuthority: false,
+        includeDiagnostics: false,
+        includeUndelivered: false,
+      }),
+    );
+    await act(async () => {
+      await drain();
+    });
+    await setInputElement(
+      document.querySelector<HTMLInputElement>("#bot-general-name")!,
+      "Draft name",
+    );
+    await setInputElement(
+      document.querySelector<HTMLTextAreaElement>("#bot-general-purpose")!,
+      "My purpose",
+    );
+    await click('[data-testid="bot-general-save"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(document.querySelector('[data-testid="bot-general-purpose-conflict"]')).not.toBeNull();
+    await click('[data-testid="bot-general-purpose-reload"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(reads).toBe(2);
+    expect(document.querySelector<HTMLTextAreaElement>("#bot-general-purpose")?.value).toBe(
+      "Latest server purpose",
+    );
+    expect(document.querySelector<HTMLInputElement>("#bot-general-name")?.value).toBe("Draft name");
+    expect(document.querySelector('[data-testid="bot-general-purpose-conflict"]')).toBeNull();
+  });
+
+  it("drills into Settings and connectors in the right dock and guards unsaved profile edits", async () => {
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [] } }),
+        suggestionsList: async () => ({ ok: true, value: { suggestions: [] } }),
+        foldersList: async () => ({ ok: true, value: { folders: [] } }),
+        connectorsList: async () => ({ ok: true, value: { accounts: [] } }),
+        homeFileRead: async (botId, path) => ({
+          ok: true,
+          value: {
+            botId,
+            path,
+            revision: 1,
+            content: "# Soul\n\n## Goal\nOld purpose",
+            updatedAt: T0,
+          },
+        }),
+      }),
+    );
+    seedSelectedBot();
+    const controller = baseHomeController();
+    useBotsStore.setState({ controller });
+    const panelRoot = await mount(
+      createElement(BotHomePanel, {
+        threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+        controller,
+        machines: [],
+        onOpenThread: noop,
+      }),
+    );
+    expect(panelRoot.querySelector('[data-testid="bot-home-settings"]')).not.toBeNull();
+    expect(panelRoot.querySelector('[data-testid="bot-home-connectors"]')).not.toBeNull();
+    expect(panelRoot.querySelector('[data-testid="bot-home-back"]')).not.toBeNull();
+
+    await click('[data-testid="bot-home-settings"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(panelRoot.querySelector('[data-testid="bot-settings-body-general"]')).not.toBeNull();
+    expect(panelRoot.querySelector('[data-testid="bot-settings-back"]')).not.toBeNull();
+    for (const section of [
+      "general",
+      "organization",
+      "machine",
+      "memory",
+      "automations",
+      "connectors",
+      "groups",
+      "backup",
+    ] as const) {
+      expect(
+        panelRoot.querySelector(`[data-testid="bot-dock-settings-tab-${section}"]`),
+      ).not.toBeNull();
+    }
+    await click('[data-testid="bot-dock-settings-tab-connectors"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(panelRoot.querySelector('[data-testid="bot-settings-body-connectors"]')).not.toBeNull();
+    expect(panelRoot.querySelector('[data-testid="bot-connector-apps"]')).not.toBeNull();
+    await click('[data-testid="bot-settings-back"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(panelRoot.querySelector('[data-testid="bot-home-connectors"]')).not.toBeNull();
+
+    await click('[data-testid="bot-home-settings"]');
+    await act(async () => {
+      await drain();
+    });
+    await setInputElement(
+      document.querySelector<HTMLInputElement>("#bot-general-name")!,
+      "Unsaved",
+    );
+    expect(isBotProfileDraftDirty(String(BOT_ID))).toBe(true);
+    await click('[data-testid="bot-settings-back"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(panelRoot.querySelector('[data-testid="bot-settings-body-general"]')).not.toBeNull();
+    expect(document.querySelector<HTMLInputElement>("#bot-general-name")?.value).toBe("Unsaved");
+    await click('[data-testid="bot-dock-settings-tab-connectors"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(panelRoot.querySelector('[data-testid="bot-settings-body-general"]')).not.toBeNull();
+  });
+
+  it("guards unsaved memory drafts across settings and resets after explicit discard", async () => {
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [] } }),
+        suggestionsList: async () => ({ ok: true, value: { suggestions: [] } }),
+        foldersList: async () => ({ ok: true, value: { folders: [] } }),
+        connectorsList: async () => ({ ok: true, value: { accounts: [] } }),
+        homeFileRead: async (botId, path) => ({
+          ok: true,
+          value: {
+            botId,
+            path,
+            revision: 1,
+            content: path === "SOUL.md" ? "# Soul\n\n## Goal\nOld purpose" : "Server memory",
+            updatedAt: T0,
+          },
+        }),
+        memoryRevisionsList: async () => ({ ok: true, value: { revisions: [] } }),
+      }),
+    );
+    seedSelectedBot();
+    const controller = baseHomeController();
+    useBotsStore.setState({ controller });
+    const panelRoot = await mount(
+      createElement(
+        Fragment,
+        null,
+        createElement(BotHomePanel, {
+          threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+          controller,
+          machines: [],
+          onOpenThread: noop,
+        }),
+        createElement(ConfirmDialogHost),
+      ),
+    );
+    await click('[data-testid="bot-home-settings"]');
+    await act(async () => {
+      await drain();
+    });
+    await click('[data-testid="bot-dock-settings-tab-memory"]');
+    await act(async () => {
+      await drain();
+    });
+    const memoryTextarea = () =>
+      panelRoot.querySelector<HTMLTextAreaElement>('[data-testid="bot-memory-panel"] textarea');
+    expect(memoryTextarea()?.value).toBe("Server memory");
+    await setInputElement(memoryTextarea()!, "Draft memory");
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(true);
+
+    await click('[data-testid="bot-dock-settings-tab-connectors"]');
+    await act(async () => {
+      await drain();
+    });
+    await clickDialogButton("Cancel");
+    expect(panelRoot.querySelector('[data-testid="bot-settings-body-memory"]')).not.toBeNull();
+    expect(memoryTextarea()?.value).toBe("Draft memory");
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(true);
+
+    await click('[data-testid="bot-dock-settings-tab-connectors"]');
+    await act(async () => {
+      await drain();
+    });
+    await clickDialogButton("Confirm");
+    expect(panelRoot.querySelector('[data-testid="bot-settings-body-connectors"]')).not.toBeNull();
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
+
+    await click('[data-testid="bot-dock-settings-tab-memory"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(memoryTextarea()?.value).toBe("Server memory");
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
+    await click('[data-testid="bot-settings-back"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(panelRoot.querySelector('[data-testid="bot-home-connectors"]')).not.toBeNull();
+  });
+
+  it("guards staged automation edits on cancel, panel switches and back", async () => {
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [] } }),
+        suggestionsList: async () => ({ ok: true, value: { suggestions: [] } }),
+        foldersList: async () => ({ ok: true, value: { folders: [] } }),
+        connectorsList: async () => ({ ok: true, value: { accounts: [] } }),
+        automationsList: async () => ({ ok: true, value: { automations: [] } }),
+        automationsListRuns: async () => ({ ok: true, value: { runs: [] } }),
+        proactiveGet: async () => ({ ok: true, value: proactiveSettingsFixture() }),
+        homeFileRead: async (botId, path) => ({
+          ok: true,
+          value: {
+            botId,
+            path,
+            revision: 1,
+            content: path === "SOUL.md" ? "# Soul\n\n## Goal\nOld purpose" : "Server memory",
+            updatedAt: T0,
+          },
+        }),
+        memoryRevisionsList: async () => ({ ok: true, value: { revisions: [] } }),
+      }),
+    );
+    seedSelectedBot();
+    const controller = baseHomeController();
+    useBotsStore.setState({ controller });
+    const panelRoot = await mount(
+      createElement(
+        Fragment,
+        null,
+        createElement(BotHomePanel, {
+          threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+          controller,
+          machines: [],
+          onOpenThread: noop,
+        }),
+        createElement(ConfirmDialogHost),
+      ),
+    );
+    await click('[data-testid="bot-home-settings"]');
+    await act(async () => {
+      await drain();
+    });
+    await click('[data-testid="bot-dock-settings-tab-automations"]');
+    await act(async () => {
+      await drain();
+    });
+    await click('[data-testid="bot-automation-new"]');
+    const automationTitle = () =>
+      panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-automation-title"]');
+    const automationCancel = () =>
+      [
+        ...(panelRoot.querySelectorAll<HTMLButtonElement>(
+          '[data-testid="bot-automation-editor"] button',
+        ) ?? []),
+      ].find((button) => button.textContent?.trim() === "Cancel");
+    expect(automationTitle()).not.toBeNull();
+    await setInputElement(automationTitle()!, "Draft automation");
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(true);
+
+    await act(async () => {
+      automationCancel()?.click();
+      await drain();
+    });
+    await clickDialogButton("Cancel");
+    expect(panelRoot.querySelector('[data-testid="bot-automation-editor"]')).not.toBeNull();
+    expect(automationTitle()?.value).toBe("Draft automation");
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(true);
+
+    await act(async () => {
+      automationCancel()?.click();
+      await drain();
+    });
+    await clickDialogButton("Confirm");
+    expect(panelRoot.querySelector('[data-testid="bot-automation-editor"]')).toBeNull();
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
+
+    await click('[data-testid="bot-automation-new"]');
+    expect(automationTitle()?.value).toBe("");
+    await setInputElement(automationTitle()!, "Keep this draft");
+    await click('[data-testid="bot-dock-settings-tab-connectors"]');
+    await act(async () => {
+      await drain();
+    });
+    await clickDialogButton("Cancel");
+    expect(panelRoot.querySelector('[data-testid="bot-settings-body-automations"]')).not.toBeNull();
+    expect(automationTitle()?.value).toBe("Keep this draft");
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(true);
+
+    await click('[data-testid="bot-settings-back"]');
+    await act(async () => {
+      await drain();
+    });
+    await clickDialogButton("Confirm");
+    expect(panelRoot.querySelector('[data-testid="bot-home-connectors"]')).not.toBeNull();
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
+
+    await click('[data-testid="bot-home-settings"]');
+    await act(async () => {
+      await drain();
+    });
+    await click('[data-testid="bot-dock-settings-tab-automations"]');
+    await act(async () => {
+      await drain();
+    });
+    await click('[data-testid="bot-automation-new"]');
+    expect(automationTitle()?.value).toBe("");
+  });
+
+  it("clears connector secret drafts on explicit discard and Bot changes", async () => {
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        connectorsList: async () => ({ ok: true, value: { accounts: [] } }),
+      }),
+    );
+    seedSelectedBot();
+    const base = useBotsStore.getState().controller;
+    useBotsStore.setState({
+      controller: {
+        ...base,
+        selectedBotId: BOT_ID,
+        selectedBot: botRecord(),
+        shell: {
+          ...base.shell,
+          bots: [botSummary(), botSummary({ id: OTHER_BOT_ID, name: "Beta" })],
+        },
+      },
+    });
+    const LiveConnectors = () => {
+      const controller = useBotsStore((state) => state.controller);
+      return createElement(ConnectorsPanel, {
+        controller,
+        botId: controller.selectedBotId ?? BOT_ID,
+      });
+    };
+    const panelRoot = await mount(
+      createElement(
+        Fragment,
+        null,
+        createElement(LiveConnectors),
+        createElement(ConfirmDialogHost),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    await click('[data-testid="bot-connector-add-telegram"]');
+    const token = () =>
+      panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-token"]');
+    await setInputElement(token()!, "secret-token-1");
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(true);
+
+    let scopedConfirmation: Promise<boolean> = Promise.resolve(false);
+    await act(async () => {
+      scopedConfirmation = confirmDiscardBotDraft("Discard connector?", {
+        environmentId: ENVIRONMENT_ID,
+        botId: String(BOT_ID),
+      });
+      await drain();
+    });
+    await clickDialogButton("Confirm");
+    expect(await scopedConfirmation).toBe(true);
+    expect(panelRoot.querySelector('[data-testid="bot-connector-add-flow"]')).toBeNull();
+    expect(panelRoot.textContent).not.toContain("secret-token-1");
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
+
+    await click('[data-testid="bot-connector-add-lark"]');
+    await setInputElement(
+      panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-lark-app-secret"]')!,
+      "secret-token-2",
+    );
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(true);
+    await act(async () => {
+      useBotsStore.setState((state) => ({
+        controller: { ...state.controller, selectedBotId: OTHER_BOT_ID },
+      }));
+      await drain();
+    });
+    expect(panelRoot.querySelector('[data-testid="bot-connector-add-flow"]')).toBeNull();
+    expect(panelRoot.textContent).not.toContain("secret-token-2");
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
+  });
+
+  it("tracks drafts per environment and Bot and discards only the confirmed scope", async () => {
+    setBotRpcInvokerFactoryForTest((environmentId) =>
+      mockInvoker({
+        homeFileRead: async (botId, path) => ({
+          ok: true,
+          value: {
+            botId,
+            path,
+            revision: 1,
+            content: `Server ${String(environmentId)} ${path}`,
+            updatedAt: T0,
+          },
+        }),
+        memoryRevisionsList: async () => ({ ok: true, value: { revisions: [] } }),
+      }),
+    );
+    const controller = baseHomeController();
+    useBotsStore.setState({ controller });
+    const panelRoot = await mount(
+      createElement(
+        Fragment,
+        null,
+        createElement(MemoryPanel, {
+          controller,
+          botId: BOT_ID,
+          environmentId: ENVIRONMENT_ID,
+        }),
+        createElement(MemoryPanel, {
+          controller,
+          botId: BOT_ID,
+          environmentId: TARGET_ENVIRONMENT_ID,
+        }),
+        createElement(ConfirmDialogHost),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    const textareas = panelRoot.querySelectorAll<HTMLTextAreaElement>(
+      '[data-testid="bot-memory-panel"] textarea',
+    );
+    expect(textareas).toHaveLength(2);
+    expect(textareas[0]?.value).toContain(String(ENVIRONMENT_ID));
+    expect(textareas[1]?.value).toContain(String(TARGET_ENVIRONMENT_ID));
+    await setInputElement(textareas[0]!, "Draft A");
+    await setInputElement(textareas[1]!, "Draft B");
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(true);
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(TARGET_ENVIRONMENT_ID))).toBe(true);
+    expect(isBotProfileDraftDirty(String(BOT_ID))).toBe(true);
+
+    let scopedConfirmation: Promise<boolean> = Promise.resolve(false);
+    await act(async () => {
+      scopedConfirmation = confirmDiscardBotDraft("Discard A?", {
+        environmentId: ENVIRONMENT_ID,
+        botId: String(BOT_ID),
+      });
+      await drain();
+    });
+    await clickDialogButton("Confirm");
+    expect(await scopedConfirmation).toBe(true);
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(TARGET_ENVIRONMENT_ID))).toBe(true);
+    expect(textareas[0]?.value).toContain(String(ENVIRONMENT_ID));
+    expect(textareas[1]?.value).toBe("Draft B");
+
+    await act(async () => {
+      expect(
+        await confirmDiscardBotDraft("Discard A again?", {
+          environmentId: ENVIRONMENT_ID,
+          botId: String(BOT_ID),
+        }),
+      ).toBe(true);
+    });
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(TARGET_ENVIRONMENT_ID))).toBe(true);
+    expect(textareas[1]?.value).toBe("Draft B");
+  });
+
+  it("verifies the exact backup path before confirming restore", async () => {
+    const verifyInputs: unknown[] = [];
+    const restoreInputs: unknown[] = [];
+    const manifest: BotBackupManifestView = {
+      format: "t3-bot-backup",
+      manifestVersion: 1,
+      createdAt: T0,
+      db: { path: "/tmp/backup-a/bots.db", sha256: "db-sha", bytes: 10, schemaVersion: 1 },
+      blobs: [],
+      manifestDigest: "manifest-a",
+    };
+    const verification: BotBackupVerificationView = {
+      backupDir: "/tmp/backup-a",
+      manifest,
+      dbPath: "/tmp/backup-a/bots.db",
+    };
+    const restored: BotBackupRestoreView = {
+      restored: true,
+      backupId: "manifest-a",
+      schemaVersion: 3,
+      blobCount: 1,
+      frozenOutboxCount: 0,
+      rollbackBackupDir: "/tmp/bots/.pre-restore-1",
+      requiresCoordinatorReconfirm: false,
+    };
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        backupVerify: async (input) => {
+          verifyInputs.push(input);
+          return { ok: true, value: verification };
+        },
+        backupRestore: async (input) => {
+          restoreInputs.push(input);
+          return { ok: true, value: restored };
+        },
+        list: async () => ({ ok: true, value: { bots: [botRecord()] } }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        nowGet: async () => ({
+          ok: true,
+          value: { needsYou: 0, working: 0, needs: [], passiveWaits: [] },
+        }),
+        workspaceGet: async () => ({ ok: true, value: workspaceSnapshotFixture() }),
+      }),
+    );
+    seedSelectedBot();
+    const base = useBotsStore.getState().controller;
+    useBotsStore.setState({
+      controller: {
+        ...base,
+        selectedBotId: BOT_ID,
+        selectedBot: botRecord(),
+        shell: { ...base.shell, bots: [botSummary()] },
+      },
+    });
+    const LiveBackup = () => {
+      const controller = useBotsStore((state) => state.controller);
+      return createElement(BotBackupImportPanel, { controller, botId: BOT_ID });
+    };
+    await mount(createElement(LiveBackup));
+    const dirInput = document.querySelector<HTMLInputElement>('[data-testid="bot-backup-dir"]')!;
+    await setInputElement(dirInput, "/tmp/backup-a");
+    await click('[data-testid="bot-backup-verify"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(verifyInputs[0]).toEqual({ backupDir: "/tmp/backup-a" });
+    expect(
+      document.querySelector('[data-testid="bot-backup-verification"]')?.textContent,
+    ).toContain("/tmp/backup-a");
+
+    await setInputElement(dirInput, "/tmp/backup-b");
+    expect(document.querySelector('[data-testid="bot-backup-verify-first"]')).not.toBeNull();
+    expect(
+      document.querySelector<HTMLButtonElement>('[data-testid="bot-backup-restore-open"]')
+        ?.disabled,
+    ).toBe(true);
+    await setInputElement(dirInput, "/tmp/backup-a");
+    await act(async () => {
+      document.querySelector<HTMLElement>('[data-testid="bot-backup-restore-ack"]')?.click();
+    });
+    expect(
+      document.querySelector<HTMLButtonElement>('[data-testid="bot-backup-restore-open"]')
+        ?.disabled,
+    ).toBe(false);
+    await click('[data-testid="bot-backup-restore-open"]');
+    expect(
+      document.querySelector('[data-testid="bot-backup-restore-confirm"]')?.textContent,
+    ).toContain("/tmp/backup-a");
+    expect(restoreInputs).toHaveLength(0);
+    await click('[data-testid="bot-backup-restore-confirm-button"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(restoreInputs[0]).toEqual({
+      backupDir: "/tmp/backup-a",
+      confirmMaintenanceRestore: true,
+    });
+  });
+
+  it("opens the automation editor on demand and adds GitHub PR watches from Automations", async () => {
+    const upsertInputs: unknown[] = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        automationsList: async () => ({
+          ok: true,
+          value: { automations: [automationFixture()] },
+        }),
+        automationsListRuns: async () => ({ ok: true, value: { runs: [] } }),
+        proactiveGet: async () => ({ ok: true, value: proactiveSettingsFixture() }),
+        automationsUpsert: async (input) => {
+          upsertInputs.push(input);
+          return {
+            ok: true,
+            value: {
+              automation: automationFixture({ name: input.title, schedule: "event:github" }),
+            },
+          };
+        },
+      }),
+    );
+    seedSelectedBot();
+    const base = useBotsStore.getState().controller;
+    useBotsStore.setState({
+      controller: {
+        ...base,
+        selectedBotId: BOT_ID,
+        selectedBot: botRecord(),
+        shell: { ...base.shell, bots: [botSummary()] },
+        automations: [automationFixture()],
+        proactive: proactiveSettingsFixture(),
+      },
+    });
+    const LiveAutomations = () => {
+      const controller = useBotsStore((state) => state.controller);
+      return createElement(AutomationsPanel, { controller, botId: BOT_ID });
+    };
+    await mount(createElement(LiveAutomations));
+    await act(async () => {
+      await drain();
+    });
+    expect(document.querySelector('[data-testid="bot-automation-editor"]')).toBeNull();
+    await click('[data-testid="bot-automation-new"]');
+    expect(document.querySelector('[data-testid="bot-automation-editor"]')).not.toBeNull();
+    for (const kind of [
+      "daily",
+      "weekdays",
+      "weekly",
+      "monthly",
+      "hourly",
+      "event",
+      "once",
+      "custom",
+    ]) {
+      expect(
+        document.querySelector(`[data-testid="bot-automation-schedule-preset-${kind}"]`),
+      ).not.toBeNull();
+    }
+    expect(
+      document.querySelector('[data-testid="bot-automation-schedule-timezone"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector('[data-testid="bot-automation-schedule-advanced"]'),
+    ).not.toBeNull();
+    expect(document.body.textContent).toContain("Monthly");
+    expect(document.body.textContent).toContain("Cron");
+    await click('[data-testid="bot-automation-edit-auto-1"]');
+    expect(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-automation-title"]')?.value,
+    ).toBe("Daily triage");
+    await click('[data-testid="bot-automation-submit"]');
+    await act(async () => {
+      await drain();
+    });
+
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-pr-watch-repo"]')!,
+      "owner/repo",
+    );
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-pr-watch-branch"]')!,
+      "main",
+    );
+    await click('[data-testid="bot-pr-watch-add"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(upsertInputs.at(-1)).toMatchObject({
+      title: "PR watch: owner/repo",
+      prompt: "Watch owner/repo on main for pr.changed and report when something needs attention.",
+      schedule: "event:github",
+      timeZone: defaultAutomationTimeZone(),
+      status: "active",
+    });
+  });
+
+  it("lists supported connector apps first and opens an app-specific add flow", async () => {
+    const connectInputs: unknown[] = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        connectorsList: async () => ({
+          ok: true,
+          value: { accounts: [connectorFixture()] },
+        }),
+        connectorsConnect: async (input) => {
+          connectInputs.push(input);
+          return {
+            ok: true,
+            value: { account: connectorFixture({ accountId: "tg-2", platform: "telegram" }) },
+          };
+        },
+      }),
+    );
+    seedSelectedBot();
+    const base = useBotsStore.getState().controller;
+    useBotsStore.setState({
+      controller: {
+        ...base,
+        selectedBotId: BOT_ID,
+        selectedBot: botRecord(),
+        shell: { ...base.shell, bots: [botSummary()] },
+        connectors: [connectorFixture()],
+      },
+    });
+    const LiveConnectors = () => {
+      const controller = useBotsStore((state) => state.controller);
+      return createElement(ConnectorsPanel, { controller, botId: BOT_ID });
+    };
+    await mount(
+      createElement(
+        Fragment,
+        null,
+        createElement(LiveConnectors),
+        createElement(ConfirmDialogHost),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    expect(document.querySelector('[data-testid="bot-connector-apps"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-app-telegram"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-app-lark"]')).not.toBeNull();
+
+    await click('[data-testid="bot-connector-add-lark"]');
+    expect(
+      document
+        .querySelector('[data-testid="bot-connector-add-flow"]')
+        ?.getAttribute("data-platform"),
+    ).toBe("lark");
+    expect(document.querySelector('[data-testid="bot-connector-lark-app-id"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-lark-app-secret"]')).not.toBeNull();
+    expect(
+      document.querySelector('[data-testid="bot-connector-lark-verification"]'),
+    ).not.toBeNull();
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-account-id"]')!,
+      "lark-1",
+    );
+    expect(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-webhook-hint"]')?.value,
+    ).toContain("/bot-connectors/lark/webhook/lark-1");
+    await click('[data-testid="bot-connector-back"]');
+    await clickDialogButton("Cancel");
+    expect(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-account-id"]')?.value,
+    ).toBe("lark-1");
+    await click('[data-testid="bot-connector-back"]');
+    await clickDialogButton("Confirm");
+    expect(document.querySelector('[data-testid="bot-connector-apps"]')).not.toBeNull();
+
+    await click('[data-testid="bot-connector-add-telegram"]');
+    const token = document.querySelector<HTMLInputElement>('[data-testid="bot-connector-token"]');
+    expect(token?.type).toBe("password");
+    expect(token?.autocomplete).toBe("off");
+    expect(document.body.textContent).toContain("Create a bot with @BotFather");
+    expect(document.querySelector('[data-testid="bot-connector-advanced"]')).not.toBeNull();
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-account-id"]')!,
+      "tg-2",
+    );
+    await setInputElement(token!, "write-only-secret-token");
+    await click('[data-testid="bot-connector-reset"]');
+    await clickDialogButton("Cancel");
+    expect(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-token"]')?.value,
+    ).toBe("write-only-secret-token");
+    await click('[data-testid="bot-connector-reset"]');
+    await clickDialogButton("Confirm");
+    expect(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-token"]')?.value,
+    ).toBe("");
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-account-id"]')!,
+      "tg-2",
+    );
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-token"]')!,
+      "write-only-secret-token",
+    );
+    await click('[data-testid="bot-connector-submit"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(connectInputs[0]).toMatchObject({
+      botId: BOT_ID,
+      platform: "telegram",
+      accountId: "tg-2",
+      credentials: { botToken: "write-only-secret-token" },
+    });
+    expect(document.querySelector('[data-testid="bot-connector-add-flow"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-apps"]')).not.toBeNull();
+  });
+
+  it("creates a Bot once when first-chat preparation fails and retries only the chat", async () => {
+    let createCalls = 0;
+    let openCalls = 0;
+    const createBot = async () => {
+      createCalls += 1;
+      return {
+        ok: true as const,
+        value: {
+          bot: botRecord(),
+          homeChat: chatFixture({ locationState: "failed" }),
+          skills: [],
+        },
+      };
+    };
+    const first = await submitBotCreateOnce(
+      { name: "Alpha" },
+      {
+        createdBotId: null,
+        createBot,
+        openBotHome: async () => {
+          openCalls += 1;
+          return { kind: "error", message: "chat failed" };
+        },
+        createdChatErrorMessage: (message) => `Bot created. ${message}`,
+      },
+    );
+    expect(first).toEqual({ ok: false, botId: BOT_ID, message: "Bot created. chat failed" });
+    expect(createCalls).toBe(1);
+    expect(openCalls).toBe(1);
+
+    const retry = await submitBotCreateOnce(
+      { name: "Alpha" },
+      {
+        createdBotId: first.botId,
+        createBot,
+        openBotHome: async () => {
+          openCalls += 1;
+          return { kind: "ready", threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID) };
+        },
+        createdChatErrorMessage: (message) => `Bot created. ${message}`,
+      },
+    );
+    expect(retry.ok).toBe(true);
+    expect(createCalls).toBe(1);
+    expect(openCalls).toBe(2);
   });
 });

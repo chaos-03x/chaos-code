@@ -1,3 +1,4 @@
+import type { BotId } from "@t3tools/contracts/botMcp";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -25,6 +26,9 @@ import {
   type BotCreateProjectOption,
 } from "./BotCreateDialog";
 import { BotTopBar } from "./BotTopBar";
+import { botChatDisplayTitle } from "./botChatLabel";
+import { submitBotCreateOnce } from "./botCreateFlow";
+import { confirmDiscardBotDraft, hasNonProfileBotDraft } from "./botDraftGuard";
 import { BotWorkerList } from "./BotWorkerList";
 import { HandToBotDialog } from "./HandToBotDialog";
 import { useBotsController, useBotsStore } from "./useBotsController";
@@ -78,6 +82,7 @@ export function BotSidebarSection({
   );
   const [botCreateSubmitting, setBotCreateSubmitting] = useState(false);
   const [botCreateError, setBotCreateError] = useState<string | null>(null);
+  const [createdBotId, setCreatedBotId] = useState<BotId | null>(null);
   const [handoffSubmitting, setHandoffSubmitting] = useState(false);
   const [handoffError, setHandoffError] = useState<string | null>(null);
   const reducedMotion = useBotMascotReducedMotion();
@@ -240,6 +245,28 @@ export function BotSidebarSection({
       environmentId: project.environmentId,
     }));
   const workerCount = bots.controller.shell.workers.length;
+  const chatLabelByBotId = new Map<string, string>();
+  const labelForBot = (botId: string): string => {
+    const binding = Object.values(controller.threadBindings).find(
+      (entry) => String(entry.botId) === botId && entry.chatKind === "home",
+    );
+    const selectedHome =
+      controller.selectedBotId !== null && String(controller.selectedBotId) === botId
+        ? controller.selectedHomeChat
+        : null;
+    return (
+      botChatDisplayTitle(binding?.title) ??
+      botChatDisplayTitle(selectedHome?.title) ??
+      gt`Home chat`
+    );
+  };
+  for (const bot of controller.shell.bots) {
+    chatLabelByBotId.set(String(bot.id), labelForBot(String(bot.id)));
+  }
+  for (const entry of bots.aggregatedBots) {
+    const key = String(entry.bot.id);
+    if (!chatLabelByBotId.has(key)) chatLabelByBotId.set(key, labelForBot(key));
+  }
 
   return (
     <BotMascotCoordinatorContext.Provider value={coordinatorLookup}>
@@ -257,6 +284,7 @@ export function BotSidebarSection({
         activeThreadLabel={routeThreadTitle}
         activeThreadIsBotBound={activeThreadIsBotBound}
         folders={bots.controller.folders}
+        chatLabelByBotId={chatLabelByBotId}
         onToggleFolderCollapsed={(folder) => {
           void useBotsStore.getState().upsertFolder({
             folderId: folder.folderId,
@@ -266,6 +294,20 @@ export function BotSidebarSection({
         }}
         onSelectBot={(botId, entryEnvironmentId) => {
           void (async () => {
+            const scope =
+              bots.selectedBotId === null
+                ? undefined
+                : { environmentId: bots.environmentId, botId: String(bots.selectedBotId) };
+            if (
+              !(await confirmDiscardBotDraft(
+                hasNonProfileBotDraft(scope)
+                  ? gt`Discard unsaved Bot changes?`
+                  : gt`Discard unsaved profile changes?`,
+                scope,
+              ))
+            ) {
+              return;
+            }
             const targetEnv = entryEnvironmentId ?? bots.environmentId;
             const opened =
               targetEnv === null
@@ -349,24 +391,31 @@ export function BotSidebarSection({
         }
         error={botCreateError}
         onOpenChange={(open) => {
-          if (open) setBotCreateError(null);
-          else bots.closeCreateDialog();
+          if (open) {
+            setBotCreateError(null);
+            setCreatedBotId(null);
+          } else {
+            setCreatedBotId(null);
+            bots.closeCreateDialog();
+          }
         }}
         onSubmit={(input) => {
           setBotCreateSubmitting(true);
           setBotCreateError(null);
           return (async () => {
-            const result = await useBotsStore.getState().createBot(input);
-            if (!result.ok) {
-              setBotCreateError(result.error.message);
-              return { ok: false, error: result.error.message };
+            const flow = await submitBotCreateOnce(input, {
+              createdBotId,
+              createBot: (nextInput) => useBotsStore.getState().createBot(nextInput),
+              openBotHome: (botId) => useBotsStore.getState().openBotHomeThread(botId),
+              createdChatErrorMessage: (message) =>
+                gt`The Bot was created, but its chat could not be prepared. ${{ message }}`,
+            });
+            if (flow.botId !== null) setCreatedBotId(flow.botId);
+            if (!flow.ok) {
+              setBotCreateError(flow.message);
+              return { ok: false, error: flow.message };
             }
-            const opened = await useBotsStore.getState().openBotHomeThread(result.value.bot.botId);
-            if (opened.kind === "ready") onOpenThread(opened.threadRef);
-            else if (opened.kind === "error") {
-              setBotCreateError(opened.message);
-              return { ok: false, error: opened.message };
-            }
+            if (flow.opened.kind === "ready") onOpenThread(flow.opened.threadRef);
             return { ok: true };
           })().finally(() => setBotCreateSubmitting(false));
         }}

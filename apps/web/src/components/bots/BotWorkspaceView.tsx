@@ -23,7 +23,9 @@ import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
 import { SidebarInset } from "../ui/sidebar";
 import { Spinner } from "../ui/spinner";
-import { BotMachineSwitcher } from "./BotHomePanel";
+import { BotMachineSwitcher } from "./BotMachineSwitcher";
+import { botChatDisplayTitle } from "./botChatLabel";
+import { confirmDiscardBotDraft, hasNonProfileBotDraft } from "./botDraftGuard";
 import { BotAvatar } from "./BotTopBar";
 import { AutomationsPanel, BotAutomationsPanel, ItemsPanel } from "./settings/BotAutomationsPanel";
 import { BotBackupImportPanel, BackupImportPanel } from "./settings/BotBackupImportPanel";
@@ -49,6 +51,11 @@ import {
   resolveReconfirmTargetMachineId,
 } from "./settings/BotMachineAuthorityPanel";
 import { BotMemoryPanel, MemoryPanel } from "./settings/BotMemoryPanel";
+import {
+  BOT_SETTINGS_SECTIONS,
+  BotSettingsContent,
+  botSettingsSectionLabel,
+} from "./settings/BotSettingsContent";
 import {
   botChatThreadRef,
   useBotsStore,
@@ -190,18 +197,13 @@ export function BotPreparingHome() {
   );
 }
 
-const SETTINGS_SECTIONS: ReadonlyArray<BotWorkspaceSection> = [
-  "general",
-  "memory",
-  "automations",
-  "connectors",
-  "groups",
-  "backup",
-];
+const SETTINGS_SECTIONS = BOT_SETTINGS_SECTIONS;
 
 export function botWorkspacePanelKeys(botId: BotId) {
   return {
     general: `general:${botId}`,
+    organization: `organization:${botId}`,
+    machine: `machine:${botId}`,
     memory: `memory:${botId}`,
     automations: `automations:${botId}`,
     connectors: `connectors:${botId}`,
@@ -220,9 +222,6 @@ export function BotWorkspacePanels({
   activeSection,
   pendingAction,
   machines,
-  onPause,
-  onCopy,
-  onDelete,
   onReload,
 }: {
   readonly controller: BotsControllerState;
@@ -236,38 +235,19 @@ export function BotWorkspacePanels({
   readonly onDelete?: (() => void) | undefined;
   readonly onReload: () => Promise<void>;
 }) {
-  const keys = botWorkspacePanelKeys(bot.botId);
   return (
-    // prettier-ignore
-    <>
-      {activeSection === "general" ? <BotMachineAuthorityPanel key={keys.general} controller={controller} bot={bot} environmentId={environmentId} machines={machines} pendingAction={pendingAction} onPause={onPause} onCopy={onCopy} onDelete={onDelete} includeAuthority={false} includeDiagnostics={false} includeUndelivered={false} /> : null}
-      {activeSection === "memory" ? <BotMemoryPanel key={keys.memory} controller={controller} botId={bot.botId} environmentId={environmentId} /> : null}
-      {activeSection === "automations" ? <BotAutomationsPanel key={keys.automations} controller={controller} botId={bot.botId} /> : null}
-      {activeSection === "connectors" ? <BotConnectorsPanel key={keys.connectors} controller={controller} botId={bot.botId} /> : null}
-      {activeSection === "groups" ? <BotGroupChatPanel key={keys.groups} controller={controller} /> : null}
-      {activeSection === "backup" ? <BotBackupImportPanel key={keys.backup} controller={controller} botId={bot.botId} onReload={onReload} /> : null}
-      <UndeliveredResultsPanel key={keys.undelivered} controller={controller} />
-      <HomeAuthorityPanel key={keys.homeAuthority} controller={controller} botId={bot.botId} environmentId={environmentId} machines={machines} />
-      <DiagnosticsDisclosure key={keys.diagnostics} controller={controller} botId={bot.botId} />
-    </>
+    <div data-testid={`bot-workspace-section-${activeSection}`}>
+      <BotSettingsContent
+        controller={controller}
+        bot={bot}
+        environmentId={environmentId}
+        section={activeSection}
+        machines={machines}
+        pendingAction={pendingAction}
+        onReload={onReload}
+      />
+    </div>
   );
-}
-
-function sectionLabel(gt: ReturnType<typeof useGT>, section: BotWorkspaceSection): string {
-  switch (section) {
-    case "general":
-      return gt`General`;
-    case "memory":
-      return gt`SOUL & Memory`;
-    case "automations":
-      return gt`Automations`;
-    case "connectors":
-      return gt`Connectors`;
-    case "groups":
-      return gt`Groups`;
-    case "backup":
-      return gt`Backup & Import`;
-  }
 }
 
 export function BotWorkspaceView() {
@@ -315,12 +295,25 @@ export function BotWorkspaceView() {
     // prettier-ignore
     <SidebarInset {...areaProps} data-testid="bot-workspace" className="h-svh min-h-0 overflow-hidden overscroll-y-none md:h-dvh" role="main">
       <WorkspacePageHeader electron={isElectron} className="gap-2">
-        <Button size="sm" variant="ghost-muted" aria-label={gt`Back to Bot`} data-testid="bot-workspace-back" onClick={() => { const store = useBotsStore.getState(); store.closeWorkspace(); store.clearPreparingBot(); }}><ArrowLeftIcon />{gt`Back`}</Button>
+        <Button size="sm" variant="ghost-muted" aria-label={gt`Back to Bot`} data-testid="bot-workspace-back" onClick={() => { void (async () => { const scope = { environmentId: controller.environmentId, botId: selectedBot.botId }; if (!(await confirmDiscardBotDraft(hasNonProfileBotDraft(scope) ? gt`Discard unsaved Bot changes?` : gt`Discard unsaved profile changes?`, scope))) return; const store = useBotsStore.getState(); store.closeWorkspace(); store.clearPreparingBot(); })(); }}><ArrowLeftIcon />{gt`Back`}</Button>
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <BotAvatar bot={selectedBotSummary} className="size-7 rounded-lg text-sm" />
           <div className="flex min-w-0 flex-1 flex-col">
             <div className="flex min-w-0 items-center gap-2"><h1 className="truncate font-semibold text-sm">{selectedBot.name}</h1>{statusBadge(selectedBotSummary)}</div>
-            <span className="truncate text-muted-foreground text-xs">{selectedBot.projectBindings.length > 0 ? gt`${{ count: selectedBot.projectBindings.length }} projects` : gt`No projects yet`}</span>
+            <span className="truncate text-muted-foreground text-xs">{(() => {
+              const homeBinding = Object.values(controller.threadBindings).find(
+                (binding) =>
+                  String(binding.botId) === String(selectedBot.botId) &&
+                  binding.chatKind === "home",
+              );
+              const chatLabel =
+                botChatDisplayTitle(homeBinding?.title) ??
+                botChatDisplayTitle(controller.selectedHomeChat?.title) ??
+                gt`Home chat`;
+              return selectedBot.projectBindings.length > 0
+                ? gt`${{ chat: chatLabel }} · ${{ count: selectedBot.projectBindings.length }} focus projects`
+                : chatLabel;
+            })()}</span>
           </div>
         </div>
       </WorkspacePageHeader>
@@ -328,7 +321,7 @@ export function BotWorkspaceView() {
         <div className="flex flex-wrap items-center justify-between gap-2 border-border border-b pb-2">
           <div role="tablist" aria-label={gt`Bot settings sections`} className="flex flex-wrap gap-1">
             {SETTINGS_SECTIONS.map((section) => (
-              <button key={section} type="button" role="tab" aria-selected={activeSection === section} onClick={() => useBotsStore.getState().setWorkspaceSection(section)} className={cn("flex h-8 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-sm transition-colors", activeSection === section ? "bg-foreground/[0.08] font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground")}>{sectionLabel(gt, section)}</button>
+              <button key={section} type="button" role="tab" aria-selected={activeSection === section} onClick={() => { void (async () => { const scope = { environmentId: controller.environmentId, botId: selectedBot.botId }; if (section !== activeSection && !(await confirmDiscardBotDraft(hasNonProfileBotDraft(scope) ? gt`Discard unsaved Bot changes?` : gt`Discard unsaved profile changes?`, scope))) return; useBotsStore.getState().setWorkspaceSection(section); })(); }} className={cn("flex h-8 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-sm transition-colors", activeSection === section ? "bg-foreground/[0.08] font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground")}>{botSettingsSectionLabel(gt, section)}</button>
             ))}
           </div>
           <div className="min-w-0"><BotMachineSwitcher controller={controller} botId={selectedBot.botId} machines={machines} compact /></div>

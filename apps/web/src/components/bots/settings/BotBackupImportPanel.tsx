@@ -1,13 +1,13 @@
 import type { BotId } from "@t3tools/contracts/botMcp";
 import type { BotTemplateSummary } from "@t3tools/contracts/bots";
 import {
-  friendlyTimeZoneLabel,
-  humanizeBotSchedule,
+  humanizeBotScheduleLocalized,
+  localizedBotTimeZoneLabel,
   parseScheduleToPreset,
   schedulePresetToCron,
   type BotSchedulePreset,
 } from "@t3tools/client-runtime/bots";
-import { useGT } from "gt-react";
+import { mSource, useGT, useLocale, useMessages, type M } from "gt-react";
 import { ChevronDownIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
@@ -247,6 +247,8 @@ export function ScheduleEditor(props: {
   readonly onTimeZoneChange?: (timeZone: string) => void;
 }) {
   const gt = useGT();
+  const resolve = useMessages();
+  const locale = useLocale();
   const {
     value,
     timeZone = "",
@@ -360,7 +362,7 @@ export function ScheduleEditor(props: {
           <Input nativeInput type="datetime-local" size="compact" value={isoToLocal(draft.runAtIso)} disabled={disabled} data-testid={`${prefix}-once`} onChange={(event) => { const iso = localToIso(event.currentTarget.value); if (iso !== null) update({ kind: "once", runAtIso: iso }); }} />
         </div>
       ) : null}
-      <p className="text-2xs text-muted-foreground" data-testid={`${prefix}-summary`}>{humanizeBotSchedule(value, timeZone)}</p>
+      <p className="text-2xs text-muted-foreground" data-testid={`${prefix}-summary`}>{humanizeBotScheduleLocalized(value, timeZone, { resolve, locale })}</p>
       {draft.kind === "custom" ? (
         <div className="flex flex-col gap-1">
           <Label>{gt`Cron expression`}</Label>
@@ -381,7 +383,7 @@ export function ScheduleEditor(props: {
               <div className="flex flex-col gap-1">
                 <Label>{gt`Time zone`}</Label>
                 <Input size="compact" value={timeZone} disabled={disabled} placeholder={defaultTimeZone} data-testid={`${prefix}-timezone`} onChange={(event) => onTimeZoneChange(event.currentTarget.value)} />
-                <span className="text-2xs text-muted-foreground" data-testid={`${prefix}-timezone-friendly`}>{friendlyTimeZoneLabel(timeZone) || friendlyTimeZoneLabel(defaultTimeZone)}</span>
+                <span className="text-2xs text-muted-foreground" data-testid={`${prefix}-timezone-friendly`}>{localizedBotTimeZoneLabel(timeZone, locale) || localizedBotTimeZoneLabel(defaultTimeZone, locale)}</span>
               </div>
             )}
           </div>
@@ -413,6 +415,8 @@ export async function buildBotCustomTemplateDefinition(input: {
   readonly bot: BotRecord | null;
   readonly templates: ReadonlyArray<BotTemplateSummary>;
   readonly automations: ReadonlyArray<BotAutomationView>;
+  readonly resolve?: M | undefined;
+  readonly locale?: string | undefined;
 }): Promise<
   | { readonly ok: true; readonly template: BotCustomTemplateDefinitionPayload }
   | { readonly ok: false; readonly message: string }
@@ -443,7 +447,10 @@ export async function buildBotCustomTemplateDefinition(input: {
     return [
       {
         id: automation.automationId,
-        when: humanizeBotSchedule(rrule, automation.timeZone),
+        when: humanizeBotScheduleLocalized(rrule, automation.timeZone, {
+          resolve: input.resolve ?? mSource,
+          ...(input.locale === undefined ? {} : { locale: input.locale }),
+        }),
         what: automation.name,
         rrule,
         prompt,
@@ -472,9 +479,12 @@ export function BotBackupImportPanel({
   readonly onReload?: () => Promise<void>;
 }) {
   const gt = useGT();
+  const resolve = useMessages();
+  const locale = useLocale();
   const [outputDir, setOutputDir] = useState("");
   const [backupDir, setBackupDir] = useState("");
   const [restoreConfirmed, setRestoreConfirmed] = useState(false);
+  const [confirmingRestore, setConfirmingRestore] = useState(false);
   const [sourceDir, setSourceDir] = useState("");
   const [importBotId, setImportBotId] = useState<BotId | null>(null);
   const [deselected, setDeselected] = useState<ReadonlyArray<string>>([]);
@@ -507,23 +517,29 @@ export function BotBackupImportPanel({
       if (!result.ok) setError(result.error.message);
     });
   };
+  const trimmedBackupDir = backupDir.trim();
+  const verificationMatchesPath =
+    controller.backupVerification !== null &&
+    controller.backupVerification.backupDir === trimmedBackupDir;
   const verifyBackup = () => {
-    if (backupDir.trim().length === 0) return;
+    if (trimmedBackupDir.length === 0) return;
+    setRestoreConfirmed(false);
+    setConfirmingRestore(false);
     void run("verify", async () => {
-      const result = await useBotsStore.getState().verifyBackup(backupDir.trim());
+      const result = await useBotsStore.getState().verifyBackup(trimmedBackupDir);
       if (!result.ok) setError(result.error.message);
     });
   };
   const restoreBackup = () => {
-    if (backupDir.trim().length === 0 || !restoreConfirmed) return;
+    if (trimmedBackupDir.length === 0 || !restoreConfirmed || !verificationMatchesPath) return;
     void run("restore", async () => {
-      const result = await useBotsStore
-        .getState()
-        .restoreBackup(backupDir.trim(), restoreConfirmed);
+      const result = await useBotsStore.getState().restoreBackup(trimmedBackupDir, true);
       if (!result.ok) {
         setError(result.error.message);
         return;
       }
+      setConfirmingRestore(false);
+      setRestoreConfirmed(false);
       if (onReload !== undefined) await onReload();
     });
   };
@@ -573,6 +589,8 @@ export function BotBackupImportPanel({
       bot,
       templates: controller.templates,
       automations: controller.automations,
+      resolve,
+      locale,
     });
     if (!definition.ok) {
       setTemplateBusy(null);
@@ -624,18 +642,30 @@ export function BotBackupImportPanel({
           {field(outputDir, setOutputDir, {
             d: busy !== null,
             p: gt`Backup output directory`,
+            t: "bot-backup-output-dir",
           })}
-          {field(backupDir, setBackupDir, {
-            d: busy !== null,
-            p: gt`Backup directory to verify`,
-          })}
+          {field(
+            backupDir,
+            (value) => {
+              setBackupDir(value);
+              setRestoreConfirmed(false);
+              setConfirmingRestore(false);
+            },
+            {
+              d: busy !== null,
+              p: gt`Backup directory to verify`,
+              t: "bot-backup-dir",
+            },
+          )}
         </div>
         <div className="flex flex-wrap gap-2">
           {btn(gt`Create backup`, createBackup, {
             v: "default",
+            t: "bot-backup-create",
             d: busy !== null || outputDir.trim().length === 0,
           })}
           {btn(gt`Verify backup`, verifyBackup, {
+            t: "bot-backup-verify",
             d: busy !== null || backupDir.trim().length === 0,
           })}
         </div>
@@ -647,9 +677,13 @@ export function BotBackupImportPanel({
         ) : null}
         {controller.backupVerification !== null ? (
           <p
-            className="text-muted-foreground text-xs"
+            className="break-all text-muted-foreground text-xs"
             data-testid="bot-backup-verification"
-          >{gt`Backup verified.`}</p>
+          >
+            {verificationMatchesPath
+              ? gt`Backup verified. Path: ${{ path: controller.backupVerification.backupDir }} · manifest ${{ digest: controller.backupVerification.manifest.manifestDigest }}`
+              : gt`A backup was verified at another path. Verify this exact path before restoring.`}
+          </p>
         ) : null}
         <div className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3">
           <h3 className="font-medium text-xs">{gt`Restore backup`}</h3>
@@ -659,14 +693,52 @@ export function BotBackupImportPanel({
           <label className="flex cursor-pointer items-start gap-2 text-xs">
             <Checkbox
               checked={restoreConfirmed}
-              onCheckedChange={(checked) => setRestoreConfirmed(checked)}
+              data-testid="bot-backup-restore-ack"
+              disabled={busy !== null || !verificationMatchesPath}
+              onCheckedChange={(checked) => {
+                setRestoreConfirmed(checked);
+                if (!checked) setConfirmingRestore(false);
+              }}
             />
             <span>{gt`I understand this replaces live Bot data with the verified backup.`}</span>
           </label>
-          {btn(gt`Restore backup`, restoreBackup, {
+          {!verificationMatchesPath ? (
+            <p className="text-muted-foreground text-2xs" data-testid="bot-backup-verify-first">
+              {gt`Verify the exact backup path above before restoring.`}
+            </p>
+          ) : null}
+          {btn(gt`Restore backup`, () => setConfirmingRestore(true), {
             v: "destructive-outline",
-            d: busy !== null || backupDir.trim().length === 0 || !restoreConfirmed,
+            t: "bot-backup-restore-open",
+            d:
+              busy !== null ||
+              trimmedBackupDir.length === 0 ||
+              !restoreConfirmed ||
+              !verificationMatchesPath,
           })}
+          {confirmingRestore && verificationMatchesPath ? (
+            <div
+              className="flex flex-col gap-2 rounded-lg border border-destructive/40 bg-destructive/5 p-3"
+              data-testid="bot-backup-restore-confirm"
+            >
+              <p className="font-medium text-xs">{gt`Confirm restore from this exact path?`}</p>
+              <p className="break-all font-mono text-2xs" data-testid="bot-backup-restore-path">
+                {trimmedBackupDir}
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {btn(gt`Confirm restore`, restoreBackup, {
+                  v: "destructive-outline",
+                  t: "bot-backup-restore-confirm-button",
+                  d: busy !== null,
+                })}
+                {btn(gt`Cancel`, () => setConfirmingRestore(false), {
+                  v: "ghost-muted",
+                  t: "bot-backup-restore-cancel",
+                  d: busy !== null,
+                })}
+              </div>
+            </div>
+          ) : null}
           {controller.backupRestoreResult !== null ? (
             <p
               className="text-muted-foreground text-xs"
