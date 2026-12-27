@@ -797,6 +797,18 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           [AuthOrchestrationOperateScope],
           withBotMaintenanceWrite(BotRuntimeLayer.asBotRpc(effect)),
         );
+      const reconcileConnectorConnections = botConnectors.reconcileConnections().pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning(
+                "Connector connections could not be reconciled after a bot change",
+                {
+                  cause,
+                },
+              ).pipe(Effect.asVoid),
+        ),
+      );
       const botFsRead = <A, E extends { readonly _tag: string }, R>(
         effect: Effect.Effect<A, E, R>,
       ): Effect.Effect<A, BotRpcError | BotRuntimeError | EnvironmentAuthorizationError, R> =>
@@ -1911,27 +1923,35 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           ),
         [WS_METHODS.botUpdate]: (input) =>
           botWrite(
-            botRepository.updateBot({
-              botId: input.botId,
-              ...(input.name === undefined ? {} : { name: input.name }),
-              ...(input.status === undefined ? {} : { status: input.status }),
-              ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
-              ...(input.defaultMachine === undefined
-                ? {}
-                : { defaultMachine: input.defaultMachine }),
-              ...(input.projectIds === undefined
-                ? {}
-                : {
-                    projectBindings: input.projectIds.map((projectId) => ({ projectId })),
-                  }),
-              ...(input.folderId === undefined ? {} : { folderId: input.folderId }),
-              ...(input.position === undefined ? {} : { position: input.position }),
-              ...(input.pinned === undefined ? {} : { pinned: input.pinned ?? false }),
+            Effect.gen(function* () {
+              const bot = yield* botRepository.updateBot({
+                botId: input.botId,
+                ...(input.name === undefined ? {} : { name: input.name }),
+                ...(input.status === undefined ? {} : { status: input.status }),
+                ...(input.mascot === undefined ? {} : { mascot: input.mascot }),
+                ...(input.defaultMachine === undefined
+                  ? {}
+                  : { defaultMachine: input.defaultMachine }),
+                ...(input.projectIds === undefined
+                  ? {}
+                  : {
+                      projectBindings: input.projectIds.map((projectId) => ({ projectId })),
+                    }),
+                ...(input.folderId === undefined ? {} : { folderId: input.folderId }),
+                ...(input.position === undefined ? {} : { position: input.position }),
+                ...(input.pinned === undefined ? {} : { pinned: input.pinned ?? false }),
+              });
+              yield* reconcileConnectorConnections;
+              return { bot: toBotRecordView(bot) };
             }),
-          ).pipe(Effect.map((bot) => ({ bot: toBotRecordView(bot) }))),
+          ),
         [WS_METHODS.botDelete]: (input) =>
-          botWrite(botRepository.deleteBot(input.botId)).pipe(
-            Effect.map((deleted) => ({ botId: input.botId, deleted })),
+          botWrite(
+            Effect.gen(function* () {
+              const deleted = yield* botRepository.deleteBot(input.botId);
+              yield* reconcileConnectorConnections;
+              return { botId: input.botId, deleted };
+            }),
           ),
         [WS_METHODS.botCopy]: (input) =>
           botWrite(
@@ -2750,6 +2770,10 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 ...(input.allowedSenderIds === undefined
                   ? {}
                   : { allowedSenderIds: input.allowedSenderIds }),
+                ...(input.region === undefined ? {} : { region: input.region }),
+                ...(input.connectionMode === undefined
+                  ? {}
+                  : { connectionMode: input.connectionMode }),
               });
             }),
           ).pipe(Effect.map((account) => ({ account }))),
@@ -2766,6 +2790,38 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               return yield* botConnectors.disconnectAccount(input.accountId);
             }),
           ).pipe(Effect.map((account) => ({ account }))),
+        [WS_METHODS.botConnectorsLarkStartQr]: (input) =>
+          botWrite(
+            Effect.gen(function* () {
+              const bot = yield* botRepository.getBot(input.botId);
+              return yield* botConnectors.startLarkQrRegistration({
+                botId: input.botId,
+                region: input.region,
+                botName: input.botName ?? bot.name,
+                ...(input.botDesc === undefined ? {} : { botDesc: input.botDesc }),
+                ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
+                ...(typeof input.displayName === "string"
+                  ? { displayName: input.displayName }
+                  : {}),
+              });
+            }),
+          ),
+        [WS_METHODS.botConnectorsLarkPollQr]: (input) =>
+          botWrite(botConnectors.pollLarkQrRegistration(input.sessionId)),
+        [WS_METHODS.botConnectorsLarkCancelQr]: (input) =>
+          botWrite(botConnectors.cancelLarkQrRegistration(input.sessionId)),
+        [WS_METHODS.botConnectorsTelegramSetup]: (input) =>
+          botWrite(
+            botConnectors.setupTelegramBot({
+              botToken: input.botToken,
+              ...(input.deleteExistingWebhook === undefined
+                ? {}
+                : { deleteExistingWebhook: input.deleteExistingWebhook }),
+              ...(input.clearExistingWebhook === undefined
+                ? {}
+                : { clearExistingWebhook: input.clearExistingWebhook }),
+            }),
+          ),
         [WS_METHODS.botFoldersList]: () =>
           botRead(botRepository.listFolders()).pipe(Effect.map((folders) => ({ folders }))),
         [WS_METHODS.botFoldersUpsert]: (input) =>

@@ -3,23 +3,49 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { ExecutionEnvironmentCapabilities } from "./environment.ts";
 import * as botRpc from "./botRpc.ts";
-import { BOT_WS_METHODS, BotWsRpcGroup } from "./botRpc.ts";
+import {
+  BOT_WS_METHODS,
+  BotConnectorCredentials,
+  BotConnectorsLarkCancelQrResult,
+  BotConnectorsLarkPollQrResult,
+  BotConnectorsLarkStartQrResult,
+  BotConnectorsTelegramSetupInput,
+  BotConnectorsTelegramSetupResult,
+  BotWsRpcGroup,
+} from "./botRpc.ts";
+import {
+  BotConnectorDiscordStatus,
+  BotConnectorLarkStatus,
+  BotConnectorPlatform,
+  BotConnectorSlackStatus,
+} from "./bots.ts";
 import * as rpc from "./rpc.ts";
 import { WS_METHODS } from "./rpc.ts";
 
+const decodeLarkStartQr = Schema.decodeSync(BotConnectorsLarkStartQrResult);
+const decodeLarkPollQr = Schema.decodeSync(BotConnectorsLarkPollQrResult);
+const decodeLarkCancelQr = Schema.decodeSync(BotConnectorsLarkCancelQrResult);
+const decodeLarkStatus = Schema.decodeSync(BotConnectorLarkStatus);
+const decodeSlackStatus = Schema.decodeSync(BotConnectorSlackStatus);
+const decodeDiscordStatus = Schema.decodeSync(BotConnectorDiscordStatus);
+const decodeCredentials = Schema.decodeSync(BotConnectorCredentials);
+const decodePlatform = Schema.decodeSync(BotConnectorPlatform);
+const decodeTelegramSetupInput = Schema.decodeSync(BotConnectorsTelegramSetupInput);
+const decodeTelegramSetupResult = Schema.decodeSync(BotConnectorsTelegramSetupResult);
+
 describe("Bot WebSocket RPC contracts", () => {
-  it("registers every BOT_WS_METHODS key in WS_METHODS and exposes all 90 methods on the group", () => {
+  it("registers every BOT_WS_METHODS key in WS_METHODS and exposes all 94 methods on the group", () => {
     const keys = Object.keys(BOT_WS_METHODS) as Array<keyof typeof BOT_WS_METHODS>;
     const wsMethods: Readonly<Record<string, string>> = WS_METHODS;
 
-    expect(keys).toHaveLength(90);
+    expect(keys).toHaveLength(94);
     for (const key of keys) {
       expect(wsMethods[key]).toBe(BOT_WS_METHODS[key]);
     }
 
     const requestTags = [...BotWsRpcGroup.requests.keys()];
-    expect(requestTags).toHaveLength(90);
-    expect(new Set(requestTags).size).toBe(90);
+    expect(requestTags).toHaveLength(94);
+    expect(new Set(requestTags).size).toBe(94);
     expect(requestTags.toSorted()).toEqual(Object.values(BOT_WS_METHODS).toSorted());
   });
 
@@ -32,6 +58,136 @@ describe("Bot WebSocket RPC contracts", () => {
     }
     expect(rpcExports["BOT_WS_METHODS"]).toBe(botRpc.BOT_WS_METHODS);
     expect(rpcExports["BotWsRpcGroup"]).toBe(botRpc.BotWsRpcGroup);
+  });
+
+  it("decodes the Lark QR connector wire contracts and sanitized status view", () => {
+    expect(BOT_WS_METHODS.botConnectorsLarkStartQr).toBe("bots.connectors.lark.startQr");
+    expect(BOT_WS_METHODS.botConnectorsLarkPollQr).toBe("bots.connectors.lark.pollQr");
+    expect(BOT_WS_METHODS.botConnectorsLarkCancelQr).toBe("bots.connectors.lark.cancelQr");
+    expect(WS_METHODS.botConnectorsLarkStartQr).toBe("bots.connectors.lark.startQr");
+
+    expect(
+      decodeLarkStartQr({
+        sessionId: "session-1",
+        verificationUriComplete: "https://accounts.feishu.cn/qr?user_code=ABCD",
+        intervalSec: 5,
+        expiresAt: 1_600_000,
+        expiresInSec: 600,
+        region: "feishu",
+      }).region,
+    ).toBe("feishu");
+
+    expect(decodeLarkPollQr({ status: "expired" })).toEqual({ status: "expired" });
+    expect(decodeLarkPollQr({ status: "denied", message: "denied" })).toEqual({
+      status: "denied",
+      message: "denied",
+    });
+    expect(decodeLarkPollQr({ status: "error", error: "invalid_credentials" })).toEqual({
+      status: "error",
+      error: "invalid_credentials",
+    });
+    const status = decodeLarkStatus({
+      region: "lark",
+      connectionMode: "long_connection",
+      wsState: "connected",
+      botOpenId: "ou_bot",
+    });
+    expect(status.connectionMode).toBe("long_connection");
+    const connected = decodeLarkPollQr({
+      status: "connected",
+      account: {
+        accountId: "lark-account",
+        botId: "bot-1",
+        platform: "lark",
+        externalAccountId: "cli_0123456789abcdef",
+        displayName: "Lark Bot",
+        status: "paired",
+        config: { appId: "cli_0123456789abcdef", region: "lark" },
+        lark: status,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        revokedAt: null,
+      },
+    });
+    expect(connected.status).toBe("connected");
+    expect(decodeLarkCancelQr({ cancelled: true })).toEqual({
+      cancelled: true,
+    });
+  });
+
+  it("decodes Slack/Discord platforms, credentials, statuses and Telegram setup", () => {
+    expect(decodePlatform("slack")).toBe("slack");
+    expect(decodePlatform("discord")).toBe("discord");
+    expect(
+      decodeCredentials({ appToken: "xapp-fixture-token", botToken: "xoxb-fixture-token" }),
+    ).toEqual({
+      appToken: "xapp-fixture-token",
+      botToken: "xoxb-fixture-token",
+    });
+    const slackStatus = decodeSlackStatus({
+      state: "connected",
+      reconnectAttempts: 0,
+      connection: { appId: "A123", numConnections: 1, approximateConnectionTimeSeconds: 3600 },
+      appTokenConfigured: true,
+      botTokenConfigured: true,
+    });
+    expect(slackStatus.state).toBe("connected");
+    expect(
+      decodeSlackStatus({
+        state: "disconnected",
+        reconnectAttempts: 0,
+        appTokenConfigured: false,
+        botTokenConfigured: false,
+      }).state,
+    ).toBe("disconnected");
+    const discordStatus = decodeDiscordStatus({
+      state: "reconnecting",
+      reconnectAttempts: 2,
+      nextRetryDelayMs: 4000,
+      hasSession: true,
+      resumeAvailable: true,
+      botUserId: "BOTUSER",
+      botTokenConfigured: true,
+    });
+    expect(discordStatus.hasSession).toBe(true);
+    expect(
+      decodeDiscordStatus({
+        state: "failed",
+        reconnectAttempts: 8,
+        hasSession: false,
+        resumeAvailable: false,
+        lastError: "gateway_closed_4014",
+        botTokenConfigured: true,
+      }).state,
+    ).toBe("failed");
+
+    expect(BOT_WS_METHODS.botConnectorsTelegramSetup).toBe("bots.connectors.telegram.setup");
+    expect(WS_METHODS.botConnectorsTelegramSetup).toBe("bots.connectors.telegram.setup");
+    expect(decodeTelegramSetupInput({ botToken: "12345:fixture" })).toEqual({
+      botToken: "12345:fixture",
+    });
+    expect(
+      decodeTelegramSetupResult({
+        status: "ready",
+        bot: { id: "12345", username: "fixture_bot" },
+        webhook: { url: "" },
+        deletedExistingWebhook: false,
+      }).status,
+    ).toBe("ready");
+    expect(
+      decodeTelegramSetupResult({
+        status: "webhook_conflict",
+        bot: { id: "12345", username: "fixture_bot" },
+        webhookUrl: "https://example.test/hook",
+      }),
+    ).toEqual({
+      status: "webhook_conflict",
+      bot: { id: "12345", username: "fixture_bot" },
+      webhookUrl: "https://example.test/hook",
+    });
+    expect(decodeTelegramSetupResult({ status: "auth_error", error: "unauthorized" }).status).toBe(
+      "auth_error",
+    );
   });
 
   it("decodes the bots capability and stays compatible with official servers that omit it", () => {

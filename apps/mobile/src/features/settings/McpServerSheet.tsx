@@ -17,6 +17,11 @@ import {
   type McpVariableDraft,
 } from "@t3tools/client-runtime/mcp-server-form";
 import {
+  mcpCatalogDraft,
+  MCP_CATALOG_SHARED_GRANT_NOTE,
+  type McpServerFormPrefill,
+} from "@t3tools/client-runtime/mcp-catalog";
+import {
   environmentFormChoice,
   environmentFormFixedNote,
   environmentFormProblem,
@@ -57,6 +62,8 @@ export interface McpServerForm {
   readonly mode: McpServerFormMode;
   /** The environments it saves to until the user picks others. An edit stays within them. */
   readonly environmentIds: ReadonlyArray<EnvironmentId>;
+  /** A catalog template that prefills a new server form. */
+  readonly prefill?: McpServerFormPrefill;
 }
 
 /** Adds, edits or imports an MCP server on the chosen environments. */
@@ -68,10 +75,22 @@ export function McpServerSheet(props: {
 }) {
   const gt = useGT();
   const m = useMessages();
-  const { mode, environmentIds } = props.form;
+  const { mode, environmentIds, prefill } = props.form;
   const environments = useAllToolsEnvironments();
   const [choice, setChoice] = useState<ToolFormChoice>(() => environmentFormChoice(environmentIds));
-  const [draft, setDraft] = useState(() => toolFormDraft(mode, environments, environmentIds));
+  const [draft, setDraft] = useState(() => {
+    if (mode.kind === "add" && prefill !== undefined) {
+      if (!("entry" in prefill)) return prefill;
+      const opened = environments.filter(({ environmentId }) =>
+        environmentIds.includes(environmentId),
+      );
+      return mcpCatalogDraft(prefill.entry, {
+        takenNames: toolNames(opened),
+        ...(prefill.variables === undefined ? {} : { variables: prefill.variables }),
+      });
+    }
+    return toolFormDraft(mode, environments, environmentIds);
+  });
   const saving = choice.saving.size > 0;
   const targets = toolFormTargets(mode, environments, environmentIds, draft, choice);
   const { listed, chosen, waiting, canSetStartup, fixed } = targets;
@@ -400,8 +419,12 @@ export function McpServerSheet(props: {
                   ? [
                       gt`Use a client you registered with the server, for servers such as Google's that don't let Chaos register one.`,
                       gt`Set the issuer only if it isn't the server itself, and the token endpoint only if it isn't on the issuer's address.`,
+                      m(MCP_CATALOG_SHARED_GRANT_NOTE),
                     ].join("\n")
-                  : gt`Chaos registers a client itself when the server signs in with OAuth and allows it.`
+                  : [
+                      gt`Chaos registers a client itself when the server signs in with OAuth and allows it.`,
+                      m(MCP_CATALOG_SHARED_GRANT_NOTE),
+                    ].join("\n")
               }
             >
               <ListChoiceRow

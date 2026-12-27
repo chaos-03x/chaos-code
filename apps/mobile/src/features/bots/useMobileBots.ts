@@ -2,6 +2,14 @@ import {
   BotRuntimeError,
   BotWsRpcGroup,
   type BotActionTraceView,
+  type BotConnectorsLarkCancelQrInput,
+  type BotConnectorsLarkCancelQrResult,
+  type BotConnectorsLarkPollQrInput,
+  type BotConnectorsLarkPollQrResult,
+  type BotConnectorsLarkStartQrInput,
+  type BotConnectorsLarkStartQrResult,
+  type BotConnectorsTelegramSetupInput,
+  type BotConnectorsTelegramSetupResult,
   type BotHomeWriteIntentView,
   type BotResourceChangeView,
   type BotUndeliveredResultView,
@@ -143,6 +151,7 @@ import {
   buildBotChatHistoryPayload,
   buildBotConnectorConnectPayload,
   buildBotConnectorDisconnectPayload,
+  BOT_CONNECTORS_TELEGRAM_SETUP_METHOD,
   buildBotCreateRequest,
   buildBotCustomTemplateSavePayload,
   buildBotFolderDeletePayload,
@@ -2001,6 +2010,8 @@ export function useBotHome(
   const [connectorAccounts, setConnectorAccounts] = useState<
     ReadonlyArray<BotConnectorAccountSummary>
   >([]);
+  const larkQrSessionRef = useRef<{ readonly sessionId: string } | null>(null);
+  const scopedCancelledLarkQrSessionsRef = useRef<Set<string>>(new Set());
   const [suggestions, setSuggestions] = useState<ReadonlyArray<BotSuggestionView>>([]);
   const [proactive, setProactive] = useState<BotProactiveSettingsView | null>(null);
   const [lastTidyRevisionId, setLastTidyRevisionId] = useState<number | null>(null);
@@ -2135,6 +2146,20 @@ export function useBotHome(
     setImportApplyResult(null);
     setHomeAuthorityRebind(null);
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- the reset only reruns for a different bot or environment
+  }, [environmentId, botId]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels an active QR registration on its owning host when the Bot, environment or screen changes
+  useEffect(() => {
+    return () => {
+      const active = larkQrSessionRef.current;
+      larkQrSessionRef.current = null;
+      if (active === null || environmentId === null) return;
+      scopedCancelledLarkQrSessionsRef.current.add(active.sessionId);
+      void runBotAction(environmentId, (client) =>
+        client[BOT_WS_METHODS.connectorsLarkCancelQr]({ sessionId: active.sessionId }),
+      ).catch(() => undefined);
+    };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- the cleanup must run when the Bot or environment changes
   }, [environmentId, botId]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the bot's workspace snapshot from its bot RPC
@@ -3905,6 +3930,109 @@ export function useBotHome(
     return result;
   };
 
+  const unsupportedBotsResult = <A>(): BotCallResult<A> => ({
+    ok: false,
+    error: {
+      message: mSource(msg("Bots are unavailable on this environment.")),
+      disabled: false,
+      conflict: null,
+    },
+  });
+
+  const startLarkQr = async (
+    input: BotConnectorsLarkStartQrInput,
+  ): Promise<BotCallResult<BotConnectorsLarkStartQrResult>> => {
+    if (environmentId === null) return { ok: false, error: noEnvironmentFailure() };
+    if (!supported || botId === null) return unsupportedBotsResult();
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.connectorsLarkStartQr]({
+        botId: input.botId,
+        region: input.region,
+        ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
+        ...(input.displayName === undefined ? {} : { displayName: input.displayName }),
+        ...(input.botName === undefined ? {} : { botName: input.botName }),
+        ...(input.botDesc === undefined ? {} : { botDesc: input.botDesc }),
+      }),
+    );
+    if (result.ok) {
+      larkQrSessionRef.current = { sessionId: result.value.sessionId };
+      scopedCancelledLarkQrSessionsRef.current.delete(result.value.sessionId);
+    }
+    return result;
+  };
+
+  const pollLarkQr = async (
+    input: BotConnectorsLarkPollQrInput,
+  ): Promise<BotCallResult<BotConnectorsLarkPollQrResult>> => {
+    if (environmentId === null) return { ok: false, error: noEnvironmentFailure() };
+    if (!supported) return unsupportedBotsResult();
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.connectorsLarkPollQr]({ sessionId: input.sessionId }),
+    );
+    if (!result.ok) return result;
+    const polled = result.value;
+    if (
+      polled.status === "connected" ||
+      polled.status === "pending_enable" ||
+      polled.status === "pending_admin"
+    ) {
+      if (larkQrSessionRef.current?.sessionId === input.sessionId) {
+        larkQrSessionRef.current = null;
+      }
+      const currentScope =
+        botHomeGuard.state().environmentId === environmentId &&
+        botHomeGuard.state().selectedBotId === botId;
+      if (currentScope) {
+        setConnectorAccounts((current) =>
+          upsertBotConnectorAccount(current, botConnectorAccountSummaryFromView(polled.account)),
+        );
+      }
+    } else if (
+      polled.status === "expired" ||
+      polled.status === "denied" ||
+      polled.status === "error"
+    ) {
+      if (larkQrSessionRef.current?.sessionId === input.sessionId) {
+        larkQrSessionRef.current = null;
+      }
+    }
+    return result;
+  };
+
+  const cancelLarkQr = async (
+    input: BotConnectorsLarkCancelQrInput,
+  ): Promise<BotCallResult<BotConnectorsLarkCancelQrResult>> => {
+    const sessionId = input.sessionId;
+    if (scopedCancelledLarkQrSessionsRef.current.delete(sessionId)) {
+      return { ok: true, value: { cancelled: false } };
+    }
+    if (larkQrSessionRef.current?.sessionId === sessionId) {
+      larkQrSessionRef.current = null;
+    }
+    if (environmentId === null) return { ok: false, error: noEnvironmentFailure() };
+    return runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.connectorsLarkCancelQr]({ sessionId }),
+    );
+  };
+
+  const setupTelegramBot = async (
+    input: BotConnectorsTelegramSetupInput,
+  ): Promise<BotCallResult<BotConnectorsTelegramSetupResult>> => {
+    if (environmentId === null) return { ok: false, error: noEnvironmentFailure() };
+    if (!supported) return unsupportedBotsResult();
+    return runBotAction(environmentId, (client) =>
+      client[BOT_CONNECTORS_TELEGRAM_SETUP_METHOD]({
+        botToken: input.botToken,
+        ...(input.deleteExistingWebhook === undefined
+          ? {}
+          : { deleteExistingWebhook: input.deleteExistingWebhook }),
+        ...(input.clearExistingWebhook === undefined
+          ? {}
+          : { clearExistingWebhook: input.clearExistingWebhook }),
+      }),
+    );
+  };
+
   const connectConnector = async (
     input: BotConnectorConnectDraftInput,
   ): Promise<BotCallResult<BotConnectorsConnectResult> | null> => {
@@ -3916,6 +4044,7 @@ export function useBotHome(
       };
     }
     if (botId === null) return null;
+    if (!supported) return unsupportedBotsResult();
     const result = await runBotAction(environmentId, (client) =>
       client[BOT_WS_METHODS.connectorsConnect](payload.value),
     );
@@ -4074,6 +4203,10 @@ export function useBotHome(
     planImport,
     applyImport,
     restoreBackup,
+    startLarkQr,
+    pollLarkQr,
+    cancelLarkQr,
+    setupTelegramBot,
     connectConnector,
     disconnectConnector,
     workerBindingId: (environmentIdInput: string, threadIdInput: string) =>

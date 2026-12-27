@@ -1,3 +1,4 @@
+// oxlint-disable effecttsgo/abort-controller-in-effect -- QR cancellation must abort an in-flight fetch after the start RPC returned.
 /**
  * Local connector host service for Telegram and Feishu / Lark accounts.
  *
@@ -20,8 +21,17 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
+import type {
+  BotConnectorDiscordStatus,
+  BotConnectorLarkStatus,
+  BotConnectorSlackStatus,
+  LarkConnectionMode,
+  LarkRegion,
+} from "@t3tools/contracts/bots";
+
 import { BotMaintenanceGate, type BotMaintenanceGateShape } from "../core/BotMaintenanceGate.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import { isLarkRegion, sanitizeLarkDetail, validateLarkSetup } from "./ConnectorSetupValidation.ts";
 import {
   ConnectorExternalMessage,
   ConnectorOriginTopic,
@@ -51,12 +61,49 @@ import {
   type LarkNormalizationOptions,
   type LarkWebhookSignatureReason,
 } from "./LarkConnectorAdapter.ts";
+import { larkEndpoints } from "./LarkEndpoints.ts";
+import { probeLarkAccess } from "./LarkAccessProbe.ts";
+import {
+  beginLarkRegistration,
+  pollLarkRegistration,
+  type LarkRegisterOptions,
+  type LarkRegistrationPollResult,
+  type LarkRegistrationSession,
+} from "./LarkRegistrationClient.ts";
+import { LarkWsManager, type LarkWsAppConfig, type LarkWsManagerOptions } from "./LarkWsManager.ts";
 import {
   TelegramConnectorAdapter,
   createHttpTelegramTransport,
+  isTelegramTransportError,
   type TelegramConnectorTransport,
   type TelegramNormalizationOptions,
 } from "./TelegramConnectorAdapter.ts";
+import {
+  createHttpSlackTransport,
+  redactSlackConnectorSecrets,
+  type HttpSlackTransportOptions,
+  type SlackConnectorTransport,
+  type SlackNormalizationOptions,
+} from "./SlackConnectorAdapter.ts";
+import {
+  createSlackConnectorSocketMode,
+  type SlackConnectorLifecyclePort,
+  type SlackConnectorLifecycleRuntime,
+  type SlackConnectorReconnectOptions,
+} from "./SlackConnectorSocketMode.ts";
+import {
+  createHttpDiscordTransport,
+  redactDiscordConnectorSecrets,
+  type DiscordConnectorTransport,
+  type DiscordNormalizationOptions,
+  type HttpDiscordTransportOptions,
+} from "./DiscordConnectorAdapter.ts";
+import {
+  createDiscordConnectorGateway,
+  type DiscordConnectorLifecyclePort,
+  type DiscordConnectorLifecycleRuntime,
+  type DiscordConnectorReconnectOptions,
+} from "./DiscordConnectorGateway.ts";
 
 export class LocalConnectorHostError extends Schema.TaggedError<LocalConnectorHostError>()(
   "LocalConnectorHostError",
@@ -83,6 +130,12 @@ export interface ConnectorAccountRecord {
   readonly displayName: string | null;
   readonly status: ConnectorAccountStatus;
   readonly config: Readonly<Record<string, unknown>>;
+  /** Sanitized Lark metadata and live long-connection state; absent for other platforms. */
+  readonly lark?: BotConnectorLarkStatus;
+  /** Sanitized Slack Socket Mode state; absent for other platforms. */
+  readonly slack?: BotConnectorSlackStatus;
+  /** Sanitized Discord Gateway state; absent for other platforms. */
+  readonly discord?: BotConnectorDiscordStatus;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly revokedAt: string | null;
@@ -100,6 +153,147 @@ export interface ConnectConnectorAccountInput {
   readonly allowedSenderIds?: ReadonlyArray<string> | undefined;
   readonly botUsername?: string | undefined;
   readonly botOpenId?: string | undefined;
+  readonly region?: LarkRegion | undefined;
+  readonly connectionMode?: LarkConnectionMode | undefined;
+}
+
+export interface StartLarkQrRegistrationInput {
+  readonly botId: string;
+  readonly region: LarkRegion;
+  readonly botName: string;
+  readonly botDesc?: string | undefined;
+  readonly accountId?: string | undefined;
+  readonly displayName?: string | undefined;
+}
+
+export interface LarkQrStartResult {
+  readonly sessionId: string;
+  readonly verificationUriComplete: string;
+  readonly intervalSec: number;
+  readonly expiresAt: number;
+  readonly expiresInSec: number;
+  readonly region: LarkRegion;
+}
+
+export type LarkQrPollResult =
+  | {
+      readonly status: "pending";
+      readonly region: LarkRegion;
+      readonly nextIntervalSec: number;
+    }
+  | {
+      readonly status: "domain_switched";
+      readonly region: LarkRegion;
+      readonly nextIntervalSec: number;
+    }
+  | {
+      readonly status: "connected";
+      readonly account: ConnectorAccountRecord;
+    }
+  | {
+      readonly status: "pending_enable";
+      readonly account: ConnectorAccountRecord;
+    }
+  | {
+      readonly status: "pending_admin";
+      readonly account: ConnectorAccountRecord;
+    }
+  | { readonly status: "expired" }
+  | { readonly status: "denied"; readonly message?: string }
+  | { readonly status: "error"; readonly error: string; readonly message?: string };
+
+export interface LarkQrCancelResult {
+  readonly cancelled: boolean;
+}
+
+export interface SetupTelegramBotInput {
+  readonly botToken: string;
+  readonly deleteExistingWebhook?: boolean;
+  readonly clearExistingWebhook?: boolean;
+}
+
+export type TelegramBotSetupView = {
+  readonly id: string;
+  readonly username?: string;
+  readonly firstName?: string;
+  readonly canJoinGroups?: boolean;
+  readonly canReadAllGroupMessages?: boolean;
+};
+
+export type TelegramWebhookSetupView = {
+  readonly url: string;
+  readonly pendingUpdateCount?: number;
+  readonly maxConnections?: number;
+  readonly lastErrorMessage?: string;
+};
+
+export type TelegramSetupResult =
+  | {
+      readonly status: "ready";
+      readonly bot: TelegramBotSetupView;
+      readonly webhook: TelegramWebhookSetupView;
+      readonly deletedExistingWebhook: boolean;
+    }
+  | {
+      readonly status: "webhook_conflict";
+      readonly bot: TelegramBotSetupView;
+      readonly webhookUrl: string;
+    }
+  | { readonly status: "auth_error"; readonly error: string }
+  | { readonly status: "error"; readonly error: string; readonly message?: string };
+
+interface MutableSlackNormalization {
+  botUserId?: string | undefined;
+  botUsername?: string | undefined;
+  ownerSenderId?: string | undefined;
+  allowedSenderIds?: ReadonlyArray<string> | undefined;
+  pairingCode?: string | undefined;
+}
+
+interface MutableDiscordNormalization {
+  botUserId?: string | undefined;
+  ownerSenderId?: string | undefined;
+  allowedSenderIds?: ReadonlyArray<string> | undefined;
+  pairingCode?: string | undefined;
+  allowedGuildIds?: ReadonlyArray<string> | undefined;
+  allowedChannelIds?: ReadonlyArray<string> | undefined;
+  allowDirectMessages?: boolean | undefined;
+}
+
+const refreshSlackNormalization = (
+  target: MutableSlackNormalization,
+  fresh: Omit<SlackNormalizationOptions, "accountId">,
+): void => {
+  target.botUserId = fresh.botUserId;
+  target.botUsername = fresh.botUsername;
+  target.ownerSenderId = fresh.ownerSenderId;
+  target.allowedSenderIds = fresh.allowedSenderIds;
+  target.pairingCode = fresh.pairingCode;
+};
+
+const refreshDiscordNormalization = (
+  target: MutableDiscordNormalization,
+  fresh: Omit<DiscordNormalizationOptions, "accountId">,
+): void => {
+  target.botUserId = fresh.botUserId;
+  target.ownerSenderId = fresh.ownerSenderId;
+  target.allowedSenderIds = fresh.allowedSenderIds;
+  target.pairingCode = fresh.pairingCode;
+  target.allowedGuildIds = fresh.allowedGuildIds;
+  target.allowedChannelIds = fresh.allowedChannelIds;
+  target.allowDirectMessages = fresh.allowDirectMessages;
+};
+
+interface LarkQrSessionEntry {
+  readonly botId: string;
+  readonly accountId?: string | undefined;
+  readonly displayName?: string | undefined;
+  readonly botName: string;
+  session: LarkRegistrationSession;
+  readonly controller: AbortController;
+  cancelled: boolean;
+  readonly lock: Semaphore.Semaphore;
+  completed?: LarkQrPollResult | undefined;
 }
 
 /** What a dispatcher reports after it tried to turn an inbound event into bot work. */
@@ -285,6 +479,10 @@ interface AccountRow {
   readonly revoked_at: string | null;
 }
 
+interface BotAccountRow extends AccountRow {
+  readonly bot_status: string | null;
+}
+
 interface InboundRow {
   readonly message_json: string;
   readonly route_json: string;
@@ -341,7 +539,9 @@ const parseOriginJson = (value: string): ConnectorOriginTopic =>
   decodeOriginTopic(parseJsonUnknown(value));
 
 const asPlatform = (value: string): ConnectorPlatform => {
-  if (value === "telegram" || value === "lark") return value;
+  if (value === "telegram" || value === "lark" || value === "slack" || value === "discord") {
+    return value;
+  }
   throw new Error(`Unknown connector platform: ${value}`);
 };
 
@@ -367,6 +567,7 @@ const asOutboundStatus = (value: string): ConnectorOutboundStatus => {
 
 const CONNECTOR_CREDENTIAL_CONFIG_KEYS = [
   "botToken",
+  "appToken",
   "appSecret",
   "tenantAccessToken",
   "verificationToken",
@@ -450,6 +651,14 @@ const readOptionalStringArray = (
   return value.filter((entry): entry is string => typeof entry === "string");
 };
 
+const readOptionalBoolean = (
+  config: Readonly<Record<string, unknown>>,
+  key: string,
+): boolean | undefined => {
+  const value = config[key];
+  return typeof value === "boolean" ? value : undefined;
+};
+
 interface TelegramHttpCredentials {
   readonly botToken: string;
   readonly apiBaseUrl?: string | undefined;
@@ -467,17 +676,22 @@ const telegramHttpCredentials = (
 interface LarkHttpCredentials {
   readonly appId: string;
   readonly appSecret: string;
-  readonly apiBaseUrl?: string | undefined;
+  readonly apiBaseUrl: string;
 }
 
 const larkHttpCredentials = (
   config: Readonly<Record<string, unknown>>,
+  openApiBaseUrlOverride?: string,
 ): LarkHttpCredentials | undefined => {
   const appId = readOptionalString(config, "appId");
   const appSecret = readOptionalString(config, "appSecret");
   if (appId === undefined || appSecret === undefined) return undefined;
-  const apiBaseUrl = readOptionalString(config, "apiBaseUrl");
-  return { appId, appSecret, ...(apiBaseUrl !== undefined ? { apiBaseUrl } : {}) };
+  const region = isLarkRegion(config.region) ? config.region : "feishu";
+  const apiBaseUrl =
+    readOptionalString(config, "apiBaseUrl") ??
+    openApiBaseUrlOverride ??
+    larkEndpoints(region).openApiBaseUrl;
+  return { appId, appSecret, apiBaseUrl };
 };
 
 const telegramNormalizationOptions = (
@@ -495,6 +709,44 @@ const telegramNormalizationOptions = (
     ...(ownerSenderId !== undefined ? { ownerSenderId } : {}),
     ...(allowedSenderIds !== undefined ? { allowedSenderIds } : {}),
     ...(pairingCode !== undefined ? { pairingCode } : {}),
+  };
+};
+
+const slackNormalizationOptions = (
+  rawConfig: Readonly<Record<string, unknown>>,
+): Omit<SlackNormalizationOptions, "accountId"> => {
+  const botUserId = readOptionalString(rawConfig, "botUserId");
+  const botUsername = readOptionalString(rawConfig, "botUsername");
+  const ownerSenderId = readOptionalString(rawConfig, "ownerExternalId");
+  const allowedSenderIds = readOptionalStringArray(rawConfig, "allowedSenderIds");
+  const pairingCode = readOptionalString(rawConfig, "pairingCode");
+  return {
+    ...(botUserId !== undefined ? { botUserId } : {}),
+    ...(botUsername !== undefined ? { botUsername } : {}),
+    ...(ownerSenderId !== undefined ? { ownerSenderId } : {}),
+    ...(allowedSenderIds !== undefined ? { allowedSenderIds } : {}),
+    ...(pairingCode !== undefined ? { pairingCode } : {}),
+  };
+};
+
+const discordNormalizationOptions = (
+  rawConfig: Readonly<Record<string, unknown>>,
+): Omit<DiscordNormalizationOptions, "accountId"> => {
+  const botUserId = readOptionalString(rawConfig, "botUserId");
+  const ownerSenderId = readOptionalString(rawConfig, "ownerExternalId");
+  const allowedSenderIds = readOptionalStringArray(rawConfig, "allowedSenderIds");
+  const pairingCode = readOptionalString(rawConfig, "pairingCode");
+  const allowedGuildIds = readOptionalStringArray(rawConfig, "allowedGuildIds");
+  const allowedChannelIds = readOptionalStringArray(rawConfig, "allowedChannelIds");
+  const allowDirectMessages = readOptionalBoolean(rawConfig, "allowDirectMessages");
+  return {
+    ...(botUserId !== undefined ? { botUserId } : {}),
+    ...(ownerSenderId !== undefined ? { ownerSenderId } : {}),
+    ...(allowedSenderIds !== undefined ? { allowedSenderIds } : {}),
+    ...(pairingCode !== undefined ? { pairingCode } : {}),
+    ...(allowedGuildIds !== undefined ? { allowedGuildIds } : {}),
+    ...(allowedChannelIds !== undefined ? { allowedChannelIds } : {}),
+    ...(allowDirectMessages !== undefined ? { allowDirectMessages } : {}),
   };
 };
 
@@ -569,12 +821,6 @@ const loadAccountEntry = (
     WHERE account_id = ${accountId}
     LIMIT 1
   `.pipe(Effect.map((rows) => (rows[0] === undefined ? undefined : rowToAccountEntry(rows[0]))));
-
-const loadAccount = (
-  sql: SqlClient.SqlClient,
-  accountId: string,
-): Effect.Effect<ConnectorAccountRecord | undefined, SqlError.SqlError> =>
-  loadAccountEntry(sql, accountId).pipe(Effect.map((entry) => entry?.account));
 
 const loadCursorValue = (
   sql: SqlClient.SqlClient,
@@ -739,6 +985,7 @@ const ingestEventInTransaction = Effect.fn("LocalConnectorHostService.ingestEven
     event: ConnectorInboundEvent,
     pairingCodeMatched: boolean,
     nowIso: string,
+    dedupByMessageId = false,
   ) {
     const eventKey = connectorEventKey(event);
     const existingRows = yield* sql<InboundDispatchRow>`
@@ -761,6 +1008,30 @@ const ingestEventInTransaction = Effect.fn("LocalConnectorHostService.ingestEven
         } satisfies ConnectorIngestResult,
         dispatchStatus: parseDispatchStatus(existing.dispatch_status),
       } satisfies IngestOutcome;
+    }
+    if (dedupByMessageId) {
+      // Feishu long connections can redeliver the same message under a fresh event_id.
+      const existingByMessage = yield* sql<InboundDispatchRow>`
+        SELECT message_json, route_json, dispatch_status
+        FROM bot_connector_inbound_events
+        WHERE platform = ${event.platform}
+          AND account_id = ${event.accountId}
+          AND json_extract(message_json, '$.origin.messageId') = ${event.origin.messageId}
+        LIMIT 1
+      `;
+      const byMessage = existingByMessage[0];
+      if (byMessage !== undefined) {
+        return {
+          result: {
+            disposition: "duplicate",
+            eventKey,
+            message: parseExternalMessageJson(byMessage.message_json),
+            route: parseReplyRouteJson(byMessage.route_json),
+            botWorkCreated: false,
+          } satisfies ConnectorIngestResult,
+          dispatchStatus: parseDispatchStatus(byMessage.dispatch_status),
+        } satisfies IngestOutcome;
+      }
     }
 
     const pairingCode = readOptionalString(rawConfig, "pairingCode");
@@ -840,6 +1111,30 @@ export interface LocalConnectorHostShape {
   readonly ingestLarkWebhook: (
     input: IngestLarkWebhookInput,
   ) => Effect.Effect<LarkWebhookIngestResult, LocalConnectorHostError>;
+  /** Starts a Feishu/Lark QR app-registration session; secrets stay server-side. */
+  readonly startLarkQrRegistration: (
+    input: StartLarkQrRegistrationInput,
+  ) => Effect.Effect<LarkQrStartResult, LocalConnectorHostError>;
+  /** Polls one QR session; a completed session persists the app and connects its long connection. */
+  readonly pollLarkQrRegistration: (
+    sessionId: string,
+  ) => Effect.Effect<LarkQrPollResult, LocalConnectorHostError>;
+  readonly cancelLarkQrRegistration: (
+    sessionId: string,
+  ) => Effect.Effect<LarkQrCancelResult, LocalConnectorHostError>;
+  /** Late-binds the dispatcher in runtime layers; also reconciles saved long connections. */
+  readonly configureInboundDispatcher: (
+    dispatcher: LocalConnectorHostOptions["dispatchInboundEvent"],
+  ) => Effect.Effect<void, LocalConnectorHostError>;
+  /** Reconciles saved Lark long connections against the persisted account rows. */
+  readonly reconcileLarkConnections: () => Effect.Effect<void, LocalConnectorHostError>;
+  /** Reconciles every long-lived channel connection against accounts and bot status. */
+  readonly reconcileConnections: () => Effect.Effect<void, LocalConnectorHostError>;
+  /** Validates a BotFather token with getMe/getWebhookInfo before polling connects. */
+  readonly setupTelegramBot: (
+    input: SetupTelegramBotInput,
+  ) => Effect.Effect<TelegramSetupResult, LocalConnectorHostError>;
+  readonly shutdown: () => Effect.Effect<void>;
   readonly sendReply: (
     input: SendConnectorReplyInput,
   ) => Effect.Effect<ConnectorOutboundAttemptResult, LocalConnectorHostError>;
@@ -881,6 +1176,48 @@ export interface LocalConnectorHostOptions {
       }) => Effect.Effect<ConnectorDispatchOutcome, LocalConnectorHostError>)
     | undefined;
   readonly sendTimeoutMs?: number | undefined;
+  /** Overrides for QR registration tests and custom accounts endpoints. */
+  readonly larkRegistration?: LarkRegisterOptions | undefined;
+  /** Overrides the region Open API / WS endpoint base URL for tests or private gateways. */
+  readonly larkOpenApiBaseUrl?: string | undefined;
+  /** Long-connection tuning and transport injection; production uses Feishu/Lark directly. */
+  readonly larkLongConnection?: Omit<LarkWsManagerOptions, "handlers"> | undefined;
+  /** Operator-controlled Slack transport endpoint override; account config never overrides it. */
+  readonly slackApiBaseUrl?: string | undefined;
+  /** Operator-controlled Discord transport endpoint override; account config never overrides it. */
+  readonly discordApiBaseUrl?: string | undefined;
+  readonly slackTransport?:
+    | SlackConnectorTransport
+    | ((account: ConnectorAccountRecord) => SlackConnectorTransport | undefined)
+    | undefined;
+  readonly discordTransport?:
+    | DiscordConnectorTransport
+    | ((account: ConnectorAccountRecord) => DiscordConnectorTransport | undefined)
+    | undefined;
+  /** Test/private-gateway transport options only; user-supplied account apiBaseUrl is ignored. */
+  readonly slackTransportOptions?:
+    | Omit<HttpSlackTransportOptions, "appToken" | "botToken" | "apiBaseUrl">
+    | undefined;
+  readonly discordTransportOptions?:
+    | Omit<HttpDiscordTransportOptions, "botToken" | "apiBaseUrl">
+    | undefined;
+  readonly slackLifecycle?:
+    | {
+        readonly reconnect?: SlackConnectorReconnectOptions | undefined;
+        readonly handshakeTimeoutMs?: number | undefined;
+        readonly runtime?: SlackConnectorLifecycleRuntime | undefined;
+      }
+    | undefined;
+  readonly discordLifecycle?:
+    | {
+        readonly reconnect?: DiscordConnectorReconnectOptions | undefined;
+        readonly handshakeTimeoutMs?: number | undefined;
+        readonly runtime?: DiscordConnectorLifecycleRuntime | undefined;
+        readonly intents?: number | undefined;
+      }
+    | undefined;
+  /** Operator-controlled endpoint for Telegram BotFather setup preflight. */
+  readonly telegramApiBaseUrl?: string | undefined;
   /**
    * Optional maintenance gate; the layer also picks up the ambient `BotMaintenanceGate`
    * service, and this option exists for callers that build the service by hand.
@@ -900,6 +1237,7 @@ const makeService = (
   database: BotPersistence.BotDatabase["Service"],
   options: LocalConnectorHostOptions,
   maintenanceGateAtMake: Option.Option<BotMaintenanceGateShape>,
+  runtimeContext: Context.Context<never>,
 ): LocalConnectorHostShape => {
   // Lark keeps its tenant token inside the transport, so one transport per account is reused
   // until its stored credentials change.
@@ -911,6 +1249,163 @@ const makeService = (
   // Feishu retries callbacks; a verified nonce is remembered once so a replay cannot dispatch
   // the same event twice. Bounded and pruned by `verifyLarkWebhookSignature`.
   const larkSeenNonces = new Map<string, number>();
+  let inboundDispatcher = options.dispatchInboundEvent;
+  let runPromise = Effect.runPromiseWith(runtimeContext);
+  let runFork = Effect.runForkWith(runtimeContext);
+  let larkWsManager: LarkWsManager;
+  const larkQrSessions = new Map<string, LarkQrSessionEntry>();
+  const slackConnections = new Map<
+    string,
+    {
+      readonly fingerprint: string;
+      readonly lifecycle: SlackConnectorLifecyclePort;
+      readonly normalization: MutableSlackNormalization;
+    }
+  >();
+  const discordConnections = new Map<
+    string,
+    {
+      readonly fingerprint: string;
+      readonly lifecycle: DiscordConnectorLifecyclePort;
+      readonly normalization: MutableDiscordNormalization;
+    }
+  >();
+
+  function larkStatusFor(
+    account: ConnectorAccountRecord,
+    rawConfig: Readonly<Record<string, unknown>>,
+  ): BotConnectorLarkStatus {
+    const region: LarkRegion = isLarkRegion(rawConfig.region) ? rawConfig.region : "feishu";
+    const connectionMode: LarkConnectionMode =
+      rawConfig.connectionMode === "long_connection" ? "long_connection" : "webhook";
+    const live = connectionMode === "long_connection" && account.status === "paired";
+    const wsState = live ? larkWsManager.getConnectionState(account.accountId) : "disconnected";
+    const wsFailureReason = live ? larkWsManager.getFailureReason(account.accountId) : undefined;
+    const wsFailureDetail = live ? larkWsManager.getFailureDetail(account.accountId) : undefined;
+    const botOpenId = readOptionalString(rawConfig, "botOpenId");
+    const botName = readOptionalString(rawConfig, "botName");
+    const tenantName = readOptionalString(rawConfig, "tenantName");
+    const ownerOpenId = readOptionalString(rawConfig, "ownerOpenId");
+    const ownerName = readOptionalString(rawConfig, "ownerName");
+    const pairingCode = readOptionalString(rawConfig, "pairingCode");
+    const groupMsgStatus = rawConfig.groupMsgStatus;
+    const appEnabled = readOptionalBoolean(rawConfig, "appEnabled");
+    const canSendReplies = readOptionalBoolean(rawConfig, "canSendReplies");
+    return {
+      region,
+      connectionMode,
+      wsState,
+      ...(wsFailureReason === undefined ? {} : { wsFailureReason }),
+      ...(wsFailureDetail === undefined ? {} : { wsFailureDetail }),
+      ...(botOpenId === undefined ? {} : { botOpenId }),
+      ...(botName === undefined ? {} : { botName }),
+      ...(tenantName === undefined ? {} : { tenantName }),
+      ...(ownerOpenId === undefined ? {} : { ownerOpenId }),
+      ...(ownerName === undefined ? {} : { ownerName }),
+      ...(groupMsgStatus === "active" ||
+      groupMsgStatus === "pending_admin" ||
+      groupMsgStatus === "missing" ||
+      groupMsgStatus === "unknown"
+        ? { groupMsgStatus }
+        : {}),
+      ...(appEnabled === undefined ? {} : { appEnabled }),
+      ...(canSendReplies === undefined ? {} : { canSendReplies }),
+      ...(pairingCode === undefined ? {} : { pairingCode }),
+    };
+  }
+
+  function slackSecretsFor(rawConfig: Readonly<Record<string, unknown>>): Array<string> {
+    const appToken = readOptionalString(rawConfig, "appToken");
+    const botToken = readOptionalString(rawConfig, "botToken");
+    return [
+      ...(appToken === undefined ? [] : [appToken]),
+      ...(botToken === undefined ? [] : [botToken]),
+    ];
+  }
+
+  function slackStatusFor(
+    account: ConnectorAccountRecord,
+    rawConfig: Readonly<Record<string, unknown>>,
+  ): BotConnectorSlackStatus {
+    const managed =
+      account.status === "paired" ? slackConnections.get(account.accountId) : undefined;
+    const live = managed?.lifecycle.status();
+    const secrets = slackSecretsFor(rawConfig);
+    return {
+      state: live?.state ?? "disconnected",
+      reconnectAttempts: live?.reconnectAttempts ?? 0,
+      ...(live?.nextRetryDelayMs === undefined ? {} : { nextRetryDelayMs: live.nextRetryDelayMs }),
+      ...(live?.lastConnectedAt === undefined ? {} : { lastConnectedAt: live.lastConnectedAt }),
+      ...(live?.lastEventAt === undefined ? {} : { lastEventAt: live.lastEventAt }),
+      ...(live?.lastError === undefined
+        ? {}
+        : {
+            lastError: redactSlackConnectorSecrets(live.lastError, secrets).slice(0, 200),
+          }),
+      ...(live?.lastDisconnectReason === undefined
+        ? {}
+        : { lastDisconnectReason: live.lastDisconnectReason }),
+      ...(live?.connection === undefined
+        ? {}
+        : {
+            connection: {
+              ...(live.connection.appId === undefined ? {} : { appId: live.connection.appId }),
+              ...(live.connection.numConnections === undefined
+                ? {}
+                : { numConnections: live.connection.numConnections }),
+              ...(live.connection.approximateConnectionTimeSeconds === undefined
+                ? {}
+                : {
+                    approximateConnectionTimeSeconds:
+                      live.connection.approximateConnectionTimeSeconds,
+                  }),
+            },
+          }),
+      appTokenConfigured: readOptionalString(rawConfig, "appToken") !== undefined,
+      botTokenConfigured: readOptionalString(rawConfig, "botToken") !== undefined,
+    };
+  }
+
+  function discordStatusFor(
+    account: ConnectorAccountRecord,
+    rawConfig: Readonly<Record<string, unknown>>,
+  ): BotConnectorDiscordStatus {
+    const managed =
+      account.status === "paired" ? discordConnections.get(account.accountId) : undefined;
+    const live = managed?.lifecycle.status();
+    const botToken = readOptionalString(rawConfig, "botToken");
+    const secrets = botToken === undefined ? [] : [botToken];
+    return {
+      state: live?.state ?? "disconnected",
+      reconnectAttempts: live?.reconnectAttempts ?? 0,
+      ...(live?.nextRetryDelayMs === undefined ? {} : { nextRetryDelayMs: live.nextRetryDelayMs }),
+      hasSession: live?.hasSession ?? false,
+      resumeAvailable: live?.resumeAvailable ?? false,
+      ...(live?.botUserId === undefined ? {} : { botUserId: live.botUserId }),
+      ...(live?.lastConnectedAt === undefined ? {} : { lastConnectedAt: live.lastConnectedAt }),
+      ...(live?.lastEventAt === undefined ? {} : { lastEventAt: live.lastEventAt }),
+      ...(live?.lastError === undefined
+        ? {}
+        : {
+            lastError: redactDiscordConnectorSecrets(live.lastError, secrets).slice(0, 200),
+          }),
+      botTokenConfigured: readOptionalString(rawConfig, "botToken") !== undefined,
+    };
+  }
+
+  function withConnectorStatus(
+    account: ConnectorAccountRecord,
+    rawConfig: Readonly<Record<string, unknown>>,
+  ): ConnectorAccountRecord {
+    if (account.platform === "lark") return { ...account, lark: larkStatusFor(account, rawConfig) };
+    if (account.platform === "slack") {
+      return { ...account, slack: slackStatusFor(account, rawConfig) };
+    }
+    if (account.platform === "discord") {
+      return { ...account, discord: discordStatusFor(account, rawConfig) };
+    }
+    return account;
+  }
 
   // A maintenance restore swaps the whole bot store, so connector writes fail fast instead of
   // racing it. Captured at construction and re-resolved per call for standalone harnesses.
@@ -959,7 +1454,7 @@ const makeService = (
         ? options.larkTransport(account)
         : options.larkTransport;
     if (injected !== undefined) return injected;
-    const credentials = larkHttpCredentials(rawConfig);
+    const credentials = larkHttpCredentials(rawConfig, options.larkOpenApiBaseUrl);
     if (credentials === undefined) return undefined;
     const cached = larkTransports.get(account.accountId);
     if (
@@ -977,6 +1472,46 @@ const makeService = (
     return transport;
   };
 
+  const resolveSlackTransport = (
+    account: ConnectorAccountRecord,
+    rawConfig: Readonly<Record<string, unknown>>,
+  ): SlackConnectorTransport | undefined => {
+    const injected =
+      typeof options.slackTransport === "function"
+        ? options.slackTransport(account)
+        : options.slackTransport;
+    if (injected !== undefined) return injected;
+    const appToken = readOptionalString(rawConfig, "appToken");
+    const botToken = readOptionalString(rawConfig, "botToken");
+    if (appToken === undefined && botToken === undefined) return undefined;
+    // Account config apiBaseUrl is deliberately not read: tokens only travel to the operator
+    // configured Slack endpoint, never to an endpoint stored by the account payload.
+    return createHttpSlackTransport({
+      appToken: appToken ?? "",
+      botToken: botToken ?? "",
+      ...options.slackTransportOptions,
+      ...(options.slackApiBaseUrl === undefined ? {} : { apiBaseUrl: options.slackApiBaseUrl }),
+    });
+  };
+
+  const resolveDiscordTransport = (
+    account: ConnectorAccountRecord,
+    rawConfig: Readonly<Record<string, unknown>>,
+  ): DiscordConnectorTransport | undefined => {
+    const injected =
+      typeof options.discordTransport === "function"
+        ? options.discordTransport(account)
+        : options.discordTransport;
+    if (injected !== undefined) return injected;
+    const botToken = readOptionalString(rawConfig, "botToken");
+    if (botToken === undefined) return undefined;
+    return createHttpDiscordTransport({
+      botToken,
+      ...options.discordTransportOptions,
+      ...(options.discordApiBaseUrl === undefined ? {} : { apiBaseUrl: options.discordApiBaseUrl }),
+    });
+  };
+
   const loadEntry = (accountId: string) =>
     runTransaction(
       database,
@@ -985,38 +1520,49 @@ const makeService = (
         const sql = yield* SqlClient.SqlClient;
         return yield* loadAccountEntry(sql, accountId);
       }),
+    ).pipe(
+      Effect.map((entry) =>
+        entry === undefined
+          ? undefined
+          : { ...entry, account: withConnectorStatus(entry.account, entry.rawConfig) },
+      ),
     );
 
   const connectAccount: LocalConnectorHostShape["connectAccount"] = Effect.fn(
     "LocalConnectorHostService.connectAccount",
   )(function* (input) {
-    // Without a token every callback fails closed, so an account that could never receive one is
-    // refused here instead of silently rejecting every event later.
-    if (
-      input.platform === "lark" &&
-      readOptionalString(input.config ?? {}, "verificationToken") === undefined
-    ) {
-      return yield* new LocalConnectorHostError({
-        operation: "connectAccount",
-        detail: "Lark connectors require a non-empty verificationToken.",
-      });
+    const mergedConfig: Record<string, unknown> =
+      input.config === undefined ? {} : { ...input.config };
+    if (input.pairingCode !== undefined) mergedConfig.pairingCode = input.pairingCode;
+    if (input.ownerExternalId !== undefined) mergedConfig.ownerExternalId = input.ownerExternalId;
+    if (input.allowedSenderIds !== undefined) {
+      mergedConfig.allowedSenderIds = [...input.allowedSenderIds];
     }
-    return yield* runTransaction(
+    if (input.botUsername !== undefined) mergedConfig.botUsername = input.botUsername;
+    if (input.botOpenId !== undefined) mergedConfig.botOpenId = input.botOpenId;
+    if (input.platform === "lark") {
+      const validation = validateLarkSetup({
+        region: input.region ?? mergedConfig.region,
+        connectionMode: input.connectionMode ?? mergedConfig.connectionMode,
+        verificationToken: readOptionalString(mergedConfig, "verificationToken"),
+        appId: readOptionalString(mergedConfig, "appId"),
+        appSecret: readOptionalString(mergedConfig, "appSecret"),
+      });
+      if (!validation.ok) {
+        return yield* new LocalConnectorHostError({
+          operation: "connectAccount",
+          detail: validation.message,
+        });
+      }
+      mergedConfig.region = validation.region;
+      mergedConfig.connectionMode = validation.connectionMode;
+    }
+    const account = yield* runTransaction(
       database,
       "connectAccount",
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const nowIso = yield* currentNow();
-        const mergedConfig: Record<string, unknown> =
-          input.config === undefined ? {} : { ...input.config };
-        if (input.pairingCode !== undefined) mergedConfig.pairingCode = input.pairingCode;
-        if (input.ownerExternalId !== undefined)
-          mergedConfig.ownerExternalId = input.ownerExternalId;
-        if (input.allowedSenderIds !== undefined) {
-          mergedConfig.allowedSenderIds = [...input.allowedSenderIds];
-        }
-        if (input.botUsername !== undefined) mergedConfig.botUsername = input.botUsername;
-        if (input.botOpenId !== undefined) mergedConfig.botOpenId = input.botOpenId;
         const provisionalAccount: ConnectorAccountRecord = {
           accountId: input.accountId ?? "",
           botId: input.botId,
@@ -1031,15 +1577,31 @@ const makeService = (
         };
         // Transport constructors reject malformed credentials synchronously; keep that a typed
         // failure so a bad config never turns into a fiber defect.
+        const platformLabel =
+          input.platform === "telegram"
+            ? "Telegram"
+            : input.platform === "lark"
+              ? "Lark"
+              : input.platform === "slack"
+                ? "Slack"
+                : "Discord";
         const hasLiveTransport = yield* Effect.try({
-          try: () =>
-            input.platform === "telegram"
-              ? resolveTelegramTransport(provisionalAccount, mergedConfig) !== undefined
-              : resolveLarkTransport(provisionalAccount, mergedConfig) !== undefined,
+          try: () => {
+            if (input.platform === "telegram") {
+              return resolveTelegramTransport(provisionalAccount, mergedConfig) !== undefined;
+            }
+            if (input.platform === "lark") {
+              return resolveLarkTransport(provisionalAccount, mergedConfig) !== undefined;
+            }
+            if (input.platform === "slack") {
+              return resolveSlackTransport(provisionalAccount, mergedConfig) !== undefined;
+            }
+            return resolveDiscordTransport(provisionalAccount, mergedConfig) !== undefined;
+          },
           catch: (cause) =>
             new LocalConnectorHostError({
               operation: "connectAccount",
-              detail: `The ${input.platform === "telegram" ? "Telegram" : "Lark"} connector rejected the supplied credentials.`,
+              detail: `The ${platformLabel} connector rejected the supplied credentials.`,
               cause,
             }),
         });
@@ -1121,6 +1683,12 @@ const makeService = (
         return rowToAccount(row);
       }),
     );
+    if (input.platform === "slack" || input.platform === "discord") {
+      // A fresh registration/reconnect restarts the channel socket even with unchanged config.
+      stopChannelConnection(account.accountId);
+    }
+    yield* reconcileConnections();
+    return withConnectorStatus(account, mergedConfig);
   });
 
   const deactivateAccount = (
@@ -1168,19 +1736,15 @@ const makeService = (
             AND (${activeOnly} = 0 OR status = 'paired')
           ORDER BY created_at ASC, account_id ASC
         `;
-        return rows.map(rowToAccount);
+        return rows.map((row) => {
+          const entry = rowToAccountEntry(row);
+          return withConnectorStatus(entry.account, entry.rawConfig);
+        });
       }),
     );
 
   const getAccount: LocalConnectorHostShape["getAccount"] = (accountId) =>
-    runTransaction(
-      database,
-      "getAccount",
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        return yield* loadAccount(sql, accountId);
-      }),
-    );
+    loadEntry(accountId).pipe(Effect.map((entry) => entry?.account));
 
   const persistDispatchStatus = (
     result: ConnectorIngestResult,
@@ -1232,7 +1796,7 @@ const makeService = (
       result.disposition === "duplicate"
         ? result
         : acceptedResult(result.eventKey, result.message, result.route, false);
-    const dispatcher = options.dispatchInboundEvent;
+    const dispatcher = inboundDispatcher;
     if (dispatcher === undefined) return { result: withoutWork(), deferred: false };
     const outcome = yield* dispatcher({
       account,
@@ -1441,7 +2005,7 @@ const makeService = (
   const runConnectorBackgroundTick: LocalConnectorHostShape["runConnectorBackgroundTick"] =
     Effect.fn("LocalConnectorHostService.runConnectorBackgroundTick")(function* () {
       const accounts = yield* listAccounts({ platform: "telegram" });
-      if (options.dispatchInboundEvent === undefined) {
+      if (inboundDispatcher === undefined) {
         // Polling would advance the cursor and mark events seen with nobody to handle them.
         return {
           accountsPolled: 0,
@@ -1451,6 +2015,7 @@ const makeService = (
           eventsDispatched: 0,
         };
       }
+      yield* reconcileConnections();
       let accountsPolled = 0;
       let accountsSkipped = 0;
       let accountsFailed = 0;
@@ -1506,50 +2071,183 @@ const makeService = (
       return { accountsPolled, accountsSkipped, accountsFailed, eventsAccepted, eventsDispatched };
     });
 
+  const ingestLarkEnvelope = Effect.fn("LocalConnectorHostService.ingestLarkEnvelope")(function* (
+    accountId: string,
+    rawEnvelope: unknown,
+    dedupByMessageId: boolean,
+  ) {
+    const entry = yield* loadEntry(accountId);
+    const account = entry?.account;
+    if (entry === undefined || account === undefined || account.status !== "paired") {
+      const normalized = normalizeLarkEvent(rawEnvelope, { accountId });
+      const eventKey = connectorEventKey({
+        platform: "lark",
+        accountId,
+        eventId: normalized?.eventId ?? "unknown",
+      });
+      return {
+        result: rejectedResult(
+          "rejected_unpaired",
+          eventKey,
+          entry === undefined ? "account_not_paired" : "account_inactive",
+        ),
+        dispatchStatus: undefined,
+      } satisfies IngestOutcome;
+    }
+    const nowIso = yield* currentNow();
+    const normalized = normalizeLarkEvent(rawEnvelope, {
+      ...larkNormalizationOptions(account),
+      receivedAt: nowIso,
+    });
+    if (normalized === undefined) {
+      return {
+        result: rejectedResult(
+          "rejected_unauthorized",
+          connectorEventKey({ platform: "lark", accountId, eventId: "invalid" }),
+          "invalid_lark_event",
+        ),
+        dispatchStatus: undefined,
+      } satisfies IngestOutcome;
+    }
+    if (normalized.event === undefined) {
+      return {
+        result: rejectedResult(
+          "rejected_unauthorized",
+          connectorEventKey({ platform: "lark", accountId, eventId: normalized.eventId }),
+          normalized.ignoredReason ?? "ignored_lark_event",
+        ),
+        dispatchStatus: undefined,
+      } satisfies IngestOutcome;
+    }
+    const event = normalized.event;
+    const pairingCodeMatched = normalized.pairingCodeMatched;
+    const ingested = yield* runTransaction(
+      database,
+      "handleLarkEvent.ingest",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const fresh = yield* loadAccountEntry(sql, accountId);
+        if (fresh === undefined || fresh.account.status !== "paired") {
+          return {
+            result: rejectedResult(
+              "rejected_unpaired",
+              connectorEventKey(event),
+              "account_not_paired",
+            ),
+            dispatchStatus: undefined,
+          } satisfies IngestOutcome;
+        }
+        return yield* ingestEventInTransaction(
+          sql,
+          fresh.account,
+          fresh.rawConfig,
+          event,
+          pairingCodeMatched,
+          nowIso,
+          dedupByMessageId,
+        );
+      }),
+    );
+    return { ...ingested, account } satisfies IngestOutcome & {
+      readonly account: ConnectorAccountRecord;
+    };
+  });
+
+  const ingestLarkLongConnectionEvent = Effect.fn(
+    "LocalConnectorHostService.ingestLarkLongConnectionEvent",
+  )(function* (accountId: string, rawEnvelope: unknown) {
+    return yield* withMaintenanceWrite(ingestLarkEnvelope(accountId, rawEnvelope, true));
+  });
+
   const handleLarkEvent: LocalConnectorHostShape["handleLarkEvent"] = Effect.fn(
     "LocalConnectorHostService.handleLarkEvent",
   )(function* (accountId: string, rawEnvelope: unknown) {
     return yield* withMaintenanceWrite(
       Effect.gen(function* () {
-        const entry = yield* loadEntry(accountId);
-        const account = entry?.account;
-        if (entry === undefined || account === undefined || account.status !== "paired") {
-          const normalized = normalizeLarkEvent(rawEnvelope, { accountId });
-          const eventKey = connectorEventKey({
-            platform: "lark",
-            accountId,
-            eventId: normalized?.eventId ?? "unknown",
-          });
-          return rejectedResult(
-            "rejected_unpaired",
-            eventKey,
-            entry === undefined ? "account_not_paired" : "account_inactive",
-          );
-        }
+        const outcome = yield* ingestLarkEnvelope(accountId, rawEnvelope, false);
+        const account = "account" in outcome ? outcome.account : undefined;
+        if (account === undefined) return outcome.result;
+        // Lark delivers events by webhook, so a refusal has no queue to re-read later.
+        return (yield* dispatchAccepted(account, outcome, false)).result;
+      }),
+    );
+  });
+
+  async function handleLarkLongConnectionMessage(
+    accountId: string,
+    rawEnvelope: unknown,
+  ): Promise<void> {
+    // Durable dedup commits before the frame handler returns and the client sends its ACK.
+    const outcome = await runPromise(ingestLarkLongConnectionEvent(accountId, rawEnvelope));
+    if (!("account" in outcome) || !isInboundMessageIngest(outcome.result)) return;
+    const shouldDispatch =
+      outcome.result.disposition === "accepted" || outcome.dispatchStatus === "deferred";
+    if (!shouldDispatch) return;
+    runFork(
+      dispatchAccepted(outcome.account, outcome, false).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Lark long-connection dispatch failed", { accountId, cause }),
+        ),
+      ),
+    );
+  }
+
+  const reconcileLarkConnections: LocalConnectorHostShape["reconcileLarkConnections"] = Effect.fn(
+    "LocalConnectorHostService.reconcileLarkConnections",
+  )(function* () {
+    if (inboundDispatcher === undefined) return;
+    const entries = yield* runTransaction(
+      database,
+      "reconcileLarkConnections",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<BotAccountRow>`
+            SELECT a.*, b.status AS bot_status
+            FROM connector_accounts a
+            LEFT JOIN bots b ON b.bot_id = a.bot_id
+            WHERE a.platform = 'lark'
+            ORDER BY a.account_id ASC
+          `;
+        return rows.map((row) => ({
+          ...rowToAccountEntry(row),
+          activeBot: row.bot_status === "active",
+        }));
+      }),
+    );
+    const configs: Array<LarkWsAppConfig> = [];
+    for (const entry of entries) {
+      const account = entry.account;
+      const rawConfig = entry.rawConfig;
+      if (!entry.activeBot) continue;
+      if (account.status !== "paired") continue;
+      if (rawConfig.connectionMode !== "long_connection") continue;
+      const appId = readOptionalString(rawConfig, "appId");
+      const appSecret = readOptionalString(rawConfig, "appSecret");
+      if (appId === undefined || appSecret === undefined) continue;
+      const region: LarkRegion = isLarkRegion(rawConfig.region) ? rawConfig.region : "feishu";
+      const domain =
+        readOptionalString(rawConfig, "apiBaseUrl") ??
+        options.larkOpenApiBaseUrl ??
+        larkEndpoints(region).openApiBaseUrl;
+      configs.push({ accountId: account.accountId, appId, appSecret, region, domain });
+    }
+    larkWsManager.reconcile(configs);
+  });
+
+  const ingestChannelEvent = Effect.fn("LocalConnectorHostService.ingestChannelEvent")(function* (
+    platform: "slack" | "discord",
+    accountId: string,
+    event: ConnectorInboundEvent,
+    pairingCodeMatched: boolean,
+  ) {
+    return yield* withMaintenanceWrite(
+      Effect.gen(function* () {
         const nowIso = yield* currentNow();
-        const normalized = normalizeLarkEvent(rawEnvelope, {
-          ...larkNormalizationOptions(account),
-          receivedAt: nowIso,
-        });
-        if (normalized === undefined) {
-          return rejectedResult(
-            "rejected_unauthorized",
-            connectorEventKey({ platform: "lark", accountId, eventId: "invalid" }),
-            "invalid_lark_event",
-          );
-        }
-        if (normalized.event === undefined) {
-          return rejectedResult(
-            "rejected_unauthorized",
-            connectorEventKey({ platform: "lark", accountId, eventId: normalized.eventId }),
-            normalized.ignoredReason ?? "ignored_lark_event",
-          );
-        }
-        const event = normalized.event;
-        const pairingCodeMatched = normalized.pairingCodeMatched;
-        const ingested = yield* runTransaction(
+        const outcome = yield* runTransaction(
           database,
-          "handleLarkEvent.ingest",
+          `${platform}.ingest`,
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
             const fresh = yield* loadAccountEntry(sql, accountId);
@@ -1558,12 +2256,12 @@ const makeService = (
                 result: rejectedResult(
                   "rejected_unpaired",
                   connectorEventKey(event),
-                  "account_not_paired",
+                  fresh === undefined ? "account_not_paired" : "account_inactive",
                 ),
                 dispatchStatus: undefined,
               } satisfies IngestOutcome;
             }
-            return yield* ingestEventInTransaction(
+            const ingested = yield* ingestEventInTransaction(
               sql,
               fresh.account,
               fresh.rawConfig,
@@ -1571,13 +2269,772 @@ const makeService = (
               pairingCodeMatched,
               nowIso,
             );
+            return { ...ingested, account: fresh.account } satisfies IngestOutcome & {
+              readonly account: ConnectorAccountRecord;
+            };
           }),
         );
-        // Lark delivers events by webhook, so a refusal has no queue to re-read later.
-        return (yield* dispatchAccepted(account, ingested, false)).result;
+        if (pairingCodeMatched && outcome.result.disposition === "accepted") {
+          // Pairing rewrites owner/pairing config; keep live normalization fences in sync.
+          const refreshed = yield* loadEntry(accountId);
+          if (refreshed !== undefined) {
+            if (platform === "slack") {
+              const managed = slackConnections.get(accountId);
+              if (managed !== undefined) {
+                refreshSlackNormalization(
+                  managed.normalization,
+                  slackNormalizationOptions(refreshed.rawConfig),
+                );
+              }
+            } else {
+              const managed = discordConnections.get(accountId);
+              if (managed !== undefined) {
+                refreshDiscordNormalization(
+                  managed.normalization,
+                  discordNormalizationOptions(refreshed.rawConfig),
+                );
+              }
+            }
+          }
+        }
+        return outcome;
       }),
     );
   });
+
+  async function handleChannelEvent(
+    platform: "slack" | "discord",
+    accountId: string,
+    event: ConnectorInboundEvent,
+    pairingCodeMatched: boolean,
+  ): Promise<void> {
+    // Durable dedup commits before the frame handler returns and Slack sends its ACK.
+    const outcome = await runPromise(
+      ingestChannelEvent(platform, accountId, event, pairingCodeMatched),
+    );
+    const account = "account" in outcome ? outcome.account : undefined;
+    if (account === undefined || !isInboundMessageIngest(outcome.result)) return;
+    const shouldDispatch =
+      outcome.result.disposition === "accepted" || outcome.dispatchStatus === "deferred";
+    if (!shouldDispatch) return;
+    runFork(
+      dispatchAccepted(account, outcome, false).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Channel connector dispatch failed", {
+                platform,
+                accountId,
+                cause,
+              }),
+        ),
+      ),
+    );
+  }
+
+  const resolveTransportSafely = <T>(
+    resolve: () => T | undefined,
+  ): { readonly ok: true; readonly value: T | undefined } | { readonly ok: false } => {
+    try {
+      return { ok: true, value: resolve() };
+    } catch {
+      return { ok: false };
+    }
+  };
+
+  const reconcileSlackConnections = Effect.gen(function* () {
+    if (inboundDispatcher === undefined) return;
+    const entries = yield* runTransaction(
+      database,
+      "reconcileSlackConnections",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<BotAccountRow>`
+          SELECT a.*, b.status AS bot_status
+          FROM connector_accounts a
+          LEFT JOIN bots b ON b.bot_id = a.bot_id
+          WHERE a.platform = 'slack'
+          ORDER BY a.account_id ASC
+        `;
+        return rows.map((row) => ({
+          ...rowToAccountEntry(row),
+          activeBot: row.bot_status === "active",
+        }));
+      }),
+    );
+    const eligible = entries.filter(
+      (entry) => entry.activeBot && entry.account.status === "paired",
+    );
+    const eligibleIds = new Set(eligible.map((entry) => entry.account.accountId));
+    for (const [accountId, managed] of slackConnections) {
+      if (eligibleIds.has(accountId)) continue;
+      slackConnections.delete(accountId);
+      void managed.lifecycle.stop().catch(() => undefined);
+    }
+    for (const entry of eligible) {
+      const account = entry.account;
+      const rawConfig = entry.rawConfig;
+      const fingerprint = stringifyJson([
+        entry.account.accountId,
+        readOptionalString(rawConfig, "appToken") ?? "",
+        readOptionalString(rawConfig, "botToken") ?? "",
+      ]);
+      const existing = slackConnections.get(account.accountId);
+      if (existing !== undefined && existing.fingerprint === fingerprint) {
+        refreshSlackNormalization(existing.normalization, slackNormalizationOptions(rawConfig));
+        continue;
+      }
+      const resolved = resolveTransportSafely(() => resolveSlackTransport(account, rawConfig));
+      if (!resolved.ok || resolved.value === undefined) {
+        if (existing !== undefined) {
+          slackConnections.delete(account.accountId);
+          void existing.lifecycle.stop().catch(() => undefined);
+        }
+        continue;
+      }
+      if (existing !== undefined) {
+        slackConnections.delete(account.accountId);
+        void existing.lifecycle.stop().catch(() => undefined);
+      }
+      const slackTransport = resolved.value;
+      const normalization: MutableSlackNormalization = {};
+      refreshSlackNormalization(normalization, slackNormalizationOptions(rawConfig));
+      const lifecycle = resolveTransportSafely<SlackConnectorLifecyclePort>(() =>
+        createSlackConnectorSocketMode({
+          accountId: account.accountId,
+          transport: slackTransport,
+          normalization,
+          onEvent: async (event, meta) => {
+            await handleChannelEvent("slack", account.accountId, event, meta.pairingCodeMatched);
+          },
+          ...(options.slackLifecycle?.reconnect === undefined
+            ? {}
+            : { reconnect: options.slackLifecycle.reconnect }),
+          ...(options.slackLifecycle?.handshakeTimeoutMs === undefined
+            ? {}
+            : { handshakeTimeoutMs: options.slackLifecycle.handshakeTimeoutMs }),
+          ...(options.slackLifecycle?.runtime === undefined
+            ? {}
+            : { runtime: options.slackLifecycle.runtime }),
+        }),
+      );
+      if (!lifecycle.ok || lifecycle.value === undefined) continue;
+      slackConnections.set(account.accountId, {
+        fingerprint,
+        lifecycle: lifecycle.value,
+        normalization,
+      });
+      void lifecycle.value.start().catch(() => undefined);
+    }
+  });
+
+  const reconcileDiscordConnections = Effect.gen(function* () {
+    if (inboundDispatcher === undefined) return;
+    const entries = yield* runTransaction(
+      database,
+      "reconcileDiscordConnections",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<BotAccountRow>`
+          SELECT a.*, b.status AS bot_status
+          FROM connector_accounts a
+          LEFT JOIN bots b ON b.bot_id = a.bot_id
+          WHERE a.platform = 'discord'
+          ORDER BY a.account_id ASC
+        `;
+        return rows.map((row) => ({
+          ...rowToAccountEntry(row),
+          activeBot: row.bot_status === "active",
+        }));
+      }),
+    );
+    const eligible = entries.filter(
+      (entry) => entry.activeBot && entry.account.status === "paired",
+    );
+    const eligibleIds = new Set(eligible.map((entry) => entry.account.accountId));
+    for (const [accountId, managed] of discordConnections) {
+      if (eligibleIds.has(accountId)) continue;
+      discordConnections.delete(accountId);
+      void managed.lifecycle.stop().catch(() => undefined);
+    }
+    for (const entry of eligible) {
+      const account = entry.account;
+      const rawConfig = entry.rawConfig;
+      const fingerprint = stringifyJson([
+        entry.account.accountId,
+        readOptionalString(rawConfig, "botToken") ?? "",
+      ]);
+      const existing = discordConnections.get(account.accountId);
+      if (existing !== undefined && existing.fingerprint === fingerprint) {
+        refreshDiscordNormalization(existing.normalization, discordNormalizationOptions(rawConfig));
+        continue;
+      }
+      const resolved = resolveTransportSafely(() => resolveDiscordTransport(account, rawConfig));
+      if (!resolved.ok || resolved.value === undefined) {
+        if (existing !== undefined) {
+          discordConnections.delete(account.accountId);
+          void existing.lifecycle.stop().catch(() => undefined);
+        }
+        continue;
+      }
+      if (existing !== undefined) {
+        discordConnections.delete(account.accountId);
+        void existing.lifecycle.stop().catch(() => undefined);
+      }
+      const discordTransport = resolved.value;
+      const normalization: MutableDiscordNormalization = {};
+      refreshDiscordNormalization(normalization, discordNormalizationOptions(rawConfig));
+      const lifecycle = resolveTransportSafely<DiscordConnectorLifecyclePort>(() =>
+        createDiscordConnectorGateway({
+          accountId: account.accountId,
+          transport: discordTransport,
+          normalization,
+          onEvent: async (event, meta) => {
+            await handleChannelEvent("discord", account.accountId, event, meta.pairingCodeMatched);
+          },
+          ...(options.discordLifecycle?.reconnect === undefined
+            ? {}
+            : { reconnect: options.discordLifecycle.reconnect }),
+          ...(options.discordLifecycle?.handshakeTimeoutMs === undefined
+            ? {}
+            : { handshakeTimeoutMs: options.discordLifecycle.handshakeTimeoutMs }),
+          ...(options.discordLifecycle?.runtime === undefined
+            ? {}
+            : { runtime: options.discordLifecycle.runtime }),
+          ...(options.discordLifecycle?.intents === undefined
+            ? {}
+            : { intents: options.discordLifecycle.intents }),
+        }),
+      );
+      if (!lifecycle.ok || lifecycle.value === undefined) continue;
+      discordConnections.set(account.accountId, {
+        fingerprint,
+        lifecycle: lifecycle.value,
+        normalization,
+      });
+      void lifecycle.value.start().catch(() => undefined);
+    }
+  });
+
+  const reconcileConnections: LocalConnectorHostShape["reconcileConnections"] = Effect.fn(
+    "LocalConnectorHostService.reconcileConnections",
+  )(function* () {
+    yield* reconcileLarkConnections();
+    yield* reconcileSlackConnections;
+    yield* reconcileDiscordConnections;
+  });
+
+  const setupTelegramBot: LocalConnectorHostShape["setupTelegramBot"] = Effect.fn(
+    "LocalConnectorHostService.setupTelegramBot",
+  )(function* (input: SetupTelegramBotInput) {
+    const botToken = input.botToken.trim();
+    if (botToken.length === 0) {
+      return yield* new LocalConnectorHostError({
+        operation: "setupTelegramBot",
+        detail: "Telegram BotFather setup requires a non-empty bot token.",
+      });
+    }
+    const redactToken = (value: string): string =>
+      botToken.length === 0
+        ? value
+        : value
+            .split(botToken)
+            .join("[redacted]")
+            .split(encodeURIComponent(botToken))
+            .join("[redacted]");
+    const safeText = (value: string): string => redactToken(sanitizeLarkDetail(value));
+    const setupError = (cause: unknown): LocalConnectorHostError => {
+      const detail = isTelegramTransportError(cause)
+        ? cause.detail
+        : cause instanceof Error
+          ? cause.message
+          : "Telegram setup request failed.";
+      return new LocalConnectorHostError({ operation: "setupTelegramBot", detail, cause });
+    };
+    const failureResult = (operation: string, cause: unknown): TelegramSetupResult => {
+      const rawDetail = isTelegramTransportError(cause)
+        ? cause.detail
+        : isLocalConnectorHostError(cause)
+          ? cause.detail
+          : cause instanceof Error
+            ? cause.message
+            : String(cause);
+      const detail = safeText(rawDetail);
+      const lower = detail.toLowerCase();
+      if (lower.includes("401") || lower.includes("unauthorized")) {
+        return { status: "auth_error", error: "unauthorized" };
+      }
+      return {
+        status: "error",
+        error: `${operation}_failed`,
+        ...(detail.length === 0 ? {} : { message: detail }),
+      };
+    };
+    const provisionalAccount: ConnectorAccountRecord = {
+      accountId: "",
+      botId: "",
+      platform: "telegram",
+      externalAccountId: "",
+      displayName: null,
+      status: "configured",
+      config: { botToken },
+      createdAt: "",
+      updatedAt: "",
+      revokedAt: null,
+    };
+    const resolved = yield* Effect.try({
+      try: () => {
+        const injected =
+          typeof options.telegramTransport === "function"
+            ? options.telegramTransport(provisionalAccount)
+            : options.telegramTransport;
+        if (injected !== undefined) return injected;
+        return createHttpTelegramTransport({
+          botToken,
+          ...(options.telegramApiBaseUrl === undefined
+            ? {}
+            : { apiBaseUrl: options.telegramApiBaseUrl }),
+        });
+      },
+      catch: (cause) =>
+        new LocalConnectorHostError({
+          operation: "setupTelegramBot",
+          detail: "The Telegram connector rejected the supplied token.",
+          cause,
+        }),
+    });
+    const getMe = resolved.getMe;
+    const getWebhookInfo = resolved.getWebhookInfo;
+    if (getMe === undefined || getWebhookInfo === undefined) {
+      return yield* new LocalConnectorHostError({
+        operation: "setupTelegramBot",
+        detail: "The Telegram transport does not support BotFather setup.",
+      });
+    }
+    const meExit = yield* Effect.exit(Effect.tryPromise({ try: () => getMe(), catch: setupError }));
+    if (Exit.isFailure(meExit)) {
+      const cause = Option.getOrUndefined(Cause.findErrorOption(meExit.cause));
+      return failureResult("getMe", cause ?? Cause.squash(meExit.cause));
+    }
+    const me = meExit.value;
+    if (!me.isBot || me.id.length === 0) {
+      return { status: "auth_error", error: "unauthorized" } satisfies TelegramSetupResult;
+    }
+    const bot: Extract<TelegramSetupResult, { readonly status: "ready" }>["bot"] = {
+      id: me.id,
+      ...(me.username === undefined ? {} : { username: safeText(me.username) }),
+      ...(me.firstName === undefined ? {} : { firstName: safeText(me.firstName) }),
+      ...(me.canJoinGroups === undefined ? {} : { canJoinGroups: me.canJoinGroups }),
+      ...(me.canReadAllGroupMessages === undefined
+        ? {}
+        : { canReadAllGroupMessages: me.canReadAllGroupMessages }),
+    };
+    const webhookExit = yield* Effect.exit(
+      Effect.tryPromise({ try: () => getWebhookInfo(), catch: setupError }),
+    );
+    if (Exit.isFailure(webhookExit)) {
+      const cause = Option.getOrUndefined(Cause.findErrorOption(webhookExit.cause));
+      return failureResult("getWebhookInfo", cause ?? Cause.squash(webhookExit.cause));
+    }
+    const info = webhookExit.value;
+    const webhookUrl = safeText(info.url).slice(0, 500);
+    if (webhookUrl.length > 0) {
+      const optIn = input.deleteExistingWebhook === true || input.clearExistingWebhook === true;
+      if (!optIn) {
+        return {
+          status: "webhook_conflict",
+          bot,
+          webhookUrl,
+        } satisfies TelegramSetupResult;
+      }
+      const deleteWebhook = resolved.deleteWebhook;
+      if (deleteWebhook === undefined) {
+        return {
+          status: "error",
+          error: "delete_webhook_unsupported",
+        } satisfies TelegramSetupResult;
+      }
+      const deleteExit = yield* Effect.exit(
+        Effect.tryPromise({
+          // Pending updates are kept so a later pairing message is never dropped.
+          try: () => deleteWebhook({ dropPendingUpdates: false }),
+          catch: setupError,
+        }),
+      );
+      if (Exit.isFailure(deleteExit)) {
+        const cause = Option.getOrUndefined(Cause.findErrorOption(deleteExit.cause));
+        return failureResult("deleteWebhook", cause ?? Cause.squash(deleteExit.cause));
+      }
+      if (deleteExit.value !== true) {
+        return {
+          status: "error",
+          error: "delete_webhook_failed",
+        } satisfies TelegramSetupResult;
+      }
+      return {
+        status: "ready",
+        bot,
+        webhook: { url: "" },
+        deletedExistingWebhook: true,
+      } satisfies TelegramSetupResult;
+    }
+    return {
+      status: "ready",
+      bot,
+      webhook: {
+        url: "",
+        ...(info.pendingUpdateCount === undefined
+          ? {}
+          : { pendingUpdateCount: info.pendingUpdateCount }),
+        ...(info.maxConnections === undefined ? {} : { maxConnections: info.maxConnections }),
+        ...(info.lastErrorMessage === undefined
+          ? {}
+          : { lastErrorMessage: safeText(info.lastErrorMessage) }),
+      },
+      deletedExistingWebhook: false,
+    } satisfies TelegramSetupResult;
+  });
+
+  const sweepExpiredLarkQrSessions = (nowMs: number): void => {
+    for (const [sessionId, entry] of larkQrSessions) {
+      if (nowMs >= entry.session.expiresAt) {
+        larkQrSessions.delete(sessionId);
+        entry.cancelled = true;
+        entry.controller.abort();
+      }
+    }
+  };
+
+  const larkRegistrationNowMs = (): Effect.Effect<number> =>
+    options.larkRegistration?.now !== undefined
+      ? Effect.sync(() => options.larkRegistration?.now?.() ?? 0)
+      : Effect.map(DateTime.now, DateTime.toEpochMillis);
+
+  const startLarkQrRegistration: LocalConnectorHostShape["startLarkQrRegistration"] = Effect.fn(
+    "LocalConnectorHostService.startLarkQrRegistration",
+  )(function* (input: StartLarkQrRegistrationInput) {
+    if (!isLarkRegion(input.region)) {
+      return yield* new LocalConnectorHostError({
+        operation: "startLarkQrRegistration",
+        detail: "Lark region must be feishu or lark.",
+      });
+    }
+    const botId = input.botId.trim();
+    if (botId.length === 0) {
+      return yield* new LocalConnectorHostError({
+        operation: "startLarkQrRegistration",
+        detail: "Lark QR registration requires a botId.",
+      });
+    }
+    const botRows = yield* runTransaction(
+      database,
+      "startLarkQrRegistration.bot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<{ readonly bot_id: string }>`
+          SELECT bot_id FROM bots WHERE bot_id = ${botId} LIMIT 1
+        `;
+      }),
+    );
+    if (botRows[0] === undefined) {
+      return yield* new LocalConnectorHostError({
+        operation: "startLarkQrRegistration",
+        detail: "Lark QR registration requires an existing bot.",
+      });
+    }
+    const botName = input.botName.trim() || "Bot";
+    const nowMs = yield* larkRegistrationNowMs();
+    sweepExpiredLarkQrSessions(nowMs);
+    const registrationOptions: LarkRegisterOptions = {
+      ...options.larkRegistration,
+      now: () => nowMs,
+    };
+    const started = yield* Effect.tryPromise({
+      try: () =>
+        beginLarkRegistration(
+          {
+            region: input.region,
+            botName,
+            ...(input.botDesc === undefined ? {} : { botDesc: input.botDesc }),
+          },
+          registrationOptions,
+        ),
+      catch: (cause) =>
+        new LocalConnectorHostError({
+          operation: "startLarkQrRegistration",
+          detail:
+            sanitizeLarkDetail(cause instanceof Error ? cause.message : String(cause)) ||
+            "Lark registration begin failed.",
+        }),
+    });
+    const sessionId = NodeCrypto.randomUUID();
+    const lock = yield* Semaphore.make(1);
+    larkQrSessions.set(sessionId, {
+      botId,
+      ...(input.accountId === undefined ? {} : { accountId: input.accountId.trim() }),
+      ...(input.displayName === undefined ? {} : { displayName: input.displayName }),
+      botName,
+      session: started,
+      controller: new AbortController(),
+      cancelled: false,
+      lock,
+    });
+    const expiresInSec = Math.max(1, Math.round((started.expiresAt - nowMs) / 1_000));
+    return {
+      sessionId,
+      verificationUriComplete: started.verificationUriComplete,
+      intervalSec: started.intervalSec,
+      expiresAt: started.expiresAt,
+      expiresInSec,
+      region: started.region,
+    } satisfies LarkQrStartResult;
+  });
+
+  const pollLarkQrRegistration: LocalConnectorHostShape["pollLarkQrRegistration"] = Effect.fn(
+    "LocalConnectorHostService.pollLarkQrRegistration",
+  )(function* (sessionId: string) {
+    const entry = larkQrSessions.get(sessionId);
+    if (entry === undefined) return { status: "expired" } satisfies LarkQrPollResult;
+    return yield* entry.lock.withPermits(1)(
+      Effect.gen(function* () {
+        const current = larkQrSessions.get(sessionId);
+        if (current === undefined || current.cancelled) {
+          return { status: "expired" } satisfies LarkQrPollResult;
+        }
+        if (current.completed !== undefined) return current.completed;
+        const nowMs = yield* larkRegistrationNowMs();
+        if (nowMs >= current.session.expiresAt) {
+          larkQrSessions.delete(sessionId);
+          current.cancelled = true;
+          current.controller.abort();
+          return { status: "expired" } satisfies LarkQrPollResult;
+        }
+        const registrationOptions: LarkRegisterOptions = {
+          ...options.larkRegistration,
+          now: () => nowMs,
+          signal: current.controller.signal,
+        };
+        const polled: LarkRegistrationPollResult = yield* Effect.promise(() =>
+          pollLarkRegistration(current.session, registrationOptions),
+        );
+        if (current.cancelled || larkQrSessions.get(sessionId) !== current) {
+          return { status: "expired" } satisfies LarkQrPollResult;
+        }
+        if (polled.status === "pending") {
+          current.session = { ...current.session, intervalSec: polled.nextIntervalSec };
+          return polled;
+        }
+        if (polled.status === "domain_switched") {
+          current.session = { ...current.session, region: polled.region };
+          return polled;
+        }
+        if (polled.status === "expired") {
+          larkQrSessions.delete(sessionId);
+          return { status: "expired" } satisfies LarkQrPollResult;
+        }
+        if (polled.status === "denied") {
+          larkQrSessions.delete(sessionId);
+          const message =
+            polled.message === undefined ? undefined : sanitizeLarkDetail(polled.message);
+          return {
+            status: "denied",
+            ...(message === undefined || message.length === 0 ? {} : { message }),
+          } satisfies LarkQrPollResult;
+        }
+        if (polled.status === "error") {
+          larkQrSessions.delete(sessionId);
+          const error = sanitizeLarkDetail(polled.error) || "registration_failed";
+          const message =
+            polled.message === undefined ? undefined : sanitizeLarkDetail(polled.message);
+          return {
+            status: "error",
+            error,
+            ...(message === undefined || message.length === 0 ? {} : { message }),
+          } satisfies LarkQrPollResult;
+        }
+        if (polled.status !== "completed") {
+          larkQrSessions.delete(sessionId);
+          return { status: "expired" } satisfies LarkQrPollResult;
+        }
+        const probe = yield* Effect.promise(() =>
+          probeLarkAccess({
+            appId: polled.clientId,
+            appSecret: polled.clientSecret,
+            region: polled.region,
+            ...(options.larkOpenApiBaseUrl === undefined
+              ? {}
+              : { apiBaseUrl: options.larkOpenApiBaseUrl }),
+            ...(options.larkRegistration?.fetchImpl === undefined
+              ? {}
+              : { fetchImpl: options.larkRegistration.fetchImpl }),
+            ...(options.larkRegistration?.timeoutMs === undefined
+              ? {}
+              : { timeoutMs: options.larkRegistration.timeoutMs }),
+          }),
+        );
+        if (current.cancelled || larkQrSessions.get(sessionId) !== current) {
+          return { status: "expired" } satisfies LarkQrPollResult;
+        }
+        if (probe.status === "auth_error") {
+          larkQrSessions.delete(sessionId);
+          return { status: "error", error: "invalid_credentials" } satisfies LarkQrPollResult;
+        }
+        if (current.cancelled || larkQrSessions.get(sessionId) !== current) {
+          return { status: "expired" } satisfies LarkQrPollResult;
+        }
+        const botRows = yield* runTransaction(
+          database,
+          "pollLarkQrRegistration.bot",
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            return yield* sql<{ readonly bot_id: string; readonly status: string }>`
+              SELECT bot_id, status FROM bots WHERE bot_id = ${current.botId} LIMIT 1
+            `;
+          }),
+        );
+        const botRow = botRows[0];
+        if (botRow === undefined || botRow.status !== "active") {
+          larkQrSessions.delete(sessionId);
+          return {
+            status: "error",
+            error: "connect_failed",
+            message:
+              botRow === undefined ? "Bot no longer exists." : "Bot is not active for connectors.",
+          } satisfies LarkQrPollResult;
+        }
+        let existingConfig: Record<string, unknown> = {};
+        if (current.accountId !== undefined && current.accountId.length > 0) {
+          const existing = yield* loadEntry(current.accountId);
+          if (existing !== undefined) {
+            if (existing.account.botId !== current.botId) {
+              larkQrSessions.delete(sessionId);
+              return {
+                status: "error",
+                error: "connect_failed",
+                message: "Account id conflicts with another bot.",
+              } satisfies LarkQrPollResult;
+            }
+            existingConfig = { ...existing.rawConfig };
+          }
+        }
+        const accountId =
+          current.accountId !== undefined && current.accountId.length > 0
+            ? current.accountId
+            : newConnectorAccountId("lark");
+        const nextConfig: Record<string, unknown> = {
+          ...existingConfig,
+          appId: polled.clientId,
+          appSecret: polled.clientSecret,
+          region: polled.region,
+          connectionMode: "long_connection",
+          groupMsgStatus: probe.groupMsgStatus,
+          ...(probe.botOpenId === undefined ? {} : { botOpenId: probe.botOpenId }),
+          ...(probe.botName === undefined ? {} : { botName: probe.botName }),
+          ...(polled.ownerOpenId === undefined ? {} : { ownerOpenId: polled.ownerOpenId }),
+          ...(polled.ownerName === undefined ? {} : { ownerName: polled.ownerName }),
+          ...(polled.tenantName === undefined ? {} : { tenantName: polled.tenantName }),
+          ...(probe.appEnabled === undefined ? {} : { appEnabled: probe.appEnabled }),
+          ...(probe.canSendReplies === undefined ? {} : { canSendReplies: probe.canSendReplies }),
+        };
+        if (current.cancelled || larkQrSessions.get(sessionId) !== current) {
+          return { status: "expired" } satisfies LarkQrPollResult;
+        }
+        const saved = yield* connectAccount({
+          accountId,
+          botId: current.botId,
+          platform: "lark",
+          externalAccountId: polled.clientId,
+          ...(current.displayName === undefined ? {} : { displayName: current.displayName }),
+          ...(polled.ownerOpenId === undefined ? {} : { ownerExternalId: polled.ownerOpenId }),
+          ...(probe.botOpenId === undefined ? {} : { botOpenId: probe.botOpenId }),
+          region: polled.region,
+          connectionMode: "long_connection",
+          config: nextConfig,
+        }).pipe(Effect.exit);
+        if (Exit.isFailure(saved)) {
+          larkQrSessions.delete(sessionId);
+          const error = Option.getOrUndefined(Cause.findErrorOption(saved.cause)) as
+            | { readonly detail?: string }
+            | undefined;
+          return {
+            status: "error",
+            error: "connect_failed",
+            ...(error?.detail === undefined ? {} : { message: sanitizeLarkDetail(error.detail) }),
+          } satisfies LarkQrPollResult;
+        }
+        const result: LarkQrPollResult =
+          probe.status === "connected"
+            ? { status: "connected", account: saved.value }
+            : probe.status === "pending_enable"
+              ? { status: "pending_enable", account: saved.value }
+              : { status: "pending_admin", account: saved.value };
+        current.completed = result;
+        current.session = { ...current.session, deviceCode: "" };
+        return result;
+      }),
+    );
+  });
+
+  const cancelLarkQrRegistration: LocalConnectorHostShape["cancelLarkQrRegistration"] = (
+    sessionId: string,
+  ) =>
+    Effect.sync(() => {
+      const entry = larkQrSessions.get(sessionId);
+      if (entry === undefined) return { cancelled: false } satisfies LarkQrCancelResult;
+      larkQrSessions.delete(sessionId);
+      entry.cancelled = true;
+      entry.controller.abort();
+      return { cancelled: true } satisfies LarkQrCancelResult;
+    });
+
+  const stopAllChannelConnections = (): void => {
+    for (const managed of slackConnections.values()) {
+      void managed.lifecycle.stop().catch(() => undefined);
+    }
+    slackConnections.clear();
+    for (const managed of discordConnections.values()) {
+      void managed.lifecycle.stop().catch(() => undefined);
+    }
+    discordConnections.clear();
+  };
+
+  const stopChannelConnection = (accountId: string): void => {
+    const slack = slackConnections.get(accountId);
+    if (slack !== undefined) {
+      slackConnections.delete(accountId);
+      void slack.lifecycle.stop().catch(() => undefined);
+    }
+    const discord = discordConnections.get(accountId);
+    if (discord !== undefined) {
+      discordConnections.delete(accountId);
+      void discord.lifecycle.stop().catch(() => undefined);
+    }
+  };
+
+  const configureInboundDispatcher: LocalConnectorHostShape["configureInboundDispatcher"] =
+    Effect.fn("LocalConnectorHostService.configureInboundDispatcher")(function* (dispatcher) {
+      const context = yield* Effect.context<never>();
+      runPromise = Effect.runPromiseWith(context);
+      runFork = Effect.runForkWith(context);
+      inboundDispatcher = dispatcher;
+      if (dispatcher === undefined) {
+        larkWsManager.disconnectAll();
+        stopAllChannelConnections();
+        return;
+      }
+      yield* reconcileConnections();
+    });
+
+  const shutdown: LocalConnectorHostShape["shutdown"] = () =>
+    Effect.sync(() => {
+      for (const entry of larkQrSessions.values()) {
+        entry.cancelled = true;
+        entry.controller.abort();
+      }
+      larkQrSessions.clear();
+      larkWsManager?.disconnectAll();
+      stopAllChannelConnections();
+    });
 
   const ingestLarkWebhook: LocalConnectorHostShape["ingestLarkWebhook"] = Effect.fn(
     "LocalConnectorHostService.ingestLarkWebhook",
@@ -1817,37 +3274,75 @@ const makeService = (
     const origin = preflight.record.intent.origin;
     const platform = preflight.record.intent.platform;
     const bodyToSend = preflight.finalBody;
-    const dispatch: (() => Promise<unknown>) | undefined =
-      platform === "telegram"
-        ? (() => {
-            const transport = resolveTelegramTransport(account, rawConfig);
-            if (transport === undefined) return undefined;
-            return () =>
-              transport.sendMessage({
-                accountId: account.accountId,
-                chatId: origin.chatId,
-                replyToMessageId: origin.messageId,
-                ...(origin.topicId !== undefined ? { topicId: origin.topicId } : {}),
-                ...(origin.threadId !== undefined ? { threadId: origin.threadId } : {}),
-                text: bodyToSend,
-              });
-          })()
-        : (() => {
-            const transport = resolveLarkTransport(account, rawConfig);
-            if (transport === undefined) return undefined;
-            return () =>
-              transport.sendMessage({
-                accountId: account.accountId,
-                chatId: origin.chatId,
-                messageId: origin.messageId,
-                replyToMessageId: origin.messageId,
-                ...(origin.rootId !== undefined ? { rootId: origin.rootId } : {}),
-                ...(origin.threadId !== undefined ? { threadId: origin.threadId } : {}),
-                ...(origin.topicId !== undefined ? { topicId: origin.topicId } : {}),
-                text: bodyToSend,
-                uuid: intentId,
-              });
-          })();
+    const resolveDispatch = (): (() => Promise<unknown>) | undefined => {
+      try {
+        if (platform === "telegram") {
+          const transport = resolveTelegramTransport(account, rawConfig);
+          if (transport === undefined) return undefined;
+          return () =>
+            transport.sendMessage({
+              accountId: account.accountId,
+              chatId: origin.chatId,
+              replyToMessageId: origin.messageId,
+              ...(origin.topicId !== undefined ? { topicId: origin.topicId } : {}),
+              ...(origin.threadId !== undefined ? { threadId: origin.threadId } : {}),
+              text: bodyToSend,
+            });
+        }
+        if (platform === "lark") {
+          const transport = resolveLarkTransport(account, rawConfig);
+          if (transport === undefined) return undefined;
+          return () =>
+            transport.sendMessage({
+              accountId: account.accountId,
+              chatId: origin.chatId,
+              messageId: origin.messageId,
+              replyToMessageId: origin.messageId,
+              ...(origin.rootId !== undefined ? { rootId: origin.rootId } : {}),
+              ...(origin.threadId !== undefined ? { threadId: origin.threadId } : {}),
+              ...(origin.topicId !== undefined ? { topicId: origin.topicId } : {}),
+              text: bodyToSend,
+              uuid: intentId,
+            });
+        }
+        if (platform === "slack") {
+          const transport = resolveSlackTransport(account, rawConfig);
+          if (transport === undefined) return undefined;
+          return () =>
+            transport.sendMessage({
+              accountId: account.accountId,
+              chatId: origin.chatId,
+              messageId: origin.messageId,
+              replyToMessageId: origin.messageId,
+              ...(origin.rootId !== undefined ? { rootId: origin.rootId } : {}),
+              ...(origin.threadId !== undefined ? { threadId: origin.threadId } : {}),
+              ...(origin.topicId !== undefined ? { topicId: origin.topicId } : {}),
+              text: bodyToSend,
+              idempotencyKey: intentId,
+            });
+        }
+        if (platform === "discord") {
+          const transport = resolveDiscordTransport(account, rawConfig);
+          if (transport === undefined) return undefined;
+          return () =>
+            transport.sendMessage({
+              accountId: account.accountId,
+              chatId: origin.chatId,
+              messageId: origin.messageId,
+              replyToMessageId: origin.messageId,
+              ...(origin.rootId !== undefined ? { rootId: origin.rootId } : {}),
+              ...(origin.threadId !== undefined ? { threadId: origin.threadId } : {}),
+              ...(origin.topicId !== undefined ? { topicId: origin.topicId } : {}),
+              text: bodyToSend,
+              idempotencyKey: intentId,
+            });
+        }
+        return undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const dispatch = resolveDispatch();
 
     if (dispatch === undefined) {
       const failed = yield* runTransaction(
@@ -2154,13 +3649,32 @@ const makeService = (
   const disconnectAccount: LocalConnectorHostShape["disconnectAccount"] = Effect.fn(
     "LocalConnectorHostService.disconnectAccount",
   )(function* (accountId: string) {
-    return yield* deactivateAccount("disconnectAccount", accountId);
+    const account = yield* deactivateAccount("disconnectAccount", accountId);
+    larkWsManager.disconnectApp(accountId);
+    stopChannelConnection(accountId);
+    yield* reconcileConnections();
+    return (yield* getAccount(accountId)) ?? account;
   });
 
   const revokeAccount: LocalConnectorHostShape["revokeAccount"] = Effect.fn(
     "LocalConnectorHostService.revokeAccount",
   )(function* (accountId: string) {
-    return yield* deactivateAccount("revokeAccount", accountId);
+    const account = yield* deactivateAccount("revokeAccount", accountId);
+    larkWsManager.disconnectApp(accountId);
+    stopChannelConnection(accountId);
+    yield* reconcileConnections();
+    return (yield* getAccount(accountId)) ?? account;
+  });
+
+  larkWsManager = new LarkWsManager({
+    ...options.larkLongConnection,
+    handlers: {
+      onMessage: handleLarkLongConnectionMessage,
+    },
+    ...(options.larkLongConnection?.fetchImpl === undefined &&
+    options.larkRegistration?.fetchImpl !== undefined
+      ? { fetchImpl: options.larkRegistration.fetchImpl }
+      : {}),
   });
 
   return LocalConnectorHostService.of({
@@ -2173,6 +3687,14 @@ const makeService = (
     runConnectorBackgroundTick,
     handleLarkEvent,
     ingestLarkWebhook,
+    startLarkQrRegistration,
+    pollLarkQrRegistration,
+    cancelLarkQrRegistration,
+    configureInboundDispatcher,
+    reconcileLarkConnections,
+    reconcileConnections,
+    setupTelegramBot,
+    shutdown,
     sendReply,
     handleBotRunOutcomeReply,
     getOutboundRecord,
@@ -2191,7 +3713,18 @@ export const makeLocalConnectorHost = Effect.fn("LocalConnectorHostService.make"
 ) {
   yield* database.transaction(initLocalConnectorHostSchema).pipe(Effect.orDie);
   const maintenanceGateAtMake = yield* Effect.serviceOption(BotMaintenanceGate);
-  return makeService(database, options, maintenanceGateAtMake);
+  const runtimeContext = yield* Effect.context<never>();
+  const service = makeService(database, options, maintenanceGateAtMake, runtimeContext);
+  if (options.dispatchInboundEvent !== undefined) {
+    yield* service
+      .reconcileConnections()
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Connector connections could not be reconciled at startup", { cause }),
+        ),
+      );
+  }
+  return service;
 });
 
 export const layerWithOptions = (
@@ -2201,7 +3734,9 @@ export const layerWithOptions = (
     LocalConnectorHostService,
     Effect.gen(function* () {
       const database = yield* BotPersistence.BotDatabase;
-      return yield* makeLocalConnectorHost(database, options);
+      const service = yield* makeLocalConnectorHost(database, options);
+      yield* Effect.addFinalizer(() => service.shutdown());
+      return service;
     }),
   );
 

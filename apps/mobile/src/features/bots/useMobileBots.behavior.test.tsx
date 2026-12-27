@@ -87,6 +87,9 @@ const mocks = vi.hoisted(() => {
       readonly onConfirm: (value: string) => void;
     }>,
     clipboardWrites: [] as string[],
+    catalogOptions: null as unknown,
+    catalogPrefills: [] as Array<unknown>,
+    customUrlOpens: 0,
     calls: [] as Array<{
       readonly method: string;
       readonly payload: unknown;
@@ -716,6 +719,32 @@ vi.mock("../../connection/runtime", () => ({
   connectionAtomRuntime: {},
 }));
 
+vi.mock("../settings/McpCatalogSheet", () => ({
+  useMcpServerCatalogSheet: (options: { readonly onFormOpenChange?: (open: boolean) => void }) => {
+    mocks.catalogOptions = options;
+    return {
+      openCatalog: () => {},
+      openForm: (prefill: unknown) => {
+        mocks.catalogPrefills.push(prefill);
+        options.onFormOpenChange?.(true);
+      },
+      openCustomUrl: () => {
+        mocks.customUrlOpens += 1;
+        options.onFormOpenChange?.(true);
+      },
+      sheet: null,
+    };
+  },
+}));
+
+vi.mock("../settings/SettingsToolsRouteScreen", () => ({
+  useAddedServerSignIn: () => ({
+    added: () => {},
+    start: () => {},
+    sheet: null,
+  }),
+}));
+
 vi.mock("@t3tools/client-runtime/state/runtime", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@t3tools/client-runtime/state/runtime")>()),
   provideAtomRuntime:
@@ -1248,6 +1277,9 @@ afterEach(async () => {
   mocks.preventRemove = null;
   mocks.promptRequests = [];
   mocks.clipboardWrites = [];
+  mocks.catalogOptions = null;
+  mocks.catalogPrefills = [];
+  mocks.customUrlOpens = 0;
   mocks.environments = [];
   mocks.projects = [];
   mocks.serverConfig = {
@@ -3214,6 +3246,10 @@ function botHomeFixture(overrides: Record<string, unknown> = {}) {
     comments: {},
     connectConnector: asyncNoop,
     connectorAccounts: [],
+    startLarkQr: asyncNoop,
+    pollLarkQr: asyncNoop,
+    cancelLarkQr: asyncNoop,
+    setupTelegramBot: undefined,
     coordinatorStatus: null,
     createBackup: asyncNoop,
     createGroup: asyncNoop,
@@ -4548,7 +4584,7 @@ describe("BotHomeScreen render behavior", () => {
     expect(byLabel(lookCard, "Mon").getAttribute("aria-selected")).toBe("false");
   });
 
-  it("keeps write-only connector secrets private, clears only on success and scopes them by platform", async () => {
+  it("walks through BotFather, keeps Telegram secrets write-only and preserves legacy Lark setup", async () => {
     let attempts = 0;
     const connectConnector = vi.fn(async () => {
       attempts += 1;
@@ -4590,19 +4626,23 @@ describe("BotHomeScreen render behavior", () => {
     });
     const mounted = await mountBotSection("connectors");
     expect(mounted.host.textContent).not.toContain("GitHub PR Watch");
+    expect(mounted.host.textContent).toContain("Add app");
+    expect(byLabel(mounted.host, "Telegram")).toBeDefined();
+    expect(byLabel(mounted.host, "Lark")).toBeDefined();
+    expect(mounted.host.textContent).not.toContain("QR");
     await click(byLabel(mounted.host, "Telegram"));
-    const connectorCard = cardForText(mounted.host, "Connectors");
-    expect(connectorCard.textContent).toContain("Release bot");
-    expect(connectorCard.textContent).toContain("Telegram · Connected");
-    expect(connectorCard.textContent).not.toContain("lark-42");
+    const currentCard = () => cardForText(mounted.host, "Connectors");
+    expect(currentCard().textContent).toContain("Release bot");
+    expect(currentCard().textContent).toContain("Telegram · Connected");
+    expect(currentCard().textContent).not.toContain("lark-42");
+    expect(currentCard().querySelector('[data-testid="bot-telegram-walkthrough"]')).not.toBeNull();
+    expect(currentCard().textContent).toContain("@BotFather");
+    expect(inputByLabel(currentCard(), "Telegram bot token")).toBeNull();
 
-    const pairedRow = rowForText(connectorCard, "Release bot", {
+    const pairedRow = rowForText(currentCard(), "Release bot", {
       mustContain: "Telegram · Connected",
     });
     expect(buttonsByText(pairedRow, "Disconnect")).toHaveLength(1);
-    expect(
-      Number.parseFloat((byText(connectorCard, "Connect") as HTMLElement).style.minHeight),
-    ).toBeGreaterThanOrEqual(44);
     expect(
       Number.parseFloat((buttonsByText(pairedRow, "Disconnect")[0] as HTMLElement).style.minHeight),
     ).toBeGreaterThanOrEqual(44);
@@ -4618,13 +4658,17 @@ describe("BotHomeScreen render behavior", () => {
       accountId: "telegram-1",
     });
 
-    expect(connectorCard.textContent).toContain("Paste the token from @BotFather in Telegram.");
-    const tokenInput = inputByLabel(connectorCard, "Telegram bot token");
+    await click(byText(currentCard(), "I have the token"));
+    expect(currentCard().textContent).toContain("Paste the token from @BotFather in Telegram.");
+    const tokenInput = inputByLabel(currentCard(), "Telegram bot token");
     expect(tokenInput?.type).toBe("password");
-    expect(isDisabledControl(byText(connectorCard, "Connect"))).toBe(true);
-    await changeInput(inputByLabel(connectorCard, "Connector account ID"), "acct-1");
+    expect(isDisabledControl(byText(currentCard(), "Connect"))).toBe(true);
+    expect(
+      Number.parseFloat((byText(currentCard(), "Connect") as HTMLElement).style.minHeight),
+    ).toBeGreaterThanOrEqual(44);
+    await changeInput(inputByLabel(currentCard(), "Connector account ID"), "acct-1");
     await changeInput(tokenInput, "123:abc");
-    await click(byText(connectorCard, "Connect"));
+    await click(byText(currentCard(), "Connect"));
     expect(connectConnector).toHaveBeenCalledWith(
       expect.objectContaining({
         botId: String(BOT_ID),
@@ -4633,15 +4677,22 @@ describe("BotHomeScreen render behavior", () => {
         credentials: { botToken: "123:abc" },
       }),
     );
-    expect(connectorCard.textContent).toContain("Bad token");
-    expect(inputByLabel(connectorCard, "Telegram bot token")?.value).toBe("123:abc");
+    expect(currentCard().textContent).toContain("Bad token");
+    expect(inputByLabel(currentCard(), "Telegram bot token")?.value).toBe("123:abc");
 
-    await click(byText(connectorCard, "Connect"));
-    expect(inputByLabel(connectorCard, "Telegram bot token")?.value).toBe("");
-    expect(inputByLabel(connectorCard, "Connector account ID")?.value).toBe("");
+    await click(byText(currentCard(), "Connect"));
+    await flushMicrotasks();
+    expect(currentCard().textContent).toContain("Pair your Telegram account");
+    expect(currentCard().textContent).toContain("Without a pairing code or allowed sender IDs");
+    expect(inputByLabel(currentCard(), "Telegram bot token")).toBeNull();
+    expect(inputByLabel(currentCard(), "Connector account ID")).toBeNull();
+    expect(mounted.host.textContent).not.toContain("123:abc");
+    await click(byText(currentCard(), "Done"));
+    expect(byLabel(mounted.host, "Lark")).toBeDefined();
+    expect(byLabel(mounted.host, "Telegram")).toBeDefined();
 
-    await click(byLabel(connectorCard, "Lark"));
-    const larkCard = cardForText(mounted.host, "Connectors");
+    await click(byLabel(mounted.host, "Lark"));
+    const larkCard = currentCard();
     expect(larkCard.textContent).toContain("lark-42");
     expect(larkCard.textContent).toContain("Lark · Removed");
     const revokedRow = rowForText(larkCard, "lark-42", {
@@ -4649,48 +4700,134 @@ describe("BotHomeScreen render behavior", () => {
       mustContain: "Lark · Removed",
     });
     expect(buttonsByText(revokedRow, "Disconnect")).toHaveLength(0);
+    expect(larkCard.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
+    expect(inputByLabel(larkCard, "Lark App ID")).toBeNull();
+    await click(buttonsByText(larkCard, "Set up manually")[0]);
+    await click(byLabel(larkCard, "Webhook (legacy)"));
     expect(inputByLabel(larkCard, "Lark App ID")?.type).toBe("text");
-    expect(inputByLabel(connectorCard, "Lark App secret")?.type).toBe("password");
-    expect(inputByLabel(connectorCard, "Lark verification token")?.type).toBe("password");
-    expect(inputByLabel(connectorCard, "Lark App ID")?.placeholder).toBe("App ID (required)");
-    expect(inputByLabel(connectorCard, "Lark App secret")?.placeholder).toBe(
-      "App secret (required)",
-    );
-    expect(inputByLabel(connectorCard, "Lark verification token")?.placeholder).toBe(
+    expect(inputByLabel(larkCard, "Lark App secret")?.type).toBe("password");
+    expect(inputByLabel(larkCard, "Lark verification token")?.type).toBe("password");
+    expect(inputByLabel(larkCard, "Lark App ID")?.placeholder).toBe("App ID (required)");
+    expect(inputByLabel(larkCard, "Lark App secret")?.placeholder).toBe("App secret (required)");
+    expect(inputByLabel(larkCard, "Lark verification token")?.placeholder).toBe(
       "Verification token (required)",
     );
-    expect(inputByLabel(connectorCard, "Connector display name")).toBeNull();
-    expect(inputByLabel(connectorCard, "Lark signing secret")).toBeNull();
-    expect(connectorCard.textContent).not.toContain("Lark webhook URL");
+    expect(inputByLabel(larkCard, "Connector display name")).toBeNull();
+    expect(inputByLabel(larkCard, "Lark signing secret")).toBeNull();
+    expect(larkCard.textContent).not.toContain("Lark webhook URL");
 
-    const advanced = byLabel(connectorCard, "Advanced connector options");
+    const advanced = byLabel(larkCard, "Advanced connector options");
     expect(advanced.getAttribute("aria-expanded")).toBe("false");
     await click(advanced);
-    expect(byLabel(connectorCard, "Advanced connector options").getAttribute("aria-expanded")).toBe(
+    expect(byLabel(larkCard, "Advanced connector options").getAttribute("aria-expanded")).toBe(
       "true",
     );
-    expect(inputByLabel(connectorCard, "Connector display name")).not.toBeNull();
-    expect(inputByLabel(connectorCard, "Pairing code")).not.toBeNull();
-    expect(inputByLabel(connectorCard, "Allowed sender IDs")).not.toBeNull();
-    expect(inputByLabel(connectorCard, "Lark signing secret")?.type).toBe("password");
+    expect(inputByLabel(larkCard, "Connector display name")).not.toBeNull();
+    expect(inputByLabel(larkCard, "Pairing code")).not.toBeNull();
+    expect(inputByLabel(larkCard, "Allowed sender IDs")).not.toBeNull();
+    expect(inputByLabel(larkCard, "Lark signing secret")?.type).toBe("password");
 
-    await changeInput(inputByLabel(connectorCard, "Connector account ID"), "main lark/bot");
-    expect(connectorCard.textContent).toContain(
+    await changeInput(inputByLabel(larkCard, "Connector account ID"), "main lark/bot");
+    expect(larkCard.textContent).toContain(
       "https://host.test/bot-connectors/lark/webhook/main%20lark%2Fbot",
     );
-    await click(byLabel(connectorCard, "Copy webhook URL"));
+    await click(byLabel(larkCard, "Copy webhook URL"));
     expect(mocks.clipboardWrites).toContain(
       "https://host.test/bot-connectors/lark/webhook/main%20lark%2Fbot",
     );
-    expect(byLabel(connectorCard, "Webhook URL copied")).toBeDefined();
-    expect(connectorCard.textContent).toContain("Copied");
+    expect(byLabel(larkCard, "Webhook URL copied")).toBeDefined();
+    expect(larkCard.textContent).toContain("Copied");
 
     const beforeValidation = connectConnector.mock.calls.length;
-    await click(byText(connectorCard, "Connect"));
-    expect(connectorCard.textContent).toContain("Enter the Lark app ID.");
-    expect(connectorCard.textContent).toContain("Enter the Lark app secret.");
-    expect(connectorCard.textContent).toContain("Enter the Lark verification token.");
+    await click(byText(larkCard, "Connect"));
+    expect(larkCard.textContent).toContain("Enter the Lark app ID.");
+    expect(larkCard.textContent).toContain("Enter the Lark app secret.");
+    expect(larkCard.textContent).toContain("Enter the Lark verification token.");
     expect(connectConnector).toHaveBeenCalledTimes(beforeValidation);
+  });
+
+  it("wires the mobile app catalog to environment-scoped native MCP prefill and pairing codes", async () => {
+    const connectConnector = vi.fn(async () => ({
+      ok: true as const,
+      value: { account: null },
+    }));
+    configureComponentMocks({ home: { connectConnector } });
+    const mounted = await mountBotSection("connectors");
+    if (mounted !== null) {
+      expect(mocks.catalogOptions).toMatchObject({
+        scope: { kind: "environment", label: "Studio Mac" },
+        environmentIds: [ENVIRONMENT_ID],
+      });
+      expect(mounted.host.textContent).toContain(
+        "Environment scope: every agent in Studio Mac gets this server.",
+      );
+      expect(mounted.host.textContent).toContain("shared by server name and address");
+      expect(byLabel(mounted.host, "GitHub")).toBeDefined();
+      expect(mounted.host.querySelector('[data-testid="bot-app-vercel"]')).not.toBeNull();
+      expect(mounted.host.querySelector('[data-testid="bot-app-custom-url"]')).not.toBeNull();
+      expect(mounted.host.querySelector('[data-testid="bot-connector-app-slack"]')).not.toBeNull();
+      expect(
+        mounted.host.querySelector('[data-testid="bot-connector-app-discord"]'),
+      ).not.toBeNull();
+      expect(mounted.host.textContent).toContain("Slack Socket Mode");
+      expect(mounted.host.textContent).toContain("Discord Gateway");
+      expect(mounted.host.textContent).not.toContain("PR watch");
+
+      await changeInput(inputByLabel(mounted.host, "Search apps"), "sentry");
+      expect(byLabel(mounted.host, "Sentry")).toBeDefined();
+      expect(mounted.host.querySelector('[aria-label="Datadog"]')).toBeNull();
+      expect(mounted.host.querySelector('[aria-label="Telegram"]')).toBeNull();
+      expect(mounted.host.querySelector('[aria-label="Custom URL"]')).toBeNull();
+      await changeInput(inputByLabel(mounted.host, "Search apps"), "");
+      await click(byLabel(mounted.host, "Chat connectors"));
+      expect(byLabel(mounted.host, "Telegram")).toBeDefined();
+      expect(mounted.host.querySelector('[aria-label="Sentry"]')).toBeNull();
+      await click(byLabel(mounted.host, "All"));
+
+      await click(byLabel(mounted.host, "Datadog"));
+      expect(mounted.host.textContent).toContain("Datadog site");
+      expect(mounted.host.textContent).toContain("https://mcp.datadoghq.com/v1/mcp");
+      await click(byLabel(mounted.host, "EU1 · Europe"));
+      expect(mounted.host.textContent).toContain("https://mcp.datadoghq.eu/v1/mcp");
+      await click(byText(mounted.host, "Continue"));
+      expect(mocks.catalogPrefills.at(-1)).toMatchObject({
+        entry: { id: "datadog" },
+        variables: { site: "datadoghq.eu" },
+      });
+      await click(byLabel(mounted.host, "Linear"));
+      expect(mocks.catalogPrefills.at(-1)).toMatchObject({
+        entry: { id: "linear" },
+        variables: {},
+      });
+      await click(byLabel(mounted.host, "Custom URL"));
+      expect(mocks.customUrlOpens).toBe(1);
+
+      await click(byLabel(mounted.host, "Telegram"));
+      const card = cardForText(mounted.host, "Connectors");
+      expect(card.textContent).toContain("Create your Telegram bot");
+      await click(byText(card, "I have the token"));
+      await changeInput(inputByLabel(card, "Connector account ID"), "tg-1");
+      await changeInput(inputByLabel(card, "Telegram bot token"), "123:secret");
+      await click(byLabel(card, "Advanced connector options"));
+      await changeInput(inputByLabel(card, "Pairing code"), "PAIR-77");
+      await changeInput(inputByLabel(card, "Allowed sender IDs"), "42, 99");
+      await click(byText(card, "Connect"));
+      await flushMicrotasks();
+      expect(connectConnector).toHaveBeenCalledWith(
+        expect.objectContaining({
+          platform: "telegram",
+          accountId: "tg-1",
+          pairingCode: "PAIR-77",
+          allowedSenderIds: ["42", "99"],
+          credentials: { botToken: "123:secret" },
+        }),
+      );
+      expect(mounted.host.textContent).toContain("Pair your Telegram account");
+      expect(mounted.host.textContent).toContain("PAIR-77");
+      expect(mounted.host.textContent).toContain("42, 99");
+      expect(mounted.host.textContent).toContain("first Telegram account");
+      expect(mounted.host.textContent).not.toContain("123:secret");
+    }
   });
 
   it("offers Home authority re-bind with the structured recorded Home id", async () => {
@@ -5346,12 +5483,15 @@ describe("batch 2 native mobile bot UX", () => {
     });
   });
 
-  it("asks before switching connector apps with a dirty setup", async () => {
+  it("asks before leaving a connector app setup with a dirty draft", async () => {
     configureComponentMocks();
     const mounted = await mountBotSection("connectors");
-    const card = cardForText(mounted.host, "Connectors");
+    let card = cardForText(mounted.host, "Connectors");
+    await click(byLabel(card, "Telegram"));
+    card = cardForText(mounted.host, "Connectors");
+    await click(byText(card, "I have the token"));
     await changeInput(inputByLabel(card, "Connector account ID"), "draft-account");
-    await click(byLabel(card, "Lark"));
+    await click(byLabel(card, "All apps"));
     expect(mocks.confirmRequests.at(-1)?.title).toBe("Discard unsaved connector setup?");
     expect(mocks.confirmRequests.at(-1)?.destructive).toBe(true);
     expect(mocks.confirmRequests.at(-1)?.message).toContain("Telegram");
@@ -5359,8 +5499,14 @@ describe("batch 2 native mobile bot UX", () => {
       mocks.confirmRequests.at(-1)?.onConfirm();
     });
     await flushMicrotasks();
-    expect(inputByLabel(card, "Lark App ID")).not.toBeNull();
-    expect(inputByLabel(card, "Connector account ID")?.value).toBe("");
+    expect(byLabel(mounted.host, "Telegram")).toBeDefined();
+    expect(inputByLabel(mounted.host, "Connector account ID")).toBeNull();
+    await click(byLabel(mounted.host, "Lark"));
+    const larkCard = cardForText(mounted.host, "Connectors");
+    expect(larkCard.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
+    await click(buttonsByText(larkCard, "Set up manually")[0]);
+    expect(inputByLabel(larkCard, "Lark App ID")).not.toBeNull();
+    expect(inputByLabel(larkCard, "Connector account ID")?.value).toBe("");
   });
 
   it("saves avatar, name and purpose together and keeps a purpose conflict draft", async () => {
@@ -5582,6 +5728,7 @@ describe("batch 2 native mobile bot UX", () => {
     const connectors = await mountBotSection("connectors");
     expect(mocks.preventRemove?.prevented).toBe(false);
     await click(byLabel(connectors.host, "Telegram"));
+    await click(byText(cardForText(connectors.host, "Connectors"), "I have the token"));
     await changeInput(inputByLabel(connectors.host, "Connector account ID"), "draft-account");
     expect(mocks.preventRemove?.prevented).toBe(true);
 
@@ -6076,5 +6223,466 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
         template: expect.objectContaining({ skills: [], schedules: [] }),
       }),
     );
+  });
+});
+
+describe("batch 3 mobile IM connector wiring", () => {
+  it("wires typed Lark QR actions to the selected environment and cancels on scope change", async () => {
+    const environmentId = nextEnvironmentId();
+    const otherEnvironmentId = nextEnvironmentId();
+    installDefaultHomeHandlers(environmentId);
+    installDefaultHomeHandlers(otherEnvironmentId);
+    mocks.useRealHooks = true;
+    let pollStatus: "pending" | "pending_enable" = "pending";
+    const qrAccount = {
+      accountId: "lark-qr-1",
+      botId: String(BOT_ID),
+      platform: "lark",
+      externalAccountId: "cli_qr_1",
+      displayName: "QR Lark",
+      status: "paired",
+      config: {},
+      lark: {
+        region: "feishu",
+        connectionMode: "long_connection",
+        wsState: "disconnected",
+        appEnabled: false,
+        groupMsgStatus: "pending_admin",
+      },
+      createdAt: SNAPSHOT_TIMESTAMP,
+      updatedAt: SNAPSHOT_TIMESTAMP,
+      revokedAt: null,
+    };
+    setHandler("bots.connectors.lark.startQr", (payload) => {
+      const input = payload as { readonly region: string };
+      return {
+        sessionId: "qr-session-1",
+        verificationUriComplete:
+          "https://accounts.feishu.cn/oauth/v1/app/registration?user_code=ABCD-EFGH",
+        intervalSec: 1,
+        expiresAt: 1_700_000_060_000,
+        expiresInSec: 60,
+        region: input.region,
+      };
+    });
+    setHandler("bots.connectors.lark.pollQr", () =>
+      pollStatus === "pending"
+        ? { status: "pending", region: "feishu", nextIntervalSec: 1 }
+        : { status: "pending_enable", account: qrAccount },
+    );
+    setHandler("bots.connectors.lark.cancelQr", () => ({ cancelled: true }));
+    setHandler("bots.connectors.telegram.setup", (payload) => {
+      const input = payload as {
+        readonly botToken: string;
+        readonly deleteExistingWebhook?: boolean;
+      };
+      return input.deleteExistingWebhook === true
+        ? {
+            status: "ready",
+            bot: { id: "42", username: "my_telegram_bot" },
+            webhook: { url: "" },
+            deletedExistingWebhook: true,
+          }
+        : {
+            status: "webhook_conflict",
+            bot: { id: "42", username: "my_telegram_bot" },
+            webhookUrl: "https://old.example.test/hook",
+          };
+    });
+
+    const mounted = await mount(createElement(BothProbe, { environmentId, botId: BOT_ID }));
+    await flushMicrotasks();
+
+    const started = await latestHome!.startLarkQr({
+      botId: BOT_ID,
+      region: "lark",
+      accountId: "lark-1",
+      displayName: "Team bot",
+      botName: "Alpha",
+      botDesc: "Ask Alpha",
+    });
+    expect(started).toMatchObject({
+      ok: true,
+      value: { sessionId: "qr-session-1", region: "lark" },
+    });
+    expect(callsFor("bots.connectors.lark.startQr")[0]).toMatchObject({
+      environmentId: String(environmentId),
+      payload: {
+        botId: BOT_ID,
+        region: "lark",
+        accountId: "lark-1",
+        displayName: "Team bot",
+        botName: "Alpha",
+        botDesc: "Ask Alpha",
+      },
+    });
+    const pending = await latestHome!.pollLarkQr({ sessionId: "qr-session-1" });
+    expect(pending).toMatchObject({ ok: true, value: { status: "pending" } });
+    pollStatus = "pending_enable";
+    const settled = await latestHome!.pollLarkQr({ sessionId: "qr-session-1" });
+    expect(settled).toMatchObject({ ok: true, value: { status: "pending_enable" } });
+    expect(latestHome?.connectorAccounts).toContainEqual(
+      expect.objectContaining({ accountId: "lark-qr-1", status: "paired" }),
+    );
+    expect(latestHome?.connectorAccounts[0]?.lark).toMatchObject({
+      connectionMode: "long_connection",
+      appEnabled: false,
+    });
+
+    await latestHome!.startLarkQr({ botId: BOT_ID, region: "feishu", botName: "Alpha" });
+    await mounted.rerender(
+      createElement(BothProbe, { environmentId: otherEnvironmentId, botId: BOT_ID }),
+    );
+    await flushMicrotasks();
+    expect(callsFor("bots.connectors.lark.cancelQr")).toContainEqual(
+      expect.objectContaining({
+        environmentId: String(environmentId),
+        payload: { sessionId: "qr-session-1" },
+      }),
+    );
+
+    const conflict = await latestHome!.setupTelegramBot({ botToken: "tg-token" });
+    expect(conflict).toMatchObject({ ok: true, value: { status: "webhook_conflict" } });
+    expect(callsFor("bots.connectors.telegram.setup")[0]?.payload).toEqual({
+      botToken: "tg-token",
+    });
+    const ready = await latestHome!.setupTelegramBot({
+      botToken: "tg-token",
+      deleteExistingWebhook: true,
+    });
+    expect(ready).toMatchObject({ ok: true, value: { status: "ready" } });
+    expect(callsFor("bots.connectors.telegram.setup")[1]?.payload).toEqual({
+      botToken: "tg-token",
+      deleteExistingWebhook: true,
+    });
+    expect(callsFor("bots.connectors.telegram.setup")[0]?.payload).not.toHaveProperty(
+      "deleteExistingWebhook",
+    );
+  });
+
+  it("walks through Lark QR, manual long connection, legacy webhook and secret disposal", async () => {
+    const connectConnector = vi.fn(async () => ({
+      ok: true as const,
+      value: { account: null },
+    }));
+    const startLarkQr = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        sessionId: "ui-qr-session",
+        verificationUriComplete:
+          "https://accounts.feishu.cn/oauth/v1/app/registration?user_code=ABCD-EFGH",
+        intervalSec: 1,
+        expiresAt: 1_700_000_060_000,
+        expiresInSec: 60,
+        region: "feishu" as const,
+      },
+    }));
+    const cancelLarkQr = vi.fn(async () => ({ ok: true as const, value: { cancelled: true } }));
+    configureComponentMocks({
+      home: {
+        connectConnector,
+        startLarkQr,
+        pollLarkQr: async () => ({
+          ok: true as const,
+          value: { status: "pending", region: "feishu", nextIntervalSec: 1 },
+        }),
+        cancelLarkQr,
+      },
+      preparedConnection: { _tag: "Some", value: { httpBaseUrl: "https://host.test" } },
+    });
+    const mounted = await mountBotSection("connectors");
+    await click(byLabel(mounted.host, "Lark"));
+    let card = cardForText(mounted.host, "Connectors");
+    expect(card.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
+    expect(card.textContent).toContain("Set up Feishu or Lark");
+    await click(buttonsByText(card, "Show QR code")[0]);
+    await flushMicrotasks();
+    expect(startLarkQr).toHaveBeenCalledWith(
+      expect.objectContaining({ botId: String(BOT_ID), region: "feishu", botName: "Alpha" }),
+    );
+    expect(card.querySelector('[data-testid="bot-lark-qr-waiting"]')).not.toBeNull();
+    await click(buttonsByText(card, "Set up manually")[0]);
+    expect(cancelLarkQr).toHaveBeenCalledWith({ sessionId: "ui-qr-session" });
+    card = cardForText(mounted.host, "Connectors");
+    expect(inputByLabel(card, "Lark App ID")).not.toBeNull();
+    expect(inputByLabel(card, "Lark verification token")).toBeNull();
+
+    await click(card.querySelector('[data-testid="bot-lark-region-lark"]'));
+    await changeInput(inputByLabel(card, "Connector account ID"), "lark-long");
+    await changeInput(inputByLabel(card, "Lark App ID"), "cli_lark_123");
+    await changeInput(inputByLabel(card, "Lark App secret"), "lark-app-secret");
+    await click(byText(card, "Connect"));
+    await flushMicrotasks();
+    expect(connectConnector).toHaveBeenCalledWith({
+      botId: String(BOT_ID),
+      platform: "lark",
+      region: "lark",
+      connectionMode: "long_connection",
+      accountId: "lark-long",
+      displayName: "",
+      pairingCode: "",
+      allowedSenderIds: [],
+      credentials: { appId: "cli_lark_123", appSecret: "lark-app-secret" },
+    });
+    expect(inputByLabel(card, "Lark App secret")?.value).toBe("");
+
+    await click(card.querySelector('[data-testid="bot-lark-mode-webhook"]'));
+    expect(inputByLabel(card, "Lark verification token")).not.toBeNull();
+    await changeInput(inputByLabel(card, "Connector account ID"), "lark-hook");
+    await changeInput(inputByLabel(card, "Lark App ID"), "cli_hook_123");
+    await changeInput(inputByLabel(card, "Lark App secret"), "hook-secret");
+    await changeInput(inputByLabel(card, "Lark verification token"), "verify-token");
+    await click(byLabel(card, "Advanced connector options"));
+    await changeInput(inputByLabel(card, "Lark signing secret"), "signing-secret");
+    expect(card.textContent).toContain("https://host.test/bot-connectors/lark/webhook/lark-hook");
+    await click(byText(card, "Connect"));
+    await flushMicrotasks();
+    expect(connectConnector).toHaveBeenLastCalledWith({
+      botId: String(BOT_ID),
+      platform: "lark",
+      region: "lark",
+      connectionMode: "webhook",
+      accountId: "lark-hook",
+      displayName: "",
+      pairingCode: "",
+      allowedSenderIds: [],
+      credentials: {
+        appId: "cli_hook_123",
+        appSecret: "hook-secret",
+        verificationToken: "verify-token",
+        signingSecret: "signing-secret",
+      },
+    });
+
+    // A confirmed discard clears retyped Lark secrets and resets to the manual defaults on reopen.
+    await changeInput(inputByLabel(card, "Lark App secret"), "discard-secret");
+    await click(byLabel(card, "All apps"));
+    expect(mocks.confirmRequests.at(-1)?.title).toBe("Discard unsaved connector setup?");
+    await act(async () => {
+      mocks.confirmRequests.at(-1)?.onConfirm();
+    });
+    await flushMicrotasks();
+    await click(byLabel(mounted.host, "Lark"));
+    card = cardForText(mounted.host, "Connectors");
+    await click(buttonsByText(card, "Set up manually")[0]);
+    expect(inputByLabel(card, "Lark App secret")?.value).toBe("");
+    expect(inputByLabel(card, "Lark verification token")).toBeNull();
+  });
+
+  it("adds guided Slack and Discord setup with write-only secrets and Telegram webhook opt-in", async () => {
+    const connectConnector = vi.fn(async (input: Record<string, unknown>) => ({
+      ok: true as const,
+      value: {
+        account: {
+          accountId: String(input.accountId),
+          platform: String(input.platform),
+          externalAccountId: String(input.accountId),
+          displayName: null,
+          status: "paired",
+          updatedAt: SNAPSHOT_TIMESTAMP,
+        },
+      },
+    }));
+    const setupTelegramBot = vi.fn(
+      async (input: { readonly botToken: string; readonly deleteExistingWebhook?: boolean }) =>
+        input.deleteExistingWebhook === true
+          ? {
+              ok: true as const,
+              value: {
+                status: "ready" as const,
+                bot: { id: "42", username: "my_telegram_bot" },
+                webhook: { url: "" },
+                deletedExistingWebhook: true,
+              },
+            }
+          : {
+              ok: true as const,
+              value: {
+                status: "webhook_conflict" as const,
+                bot: { id: "42", username: "my_telegram_bot" },
+                webhookUrl: "https://old.example.test/hook",
+              },
+            },
+    );
+    configureComponentMocks({
+      home: { connectConnector, setupTelegramBot },
+      preparedConnection: { _tag: "Some", value: { httpBaseUrl: "https://host.test" } },
+    });
+    const mounted = await mountBotSection("connectors");
+    let card = cardForText(mounted.host, "Connectors");
+    expect(card.textContent).toContain("Slack Socket Mode");
+    expect(card.textContent).toContain("Discord Gateway");
+
+    await click(byLabel(card, "Slack Socket Mode"));
+    card = cardForText(mounted.host, "Connectors");
+    expect(card.textContent).toContain("connections:write");
+    expect(card.textContent).toContain("app_mentions:read");
+    expect(card.textContent).toContain("message.im");
+    expect(card.textContent).toContain("separate from the remote Slack MCP app");
+    await changeInput(inputByLabel(card, "Connector account ID"), "slack-local");
+    await changeInput(inputByLabel(card, "Slack app-level token"), "xapp-write-only");
+    await changeInput(inputByLabel(card, "Slack bot token"), "xoxb-write-only");
+    await click(byText(card, "Connect"));
+    await flushMicrotasks();
+    expect(connectConnector).toHaveBeenCalledWith({
+      botId: String(BOT_ID),
+      platform: "slack",
+      accountId: "slack-local",
+      displayName: "",
+      pairingCode: "",
+      allowedSenderIds: [],
+      credentials: {
+        appToken: "xapp-write-only",
+        botToken: "xoxb-write-only",
+        botUserId: "",
+        botUsername: "",
+      },
+    });
+    expect(card.textContent).toContain("Slack Socket Mode account connected");
+    expect(card.textContent).not.toContain("xapp-write-only");
+    await click(byText(card, "Done"));
+    await click(byLabel(mounted.host, "Discord Gateway"));
+    card = cardForText(mounted.host, "Connectors");
+    expect(card.textContent).toContain("Message Content Intent");
+    expect(card.textContent).toContain("GUILDS");
+    expect(card.textContent).toContain("Send Messages in Threads");
+    await changeInput(inputByLabel(card, "Connector account ID"), "discord-local");
+    await changeInput(inputByLabel(card, "Discord bot token"), "discord-write-only");
+    await click(byText(card, "Connect"));
+    await flushMicrotasks();
+    expect(connectConnector).toHaveBeenLastCalledWith({
+      botId: String(BOT_ID),
+      platform: "discord",
+      accountId: "discord-local",
+      displayName: "",
+      pairingCode: "",
+      allowedSenderIds: [],
+      credentials: { botToken: "discord-write-only" },
+    });
+    expect(card.textContent).not.toContain("discord-write-only");
+    await click(byText(card, "Done"));
+
+    await click(byLabel(mounted.host, "Telegram"));
+    card = cardForText(mounted.host, "Connectors");
+    await click(byText(card, "I have the token"));
+    await changeInput(inputByLabel(card, "Connector account ID"), "tg-validate");
+    await changeInput(inputByLabel(card, "Telegram bot token"), "tg-write-only");
+    const callsBefore = connectConnector.mock.calls.length;
+    await click(byText(card, "Connect"));
+    await flushMicrotasks();
+    expect(setupTelegramBot).toHaveBeenCalledWith({ botToken: "tg-write-only" });
+    expect(connectConnector).toHaveBeenCalledTimes(callsBefore);
+    expect(card.textContent).toContain("https://old.example.test/hook");
+    await click(byText(card, "Delete existing webhook and connect"));
+    await flushMicrotasks();
+    expect(setupTelegramBot).toHaveBeenLastCalledWith({
+      botToken: "tg-write-only",
+      deleteExistingWebhook: true,
+    });
+    expect(connectConnector).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        platform: "telegram",
+        accountId: "tg-validate",
+        credentials: { botToken: "tg-write-only" },
+      }),
+    );
+  });
+
+  it("falls back to normal Telegram connect when setup validation is unavailable", async () => {
+    const connectConnector = vi.fn(async () => ({
+      ok: true as const,
+      value: { account: null },
+    }));
+    const setupTelegramBot = vi.fn(async () => ({
+      ok: false as const,
+      error: { message: "Unknown method: bots.connectors.telegram.setup" },
+    }));
+    configureComponentMocks({ home: { connectConnector, setupTelegramBot } });
+    const mounted = await mountBotSection("connectors");
+    await click(byLabel(mounted.host, "Telegram"));
+    const card = cardForText(mounted.host, "Connectors");
+    await click(byText(card, "I have the token"));
+    await changeInput(inputByLabel(card, "Connector account ID"), "tg-old");
+    await changeInput(inputByLabel(card, "Telegram bot token"), "old-host-token");
+    await click(byText(card, "Connect"));
+    await flushMicrotasks();
+    expect(setupTelegramBot).toHaveBeenCalledWith({ botToken: "old-host-token" });
+    expect(connectConnector).not.toHaveBeenCalled();
+    expect(card.textContent).toContain("This host cannot validate the token");
+    await click(byText(card, "Connect without validating"));
+    await flushMicrotasks();
+    expect(connectConnector).toHaveBeenCalledWith(
+      expect.objectContaining({
+        platform: "telegram",
+        accountId: "tg-old",
+        credentials: { botToken: "old-host-token" },
+      }),
+    );
+  });
+});
+
+describe("batch 3 mobile connector status rendering", () => {
+  it("renders pending Lark and runtime Slack/Discord states instead of false Connected labels", async () => {
+    configureComponentMocks({
+      home: {
+        connectorAccounts: [
+          {
+            accountId: "lark-pending",
+            botId: BOT_ID,
+            platform: "lark",
+            displayName: "Pending Lark",
+            externalAccountId: "cli_pending",
+            status: "paired",
+            lark: {
+              region: "feishu",
+              connectionMode: "long_connection",
+              wsState: "connected",
+              appEnabled: false,
+              groupMsgStatus: "pending_admin",
+            },
+            updatedAt: SNAPSHOT_TIMESTAMP,
+          },
+          {
+            accountId: "slack-retry",
+            botId: BOT_ID,
+            platform: "slack",
+            displayName: "Retry Slack",
+            externalAccountId: "slack-retry",
+            status: "paired",
+            slack: {
+              state: "reconnecting",
+              reconnectAttempts: 2,
+              nextRetryDelayMs: 4_000,
+              lastError: "socket closed",
+              appTokenConfigured: true,
+              botTokenConfigured: true,
+            },
+            config: { ownerExternalId: "UOWNER", allowedSenderIds: ["U1"] },
+            updatedAt: SNAPSHOT_TIMESTAMP,
+          },
+          {
+            accountId: "discord-old",
+            botId: BOT_ID,
+            platform: "discord",
+            displayName: "Old Discord",
+            externalAccountId: "discord-old",
+            status: "paired",
+            updatedAt: SNAPSHOT_TIMESTAMP,
+          },
+        ],
+      },
+    });
+    const mounted = await mountBotSection("connectors");
+    expect(mounted.host.textContent).toContain("Pending Lark · Needs enable");
+    expect(mounted.host.textContent).toContain("Live connection: Connected");
+    expect(mounted.host.textContent).toContain("Retry Slack · Reconnecting");
+    expect(mounted.host.textContent).toContain("Reconnect attempts: 2");
+    expect(mounted.host.textContent).toContain("Owner paired: UOWNER");
+    expect(mounted.host.textContent).toContain("Old Discord · Status unavailable");
+    expect(mounted.host.textContent).not.toContain("Pending Lark · Connected");
+    await click(byLabel(mounted.host, "Slack Socket Mode"));
+    const card = cardForText(mounted.host, "Connectors");
+    expect(card.textContent).toContain("Slack Socket Mode · Reconnecting");
+    expect(card.textContent).toContain("Last error: socket closed");
   });
 });

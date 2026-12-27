@@ -346,3 +346,87 @@ it.effect("rejects unsigned, stale, and replayed Feishu callbacks with 401", () 
     ),
   ),
 );
+
+it.effect(
+  "keeps legacy webhook fail-closed for long-connection accounts without a verification token",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const database = BotPersistence.layerBotDatabase(
+            stateDir,
+            BotSchema.BOT_FULL_MIGRATIONS,
+          ).pipe(Layer.provide(NodeServices.layer));
+          const repository = BotRepository.layer.pipe(Layer.provideMerge(database));
+          const hostLayer = LocalConnectorHostService.layer.pipe(
+            Layer.provideMerge(repository),
+            Layer.provideMerge(BotMaintenanceGateModule.layerBotMaintenanceGate),
+          );
+          return yield* Effect.gen(function* () {
+            const host = yield* LocalConnectorHostService.LocalConnectorHostService;
+            const repo = yield* BotRepository.BotRepository;
+            const route = yield* HttpRouter.toHttpEffect(BotConnectorWebhookHttp.layer);
+            const bot = yield* repo.createBot({ name: "Lark Long Connection Bot" });
+            const account = yield* host.connectAccount({
+              accountId: "lark-long-webhook-account",
+              botId: bot.botId,
+              platform: "lark",
+              externalAccountId: "cli_0123456789abcdef",
+              region: "feishu",
+              connectionMode: "long_connection",
+              config: {
+                appId: "cli_0123456789abcdef",
+                appSecret: "long-account-secret",
+              },
+            });
+            assert.equal(account.status, "paired");
+            assert.equal(account.lark?.connectionMode, "long_connection");
+            assert.equal(account.lark?.region, "feishu");
+            assert.equal(account.lark?.wsState, "disconnected");
+            assert.isUndefined(account.config["appSecret"]);
+
+            const post = (body: string) =>
+              route.pipe(
+                Effect.provideService(
+                  HttpServerRequest.HttpServerRequest,
+                  HttpServerRequest.fromWeb(
+                    new Request(
+                      "http://localhost/bot-connectors/lark/webhook/lark-long-webhook-account",
+                      {
+                        method: "POST",
+                        headers: { "content-type": "application/json" },
+                        body,
+                      },
+                    ),
+                  ),
+                ),
+                Effect.map(HttpServerResponse.toWeb),
+              );
+            const textBody = (response: Response) => Effect.promise(() => response.text());
+
+            const challengeBody = JSON.stringify({
+              type: "url_verification",
+              challenge: "long-challenge-secret",
+              token: "anything",
+            });
+            const challenge = yield* post(challengeBody);
+            assert.equal(challenge.status, 401);
+            const challengeText = yield* textBody(challenge);
+            assert.deepEqual(JSON.parse(challengeText), { error: "invalid_verification_token" });
+            assert.isFalse(challengeText.includes("long-challenge-secret"));
+            assert.isFalse(challengeText.includes("long-account-secret"));
+
+            const event = yield* post(
+              larkEventEnvelope("evt-long-unverified", "long-account-secret"),
+            );
+            assert.equal(event.status, 401);
+            const eventText = yield* textBody(event);
+            assert.deepEqual(JSON.parse(eventText), { error: "invalid_verification_token" });
+            assert.isFalse(eventText.includes("long-account-secret"));
+            const inbound = yield* host.listInboundEvents({ accountId: account.accountId });
+            assert.equal(inbound.length, 0);
+          }).pipe(Effect.provide(hostLayer));
+        }),
+      ),
+    ),
+);

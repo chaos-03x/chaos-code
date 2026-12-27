@@ -38,9 +38,33 @@ export interface TelegramSendMessageResult {
   readonly sentAt?: string | undefined;
 }
 
+export interface TelegramBotIdentity {
+  readonly id: string;
+  readonly isBot: boolean;
+  readonly username?: string | undefined;
+  readonly firstName?: string | undefined;
+  readonly canJoinGroups?: boolean | undefined;
+  readonly canReadAllGroupMessages?: boolean | undefined;
+}
+
+export interface TelegramWebhookInfo {
+  readonly url: string;
+  readonly pendingUpdateCount?: number | undefined;
+  readonly maxConnections?: number | undefined;
+  readonly lastErrorMessage?: string | undefined;
+}
+
+export interface TelegramDeleteWebhookInput {
+  readonly dropPendingUpdates?: boolean | undefined;
+}
+
 export interface TelegramConnectorTransport {
   readonly pollUpdates: (input: TelegramPollUpdatesInput) => Promise<ReadonlyArray<unknown>>;
   readonly sendMessage: (input: TelegramOutboundMessage) => Promise<TelegramSendMessageResult>;
+  /** BotFather setup preflight; optional so simple polling transports stay valid. */
+  readonly getMe?: () => Promise<TelegramBotIdentity>;
+  readonly getWebhookInfo?: () => Promise<TelegramWebhookInfo>;
+  readonly deleteWebhook?: (input?: TelegramDeleteWebhookInput) => Promise<boolean>;
 }
 
 export const DEFAULT_TELEGRAM_API_BASE_URL = "https://api.telegram.org";
@@ -48,10 +72,23 @@ export const DEFAULT_TELEGRAM_API_BASE_URL = "https://api.telegram.org";
 const DEFAULT_TELEGRAM_TIMEOUT_MS = 30_000;
 const TELEGRAM_ERROR_DETAIL_LIMIT = 200;
 
+export type TelegramTransportOperation =
+  | "pollUpdates"
+  | "sendMessage"
+  | "getMe"
+  | "getWebhookInfo"
+  | "deleteWebhook";
+
 export class TelegramTransportError extends Schema.TaggedError<TelegramTransportError>()(
   "TelegramTransportError",
   {
-    operation: Schema.Literals(["pollUpdates", "sendMessage"]),
+    operation: Schema.Literals([
+      "pollUpdates",
+      "sendMessage",
+      "getMe",
+      "getWebhookInfo",
+      "deleteWebhook",
+    ]),
     detail: Schema.String,
   },
 ) {
@@ -60,8 +97,10 @@ export class TelegramTransportError extends Schema.TaggedError<TelegramTransport
   }
 }
 
+export const isTelegramTransportError = Schema.is(TelegramTransportError);
+
 const telegramTransportError = (
-  operation: "pollUpdates" | "sendMessage",
+  operation: TelegramTransportOperation,
   detail: string,
 ): TelegramTransportError => new TelegramTransportError({ operation, detail });
 
@@ -121,7 +160,7 @@ export const createHttpTelegramTransport = (
   const apiBaseUrl = (options.apiBaseUrl ?? DEFAULT_TELEGRAM_API_BASE_URL).replace(/\/+$/, "");
   const timeoutMs = options.timeoutMs ?? DEFAULT_TELEGRAM_TIMEOUT_MS;
   const call = async (
-    operation: "pollUpdates" | "sendMessage",
+    operation: TelegramTransportOperation,
     method: string,
     body: Readonly<Record<string, unknown>>,
   ): Promise<unknown> => {
@@ -202,6 +241,54 @@ export const createHttpTelegramTransport = (
         externalMessageId: messageId,
         sentAt: isoFromEpochSeconds(date),
       };
+    },
+    getMe: async () => {
+      const result = asRecord(await call("getMe", "getMe", {}));
+      const id = asString(result?.id);
+      const isBot = result?.is_bot;
+      if (id === undefined || id.length === 0 || isBot !== true) {
+        throw telegramTransportError("getMe", "the Bot API returned no bot identity");
+      }
+      const username = asString(result?.username)?.trim();
+      const firstName = asString(result?.first_name)?.trim();
+      const canJoinGroups = result?.can_join_groups;
+      const canReadAllGroupMessages = result?.can_read_all_group_messages;
+      return {
+        id,
+        isBot: true,
+        ...(username !== undefined && username.length > 0 ? { username } : {}),
+        ...(firstName !== undefined && firstName.length > 0 ? { firstName } : {}),
+        ...(typeof canJoinGroups === "boolean" ? { canJoinGroups } : {}),
+        ...(typeof canReadAllGroupMessages === "boolean" ? { canReadAllGroupMessages } : {}),
+      };
+    },
+    getWebhookInfo: async () => {
+      const result = asRecord(await call("getWebhookInfo", "getWebhookInfo", {}));
+      if (result === undefined) {
+        throw telegramTransportError("getWebhookInfo", "the Bot API returned no webhook info");
+      }
+      const url = asString(result.url) ?? "";
+      const pendingUpdateCount = asNumber(result.pending_update_count);
+      const maxConnections = asNumber(result.max_connections);
+      const rawLastError = asString(result.last_error_message);
+      const lastErrorMessage =
+        rawLastError === undefined ? undefined : providerDetail(rawLastError);
+      return {
+        url,
+        ...(pendingUpdateCount !== undefined
+          ? { pendingUpdateCount: Math.max(0, Math.floor(pendingUpdateCount)) }
+          : {}),
+        ...(maxConnections !== undefined
+          ? { maxConnections: Math.max(0, Math.floor(maxConnections)) }
+          : {}),
+        ...(lastErrorMessage === undefined ? {} : { lastErrorMessage }),
+      };
+    },
+    deleteWebhook: async (input) => {
+      const result = await call("deleteWebhook", "deleteWebhook", {
+        drop_pending_updates: input?.dropPendingUpdates === true,
+      });
+      return result === true;
     },
   };
 };

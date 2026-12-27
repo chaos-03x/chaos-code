@@ -15,13 +15,18 @@ import { EnvironmentAuthorizationError } from "./auth.ts";
 import {
   BotChatKind,
   BotChatStatus,
+  BotConnectorDiscordStatus,
+  BotConnectorLarkStatus,
   BotConnectorPlatform,
+  BotConnectorSlackStatus,
   BotCreateInput,
   BotFolderId,
   BotFolderView,
   BotRpcError,
   BotTemplateSummary,
   BotUpdateInput,
+  LarkConnectionMode,
+  LarkRegion,
 } from "./bots.ts";
 import { BotId, BotMemoryPath } from "./botMcp.ts";
 
@@ -76,6 +81,10 @@ export const BOT_WS_METHODS = {
   botConnectorsList: "bots.connectors.list",
   botConnectorsConnect: "bots.connectors.connect",
   botConnectorsDisconnect: "bots.connectors.disconnect",
+  botConnectorsLarkStartQr: "bots.connectors.lark.startQr",
+  botConnectorsLarkPollQr: "bots.connectors.lark.pollQr",
+  botConnectorsLarkCancelQr: "bots.connectors.lark.cancelQr",
+  botConnectorsTelegramSetup: "bots.connectors.telegram.setup",
   botFoldersList: "bots.folders.list",
   botFoldersUpsert: "bots.folders.upsert",
   botFoldersDelete: "bots.folders.delete",
@@ -887,6 +896,12 @@ const BotConnectorAccountView = Schema.Struct({
   status: BotConnectorAccountStatusView,
   /** Redacted view config; connector credentials are write-only and never echoed. */
   config: Schema.Record(Schema.String, Schema.Unknown),
+  /** Sanitized Lark metadata and live long-connection state; omitted for other platforms. */
+  lark: Schema.optionalKey(BotConnectorLarkStatus),
+  /** Sanitized Slack Socket Mode status; omitted for other platforms. */
+  slack: Schema.optionalKey(BotConnectorSlackStatus),
+  /** Sanitized Discord Gateway status; omitted for other platforms. */
+  discord: Schema.optionalKey(BotConnectorDiscordStatus),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   revokedAt: Schema.NullOr(IsoDateTime),
@@ -1602,12 +1617,16 @@ const BotConnectorsListInput = Schema.Struct({
 /** Write-only connector secrets; account views never echo these fields. */
 export const BotConnectorCredentials = Schema.Struct({
   botToken: Schema.optionalKey(Schema.String),
+  appToken: Schema.optionalKey(Schema.String),
   appId: Schema.optionalKey(Schema.String),
   appSecret: Schema.optionalKey(Schema.String),
   verificationToken: Schema.optionalKey(Schema.String),
   signingSecret: Schema.optionalKey(Schema.String),
   apiBaseUrl: Schema.optionalKey(Schema.String),
   secretRef: Schema.optionalKey(Schema.String),
+  /** Optional identity hints for platforms that mention the bot as a user (Slack). */
+  botUserId: Schema.optionalKey(Schema.String),
+  botUsername: Schema.optionalKey(Schema.String),
 });
 export type BotConnectorCredentials = typeof BotConnectorCredentials.Type;
 
@@ -1618,6 +1637,10 @@ export const BotConnectorsConnectInput = Schema.Struct({
   displayName: Schema.optionalKey(Schema.NullOr(Schema.String)),
   pairingCode: Schema.optionalKey(Schema.String),
   allowedSenderIds: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  /** Lark region for this app; defaults to feishu for legacy webhook connects. */
+  region: Schema.optionalKey(LarkRegion),
+  /** Lark delivery mode; defaults to webhook so existing verification-token setups keep working. */
+  connectionMode: Schema.optionalKey(LarkConnectionMode),
   credentials: Schema.optionalKey(BotConnectorCredentials),
 });
 export type BotConnectorsConnectInput = typeof BotConnectorsConnectInput.Type;
@@ -1626,6 +1649,129 @@ const BotConnectorsDisconnectInput = Schema.Struct({
   platform: BotConnectorPlatform,
   accountId: TrimmedNonEmptyString,
 });
+
+export const BotConnectorsLarkStartQrInput = Schema.Struct({
+  botId: BotId,
+  region: LarkRegion,
+  /** Optional account id to create or replace; omitted lets the server mint one. */
+  accountId: Schema.optionalKey(TrimmedNonEmptyString),
+  displayName: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  botName: Schema.optionalKey(TrimmedNonEmptyString),
+  botDesc: Schema.optionalKey(Schema.String),
+});
+export type BotConnectorsLarkStartQrInput = typeof BotConnectorsLarkStartQrInput.Type;
+
+export const BotConnectorsLarkStartQrResult = Schema.Struct({
+  sessionId: TrimmedNonEmptyString,
+  verificationUriComplete: TrimmedNonEmptyString,
+  intervalSec: NonNegativeInt,
+  /** Epoch milliseconds when the QR session expires. */
+  expiresAt: NonNegativeInt,
+  expiresInSec: NonNegativeInt,
+  region: LarkRegion,
+});
+export type BotConnectorsLarkStartQrResult = typeof BotConnectorsLarkStartQrResult.Type;
+
+export const BotConnectorsLarkPollQrInput = Schema.Struct({
+  sessionId: TrimmedNonEmptyString,
+});
+export type BotConnectorsLarkPollQrInput = typeof BotConnectorsLarkPollQrInput.Type;
+
+export const BotConnectorsLarkPollQrResult = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("pending"),
+    region: LarkRegion,
+    nextIntervalSec: NonNegativeInt,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("domain_switched"),
+    region: LarkRegion,
+    nextIntervalSec: NonNegativeInt,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("connected"),
+    account: BotConnectorAccountView,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("pending_enable"),
+    account: BotConnectorAccountView,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("pending_admin"),
+    account: BotConnectorAccountView,
+  }),
+  Schema.Struct({ status: Schema.Literal("expired") }),
+  Schema.Struct({
+    status: Schema.Literal("denied"),
+    message: Schema.optionalKey(Schema.String),
+  }),
+  Schema.Struct({
+    status: Schema.Literal("error"),
+    error: Schema.String,
+    message: Schema.optionalKey(Schema.String),
+  }),
+]);
+export type BotConnectorsLarkPollQrResult = typeof BotConnectorsLarkPollQrResult.Type;
+
+export const BotConnectorsLarkCancelQrInput = Schema.Struct({
+  sessionId: TrimmedNonEmptyString,
+});
+export type BotConnectorsLarkCancelQrInput = typeof BotConnectorsLarkCancelQrInput.Type;
+
+export const BotConnectorsLarkCancelQrResult = Schema.Struct({
+  cancelled: Schema.Boolean,
+});
+export type BotConnectorsLarkCancelQrResult = typeof BotConnectorsLarkCancelQrResult.Type;
+
+export const BotConnectorsTelegramSetupInput = Schema.Struct({
+  botToken: TrimmedNonEmptyString,
+  /** Explicit opt-in to delete a webhook owned by another endpoint before polling. */
+  deleteExistingWebhook: Schema.optionalKey(Schema.Boolean),
+  /** Alias kept for clients that name the same opt-in as clearing a webhook. */
+  clearExistingWebhook: Schema.optionalKey(Schema.Boolean),
+});
+export type BotConnectorsTelegramSetupInput = typeof BotConnectorsTelegramSetupInput.Type;
+
+export const BotConnectorsTelegramBotView = Schema.Struct({
+  id: Schema.String,
+  username: Schema.optionalKey(Schema.String),
+  firstName: Schema.optionalKey(Schema.String),
+  canJoinGroups: Schema.optionalKey(Schema.Boolean),
+  canReadAllGroupMessages: Schema.optionalKey(Schema.Boolean),
+});
+export type BotConnectorsTelegramBotView = typeof BotConnectorsTelegramBotView.Type;
+
+export const BotConnectorsTelegramWebhookView = Schema.Struct({
+  url: Schema.String,
+  pendingUpdateCount: Schema.optionalKey(NonNegativeInt),
+  maxConnections: Schema.optionalKey(NonNegativeInt),
+  lastErrorMessage: Schema.optionalKey(Schema.String),
+});
+export type BotConnectorsTelegramWebhookView = typeof BotConnectorsTelegramWebhookView.Type;
+
+export const BotConnectorsTelegramSetupResult = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("ready"),
+    bot: BotConnectorsTelegramBotView,
+    webhook: BotConnectorsTelegramWebhookView,
+    deletedExistingWebhook: Schema.Boolean,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("webhook_conflict"),
+    bot: BotConnectorsTelegramBotView,
+    webhookUrl: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("auth_error"),
+    error: Schema.String,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("error"),
+    error: Schema.String,
+    message: Schema.optionalKey(Schema.String),
+  }),
+]);
+export type BotConnectorsTelegramSetupResult = typeof BotConnectorsTelegramSetupResult.Type;
 
 export const BotGroupMemberInput = Schema.Struct({
   botId: TrimmedNonEmptyString,
@@ -1986,6 +2132,30 @@ const WsBotConnectorsDisconnectRpc = Rpc.make(BOT_WS_METHODS.botConnectorsDiscon
   error: BotRpcFailure,
 });
 
+const WsBotConnectorsLarkStartQrRpc = Rpc.make(BOT_WS_METHODS.botConnectorsLarkStartQr, {
+  payload: BotConnectorsLarkStartQrInput,
+  success: BotConnectorsLarkStartQrResult,
+  error: BotRpcFailure,
+});
+
+const WsBotConnectorsLarkPollQrRpc = Rpc.make(BOT_WS_METHODS.botConnectorsLarkPollQr, {
+  payload: BotConnectorsLarkPollQrInput,
+  success: BotConnectorsLarkPollQrResult,
+  error: BotRpcFailure,
+});
+
+const WsBotConnectorsLarkCancelQrRpc = Rpc.make(BOT_WS_METHODS.botConnectorsLarkCancelQr, {
+  payload: BotConnectorsLarkCancelQrInput,
+  success: BotConnectorsLarkCancelQrResult,
+  error: BotRpcFailure,
+});
+
+const WsBotConnectorsTelegramSetupRpc = Rpc.make(BOT_WS_METHODS.botConnectorsTelegramSetup, {
+  payload: BotConnectorsTelegramSetupInput,
+  success: BotConnectorsTelegramSetupResult,
+  error: BotRpcFailure,
+});
+
 const WsBotFoldersListRpc = Rpc.make(BOT_WS_METHODS.botFoldersList, {
   payload: BotFoldersListInput,
   success: BotFoldersListResult,
@@ -2242,6 +2412,10 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotConnectorsListRpc,
   WsBotConnectorsConnectRpc,
   WsBotConnectorsDisconnectRpc,
+  WsBotConnectorsLarkStartQrRpc,
+  WsBotConnectorsLarkPollQrRpc,
+  WsBotConnectorsLarkCancelQrRpc,
+  WsBotConnectorsTelegramSetupRpc,
   WsBotFoldersListRpc,
   WsBotFoldersUpsertRpc,
   WsBotFoldersDeleteRpc,

@@ -48,6 +48,13 @@ import {
 import {
   type BotChangesListInput,
   type BotConnectorCredentials,
+  type BotConnectorsLarkCancelQrInput,
+  type BotConnectorsLarkCancelQrResult,
+  type BotConnectorsLarkPollQrInput,
+  type BotConnectorsLarkPollQrResult,
+  type BotConnectorsLarkStartQrInput,
+  type BotConnectorsLarkStartQrResult,
+  type BotConnectorsTelegramSetupInput,
   type BotHomeWriteIntentView,
   type BotProactiveKind,
   type BotProactiveLookAroundSettings,
@@ -71,6 +78,8 @@ import type {
   BotConnectorPlatform,
   BotFolderId,
   BotFolderView,
+  LarkConnectionMode,
+  LarkRegion,
   BotNeedKind,
   BotNeedSummary,
   BotShellEvent,
@@ -436,6 +445,8 @@ export type BotAutomationRunView = BotRpcSuccess<typeof BOT_WS_METHODS.automatio
 export type BotConnectorAccountView = BotRpcSuccess<
   typeof BOT_WS_METHODS.connectorsList
 >["accounts"][number];
+const BOT_CONNECTORS_TELEGRAM_SETUP_METHOD = "bots.connectors.telegram.setup" as const;
+type BotConnectorsTelegramSetupSuccess = BotRpcSuccess<typeof BOT_CONNECTORS_TELEGRAM_SETUP_METHOD>;
 export type BotProactiveRunNowResultView = BotRpcSuccess<typeof BOT_WS_METHODS.proactiveRunNow>;
 export type BotSuggestionActionResultView = BotRpcSuccess<typeof BOT_WS_METHODS.suggestionsAccept>;
 
@@ -563,6 +574,10 @@ export interface BotConnectorConnectRpcInput {
   readonly displayName?: string | null;
   readonly pairingCode?: string;
   readonly allowedSenderIds?: ReadonlyArray<string>;
+  /** Lark region; defaults to feishu on the server when omitted. */
+  readonly region?: LarkRegion;
+  /** Lark delivery mode; defaults to webhook on the server when omitted. */
+  readonly connectionMode?: LarkConnectionMode;
   /** Write-only secrets; the account view never echoes them back. */
   readonly credentials?: BotConnectorCredentials;
 }
@@ -870,6 +885,18 @@ export interface BotRpcInvoker {
     readonly platform: BotConnectorPlatform;
     readonly accountId: string;
   }) => Promise<BotRpcResult<{ readonly account: BotConnectorAccountView }>>;
+  readonly connectorsLarkStartQr: (
+    input: BotConnectorsLarkStartQrInput,
+  ) => Promise<BotRpcResult<BotConnectorsLarkStartQrResult>>;
+  readonly connectorsLarkPollQr: (
+    input: BotConnectorsLarkPollQrInput,
+  ) => Promise<BotRpcResult<BotConnectorsLarkPollQrResult>>;
+  readonly connectorsLarkCancelQr: (
+    input: BotConnectorsLarkCancelQrInput,
+  ) => Promise<BotRpcResult<BotConnectorsLarkCancelQrResult>>;
+  readonly connectorsTelegramSetup: (
+    input: BotConnectorsTelegramSetupInput,
+  ) => Promise<BotRpcResult<BotConnectorsTelegramSetupSuccess>>;
   readonly foldersList: () => Promise<
     BotRpcResult<{ readonly folders: ReadonlyArray<BotFolderView> }>
   >;
@@ -3648,6 +3675,8 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           ...(input.allowedSenderIds === undefined
             ? {}
             : { allowedSenderIds: [...input.allowedSenderIds] }),
+          ...(input.region === undefined ? {} : { region: input.region }),
+          ...(input.connectionMode === undefined ? {} : { connectionMode: input.connectionMode }),
           ...(input.credentials === undefined ? {} : { credentials: input.credentials }),
         }),
       ),
@@ -3656,6 +3685,37 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
         client[BOT_WS_METHODS.connectorsDisconnect]({
           platform: input.platform,
           accountId: input.accountId,
+        }),
+      ),
+    connectorsLarkStartQr: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.connectorsLarkStartQr]({
+          botId: input.botId,
+          region: input.region,
+          ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
+          ...(input.displayName === undefined ? {} : { displayName: input.displayName }),
+          ...(input.botName === undefined ? {} : { botName: input.botName }),
+          ...(input.botDesc === undefined ? {} : { botDesc: input.botDesc }),
+        }),
+      ),
+    connectorsLarkPollQr: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.connectorsLarkPollQr]({ sessionId: input.sessionId }),
+      ),
+    connectorsLarkCancelQr: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.connectorsLarkCancelQr]({ sessionId: input.sessionId }),
+      ),
+    connectorsTelegramSetup: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_CONNECTORS_TELEGRAM_SETUP_METHOD]({
+          botToken: input.botToken,
+          ...(input.deleteExistingWebhook === undefined
+            ? {}
+            : { deleteExistingWebhook: input.deleteExistingWebhook }),
+          ...(input.clearExistingWebhook === undefined
+            ? {}
+            : { clearExistingWebhook: input.clearExistingWebhook }),
         }),
       ),
     foldersList: () =>
@@ -4099,6 +4159,19 @@ export interface BotsStore {
     platform: BotConnectorPlatform,
     accountId: string,
   ) => Promise<BotRpcResult<BotConnectorAccountView>>;
+  /** Starts a Lark/Feishu QR registration on the selected environment. */
+  readonly startLarkQr: (
+    input: BotConnectorsLarkStartQrInput,
+  ) => Promise<BotRpcResult<BotConnectorsLarkStartQrResult>>;
+  readonly pollLarkQr: (
+    input: BotConnectorsLarkPollQrInput,
+  ) => Promise<BotRpcResult<BotConnectorsLarkPollQrResult>>;
+  readonly cancelLarkQr: (
+    input: BotConnectorsLarkCancelQrInput,
+  ) => Promise<BotRpcResult<BotConnectorsLarkCancelQrResult>>;
+  readonly setupTelegramBot: (
+    input: BotConnectorsTelegramSetupInput,
+  ) => Promise<BotRpcResult<BotConnectorsTelegramSetupSuccess>>;
   readonly loadFolders: () => Promise<void>;
   readonly loadHomeWriteIntents: (
     botId?: BotId,
@@ -4342,6 +4415,12 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
   let changesSync: BotChangesSync | null = null;
   /** Group sends already in flight, so a retried click joins the first one instead of duplicating. */
   const groupSends = new Map<string, Promise<BotRpcResult<BotGroupRouteView>>>();
+  interface LarkQrSessionScope {
+    readonly environmentId: EnvironmentId;
+    readonly botId: BotId;
+    cancelled: boolean;
+  }
+  const larkQrSessionScopes = new Map<string, LarkQrSessionScope>();
 
   const supportsBotsEnvironment = (environmentId: EnvironmentId): boolean => {
     const capable = get().botCapableEnvironmentIds;
@@ -4356,8 +4435,25 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     },
   });
 
+  const cancelLarkQrRemote = (environmentId: EnvironmentId, sessionId: string): void => {
+    void defaultInvokerFor(environmentId)
+      .connectorsLarkCancelQr({ sessionId })
+      .catch(() => undefined);
+  };
+
+  const cancelLarkQrSessionsWhere = (
+    shouldCancel: (scope: LarkQrSessionScope) => boolean,
+  ): void => {
+    for (const [sessionId, scope] of larkQrSessionScopes) {
+      if (scope.cancelled || !shouldCancel(scope)) continue;
+      scope.cancelled = true;
+      cancelLarkQrRemote(scope.environmentId, sessionId);
+    }
+  };
+
   /** Switches the active environment without touching the cross-machine Bot cache. */
   const switchActiveEnvironment = (environmentId: EnvironmentId): void => {
+    cancelLarkQrSessionsWhere(() => true);
     environmentGuard.selectEnvironment(environmentId);
     readRequests.clear();
     resolvedBotThreadKeys.clear();
@@ -5246,6 +5342,9 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     setMachines: (machines) => set({ machines }),
     setBotCapableEnvironments: (environmentIds) => {
       const nextIds = [...environmentIds];
+      cancelLarkQrSessionsWhere(
+        (scope) => !nextIds.some((id) => String(id) === String(scope.environmentId)),
+      );
       const currentId = get().controller.environmentId;
       const stillCapable =
         currentId === null || nextIds.some((id) => String(id) === String(currentId));
@@ -5293,17 +5392,18 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     },
     setEnvironment: (environmentId) => {
       if (!supportsBotsEnvironment(environmentId)) return;
+      const current = get();
+      if (current.controller.environmentId === environmentId) {
+        environmentGuard.selectEnvironment(environmentId);
+        void loadCurrent();
+        return;
+      }
+      cancelLarkQrSessionsWhere(() => true);
       readRequests.clear();
       resolvedBotThreadKeys.clear();
       pendingBotThreadResolutions.clear();
       changesSync?.resetCursor();
-      // A new epoch even when the id repeats, so an answer for A->B->A cannot land on the new A.
       environmentGuard.selectEnvironment(environmentId);
-      const current = get();
-      if (current.controller.environmentId === environmentId) {
-        void loadCurrent();
-        return;
-      }
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
           type: "environment-selected",
@@ -5320,6 +5420,14 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       await loadCurrent();
     },
     selectBot: async (botId) => {
+      const selectedEnvironmentId = get().controller.environmentId;
+      cancelLarkQrSessionsWhere(
+        (scope) =>
+          selectedEnvironmentId === null ||
+          String(scope.environmentId) !== String(selectedEnvironmentId) ||
+          botId === null ||
+          scope.botId !== botId,
+      );
       environmentGuard.selectBot(botId);
       set((state) => ({
         controller: reduceBotsControllerState(state.controller, {
@@ -6073,6 +6181,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     connectConnector: async (botId, input) => {
       const environmentId = get().controller.environmentId;
       if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
       const result = await defaultInvokerFor(environmentId).connectorsConnect({
         botId,
         platform: input.platform,
@@ -6082,6 +6191,8 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         ...(input.allowedSenderIds === undefined
           ? {}
           : { allowedSenderIds: [...input.allowedSenderIds] }),
+        ...(input.region === undefined ? {} : { region: input.region }),
+        ...(input.connectionMode === undefined ? {} : { connectionMode: input.connectionMode }),
         ...(input.credentials === undefined ? {} : { credentials: input.credentials }),
       });
       if (!result.ok) {
@@ -6100,6 +6211,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     disconnectConnector: async (platform, accountId) => {
       const environmentId = get().controller.environmentId;
       if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
       const result = await defaultInvokerFor(environmentId).connectorsDisconnect({
         platform,
         accountId,
@@ -6116,6 +6228,108 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         }),
       }));
       return { ok: true, value: result.value.account } as const;
+    },
+    startLarkQr: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
+      cancelLarkQrSessionsWhere(
+        (scope) =>
+          String(scope.environmentId) !== String(environmentId) || scope.botId !== input.botId,
+      );
+      const result = await defaultInvokerFor(environmentId).connectorsLarkStartQr(input);
+      if (result.ok) {
+        larkQrSessionScopes.set(result.value.sessionId, {
+          environmentId,
+          botId: input.botId,
+          cancelled: false,
+        });
+      }
+      return result;
+    },
+    pollLarkQr: async (input) => {
+      const scope = larkQrSessionScopes.get(input.sessionId);
+      if (scope?.cancelled === true) {
+        larkQrSessionScopes.delete(input.sessionId);
+        return {
+          ok: false,
+          error: {
+            kind: "unavailable",
+            message: mSource(msg("This QR sign-in was canceled.")),
+          },
+        };
+      }
+      const selectedEnvironmentId = get().controller.environmentId;
+      const selectedBotId = get().controller.selectedBotId;
+      if (
+        scope !== undefined &&
+        (selectedEnvironmentId === null ||
+          String(selectedEnvironmentId) !== String(scope.environmentId) ||
+          (selectedBotId !== null && selectedBotId !== scope.botId))
+      ) {
+        scope.cancelled = true;
+        cancelLarkQrRemote(scope.environmentId, input.sessionId);
+        larkQrSessionScopes.delete(input.sessionId);
+        return {
+          ok: false,
+          error: {
+            kind: "unavailable",
+            message: mSource(msg("This QR sign-in was canceled.")),
+          },
+        };
+      }
+      const environmentId = scope?.environmentId ?? selectedEnvironmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
+      const result = await defaultInvokerFor(environmentId).connectorsLarkPollQr({
+        sessionId: input.sessionId,
+      });
+      if (!result.ok) return result;
+      const polled = result.value;
+      if (
+        polled.status === "connected" ||
+        polled.status === "pending_enable" ||
+        polled.status === "pending_admin"
+      ) {
+        larkQrSessionScopes.delete(input.sessionId);
+        const account = polled.account;
+        set((state) => ({
+          controller: reduceBotsControllerState(state.controller, {
+            type: "connector-upserted",
+            botId: account.botId,
+            account,
+          }),
+        }));
+      } else if (
+        polled.status === "expired" ||
+        polled.status === "denied" ||
+        polled.status === "error"
+      ) {
+        larkQrSessionScopes.delete(input.sessionId);
+      }
+      return result;
+    },
+    cancelLarkQr: async (input) => {
+      const scope = larkQrSessionScopes.get(input.sessionId);
+      if (scope?.cancelled === true) {
+        larkQrSessionScopes.delete(input.sessionId);
+        return { ok: true, value: { cancelled: false } };
+      }
+      const environmentId = scope?.environmentId ?? get().controller.environmentId;
+      larkQrSessionScopes.delete(input.sessionId);
+      if (environmentId === null) return noEnvironmentFailure();
+      if (scope === undefined && !supportsBotsEnvironment(environmentId)) {
+        return unsupportedBotsFailure();
+      }
+      return defaultInvokerFor(environmentId).connectorsLarkCancelQr({
+        sessionId: input.sessionId,
+      });
+    },
+    setupTelegramBot: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
+      return defaultInvokerFor(environmentId).connectorsTelegramSetup(input);
     },
     loadFolders: async () => {
       await loadFoldersData();

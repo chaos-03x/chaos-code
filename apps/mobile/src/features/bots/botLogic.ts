@@ -2,8 +2,13 @@ import {
   BotFolderId,
   type BotAutomationRunStatus,
   type BotAutomationSummary,
+  type BotConnectorDiscordStatus,
+  type BotConnectorLarkStatus,
   type BotConnectorPlatform,
+  type BotConnectorSlackStatus,
   type BotCreateInput,
+  type LarkConnectionMode,
+  type LarkRegion,
   type BotFolderView,
   type BotItemSummary,
   type BotStatus,
@@ -64,9 +69,12 @@ const BOT_AUTOMATION_TITLE_REQUIRED = msg("Enter an automation title.");
 const BOT_AUTOMATION_PROMPT_REQUIRED = msg("Enter an automation prompt.");
 const BOT_AUTOMATION_SCHEDULE_REQUIRED = msg("Enter an automation schedule.");
 const BOT_AUTOMATION_TIME_ZONE_INVALID = msg("Enter a valid IANA time zone, such as UTC.");
-const BOT_CONNECTOR_PLATFORM_INVALID = msg("Choose Telegram or Lark.");
+const BOT_CONNECTOR_PLATFORM_INVALID = msg("Choose Telegram, Lark, Slack or Discord.");
 const BOT_CONNECTOR_ACCOUNT_REQUIRED = msg("Enter a connector account ID.");
 const BOT_CONNECTOR_VERIFICATION_TOKEN_REQUIRED = msg("Enter the Lark verification token.");
+const BOT_CONNECTOR_LARK_APP_ID_REQUIRED = msg("Enter the Lark app ID.");
+const BOT_CONNECTOR_LARK_APP_SECRET_REQUIRED = msg("Enter the Lark app secret.");
+export const BOT_CONNECTORS_TELEGRAM_SETUP_METHOD = "bots.connectors.telegram.setup" as const;
 const BOT_WAIT_REQUIRED = msg("Choose a wait to answer.");
 const BOT_WAIT_ANSWER_REQUIRED = msg("Enter an answer for the bot.");
 const BOT_WAIT_ALREADY_ANSWERED = msg("Already answered on another device");
@@ -1434,6 +1442,10 @@ export interface BotConnectorAccountViewLike {
   readonly externalAccountId: string;
   readonly displayName: string | null;
   readonly status: "configured" | "paired" | "disconnected" | "revoked" | "error";
+  readonly config?: Readonly<Record<string, unknown>> | undefined;
+  readonly lark?: BotConnectorLarkStatus | undefined;
+  readonly slack?: BotConnectorSlackStatus | undefined;
+  readonly discord?: BotConnectorDiscordStatus | undefined;
   readonly updatedAt: string;
 }
 
@@ -1444,27 +1456,37 @@ export interface BotConnectorAccountSummary {
   readonly displayName: string;
   readonly externalAccountId: string;
   readonly status: "configured" | "paired" | "disconnected" | "revoked" | "error";
+  readonly config?: Readonly<Record<string, unknown>> | undefined;
+  readonly lark?: BotConnectorLarkStatus | undefined;
+  readonly slack?: BotConnectorSlackStatus | undefined;
+  readonly discord?: BotConnectorDiscordStatus | undefined;
   readonly updatedAt: string;
 }
 
 export interface BotConnectorCredentialsDraftInput {
   readonly botToken?: string | null | undefined;
+  readonly appToken?: string | null | undefined;
   readonly appId?: string | null | undefined;
   readonly appSecret?: string | null | undefined;
   readonly verificationToken?: string | null | undefined;
   readonly signingSecret?: string | null | undefined;
   readonly apiBaseUrl?: string | null | undefined;
   readonly secretRef?: string | null | undefined;
+  readonly botUserId?: string | null | undefined;
+  readonly botUsername?: string | null | undefined;
 }
 
 export interface BotConnectorCredentialsPayload {
   readonly botToken?: string;
+  readonly appToken?: string;
   readonly appId?: string;
   readonly appSecret?: string;
   readonly verificationToken?: string;
   readonly signingSecret?: string;
   readonly apiBaseUrl?: string;
   readonly secretRef?: string;
+  readonly botUserId?: string;
+  readonly botUsername?: string;
 }
 
 export interface BotConnectorConnectDraftInput {
@@ -1474,6 +1496,8 @@ export interface BotConnectorConnectDraftInput {
   readonly displayName?: string | null | undefined;
   readonly pairingCode?: string | null | undefined;
   readonly allowedSenderIds?: ReadonlyArray<string> | undefined;
+  readonly region?: LarkRegion | null | undefined;
+  readonly connectionMode?: LarkConnectionMode | null | undefined;
   readonly credentials?: BotConnectorCredentialsDraftInput | null | undefined;
 }
 
@@ -1484,6 +1508,8 @@ export interface BotConnectorConnectPayload {
   readonly displayName?: string | undefined;
   readonly pairingCode?: string | undefined;
   readonly allowedSenderIds?: string[] | undefined;
+  readonly region?: LarkRegion | undefined;
+  readonly connectionMode?: LarkConnectionMode | undefined;
   readonly credentials?: BotConnectorCredentialsPayload | undefined;
 }
 
@@ -1493,20 +1519,26 @@ export function buildBotConnectorCredentials(
 ): BotConnectorCredentialsPayload | null {
   if (input === null || input === undefined) return null;
   const botToken = trimmedOrNull(input.botToken);
+  const appToken = trimmedOrNull(input.appToken);
   const appId = trimmedOrNull(input.appId);
   const appSecret = trimmedOrNull(input.appSecret);
   const verificationToken = trimmedOrNull(input.verificationToken);
   const signingSecret = trimmedOrNull(input.signingSecret);
   const apiBaseUrl = trimmedOrNull(input.apiBaseUrl);
   const secretRef = trimmedOrNull(input.secretRef);
+  const botUserId = trimmedOrNull(input.botUserId);
+  const botUsername = trimmedOrNull(input.botUsername);
   const credentials: BotConnectorCredentialsPayload = {
     ...(botToken === null ? {} : { botToken }),
+    ...(appToken === null ? {} : { appToken }),
     ...(appId === null ? {} : { appId }),
     ...(appSecret === null ? {} : { appSecret }),
     ...(verificationToken === null ? {} : { verificationToken }),
     ...(signingSecret === null ? {} : { signingSecret }),
     ...(apiBaseUrl === null ? {} : { apiBaseUrl }),
     ...(secretRef === null ? {} : { secretRef }),
+    ...(botUserId === null ? {} : { botUserId }),
+    ...(botUsername === null ? {} : { botUsername }),
   };
   return Object.keys(credentials).length === 0 ? null : credentials;
 }
@@ -1515,17 +1547,35 @@ export function buildBotConnectorCredentials(
 export function botConnectorCredentialsForPlatform(
   platform: BotConnectorPlatform,
   input: BotConnectorCredentialsDraftInput | null | undefined,
+  larkConnectionMode: LarkConnectionMode = "webhook",
 ): BotConnectorCredentialsPayload | null {
   if (input === null || input === undefined) return null;
   const credentials =
     platform === "telegram"
-      ? { botToken: input.botToken }
-      : {
-          appId: input.appId,
-          appSecret: input.appSecret,
-          verificationToken: input.verificationToken,
-          signingSecret: input.signingSecret,
-        };
+      ? { botToken: input.botToken, apiBaseUrl: input.apiBaseUrl }
+      : platform === "slack"
+        ? {
+            appToken: input.appToken,
+            botToken: input.botToken,
+            botUserId: input.botUserId,
+            botUsername: input.botUsername,
+            apiBaseUrl: input.apiBaseUrl,
+          }
+        : platform === "discord"
+          ? { botToken: input.botToken, apiBaseUrl: input.apiBaseUrl }
+          : larkConnectionMode === "long_connection"
+            ? {
+                appId: input.appId,
+                appSecret: input.appSecret,
+                apiBaseUrl: input.apiBaseUrl,
+              }
+            : {
+                appId: input.appId,
+                appSecret: input.appSecret,
+                verificationToken: input.verificationToken,
+                signingSecret: input.signingSecret,
+                apiBaseUrl: input.apiBaseUrl,
+              };
   return buildBotConnectorCredentials(credentials);
 }
 
@@ -1557,7 +1607,7 @@ export function botLarkWebhookUrl(accountId: string, serverBaseUrl?: string | nu
 export function botConnectorAccountCanDisconnect(
   status: BotConnectorAccountViewLike["status"],
 ): boolean {
-  return status === "paired" || status === "configured";
+  return status === "paired" || status === "configured" || status === "error";
 }
 
 export interface BotConnectorDisconnectPayload {
@@ -1567,7 +1617,12 @@ export interface BotConnectorDisconnectPayload {
 
 export function botConnectorPlatformFromInput(value: string): BotConnectorPlatform | null {
   const trimmed = value.trim().toLowerCase();
-  return trimmed === "telegram" || trimmed === "lark" ? trimmed : null;
+  return trimmed === "telegram" ||
+    trimmed === "lark" ||
+    trimmed === "slack" ||
+    trimmed === "discord"
+    ? trimmed
+    : null;
 }
 
 export function botConnectorAccountSummaryFromView(
@@ -1582,6 +1637,10 @@ export function botConnectorAccountSummaryFromView(
       trimmedOrNull(view.displayName) ?? externalAccountId ?? trimmedOrNull(view.accountId) ?? "",
     externalAccountId: view.externalAccountId,
     status: view.status,
+    ...(view.config === undefined ? {} : { config: view.config }),
+    ...(view.lark === undefined ? {} : { lark: view.lark }),
+    ...(view.slack === undefined ? {} : { slack: view.slack }),
+    ...(view.discord === undefined ? {} : { discord: view.discord }),
     updatedAt: view.updatedAt,
   };
 }
@@ -1599,9 +1658,25 @@ export function buildBotConnectorConnectPayload(
   }
   const displayName = trimmedOrNull(input.displayName);
   const pairingCode = trimmedOrNull(input.pairingCode);
-  const credentials = botConnectorCredentialsForPlatform(platform, input.credentials);
-  if (platform === "lark" && credentials?.verificationToken === undefined) {
-    return { ok: false, message: mSource(BOT_CONNECTOR_VERIFICATION_TOKEN_REQUIRED) };
+  const larkConnectionMode: LarkConnectionMode =
+    input.connectionMode === "long_connection" ? "long_connection" : "webhook";
+  const credentials = botConnectorCredentialsForPlatform(
+    platform,
+    input.credentials,
+    larkConnectionMode,
+  );
+  if (platform === "lark" && larkConnectionMode === "webhook") {
+    if (credentials?.verificationToken === undefined) {
+      return { ok: false, message: mSource(BOT_CONNECTOR_VERIFICATION_TOKEN_REQUIRED) };
+    }
+  }
+  if (platform === "lark" && larkConnectionMode === "long_connection") {
+    if (credentials?.appId === undefined) {
+      return { ok: false, message: mSource(BOT_CONNECTOR_LARK_APP_ID_REQUIRED) };
+    }
+    if (credentials.appSecret === undefined) {
+      return { ok: false, message: mSource(BOT_CONNECTOR_LARK_APP_SECRET_REQUIRED) };
+    }
   }
   const allowedSenderIds = Array.from(
     new Set(
@@ -1610,6 +1685,7 @@ export function buildBotConnectorConnectPayload(
         .filter((value) => value.length > 0),
     ),
   );
+  const region: LarkRegion = input.region === "lark" ? "lark" : "feishu";
   return {
     ok: true,
     value: {
@@ -1619,6 +1695,7 @@ export function buildBotConnectorConnectPayload(
       ...(displayName === null ? {} : { displayName }),
       ...(pairingCode === null ? {} : { pairingCode }),
       ...(allowedSenderIds.length === 0 ? {} : { allowedSenderIds }),
+      ...(platform === "lark" ? { region, connectionMode: larkConnectionMode } : {}),
       ...(credentials === null ? {} : { credentials }),
     },
   };
@@ -1645,6 +1722,392 @@ export function upsertBotConnectorAccount<
   );
   if (index === -1) return [...rows, next];
   return rows.map((row, rowIndex) => (rowIndex === index ? next : row));
+}
+
+export type BotConnectorStatusKind =
+  | "connected"
+  | "configured"
+  | "connecting"
+  | "reconnecting"
+  | "disconnected"
+  | "failed"
+  | "pending_enable"
+  | "pending_admin"
+  | "needs_credentials"
+  | "needs_permission"
+  | "idle"
+  | "stopped"
+  | "removed"
+  | "error"
+  | "unavailable";
+
+export interface BotConnectorAccountPresentation {
+  readonly kind: BotConnectorStatusKind;
+  readonly label: string;
+  readonly variant: "success" | "secondary" | "error" | "warning";
+  readonly connected: boolean;
+  readonly details: ReadonlyArray<string>;
+}
+
+function connectorStatusLabel(kind: BotConnectorStatusKind, resolve: M): string {
+  switch (kind) {
+    case "connected":
+      return resolve(msg("Connected"));
+    case "configured":
+      return resolve(msg("Configured"));
+    case "connecting":
+      return resolve(msg("Connecting"));
+    case "reconnecting":
+      return resolve(msg("Reconnecting"));
+    case "disconnected":
+      return resolve(msg("Disconnected"));
+    case "failed":
+      return resolve(msg("Needs attention"));
+    case "pending_enable":
+      return resolve(msg("Needs enable"));
+    case "pending_admin":
+      return resolve(msg("Needs admin approval"));
+    case "needs_credentials":
+      return resolve(msg("Needs credentials"));
+    case "needs_permission":
+      return resolve(msg("Needs permission"));
+    case "idle":
+      return resolve(msg("Idle"));
+    case "stopped":
+      return resolve(msg("Stopped"));
+    case "removed":
+      return resolve(msg("Removed"));
+    case "error":
+      return resolve(msg("Needs attention"));
+    case "unavailable":
+      return resolve(msg("Status unavailable"));
+  }
+}
+
+const CONNECTOR_STATUS_VARIANTS: Readonly<
+  Record<BotConnectorStatusKind, BotConnectorAccountPresentation["variant"]>
+> = {
+  connected: "success",
+  configured: "secondary",
+  connecting: "warning",
+  reconnecting: "warning",
+  disconnected: "secondary",
+  failed: "error",
+  pending_enable: "warning",
+  pending_admin: "warning",
+  needs_credentials: "warning",
+  needs_permission: "warning",
+  idle: "secondary",
+  stopped: "secondary",
+  removed: "secondary",
+  error: "error",
+  unavailable: "secondary",
+};
+
+function connectorPresentation(
+  kind: BotConnectorStatusKind,
+  details: ReadonlyArray<string>,
+  resolve: M,
+): BotConnectorAccountPresentation {
+  return {
+    kind,
+    label: connectorStatusLabel(kind, resolve),
+    variant: CONNECTOR_STATUS_VARIANTS[kind],
+    connected: kind === "connected",
+    details,
+  };
+}
+
+const connectorConfigString = (config: Readonly<Record<string, unknown>>, key: string) => {
+  const value = config[key];
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+};
+
+const connectorConfigStrings = (
+  config: Readonly<Record<string, unknown>>,
+  key: string,
+): ReadonlyArray<string> => {
+  const value = config[key];
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+    : [];
+};
+
+const connectorConfigBoolean = (
+  config: Readonly<Record<string, unknown>>,
+  key: string,
+): boolean | null => (typeof config[key] === "boolean" ? (config[key] as boolean) : null);
+
+function appendConnectorConfigDetails(
+  details: string[],
+  config: Readonly<Record<string, unknown>> | undefined,
+  resolve: M,
+): void {
+  if (config === undefined) return;
+  const owner = connectorConfigString(config, "ownerExternalId");
+  if (owner !== null) details.push(resolve(msg`Owner paired: ${{ owner }}`));
+  if (connectorConfigString(config, "pairingCode") !== null) {
+    details.push(resolve(msg("Pairing code active")));
+  }
+  const senders = connectorConfigStrings(config, "allowedSenderIds");
+  if (senders.length > 0) {
+    details.push(resolve(msg`Allowed senders: ${{ senders: senders.join(", ") }}`));
+  }
+  const guilds = connectorConfigStrings(config, "allowedGuildIds");
+  if (guilds.length > 0) {
+    details.push(resolve(msg`Allowed guilds: ${{ guilds: guilds.join(", ") }}`));
+  }
+  const channels = connectorConfigStrings(config, "allowedChannelIds");
+  if (channels.length > 0) {
+    details.push(resolve(msg`Allowed channels: ${{ channels: channels.join(", ") }}`));
+  }
+  const directMessages = connectorConfigBoolean(config, "allowDirectMessages");
+  if (directMessages !== null) {
+    details.push(
+      directMessages
+        ? resolve(msg("Direct messages allowed"))
+        : resolve(msg("Direct messages disabled")),
+    );
+  }
+}
+
+type ChannelLifecycleState =
+  | "disconnected"
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "failed"
+  | "stopped";
+
+function lifecycleKind(
+  state: ChannelLifecycleState,
+): "connected" | "connecting" | "reconnecting" | "failed" | "disconnected" | "idle" | "stopped" {
+  return state;
+}
+
+function lifecycleStateLabel(state: ChannelLifecycleState, resolve: M): string {
+  switch (state) {
+    case "connected":
+      return resolve(msg("Connected"));
+    case "connecting":
+      return resolve(msg("Connecting"));
+    case "reconnecting":
+      return resolve(msg("Reconnecting"));
+    case "failed":
+      return resolve(msg("Failed"));
+    case "idle":
+      return resolve(msg("Idle"));
+    case "stopped":
+      return resolve(msg("Stopped"));
+    case "disconnected":
+      return resolve(msg("Disconnected"));
+  }
+}
+
+/** Accurate connector status from the host's sanitized runtime metadata, with legacy fallbacks. */
+export function botConnectorAccountPresentation(
+  account: BotConnectorAccountViewLike,
+  resolve: M = mSource,
+): BotConnectorAccountPresentation {
+  const details: string[] = [];
+  if (account.status === "revoked") return connectorPresentation("removed", details, resolve);
+  if (account.status === "error") return connectorPresentation("error", details, resolve);
+  if (account.platform === "lark") {
+    const lark = account.lark;
+    if (lark === undefined) {
+      if (account.status === "paired") return connectorPresentation("connected", details, resolve);
+      if (account.status === "configured") {
+        return connectorPresentation("configured", details, resolve);
+      }
+      if (account.status === "disconnected") {
+        return connectorPresentation("disconnected", details, resolve);
+      }
+      return connectorPresentation("unavailable", details, resolve);
+    }
+    const regionLabel = lark.region === "lark" ? resolve(msg("Lark")) : resolve(msg("Feishu"));
+    const modeLabel =
+      lark.connectionMode === "long_connection"
+        ? resolve(msg("Long connection"))
+        : resolve(msg("Webhook"));
+    details.push(resolve(msg`${{ region: regionLabel }} · ${{ mode: modeLabel }}`));
+    if (lark.botName !== undefined && lark.botName.trim().length > 0) {
+      details.push(resolve(msg`Bot: ${{ name: lark.botName }}`));
+    }
+    if (lark.tenantName !== undefined && lark.tenantName.trim().length > 0) {
+      details.push(resolve(msg`Organization: ${{ name: lark.tenantName }}`));
+    }
+    if (lark.ownerName !== undefined && lark.ownerName.trim().length > 0) {
+      details.push(resolve(msg`Owner: ${{ name: lark.ownerName }}`));
+    }
+    if (lark.connectionMode === "long_connection") {
+      details.push(
+        resolve(msg`Live connection: ${{ state: lifecycleStateLabel(lark.wsState, resolve) }}`),
+      );
+      if (lark.wsFailureReason !== undefined) {
+        const reason =
+          lark.wsFailureReason === "auth_error"
+            ? resolve(msg("Sign-in failed"))
+            : lark.wsFailureReason === "config_error"
+              ? resolve(msg("Configuration error"))
+              : resolve(msg("Connection failed"));
+        details.push(
+          lark.wsFailureDetail !== undefined && lark.wsFailureDetail.trim().length > 0
+            ? resolve(msg`${{ reason: reason }}: ${{ detail: lark.wsFailureDetail }}`)
+            : reason,
+        );
+      }
+      if (lark.groupMsgStatus === "missing") {
+        details.push(resolve(msg("Group messages are not enabled")));
+      }
+      if (lark.canSendReplies === false) {
+        details.push(resolve(msg("The app cannot send replies yet")));
+      }
+      appendConnectorConfigDetails(details, account.config, resolve);
+      if (lark.appEnabled === false) {
+        return connectorPresentation("pending_enable", details, resolve);
+      }
+      if (lark.groupMsgStatus === "pending_admin") {
+        return connectorPresentation("pending_admin", details, resolve);
+      }
+      if (account.status === "disconnected") {
+        return connectorPresentation("disconnected", details, resolve);
+      }
+      if (account.status === "configured") {
+        return connectorPresentation("configured", details, resolve);
+      }
+      if (lark.wsState === "failed") return connectorPresentation("failed", details, resolve);
+      if (lark.wsState === "reconnecting") {
+        return connectorPresentation("reconnecting", details, resolve);
+      }
+      if (lark.wsState === "connecting") {
+        return connectorPresentation("connecting", details, resolve);
+      }
+      if (lark.wsState === "connected" && account.status === "paired") {
+        if (lark.canSendReplies === false) {
+          return connectorPresentation("needs_permission", details, resolve);
+        }
+        return connectorPresentation("connected", details, resolve);
+      }
+      return connectorPresentation("disconnected", details, resolve);
+    }
+    appendConnectorConfigDetails(details, account.config, resolve);
+    if (lark.canSendReplies === false) {
+      return connectorPresentation("needs_permission", details, resolve);
+    }
+    if (account.status === "paired") return connectorPresentation("connected", details, resolve);
+    if (account.status === "configured") {
+      return connectorPresentation("configured", details, resolve);
+    }
+    if (account.status === "disconnected") {
+      return connectorPresentation("disconnected", details, resolve);
+    }
+    return connectorPresentation("unavailable", details, resolve);
+  }
+  if (account.platform === "slack") {
+    const slack = account.slack;
+    if (slack === undefined) return connectorPresentation("unavailable", details, resolve);
+    if (!slack.appTokenConfigured || !slack.botTokenConfigured) {
+      details.push(
+        slack.appTokenConfigured
+          ? resolve(msg("App-level token configured"))
+          : resolve(msg("App-level token missing")),
+      );
+      details.push(
+        slack.botTokenConfigured
+          ? resolve(msg("Bot token configured"))
+          : resolve(msg("Bot token missing")),
+      );
+      return connectorPresentation("needs_credentials", details, resolve);
+    }
+    details.push(
+      resolve(msg`Socket Mode state: ${{ state: lifecycleStateLabel(slack.state, resolve) }}`),
+    );
+    if (slack.reconnectAttempts > 0) {
+      details.push(resolve(msg`Reconnect attempts: ${{ count: String(slack.reconnectAttempts) }}`));
+    }
+    if (slack.nextRetryDelayMs !== undefined) {
+      const seconds = Math.max(1, Math.ceil(slack.nextRetryDelayMs / 1_000));
+      details.push(resolve(msg`Next retry in ${{ seconds: String(seconds) }}s`));
+    }
+    if (slack.lastError !== undefined && slack.lastError.trim().length > 0) {
+      details.push(resolve(msg`Last error: ${{ error: slack.lastError }}`));
+    }
+    if (slack.lastDisconnectReason !== undefined && slack.lastDisconnectReason.trim().length > 0) {
+      details.push(resolve(msg`Last disconnect: ${{ reason: slack.lastDisconnectReason }}`));
+    }
+    if (slack.connection?.appId !== undefined) {
+      details.push(resolve(msg`Slack app: ${{ app: slack.connection.appId }}`));
+    }
+    if (slack.connection?.numConnections !== undefined) {
+      details.push(
+        resolve(msg`Connections: ${{ count: String(slack.connection.numConnections) }}`),
+      );
+    }
+    appendConnectorConfigDetails(details, account.config, resolve);
+    if (account.status === "disconnected") {
+      return connectorPresentation("disconnected", details, resolve);
+    }
+    if (account.status === "configured") {
+      return connectorPresentation("configured", details, resolve);
+    }
+    const kind = lifecycleKind(slack.state);
+    if (kind === "connected" && account.status !== "paired") {
+      return connectorPresentation("configured", details, resolve);
+    }
+    return connectorPresentation(kind, details, resolve);
+  }
+  if (account.platform === "discord") {
+    const discord = account.discord;
+    if (discord === undefined) return connectorPresentation("unavailable", details, resolve);
+    if (!discord.botTokenConfigured) {
+      details.push(resolve(msg("Bot token missing")));
+      return connectorPresentation("needs_credentials", details, resolve);
+    }
+    details.push(
+      resolve(msg`Gateway state: ${{ state: lifecycleStateLabel(discord.state, resolve) }}`),
+    );
+    if (discord.reconnectAttempts > 0) {
+      details.push(
+        resolve(msg`Reconnect attempts: ${{ count: String(discord.reconnectAttempts) }}`),
+      );
+    }
+    if (discord.nextRetryDelayMs !== undefined) {
+      const seconds = Math.max(1, Math.ceil(discord.nextRetryDelayMs / 1_000));
+      details.push(resolve(msg`Next retry in ${{ seconds: String(seconds) }}s`));
+    }
+    if (discord.lastError !== undefined && discord.lastError.trim().length > 0) {
+      details.push(resolve(msg`Last error: ${{ error: discord.lastError }}`));
+    }
+    if (discord.botUserId !== undefined) {
+      details.push(resolve(msg`Bot user: ${{ id: discord.botUserId }}`));
+    }
+    if (discord.hasSession) {
+      details.push(
+        discord.resumeAvailable
+          ? resolve(msg("Session resumable"))
+          : resolve(msg("Session active")),
+      );
+    }
+    appendConnectorConfigDetails(details, account.config, resolve);
+    if (account.status === "disconnected") {
+      return connectorPresentation("disconnected", details, resolve);
+    }
+    if (account.status === "configured") {
+      return connectorPresentation("configured", details, resolve);
+    }
+    const kind = lifecycleKind(discord.state);
+    if (kind === "connected" && account.status !== "paired") {
+      return connectorPresentation("configured", details, resolve);
+    }
+    return connectorPresentation(kind, details, resolve);
+  }
+  if (account.status === "paired") return connectorPresentation("connected", details, resolve);
+  if (account.status === "configured") return connectorPresentation("configured", details, resolve);
+  if (account.status === "disconnected") {
+    return connectorPresentation("disconnected", details, resolve);
+  }
+  return connectorPresentation("unavailable", details, resolve);
 }
 
 /** Group rooms: the owner sends as `user`; a bot sender is never offered from a client. */

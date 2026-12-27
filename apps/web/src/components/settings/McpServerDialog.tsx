@@ -16,6 +16,14 @@ import {
   type McpServerFormMode,
   type McpVariableDraft,
 } from "@t3tools/client-runtime/mcp-server-form";
+import {
+  mcpCatalogCustomDraft,
+  mcpCatalogDraft,
+  MCP_CATALOG_SHARED_GRANT_NOTE,
+  type McpCatalogEntry,
+  type McpCatalogScope,
+  type McpServerFormPrefill,
+} from "@t3tools/client-runtime/mcp-catalog";
 import { canSetMcpStartup } from "@t3tools/client-runtime/tools-settings";
 import type { AgentMcpServer, McpServerConfig } from "@t3tools/contracts/agentTools";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
@@ -46,9 +54,10 @@ import { Switch } from "../ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 import { toastManager } from "../ui/toast";
 import { ArgumentRows } from "./ArgumentRows";
+import { McpCatalogPicker } from "./McpCatalogPicker";
 
 /** Adding, editing and importing an environment's MCP servers, which every agent there gets. */
-export function useMcpServerDialog(options: {
+function useMcpServerDialog(options: {
   readonly environmentId: EnvironmentId;
   /** After a server is added, by hand or from an agent's config. */
   readonly onAdded?: (name: string, config: McpServerConfig) => void;
@@ -56,10 +65,16 @@ export function useMcpServerDialog(options: {
   const [session, setSession] = useState<{
     readonly mode: McpServerFormMode;
     readonly id: number;
+    readonly prefill?: McpServerFormPrefill;
   } | null>(null);
   // Never reset, so a save that finishes late can't match a dialog opened after it.
   const sessions = useRef(0);
-  const open = (mode: McpServerFormMode) => setSession({ mode, id: ++sessions.current });
+  const open = (mode: McpServerFormMode, prefill?: McpServerFormPrefill) =>
+    setSession({
+      mode,
+      id: ++sessions.current,
+      ...(prefill === undefined ? {} : { prefill }),
+    });
   const dialog = (
     <Dialog
       open={session !== null}
@@ -73,6 +88,7 @@ export function useMcpServerDialog(options: {
             key={session.id}
             mode={session.mode}
             environmentId={options.environmentId}
+            {...(session.prefill === undefined ? {} : { prefill: session.prefill })}
             {...(options.onAdded === undefined ? {} : { onAdded: options.onAdded })}
             // A save that finishes after this dialog was replaced leaves the new one open.
             onClose={() => setSession((current) => (current?.id === session.id ? null : current))}
@@ -82,7 +98,10 @@ export function useMcpServerDialog(options: {
     </Dialog>
   );
   return {
-    add: () => open({ kind: "add" }),
+    add: (prefill?: McpServerFormPrefill) => open({ kind: "add" }, prefill),
+    addCustomUrl: () => open({ kind: "add" }, mcpCatalogCustomDraft()),
+    addCatalog: (entry: McpCatalogEntry, variables?: Readonly<Record<string, string>>) =>
+      open({ kind: "add" }, variables === undefined ? { entry } : { entry, variables }),
     edit: (name: string, config: McpServerConfig, projectId?: ProjectId) =>
       open({ kind: "edit", name, config, projectId }),
     importServer: (server: AgentMcpServer, name: string) => open({ kind: "import", name, server }),
@@ -90,14 +109,60 @@ export function useMcpServerDialog(options: {
   };
 }
 
+/**
+ * The environment's MCP server dialog plus its searchable catalog picker. A caller such as Bot
+ * connector setup renders `dialog` and calls `openCatalog()` to browse, or `addCatalog(entry,
+ * variables)` to prefill the native form for one template directly.
+ */
+export function useMcpCatalogServerDialog(options: {
+  readonly environmentId: EnvironmentId;
+  readonly scope: McpCatalogScope;
+  readonly onAdded?: (name: string, config: McpServerConfig) => void;
+}) {
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const servers = useMcpServerDialog({
+    environmentId: options.environmentId,
+    ...(options.onAdded === undefined ? {} : { onAdded: options.onAdded }),
+  });
+  const dialog = (
+    <>
+      {servers.dialog}
+      <McpCatalogPicker
+        open={catalogOpen}
+        onOpenChange={setCatalogOpen}
+        scope={options.scope}
+        onPick={(entry, variables) => {
+          setCatalogOpen(false);
+          servers.addCatalog(entry, variables);
+        }}
+        onCustom={() => {
+          setCatalogOpen(false);
+          servers.addCustomUrl();
+        }}
+      />
+    </>
+  );
+  return {
+    openCatalog: () => setCatalogOpen(true),
+    add: servers.add,
+    addCustomUrl: servers.addCustomUrl,
+    addCatalog: servers.addCatalog,
+    edit: servers.edit,
+    importServer: servers.importServer,
+    dialog,
+  };
+}
+
 function McpServerForm({
   mode,
   environmentId,
+  prefill,
   onAdded,
   onClose,
 }: {
   readonly mode: McpServerFormMode;
   readonly environmentId: EnvironmentId;
+  readonly prefill?: McpServerFormPrefill | undefined;
   readonly onAdded?: (name: string, config: McpServerConfig) => void;
   readonly onClose: () => void;
 }) {
@@ -108,12 +173,21 @@ function McpServerForm({
   const signOut = useAtomCommand(serverEnvironment.mcpGatewaySignOut, { reportFailure: false });
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
   const names = new Set(Object.keys(siblingServers(settings, mode)));
-  const [draft, setDraft] = useState(() => initialDraft(mode, settings));
+  const taken = takenServerNames(mode, names);
+  const [draft, setDraft] = useState(() =>
+    mode.kind === "add" && prefill !== undefined
+      ? "entry" in prefill
+        ? mcpCatalogDraft(prefill.entry, {
+            takenNames: taken,
+            ...(prefill.variables === undefined ? {} : { variables: prefill.variables }),
+          })
+        : prefill
+      : initialDraft(mode, settings),
+  );
   const canSetStartup = canSetMcpStartup(useManagedPolicy(environmentId));
   const [attempted, setAttempted] = useState(false);
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
-  const taken = takenServerNames(mode, names);
   // Another client or an agent can remove the server while this is open, and saving would add it
   // back. Once gone it stays gone, so a replacement with the same name is never overwritten.
   const [removed, setRemoved] = useState(false);
@@ -350,6 +424,7 @@ function McpServerForm({
                   </T>
                 )}
               </p>
+              <p className="text-xs text-muted-foreground">{m(MCP_CATALOG_SHARED_GRANT_NOTE)}</p>
               {draft.oauth.manual ? (
                 <>
                   <Field

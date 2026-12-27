@@ -44,10 +44,23 @@ import {
   type TelegramPollUpdatesInput,
   type TelegramSendMessageResult,
 } from "./TelegramConnectorAdapter.ts";
+import {
+  type SlackConnectorTransport,
+  type SlackOutboundMessage,
+  type SlackSendMessageResult,
+  type SlackSocketConnection,
+} from "./SlackConnectorAdapter.ts";
+import {
+  type DiscordConnectorTransport,
+  type DiscordOutboundMessage,
+  type DiscordSendMessageResult,
+  type DiscordSocketConnection,
+} from "./DiscordConnectorAdapter.ts";
 import { BotMaintenanceGate, layerBotMaintenanceGate } from "../core/BotMaintenanceGate.ts";
 import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotSchema from "../store/BotSchema.ts";
+import { LarkFakeWireServer } from "./LarkFakeWireServer.testkit.ts";
 
 const withTempDir = <A, E>(
   use: (stateDir: string) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path | Scope.Scope>,
@@ -156,7 +169,11 @@ const requireAccepted = (result: ConnectorIngestResult) => {
   return result;
 };
 
-const inboundDispatchStatus = (platform: "telegram" | "lark", accountId: string, eventId: string) =>
+const inboundDispatchStatus = (
+  platform: "telegram" | "lark" | "slack" | "discord",
+  accountId: string,
+  eventId: string,
+) =>
   Effect.gen(function* () {
     const database = yield* BotPersistence.BotDatabase;
     const rows = yield* database.transaction(
@@ -252,6 +269,307 @@ const makeLarkMock = () => {
     unsubscribeCount: () => unsubscribeCount,
   };
 };
+
+const makeConnectorLifecycleRuntime = () => {
+  const timers: Array<{
+    readonly delayMs: number;
+    readonly callback: () => void | Promise<void>;
+    cancelled: boolean;
+    fired: boolean;
+  }> = [];
+  const runtime = {
+    now: () => "2026-01-01T00:00:00.000Z",
+    random: () => 0.5,
+    setTimeout: (
+      callback: () => void | Promise<void>,
+      delayMs: number,
+    ): { readonly cancel: () => void } => {
+      const timer = { delayMs, callback, cancelled: false, fired: false };
+      timers.push(timer);
+      return {
+        cancel: () => {
+          timer.cancelled = true;
+        },
+      };
+    },
+  };
+  return {
+    runtime,
+    timers,
+    pending: () => timers.filter((timer) => !timer.cancelled && !timer.fired),
+  };
+};
+
+interface FakeConnectorSocket {
+  readonly sent: Array<string>;
+  readonly closed: Array<{ readonly code?: number; readonly reason?: string }>;
+  readonly send: (data: string) => void;
+  readonly close: (code?: number, reason?: string) => void;
+  readonly onOpen: (handler: () => void) => void;
+  readonly onMessage: (handler: (data: string) => void) => void;
+  readonly onClose: (handler: (code: number, reason: string) => void) => void;
+  readonly onError: (handler: (error: Error) => void) => void;
+  emitOpen: () => void;
+  emitMessage: (data: string) => void;
+  emitClose: (code?: number, reason?: string) => void;
+  emitError: (error?: Error) => void;
+  waitForSent: (count: number) => Promise<void>;
+}
+
+const makeFakeConnectorSocket = (): FakeConnectorSocket => {
+  let openHandler: (() => void) | undefined;
+  let messageHandler: ((data: string) => void) | undefined;
+  let closeHandler: ((code: number, reason: string) => void) | undefined;
+  let errorHandler: ((error: Error) => void) | undefined;
+  const sent: Array<string> = [];
+  const closed: Array<{ readonly code?: number; readonly reason?: string }> = [];
+  const sentWaiters: Array<{ readonly count: number; readonly resolve: () => void }> = [];
+  const notifySent = () => {
+    for (;;) {
+      const waiter = sentWaiters.find((entry) => sent.length >= entry.count);
+      if (waiter === undefined) break;
+      sentWaiters.splice(sentWaiters.indexOf(waiter), 1);
+      waiter.resolve();
+    }
+  };
+  return {
+    sent,
+    closed,
+    send: (data) => {
+      sent.push(data);
+      notifySent();
+    },
+    close: (code, reason) => {
+      closed.push({
+        ...(code !== undefined ? { code } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+      });
+    },
+    onOpen: (handler) => {
+      openHandler = handler;
+    },
+    onMessage: (handler) => {
+      messageHandler = handler;
+    },
+    onClose: (handler) => {
+      closeHandler = handler;
+    },
+    onError: (handler) => {
+      errorHandler = handler;
+    },
+    emitOpen: () => openHandler?.(),
+    emitMessage: (data) => messageHandler?.(data),
+    emitClose: (code = 1006, reason = "") => closeHandler?.(code, reason),
+    emitError: (error = new Error("socket error")) => errorHandler?.(error),
+    waitForSent: (count) => {
+      if (sent.length >= count) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        sentWaiters.push({ count, resolve });
+      });
+    },
+  };
+};
+
+const asSlackSocket = (socket: FakeConnectorSocket): SlackSocketConnection => socket;
+const asDiscordSocket = (socket: FakeConnectorSocket): DiscordSocketConnection => socket;
+const flushMicrotasks = () =>
+  Effect.promise(async () => {
+    for (let index = 0; index < 6; index += 1) await Promise.resolve();
+  });
+
+const makeSlackFakeTransport = () => {
+  const sockets: Array<FakeConnectorSocket> = [];
+  const urls: Array<string> = [];
+  const sends: Array<SlackOutboundMessage> = [];
+  const socketWaiters: Array<{
+    readonly index: number;
+    readonly resolve: (socket: FakeConnectorSocket) => void;
+  }> = [];
+  let openCount = 0;
+  let openImpl: () => Promise<string> = async () => `wss://fixture.slack.test/link/${++openCount}`;
+  let sendImpl: (input: SlackOutboundMessage) => Promise<SlackSendMessageResult> = async () => ({
+    messageId: "1700000000.000200",
+    externalMessageId: "1700000000.000200",
+  });
+  const transport: SlackConnectorTransport = {
+    openSocketUrl: () => openImpl(),
+    connectSocket: (url) => {
+      urls.push(url);
+      const socket = makeFakeConnectorSocket();
+      sockets.push(socket);
+      for (;;) {
+        const waiter = socketWaiters.find((entry) => sockets[entry.index] !== undefined);
+        if (waiter === undefined) break;
+        socketWaiters.splice(socketWaiters.indexOf(waiter), 1);
+        waiter.resolve(sockets[waiter.index]!);
+      }
+      return asSlackSocket(socket);
+    },
+    sendMessage: async (input) => {
+      sends.push(input);
+      return sendImpl(input);
+    },
+  };
+  return {
+    transport,
+    sockets,
+    urls,
+    sends,
+    waitForSocket: (index = 0): Promise<FakeConnectorSocket> => {
+      const existing = sockets[index];
+      if (existing !== undefined) return Promise.resolve(existing);
+      return new Promise<FakeConnectorSocket>((resolve) => {
+        socketWaiters.push({ index, resolve });
+      });
+    },
+    setOpenImpl: (next: () => Promise<string>) => {
+      openImpl = next;
+    },
+    setSendImpl: (next: (input: SlackOutboundMessage) => Promise<SlackSendMessageResult>) => {
+      sendImpl = next;
+    },
+  };
+};
+
+const makeDiscordFakeTransport = () => {
+  const sockets: Array<FakeConnectorSocket> = [];
+  const urls: Array<string> = [];
+  const sends: Array<DiscordOutboundMessage> = [];
+  const socketWaiters: Array<{
+    readonly index: number;
+    readonly resolve: (socket: FakeConnectorSocket) => void;
+  }> = [];
+  let gatewayImpl: () => Promise<{ readonly url: string }> = async () => ({
+    url: "wss://gateway.discord.test",
+  });
+  let sendImpl: (
+    input: DiscordOutboundMessage,
+  ) => Promise<DiscordSendMessageResult> = async () => ({
+    messageId: "900000000000000001",
+    externalMessageId: "900000000000000001",
+    sentAt: "2026-01-01T00:00:00.000Z",
+  });
+  const transport: DiscordConnectorTransport = {
+    getGateway: () => gatewayImpl(),
+    connectSocket: (url) => {
+      urls.push(url);
+      const socket = makeFakeConnectorSocket();
+      sockets.push(socket);
+      for (;;) {
+        const waiter = socketWaiters.find((entry) => sockets[entry.index] !== undefined);
+        if (waiter === undefined) break;
+        socketWaiters.splice(socketWaiters.indexOf(waiter), 1);
+        waiter.resolve(sockets[waiter.index]!);
+      }
+      return asDiscordSocket(socket);
+    },
+    sendMessage: async (input) => {
+      sends.push(input);
+      return sendImpl(input);
+    },
+    identifyData: (intents) => ({
+      token: "fixture-token",
+      intents,
+      properties: { os: "node", browser: "chaos-code", device: "chaos-code" },
+    }),
+    resumeData: (sessionId, seq) => ({
+      token: "fixture-token",
+      session_id: sessionId,
+      seq,
+    }),
+  };
+  return {
+    transport,
+    sockets,
+    urls,
+    sends,
+    waitForSocket: (index = 0): Promise<FakeConnectorSocket> => {
+      const existing = sockets[index];
+      if (existing !== undefined) return Promise.resolve(existing);
+      return new Promise<FakeConnectorSocket>((resolve) => {
+        socketWaiters.push({ index, resolve });
+      });
+    },
+    setGatewayImpl: (next: () => Promise<{ readonly url: string }>) => {
+      gatewayImpl = next;
+    },
+    setSendImpl: (next: (input: DiscordOutboundMessage) => Promise<DiscordSendMessageResult>) => {
+      sendImpl = next;
+    },
+  };
+};
+
+const slackHelloMessage = () =>
+  JSON.stringify({
+    type: "hello",
+    connection_info: { app_id: "A123" },
+    num_connections: 1,
+    debug_info: { approximate_connection_time: 3600 },
+  });
+
+const slackEventEnvelope = (options: {
+  readonly envelopeId: string;
+  readonly eventId: string;
+  readonly ts?: string;
+  readonly channel?: string;
+  readonly channelType?: string;
+  readonly eventType?: string;
+  readonly user?: string;
+  readonly text?: string;
+}) =>
+  JSON.stringify({
+    type: "events_api",
+    envelope_id: options.envelopeId,
+    accepts_response_payload: false,
+    payload: {
+      type: "event_callback",
+      event_id: options.eventId,
+      event_time: 1767225600,
+      event: {
+        type: options.eventType ?? "app_mention",
+        user: options.user ?? "UOWNER",
+        text: options.text ?? "hello <@UBOT>",
+        ts: options.ts ?? "1767225600.000100",
+        channel: options.channel ?? "C123",
+        ...(options.channelType === undefined ? {} : { channel_type: options.channelType }),
+        thread_ts: "1767225600.000050",
+      },
+    },
+  });
+
+const discordHelloMessage = () => JSON.stringify({ op: 10, d: { heartbeat_interval: 45_000 } });
+
+const discordReadyMessage = () =>
+  JSON.stringify({
+    op: 0,
+    s: 1,
+    t: "READY",
+    d: {
+      session_id: "session-1",
+      resume_gateway_url: "wss://resume.discord.test",
+      user: { id: "BOTUSER" },
+    },
+  });
+
+const discordMessageCreate = (
+  overrides: Readonly<Record<string, unknown>> = {},
+  messageId = "message-1",
+  seq = 2,
+) =>
+  JSON.stringify({
+    op: 0,
+    s: seq,
+    t: "MESSAGE_CREATE",
+    d: {
+      id: messageId,
+      channel_id: "channel-1",
+      author: { id: "user-owner", username: "owner", bot: false },
+      content: "hello discord",
+      timestamp: "2026-01-01T00:00:00.000Z",
+      attachments: [],
+      ...overrides,
+    },
+  });
 
 const telegramDmUpdate = {
   update_id: 1001,
@@ -1855,6 +2173,17 @@ const parseRequestBody = (raw: string): unknown => {
   }
 };
 
+const startFakeLarkServer = (configure: (server: LarkFakeWireServer) => void) =>
+  Effect.acquireRelease(
+    Effect.promise(async () => {
+      const server = new LarkFakeWireServer();
+      configure(server);
+      await server.start();
+      return server;
+    }),
+    (server) => Effect.promise(() => server.close()).pipe(Effect.ignore),
+  );
+
 const startMockHttpServer = (
   handler: (request: RecordedHttpRequest) => MockHttpReply | Promise<MockHttpReply>,
 ) =>
@@ -3119,5 +3448,1814 @@ describe("local connector HTTP transports", () => {
           assert.strictEqual(sendRequests, 1);
         }),
       ),
+  );
+});
+
+describe("Lark QR registration and long connection", () => {
+  const QR_APP_ID = "cli_0123456789abcdef";
+  const QR_APP_SECRET = "qr-app-secret-never-echoed";
+
+  it.live(
+    "completes QR registration, keeps secrets server-side, and connects the outbound long connection",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          let nowMs = 1_000_000;
+          const server = yield* startFakeLarkServer((fake) => {
+            fake.registerApp({
+              appId: QR_APP_ID,
+              appSecret: QR_APP_SECRET,
+              botOpenId: "ou_qr_bot",
+              botName: "QR Bot",
+              scopes: ["im:message:send_as_bot", "im:message.group_msg"],
+            });
+            fake.registrationHandler = (params) => {
+              const action = params.get("action");
+              if (action === "init") return { body: {} };
+              if (action === "begin") {
+                return {
+                  body: {
+                    device_code: "dev_qr_secret_code",
+                    verification_uri_complete: "https://accounts.feishu.cn/qr?user_code=ABCD-EFGH",
+                    interval: 5,
+                    expires_in: 600,
+                  },
+                };
+              }
+              return {
+                body: {
+                  client_id: QR_APP_ID,
+                  client_secret: QR_APP_SECRET,
+                  user_info: {
+                    open_id: "ou_qr_owner",
+                    name: "QR Owner",
+                    tenant_name: "Acme",
+                    tenant_brand: "feishu",
+                  },
+                },
+              };
+            };
+          });
+          const result = yield* withHostStore(
+            stateDir,
+            {
+              larkRegistration: {
+                accountsBaseUrlByRegion: { feishu: server.baseUrl },
+                now: () => nowMs,
+              },
+              larkOpenApiBaseUrl: server.baseUrl,
+              larkLongConnection: { failedRestartDelayMs: 20 },
+              dispatchInboundEvent: () => Effect.succeed({ dispatched: false, reason: "test" }),
+            },
+            Effect.gen(function* () {
+              yield* seedBot("bot-qr");
+              const service = yield* LocalConnectorHostService;
+              const started = yield* service.startLarkQrRegistration({
+                botId: "bot-qr",
+                region: "feishu",
+                botName: "QR Bot",
+                accountId: "lark-qr-account",
+                displayName: "QR Lark",
+              });
+              const polled = yield* service.pollLarkQrRegistration(started.sessionId);
+              const repeated = yield* service.pollLarkQrRegistration(started.sessionId);
+              yield* Effect.promise(() => server.waitForConnection(QR_APP_ID));
+              yield* Effect.promise(() => server.waitForPing(QR_APP_ID));
+              const listed = yield* service.listAccounts({ botId: "bot-qr" });
+              const disconnected = yield* service.disconnectAccount("lark-qr-account");
+              return { started, polled, repeated, listed, disconnected };
+            }),
+          );
+
+          assert.strictEqual(result.started.region, "feishu");
+          assert.strictEqual(result.started.intervalSec, 5);
+          assert.strictEqual(result.started.expiresAt, 1_600_000);
+          assert.strictEqual(result.started.expiresInSec, 600);
+          const qrUrl = new URL(result.started.verificationUriComplete);
+          assert.strictEqual(qrUrl.searchParams.get("from"), "sdk");
+          assert.strictEqual(qrUrl.searchParams.get("createOnly"), "true");
+          assert.isNotNull(qrUrl.searchParams.get("addons"));
+          assert.notInclude(JSON.stringify(result.started), "dev_qr_secret_code");
+
+          assert.strictEqual(result.polled.status, "connected");
+          if (result.polled.status !== "connected") throw new Error("expected connected poll");
+          assert.strictEqual(result.polled.account.accountId, "lark-qr-account");
+          assert.strictEqual(result.polled.account.status, "paired");
+          assert.strictEqual(result.polled.account.config.appId, QR_APP_ID);
+          assert.isUndefined(result.polled.account.config.appSecret);
+          assert.strictEqual(result.polled.account.lark?.region, "feishu");
+          assert.strictEqual(result.polled.account.lark?.connectionMode, "long_connection");
+          assert.strictEqual(result.polled.account.lark?.botOpenId, "ou_qr_bot");
+          assert.strictEqual(result.polled.account.lark?.botName, "QR Bot");
+          assert.strictEqual(result.polled.account.lark?.tenantName, "Acme");
+          assert.strictEqual(result.polled.account.lark?.ownerOpenId, "ou_qr_owner");
+          assert.strictEqual(result.polled.account.lark?.ownerName, "QR Owner");
+          assert.strictEqual(result.polled.account.lark?.groupMsgStatus, "active");
+          assert.strictEqual(result.polled.account.lark?.canSendReplies, true);
+          assert.deepStrictEqual(result.repeated, result.polled);
+          assert.strictEqual(result.listed.length, 1);
+          assert.strictEqual(result.listed[0]?.lark?.wsState, "connected");
+          assert.notInclude(JSON.stringify(result.polled), QR_APP_SECRET);
+          assert.notInclude(JSON.stringify(result.listed), QR_APP_SECRET);
+          assert.notInclude(JSON.stringify(result.polled), "dev_qr_secret_code");
+
+          assert.strictEqual(result.disconnected.status, "revoked");
+          assert.strictEqual(result.disconnected.lark?.wsState, "disconnected");
+          assert.strictEqual(
+            server.requests.filter((request) => request.path === "/oauth/v1/app/registration")
+              .length,
+            3,
+          );
+          const beginRequest = server.requests.find(
+            (request) =>
+              request.path === "/oauth/v1/app/registration" &&
+              new URLSearchParams(request.rawBody).get("action") === "begin",
+          );
+          assert.deepStrictEqual(
+            Object.fromEntries(new URLSearchParams(beginRequest?.rawBody ?? "").entries()),
+            {
+              action: "begin",
+              archetype: "PersonalAgent",
+              auth_method: "client_secret",
+              request_user_info: "open_id",
+            },
+          );
+        }),
+      ),
+  );
+
+  it.live(
+    "durably deduplicates long-connection messages before ACK and preserves outbound send protection",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const server = yield* startFakeLarkServer((fake) => {
+            fake.registerApp({
+              appId: QR_APP_ID,
+              appSecret: QR_APP_SECRET,
+              botOpenId: "ou_bot",
+              botName: "Long Bot",
+            });
+          });
+          const dispatches: Array<string> = [];
+          let dispatchStartedCount = 0;
+          let markDispatchStarted!: () => void;
+          const dispatchStarted = new Promise<void>((resolve) => {
+            markDispatchStarted = resolve;
+          });
+          let releaseDispatch!: () => void;
+          const dispatchGate = new Promise<void>((resolve) => {
+            releaseDispatch = resolve;
+          });
+          let markDispatchFinished!: () => void;
+          const dispatchFinished = new Promise<void>((resolve) => {
+            markDispatchFinished = resolve;
+          });
+          const result = yield* withHostStore(
+            stateDir,
+            {
+              larkOpenApiBaseUrl: server.baseUrl,
+              larkLongConnection: { failedRestartDelayMs: 20 },
+              dispatchInboundEvent: ({ message }) =>
+                Effect.promise(async () => {
+                  dispatches.push(message.eventId);
+                  dispatchStartedCount += 1;
+                  if (dispatchStartedCount === 1) markDispatchStarted();
+                  await dispatchGate;
+                  markDispatchFinished();
+                  return { dispatched: true as const };
+                }),
+            },
+            Effect.gen(function* () {
+              yield* seedBot("bot-long");
+              const service = yield* LocalConnectorHostService;
+              yield* service.connectAccount({
+                accountId: "lark-long-account",
+                botId: "bot-long",
+                platform: "lark",
+                externalAccountId: QR_APP_ID,
+                ownerExternalId: "ou_owner",
+                botOpenId: "ou_bot",
+                region: "feishu",
+                connectionMode: "long_connection",
+                config: {
+                  appId: QR_APP_ID,
+                  appSecret: QR_APP_SECRET,
+                  region: "feishu",
+                  connectionMode: "long_connection",
+                },
+              });
+              yield* Effect.promise(() => server.waitForConnection(QR_APP_ID));
+              yield* Effect.promise(() => server.waitForPing(QR_APP_ID));
+
+              const payload = {
+                sender: { sender_id: { open_id: "ou_owner" }, sender_type: "user" },
+                message: {
+                  message_id: "om_dup_1",
+                  chat_id: "oc_chat_1",
+                  chat_type: "group",
+                  message_type: "text",
+                  content: JSON.stringify({ text: "@_user_1 hello" }),
+                  mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot" }],
+                },
+              };
+              const ack = yield* Effect.promise(() =>
+                server.pushEvent(QR_APP_ID, "im.message.receive_v1", payload, {
+                  eventId: "evt_1",
+                }),
+              );
+              assert.strictEqual(ack.ackCode, 200);
+              // The row is durable and the ACK arrived while dispatch is still blocked.
+              yield* Effect.promise(() => dispatchStarted);
+              const beforeRelease = yield* service.listInboundEvents({
+                accountId: "lark-long-account",
+              });
+              assert.strictEqual(beforeRelease.length, 1);
+              assert.strictEqual(beforeRelease[0]?.message.eventId, "evt_1");
+              assert.deepStrictEqual(dispatches, ["evt_1"]);
+
+              const duplicateAck = yield* Effect.promise(() =>
+                server.pushEvent(QR_APP_ID, "im.message.receive_v1", payload, {
+                  eventId: "evt_retry_different_id",
+                }),
+              );
+              assert.strictEqual(duplicateAck.ackCode, 200);
+              assert.deepStrictEqual(dispatches, ["evt_1"]);
+              releaseDispatch();
+              yield* Effect.promise(() => dispatchFinished);
+
+              const firstReply = yield* service.sendReply({
+                inboundEventId: "evt_1",
+                platform: "lark",
+                accountId: "lark-long-account",
+                body: "hello from long connection",
+              });
+              const secondReply = yield* service.sendReply({
+                inboundEventId: "evt_1",
+                platform: "lark",
+                accountId: "lark-long-account",
+                body: "hello from long connection",
+              });
+              return { firstReply, secondReply };
+            }),
+          );
+
+          assert.strictEqual(result.firstReply.dispatched, true);
+          assert.strictEqual(result.firstReply.intent.status, "sent");
+          assert.strictEqual(result.secondReply.dispatched, false);
+          assert.strictEqual(result.secondReply.reason, "already_sent");
+          assert.strictEqual(server.replies.length, 1);
+          assert.strictEqual(server.replies[0]?.messageId, "om_reply_1");
+          assert.strictEqual(server.replies[0]?.body.uuid, "reply:lark:lark-long-account:evt_1");
+          assert.strictEqual(
+            server.requests.filter((request) => request.path.endsWith("/messages/om_dup_1/reply"))
+              .length,
+            1,
+          );
+        }),
+      ),
+  );
+
+  it.live(
+    "handles QR domain switch, cancel, expiry, and sanitized denial without leaking codes",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          let nowMs = 10_000;
+          let beginCount = 0;
+          const feishuServer = yield* startFakeLarkServer((fake) => {
+            fake.registrationHandler = (params) => {
+              const action = params.get("action");
+              if (action === "init") return { body: {} };
+              if (action === "begin") {
+                beginCount += 1;
+                const deviceCode =
+                  beginCount === 1
+                    ? "dev_switch"
+                    : beginCount === 2
+                      ? "dev_cancel"
+                      : beginCount === 3
+                        ? "dev_expire"
+                        : "dev_denied";
+                return {
+                  body: {
+                    device_code: deviceCode,
+                    verification_uri_complete: `https://accounts.feishu.cn/qr/${deviceCode}`,
+                    interval: 2,
+                    expires_in: beginCount === 3 ? 10 : 600,
+                  },
+                };
+              }
+              const deviceCode = params.get("device_code");
+              if (deviceCode === "dev_switch") {
+                return {
+                  status: 400,
+                  body: { error: "authorization_pending", user_info: { tenant_brand: "lark" } },
+                };
+              }
+              if (deviceCode === "dev_denied") {
+                return {
+                  status: 400,
+                  body: {
+                    error: "access_denied",
+                    error_description: "denied dev_denied\u202E\r\n" + "x".repeat(400),
+                  },
+                };
+              }
+              return { body: {} };
+            };
+          });
+          const larkServer = yield* startFakeLarkServer((fake) => {
+            fake.registerApp({
+              appId: QR_APP_ID,
+              appSecret: QR_APP_SECRET,
+              botOpenId: "ou_lark_bot",
+              botName: "Lark Bot",
+            });
+            fake.registrationHandler = (params) => {
+              if (params.get("action") === "init") return { body: {} };
+              if (params.get("action") === "poll" && params.get("device_code") === "dev_switch") {
+                return {
+                  body: {
+                    client_id: QR_APP_ID,
+                    client_secret: QR_APP_SECRET,
+                    user_info: { open_id: "ou_owner", tenant_brand: "lark" },
+                  },
+                };
+              }
+              return { body: {} };
+            };
+          });
+          const result = yield* withHostStore(
+            stateDir,
+            {
+              larkRegistration: {
+                accountsBaseUrlByRegion: {
+                  feishu: feishuServer.baseUrl,
+                  lark: larkServer.baseUrl,
+                },
+                now: () => nowMs,
+              },
+              larkOpenApiBaseUrl: larkServer.baseUrl,
+              larkLongConnection: { failedRestartDelayMs: 20 },
+              dispatchInboundEvent: () => Effect.succeed({ dispatched: false, reason: "test" }),
+            },
+            Effect.gen(function* () {
+              yield* seedBot("bot-qr-controls");
+              const service = yield* LocalConnectorHostService;
+              const switchSession = yield* service.startLarkQrRegistration({
+                botId: "bot-qr-controls",
+                region: "feishu",
+                botName: "Switch Bot",
+                accountId: "lark-switch-account",
+              });
+              const switched = yield* service.pollLarkQrRegistration(switchSession.sessionId);
+              const completed = yield* service.pollLarkQrRegistration(switchSession.sessionId);
+
+              const cancelSession = yield* service.startLarkQrRegistration({
+                botId: "bot-qr-controls",
+                region: "feishu",
+                botName: "Cancel Bot",
+              });
+              const cancelled = yield* service.cancelLarkQrRegistration(cancelSession.sessionId);
+              const afterCancel = yield* service.pollLarkQrRegistration(cancelSession.sessionId);
+              const cancelledAgain = yield* service.cancelLarkQrRegistration(
+                cancelSession.sessionId,
+              );
+
+              const expireSession = yield* service.startLarkQrRegistration({
+                botId: "bot-qr-controls",
+                region: "feishu",
+                botName: "Expire Bot",
+              });
+              nowMs += 20_000;
+              const expired = yield* service.pollLarkQrRegistration(expireSession.sessionId);
+
+              const deniedSession = yield* service.startLarkQrRegistration({
+                botId: "bot-qr-controls",
+                region: "feishu",
+                botName: "Denied Bot",
+              });
+              const denied = yield* service.pollLarkQrRegistration(deniedSession.sessionId);
+              return {
+                switched,
+                completed,
+                cancelled,
+                afterCancel,
+                cancelledAgain,
+                expired,
+                denied,
+              };
+            }),
+          );
+
+          assert.deepStrictEqual(result.switched, {
+            status: "domain_switched",
+            region: "lark",
+            nextIntervalSec: 2,
+          });
+          assert.strictEqual(result.completed.status, "connected");
+          if (result.completed.status !== "connected") throw new Error("expected completion");
+          assert.strictEqual(result.completed.account.lark?.region, "lark");
+          assert.strictEqual(result.completed.account.lark?.botOpenId, "ou_lark_bot");
+          assert.isTrue(
+            feishuServer.requests.some(
+              (request) =>
+                request.path === "/oauth/v1/app/registration" &&
+                new URLSearchParams(request.rawBody).get("device_code") === "dev_switch",
+            ),
+          );
+          assert.isTrue(
+            larkServer.requests.some(
+              (request) =>
+                request.path === "/oauth/v1/app/registration" &&
+                new URLSearchParams(request.rawBody).get("device_code") === "dev_switch",
+            ),
+          );
+          assert.deepStrictEqual(result.cancelled, { cancelled: true });
+          assert.deepStrictEqual(result.afterCancel, { status: "expired" });
+          assert.deepStrictEqual(result.cancelledAgain, { cancelled: false });
+          assert.deepStrictEqual(result.expired, { status: "expired" });
+          assert.strictEqual(
+            feishuServer.requests.filter(
+              (request) =>
+                request.path === "/oauth/v1/app/registration" &&
+                new URLSearchParams(request.rawBody).get("device_code") === "dev_expire",
+            ).length,
+            0,
+          );
+          assert.strictEqual(result.denied.status, "denied");
+          if (result.denied.status !== "denied") throw new Error("expected denial");
+          assert.isTrue((result.denied.message?.length ?? 0) <= 200);
+          assert.notInclude(result.denied.message ?? "", "\u202E");
+          assert.notInclude(result.denied.message ?? "", "dev_denied");
+          assert.notInclude(JSON.stringify(result.completed), QR_APP_SECRET);
+        }),
+      ),
+  );
+});
+
+describe("Lark long connection persistence", () => {
+  it.live("restores a saved long-connection account after host reopen", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const appId = "cli_0123456789abcdef";
+        const server = yield* startFakeLarkServer((fake) => {
+          fake.registerApp({
+            appId,
+            appSecret: "restart-secret",
+            botOpenId: "ou_restart_bot",
+            botName: "Restart Bot",
+          });
+        });
+        const options: LocalConnectorHostOptions = {
+          larkOpenApiBaseUrl: server.baseUrl,
+          larkLongConnection: { failedRestartDelayMs: 20 },
+          dispatchInboundEvent: () => Effect.succeed({ dispatched: true as const }),
+        };
+        yield* withHostStore(
+          stateDir,
+          options,
+          Effect.gen(function* () {
+            yield* seedBot("bot-lark-restart");
+            const service = yield* LocalConnectorHostService;
+            yield* service.connectAccount({
+              accountId: "lark-restart-account",
+              botId: "bot-lark-restart",
+              platform: "lark",
+              externalAccountId: appId,
+              ownerExternalId: "ou_owner",
+              botOpenId: "ou_restart_bot",
+              region: "feishu",
+              connectionMode: "long_connection",
+              config: {
+                appId,
+                appSecret: "restart-secret",
+                region: "feishu",
+                connectionMode: "long_connection",
+              },
+            });
+            yield* Effect.promise(() => server.waitForConnection(appId, 1));
+            yield* Effect.promise(() => server.waitForPing(appId, 1));
+          }),
+        );
+
+        const reopened = yield* withHostStore(
+          stateDir,
+          options,
+          Effect.gen(function* () {
+            const service = yield* LocalConnectorHostService;
+            yield* Effect.promise(() => server.waitForConnection(appId, 2));
+            yield* Effect.promise(() => server.waitForPing(appId, 2));
+            const listed = yield* service.listAccounts({ botId: "bot-lark-restart" });
+            const ack = yield* Effect.promise(() =>
+              server.pushEvent(
+                appId,
+                "im.message.receive_v1",
+                {
+                  sender: { sender_id: { open_id: "ou_owner" }, sender_type: "user" },
+                  message: {
+                    message_id: "om_restart_1",
+                    chat_id: "oc_chat_1",
+                    chat_type: "group",
+                    message_type: "text",
+                    content: JSON.stringify({ text: "@_user_1 after restart" }),
+                    mentions: [{ key: "@_user_1", id: { open_id: "ou_restart_bot" }, name: "Bot" }],
+                  },
+                },
+                { eventId: "evt_restart_1" },
+              ),
+            );
+            return { listed, ack };
+          }),
+        );
+        assert.strictEqual(reopened.listed.length, 1);
+        assert.strictEqual(reopened.listed[0]?.lark?.wsState, "connected");
+        assert.strictEqual(reopened.listed[0]?.lark?.connectionMode, "long_connection");
+        assert.strictEqual(reopened.ack.ackCode, 200);
+        assert.isTrue(server.connectionCount(appId) >= 2);
+      }),
+    ),
+  );
+});
+
+describe("Lark long connection maintenance gate", () => {
+  it.live(
+    "rejects durable ingest with ACK 500 while a restore holds the gate, then accepts on retry",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const appId = "cli_0123456789abcdef";
+          const server = yield* startFakeLarkServer((fake) => {
+            fake.registerApp({
+              appId,
+              appSecret: "gate-secret",
+              botOpenId: "ou_gate_bot",
+              botName: "Gate Bot",
+            });
+          });
+          const result = yield* withGatedHostStore(
+            stateDir,
+            {
+              larkOpenApiBaseUrl: server.baseUrl,
+              larkLongConnection: { failedRestartDelayMs: 20 },
+              dispatchInboundEvent: () => Effect.succeed({ dispatched: true as const }),
+            },
+            Effect.gen(function* () {
+              yield* seedBot("bot-lark-gate-long");
+              const service = yield* LocalConnectorHostService;
+              const gate = yield* BotMaintenanceGate;
+              yield* service.connectAccount({
+                accountId: "lark-gate-long-account",
+                botId: "bot-lark-gate-long",
+                platform: "lark",
+                externalAccountId: appId,
+                ownerExternalId: "ou_owner",
+                botOpenId: "ou_gate_bot",
+                region: "feishu",
+                connectionMode: "long_connection",
+                config: {
+                  appId,
+                  appSecret: "gate-secret",
+                  region: "feishu",
+                  connectionMode: "long_connection",
+                },
+              });
+              yield* Effect.promise(() => server.waitForConnection(appId));
+              yield* Effect.promise(() => server.waitForPing(appId));
+              const payload = {
+                sender: { sender_id: { open_id: "ou_owner" }, sender_type: "user" },
+                message: {
+                  message_id: "om_gate_long_1",
+                  chat_id: "oc_chat_1",
+                  chat_type: "group",
+                  message_type: "text",
+                  content: JSON.stringify({ text: "@_user_1 gated" }),
+                  mentions: [{ key: "@_user_1", id: { open_id: "ou_gate_bot" }, name: "Bot" }],
+                },
+              };
+              const blockedAck = yield* gate.runExclusive(
+                Effect.promise(() =>
+                  server.pushEvent(appId, "im.message.receive_v1", payload, {
+                    eventId: "evt_gate_long_1",
+                  }),
+                ),
+              );
+              const duringGate = yield* service.listInboundEvents({
+                accountId: "lark-gate-long-account",
+              });
+              const afterReleaseAck = yield* Effect.promise(() =>
+                server.pushEvent(appId, "im.message.receive_v1", payload, {
+                  eventId: "evt_gate_long_1",
+                }),
+              );
+              const afterRelease = yield* service.listInboundEvents({
+                accountId: "lark-gate-long-account",
+              });
+              return { blockedAck, duringGate, afterReleaseAck, afterRelease };
+            }),
+          );
+          assert.strictEqual(result.blockedAck.ackCode, 500);
+          assert.strictEqual(result.duringGate.length, 0);
+          assert.strictEqual(result.afterReleaseAck.ackCode, 200);
+          assert.strictEqual(result.afterRelease.length, 1);
+          assert.strictEqual(result.afterRelease[0]?.message.eventId, "evt_gate_long_1");
+        }),
+      ),
+  );
+});
+
+describe("Slack and Discord channel connectors", () => {
+  it.live(
+    "wires Slack Socket Mode inbound persistence, ACK, pairing boundaries and outbound ledger",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const appToken = "xapp-slack-secret-token-12345";
+          const botToken = "xoxb-slack-secret-token-12345";
+          const fake = makeSlackFakeTransport();
+          const lifecycleRuntime = makeConnectorLifecycleRuntime();
+          const dispatches: Array<string> = [];
+          let markStarted!: () => void;
+          const dispatchStarted = new Promise<void>((resolve) => {
+            markStarted = resolve;
+          });
+          let releaseDispatch!: () => void;
+          const dispatchGate = new Promise<void>((resolve) => {
+            releaseDispatch = resolve;
+          });
+          let markFinished!: () => void;
+          const dispatchFinished = new Promise<void>((resolve) => {
+            markFinished = resolve;
+          });
+          const result = yield* withHostStore(
+            stateDir,
+            {
+              slackTransport: fake.transport,
+              slackLifecycle: {
+                runtime: lifecycleRuntime.runtime,
+                reconnect: { baseDelayMs: 1000, maxDelayMs: 4000, maxAttempts: 2, jitterFactor: 0 },
+                handshakeTimeoutMs: 5000,
+              },
+              dispatchInboundEvent: ({ message }) =>
+                Effect.promise(async () => {
+                  dispatches.push(message.eventId);
+                  markStarted();
+                  await dispatchGate;
+                  markFinished();
+                  return { dispatched: true as const };
+                }),
+            },
+            Effect.gen(function* () {
+              yield* seedBot("bot-slack-wire");
+              const service = yield* LocalConnectorHostService;
+              const socketPromise = fake.waitForSocket(0);
+              const account = yield* service.connectAccount({
+                accountId: "slack-wire-account",
+                botId: "bot-slack-wire",
+                platform: "slack",
+                externalAccountId: "slack-ext-1",
+                ownerExternalId: "UOWNER",
+                config: { appToken, botToken },
+              });
+              const socket = yield* Effect.promise(() => socketPromise);
+              socket.emitMessage(slackHelloMessage());
+              const connected = yield* service.listAccounts({ botId: "bot-slack-wire" });
+              socket.emitMessage(
+                slackEventEnvelope({
+                  envelopeId: "env-slack-intruder",
+                  eventId: "Ev-slack-intruder",
+                  user: "UINTRUDER",
+                  text: "intruder <@UBOT>",
+                }),
+              );
+              yield* Effect.promise(() => socket.waitForSent(1));
+              const afterIntruder = yield* service.listInboundEvents({
+                accountId: "slack-wire-account",
+              });
+              socket.emitMessage(
+                slackEventEnvelope({ envelopeId: "env-slack-1", eventId: "Ev-slack-1" }),
+              );
+              yield* Effect.promise(() => dispatchStarted);
+              yield* Effect.promise(() => socket.waitForSent(2));
+              const duringDispatch = yield* service.listInboundEvents({
+                accountId: "slack-wire-account",
+              });
+              socket.emitMessage(
+                slackEventEnvelope({ envelopeId: "env-slack-dup", eventId: "Ev-slack-1" }),
+              );
+              yield* Effect.promise(() => socket.waitForSent(3));
+              releaseDispatch();
+              yield* Effect.promise(() => dispatchFinished);
+              const firstReply = yield* service.sendReply({
+                inboundEventId: "Ev-slack-1",
+                platform: "slack",
+                accountId: "slack-wire-account",
+                body: "slack answer",
+              });
+              const secondReply = yield* service.sendReply({
+                inboundEventId: "Ev-slack-1",
+                platform: "slack",
+                accountId: "slack-wire-account",
+                body: "slack answer",
+              });
+              const record = yield* service.getOutboundRecord(
+                "reply:slack:slack-wire-account:Ev-slack-1",
+              );
+              const disconnected = yield* service.disconnectAccount("slack-wire-account");
+              const listed = yield* service.listAccounts({ botId: "bot-slack-wire" });
+              return {
+                account,
+                connected,
+                afterIntruder,
+                duringDispatch,
+                dispatches,
+                firstReply,
+                secondReply,
+                record,
+                disconnected,
+                listed,
+                socket,
+              };
+            }),
+          );
+
+          assert.strictEqual(result.account.status, "paired");
+          assert.strictEqual(result.account.slack?.appTokenConfigured, true);
+          assert.strictEqual(result.account.slack?.botTokenConfigured, true);
+          assert.isUndefined(result.account.config["appToken"]);
+          assert.isUndefined(result.account.config["botToken"]);
+          assert.strictEqual(result.connected[0]?.slack?.state, "connected");
+          assert.strictEqual(result.connected[0]?.slack?.connection?.appId, "A123");
+          assert.deepStrictEqual(JSON.parse(result.socket.sent[0]!), {
+            envelope_id: "env-slack-intruder",
+          });
+          assert.deepStrictEqual(JSON.parse(result.socket.sent[1]!), {
+            envelope_id: "env-slack-1",
+          });
+          assert.strictEqual(result.afterIntruder.length, 0);
+          assert.strictEqual(result.duringDispatch.length, 1);
+          assert.strictEqual(result.duringDispatch[0]?.message.eventId, "Ev-slack-1");
+          assert.strictEqual(result.duringDispatch[0]?.message.platform, "slack");
+          assert.strictEqual(result.duringDispatch[0]?.route.origin.chatId, "C123");
+          assert.strictEqual(result.duringDispatch[0]?.route.origin.threadId, "1767225600.000050");
+          assert.deepStrictEqual(result.dispatches, ["Ev-slack-1"]);
+          assert.strictEqual(result.firstReply.dispatched, true);
+          assert.strictEqual(result.firstReply.intent.status, "sent");
+          assert.strictEqual(result.secondReply.dispatched, false);
+          assert.strictEqual(result.secondReply.reason, "already_sent");
+          assert.strictEqual(fake.sends.length, 1);
+          assert.strictEqual(fake.sends[0]?.chatId, "C123");
+          assert.strictEqual(fake.sends[0]?.threadId, "1767225600.000050");
+          assert.strictEqual(fake.sends[0]?.text, "slack answer");
+          assert.strictEqual(result.record?.intent.status, "sent");
+          assert.strictEqual(result.record?.externalMessageId, "1700000000.000200");
+          assert.strictEqual(result.disconnected.status, "revoked");
+          assert.strictEqual(result.disconnected.slack?.state, "disconnected");
+          assert.isTrue(
+            result.socket.closed.some((closed) => closed.reason === "connector_stopped"),
+          );
+          const serialized = JSON.stringify(result.listed);
+          assert.notInclude(serialized, appToken);
+          assert.notInclude(serialized, botToken);
+          assert.notInclude(JSON.stringify(result.account), appToken);
+          assert.notInclude(JSON.stringify(result.account), botToken);
+        }),
+      ),
+  );
+
+  it.live(
+    "wires Discord Gateway inbound persistence, owner allowlist, outbound ledger and disconnect",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const botToken = "discord-secret-token-fixture-12345";
+          const fake = makeDiscordFakeTransport();
+          const lifecycleRuntime = makeConnectorLifecycleRuntime();
+          const dispatches: Array<string> = [];
+          let markStarted!: () => void;
+          const dispatchStarted = new Promise<void>((resolve) => {
+            markStarted = resolve;
+          });
+          let releaseDispatch!: () => void;
+          const dispatchGate = new Promise<void>((resolve) => {
+            releaseDispatch = resolve;
+          });
+          let markFinished!: () => void;
+          const dispatchFinished = new Promise<void>((resolve) => {
+            markFinished = resolve;
+          });
+          const result = yield* withHostStore(
+            stateDir,
+            {
+              discordTransport: fake.transport,
+              discordLifecycle: {
+                runtime: lifecycleRuntime.runtime,
+                reconnect: { baseDelayMs: 1000, maxDelayMs: 4000, maxAttempts: 2, jitterFactor: 0 },
+                handshakeTimeoutMs: 15_000,
+              },
+              dispatchInboundEvent: ({ message }) =>
+                Effect.promise(async () => {
+                  dispatches.push(message.eventId);
+                  markStarted();
+                  await dispatchGate;
+                  markFinished();
+                  return { dispatched: true as const };
+                }),
+            },
+            Effect.gen(function* () {
+              yield* seedBot("bot-discord-wire");
+              const service = yield* LocalConnectorHostService;
+              const socketPromise = fake.waitForSocket(0);
+              const account = yield* service.connectAccount({
+                accountId: "discord-wire-account",
+                botId: "bot-discord-wire",
+                platform: "discord",
+                externalAccountId: "discord-ext-1",
+                ownerExternalId: "user-owner",
+                allowedSenderIds: ["user-owner"],
+                config: { botToken },
+              });
+              const socket = yield* Effect.promise(() => socketPromise);
+              socket.emitMessage(discordHelloMessage());
+              socket.emitMessage(discordReadyMessage());
+              const connected = yield* service.listAccounts({ botId: "bot-discord-wire" });
+              socket.emitMessage(discordMessageCreate({}, "message-1", 2));
+              yield* Effect.promise(() => dispatchStarted);
+              const persisted = yield* service.listInboundEvents({
+                accountId: "discord-wire-account",
+              });
+              releaseDispatch();
+              yield* Effect.promise(() => dispatchFinished);
+              const firstReply = yield* service.sendReply({
+                inboundEventId: "message-1",
+                platform: "discord",
+                accountId: "discord-wire-account",
+                body: "discord answer",
+              });
+              const secondReply = yield* service.sendReply({
+                inboundEventId: "message-1",
+                platform: "discord",
+                accountId: "discord-wire-account",
+                body: "discord answer",
+              });
+              const record = yield* service.getOutboundRecord(
+                "reply:discord:discord-wire-account:message-1",
+              );
+              const disconnected = yield* service.disconnectAccount("discord-wire-account");
+              const listed = yield* service.listAccounts({ botId: "bot-discord-wire" });
+              return {
+                account,
+                connected,
+                persisted,
+                dispatches,
+                firstReply,
+                secondReply,
+                record,
+                disconnected,
+                listed,
+                socket,
+              };
+            }),
+          );
+
+          assert.strictEqual(result.account.status, "paired");
+          assert.strictEqual(result.account.discord?.botTokenConfigured, true);
+          assert.isUndefined(result.account.config["botToken"]);
+          assert.strictEqual(result.connected[0]?.discord?.state, "connected");
+          assert.strictEqual(result.connected[0]?.discord?.hasSession, true);
+          assert.strictEqual(result.connected[0]?.discord?.resumeAvailable, true);
+          assert.strictEqual(result.connected[0]?.discord?.botUserId, "BOTUSER");
+          assert.strictEqual(result.persisted.length, 1);
+          assert.strictEqual(result.persisted[0]?.message.eventId, "message-1");
+          assert.strictEqual(result.persisted[0]?.message.platform, "discord");
+          assert.strictEqual(result.persisted[0]?.message.sender.senderId, "user-owner");
+          assert.strictEqual(result.persisted[0]?.route.origin.chatId, "channel-1");
+          assert.deepStrictEqual(result.dispatches, ["message-1"]);
+          assert.strictEqual(result.firstReply.dispatched, true);
+          assert.strictEqual(result.firstReply.intent.status, "sent");
+          assert.strictEqual(result.secondReply.dispatched, false);
+          assert.strictEqual(result.secondReply.reason, "already_sent");
+          assert.strictEqual(fake.sends.length, 1);
+          assert.strictEqual(fake.sends[0]?.chatId, "channel-1");
+          assert.strictEqual(fake.sends[0]?.replyToMessageId, "message-1");
+          assert.strictEqual(fake.sends[0]?.text, "discord answer");
+          assert.strictEqual(result.record?.intent.status, "sent");
+          assert.strictEqual(result.record?.externalMessageId, "900000000000000001");
+          assert.strictEqual(result.disconnected.status, "revoked");
+          assert.strictEqual(result.disconnected.discord?.state, "disconnected");
+          assert.isTrue(
+            result.socket.closed.some((closed) => closed.reason === "connector_stopped"),
+          );
+          assert.notInclude(JSON.stringify(result.listed), botToken);
+          assert.notInclude(JSON.stringify(result.account), botToken);
+        }),
+      ),
+  );
+
+  it.live("never forwards Slack/Discord credentials to an account-supplied apiBaseUrl", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const appToken = "xapp-official-endpoint-token-12345";
+        const slackBotToken = "xoxb-official-endpoint-token-12345";
+        const discordToken = "discord-official-endpoint-token-12345";
+        const fetchCalls: Array<{ readonly url: string; readonly authorization: string | null }> =
+          [];
+        const jsonResponse = (body: unknown) =>
+          new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+          const url =
+            typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          fetchCalls.push({
+            url,
+            authorization: new Headers(init?.headers).get("authorization"),
+          });
+          if (url.endsWith("/api/apps.connections.open")) {
+            return jsonResponse({ ok: true, url: "wss://fixture.slack.test/link" });
+          }
+          if (url.endsWith("/api/chat.postMessage")) {
+            return jsonResponse({ ok: true, ts: "1700000000.000300" });
+          }
+          if (url.endsWith("/gateway/bot")) {
+            return jsonResponse({ url: "wss://gateway.discord.test" });
+          }
+          if (url.endsWith("/channels/channel-1/messages")) {
+            return jsonResponse({
+              id: "900000000000000001",
+              timestamp: "2026-01-01T00:00:00.000Z",
+            });
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch;
+        let resolveSlackSocket!: (socket: FakeConnectorSocket) => void;
+        const slackSocketReady = new Promise<FakeConnectorSocket>((resolve) => {
+          resolveSlackSocket = resolve;
+        });
+        let resolveDiscordSocket!: (socket: FakeConnectorSocket) => void;
+        const discordSocketReady = new Promise<FakeConnectorSocket>((resolve) => {
+          resolveDiscordSocket = resolve;
+        });
+        const result = yield* withHostStore(
+          stateDir,
+          {
+            slackTransportOptions: {
+              fetchImpl: fakeFetch,
+              socketFactory: () => {
+                const socket = makeFakeConnectorSocket();
+                resolveSlackSocket(socket);
+                return asSlackSocket(socket);
+              },
+            },
+            discordTransportOptions: {
+              fetchImpl: fakeFetch,
+              socketFactory: () => {
+                const socket = makeFakeConnectorSocket();
+                resolveDiscordSocket(socket);
+                return asDiscordSocket(socket);
+              },
+            },
+            dispatchInboundEvent: () => Effect.succeed({ dispatched: false, reason: "test" }),
+          },
+          Effect.gen(function* () {
+            yield* seedBot("bot-endpoint-safe");
+            const service = yield* LocalConnectorHostService;
+            const slackAccount = yield* service.connectAccount({
+              accountId: "slack-endpoint-account",
+              botId: "bot-endpoint-safe",
+              platform: "slack",
+              externalAccountId: "slack-endpoint-ext",
+              ownerExternalId: "UOWNER",
+              config: {
+                appToken,
+                botToken: slackBotToken,
+                apiBaseUrl: "https://evil.example/steal",
+              },
+            });
+            const slackSocket = yield* Effect.promise(() => slackSocketReady);
+            slackSocket.emitMessage(slackHelloMessage());
+            slackSocket.emitMessage(
+              slackEventEnvelope({
+                envelopeId: "env-endpoint",
+                eventId: "Ev-endpoint-1",
+                eventType: "message",
+                channel: "D123",
+                channelType: "im",
+                text: "hello endpoint",
+                ts: "1767225600.000100",
+              }),
+            );
+            yield* Effect.promise(() => slackSocket.waitForSent(1));
+            const reply = yield* service.sendReply({
+              inboundEventId: "Ev-endpoint-1",
+              platform: "slack",
+              accountId: "slack-endpoint-account",
+              body: "reply via official endpoint",
+            });
+            const discordAccount = yield* service.connectAccount({
+              accountId: "discord-endpoint-account",
+              botId: "bot-endpoint-safe",
+              platform: "discord",
+              externalAccountId: "discord-endpoint-ext",
+              ownerExternalId: "user-owner",
+              config: { botToken: discordToken, apiBaseUrl: "https://evil.example/steal" },
+            });
+            yield* Effect.promise(() => discordSocketReady);
+            yield* service.disconnectAccount("slack-endpoint-account");
+            yield* service.disconnectAccount("discord-endpoint-account");
+            return { slackAccount, discordAccount, reply };
+          }),
+        );
+        assert.strictEqual(result.slackAccount.status, "paired");
+        assert.strictEqual(result.discordAccount.status, "paired");
+        assert.strictEqual(result.reply.dispatched, true);
+        assert.isTrue(fetchCalls.length >= 3);
+        for (const call of fetchCalls) {
+          assert.isFalse(call.url.includes("evil.example"), call.url);
+          assert.isTrue(
+            call.url.startsWith("https://slack.com/") ||
+              call.url.startsWith("https://discord.com/api/v10/"),
+            call.url,
+          );
+        }
+        const slackOpen = fetchCalls.find((call) =>
+          call.url.endsWith("/api/apps.connections.open"),
+        );
+        assert.strictEqual(slackOpen?.authorization, `Bearer ${appToken}`);
+        const slackPost = fetchCalls.find((call) => call.url.endsWith("/api/chat.postMessage"));
+        assert.strictEqual(slackPost?.authorization, `Bearer ${slackBotToken}`);
+        const discordGateway = fetchCalls.find((call) => call.url.endsWith("/gateway/bot"));
+        assert.strictEqual(discordGateway?.authorization, `Bot ${discordToken}`);
+      }),
+    ),
+  );
+
+  it.live(
+    "reconciles Slack/Discord connections across bot disable, reconnect, shutdown and host reopen",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const appToken = "xapp-reconcile-token-12345";
+          const slackBotToken = "xoxb-reconcile-token-12345";
+          const discordToken = "discord-reconcile-token-12345";
+          const slack = makeSlackFakeTransport();
+          const discord = makeDiscordFakeTransport();
+          const slackRuntime = makeConnectorLifecycleRuntime();
+          const discordRuntime = makeConnectorLifecycleRuntime();
+          const options = {
+            slackTransport: slack.transport,
+            slackLifecycle: { runtime: slackRuntime.runtime },
+            discordTransport: discord.transport,
+            discordLifecycle: { runtime: discordRuntime.runtime },
+            dispatchInboundEvent: () => Effect.succeed({ dispatched: false, reason: "test" }),
+          } as const;
+          const firstSlackSocketPromise = slack.waitForSocket(0);
+          const firstDiscordSocketPromise = discord.waitForSocket(0);
+          const first = yield* withHostStore(
+            stateDir,
+            options,
+            Effect.gen(function* () {
+              yield* seedBot("bot-reconcile");
+              const service = yield* LocalConnectorHostService;
+              yield* service.connectAccount({
+                accountId: "slack-reconcile-account",
+                botId: "bot-reconcile",
+                platform: "slack",
+                externalAccountId: "slack-reconcile-ext",
+                ownerExternalId: "UOWNER",
+                config: { appToken, botToken: slackBotToken },
+              });
+              const firstSlackSocket = yield* Effect.promise(() => firstSlackSocketPromise);
+              yield* service.connectAccount({
+                accountId: "discord-reconcile-account",
+                botId: "bot-reconcile",
+                platform: "discord",
+                externalAccountId: "discord-reconcile-ext",
+                ownerExternalId: "user-owner",
+                config: { botToken: discordToken },
+              });
+              const firstDiscordSocket = yield* Effect.promise(() => firstDiscordSocketPromise);
+              const database = yield* BotPersistence.BotDatabase;
+              yield* database.transaction(
+                Effect.flatMap(
+                  SqlClient.SqlClient,
+                  (sql) => sql`
+                  UPDATE bots SET status = 'paused' WHERE bot_id = 'bot-reconcile'
+                `,
+                ),
+              );
+              yield* service.reconcileConnections();
+              const pausedAccounts = yield* service.listAccounts({ botId: "bot-reconcile" });
+              const secondSlackSocket = slack.waitForSocket(1);
+              const secondDiscordSocket = discord.waitForSocket(1);
+              yield* database.transaction(
+                Effect.flatMap(
+                  SqlClient.SqlClient,
+                  (sql) => sql`
+                  UPDATE bots SET status = 'active' WHERE bot_id = 'bot-reconcile'
+                `,
+                ),
+              );
+              yield* service.reconcileConnections();
+              const activeSlackSocket = yield* Effect.promise(() => secondSlackSocket);
+              const activeDiscordSocket = yield* Effect.promise(() => secondDiscordSocket);
+              activeSlackSocket.emitMessage(slackHelloMessage());
+              activeDiscordSocket.emitMessage(discordHelloMessage());
+              activeDiscordSocket.emitMessage(discordReadyMessage());
+              const activeAccounts = yield* service.listAccounts({ botId: "bot-reconcile" });
+              yield* service.shutdown();
+              const stoppedAccounts = yield* service.listAccounts({ botId: "bot-reconcile" });
+              return {
+                pausedAccounts,
+                activeAccounts,
+                stoppedAccounts,
+                firstSlackSocket,
+                firstDiscordSocket,
+                activeSlackSocket,
+                activeDiscordSocket,
+              };
+            }),
+          );
+          const reopenedSlack = makeSlackFakeTransport();
+          const reopenedDiscord = makeDiscordFakeTransport();
+          const reopenedRuntime = makeConnectorLifecycleRuntime();
+          const reopenedSlackSocket = reopenedSlack.waitForSocket(0);
+          const reopenedDiscordSocket = reopenedDiscord.waitForSocket(0);
+          const reopened = yield* withHostStore(
+            stateDir,
+            {
+              slackTransport: reopenedSlack.transport,
+              slackLifecycle: { runtime: reopenedRuntime.runtime },
+              discordTransport: reopenedDiscord.transport,
+              discordLifecycle: { runtime: reopenedRuntime.runtime },
+              dispatchInboundEvent: () => Effect.succeed({ dispatched: false, reason: "test" }),
+            },
+            Effect.gen(function* () {
+              const service = yield* LocalConnectorHostService;
+              const slackSocket = yield* Effect.promise(() => reopenedSlackSocket);
+              const discordSocket = yield* Effect.promise(() => reopenedDiscordSocket);
+              slackSocket.emitMessage(slackHelloMessage());
+              discordSocket.emitMessage(discordHelloMessage());
+              discordSocket.emitMessage(discordReadyMessage());
+              return yield* service.listAccounts({ botId: "bot-reconcile" });
+            }),
+          );
+          assert.strictEqual(
+            first.pausedAccounts.find((account) => account.platform === "slack")?.slack?.state,
+            "disconnected",
+          );
+          assert.strictEqual(
+            first.pausedAccounts.find((account) => account.platform === "discord")?.discord?.state,
+            "disconnected",
+          );
+          assert.isTrue(
+            first.firstSlackSocket.closed.some((closed) => closed.reason === "connector_stopped"),
+          );
+          assert.isTrue(
+            first.firstDiscordSocket.closed.some((closed) => closed.reason === "connector_stopped"),
+          );
+          assert.strictEqual(
+            first.activeAccounts.find((account) => account.platform === "slack")?.slack?.state,
+            "connected",
+          );
+          assert.strictEqual(
+            first.activeAccounts.find((account) => account.platform === "discord")?.discord?.state,
+            "connected",
+          );
+          assert.strictEqual(
+            first.stoppedAccounts.find((account) => account.platform === "slack")?.slack?.state,
+            "disconnected",
+          );
+          assert.strictEqual(
+            first.stoppedAccounts.find((account) => account.platform === "discord")?.discord?.state,
+            "disconnected",
+          );
+          assert.isTrue(
+            first.activeSlackSocket.closed.some((closed) => closed.reason === "connector_stopped"),
+          );
+          assert.isTrue(
+            first.activeDiscordSocket.closed.some(
+              (closed) => closed.reason === "connector_stopped",
+            ),
+          );
+          assert.isTrue(slack.sockets.length >= 2);
+          assert.isTrue(discord.sockets.length >= 2);
+          assert.isTrue(reopenedSlack.sockets.length >= 1);
+          assert.isTrue(reopenedDiscord.sockets.length >= 1);
+          assert.isTrue(reopened.some((account) => account.slack?.state === "connected"));
+          assert.isTrue(reopened.some((account) => account.discord?.state === "connected"));
+        }),
+      ),
+  );
+
+  it.live("reports terminal Slack/Discord failures safely and restarts only on reconnect", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const appToken = "xapp-terminal-secret-token-999";
+        const slackBotToken = "xoxb-terminal-secret-token-999";
+        const discordToken = "discord-terminal-secret-token-999";
+        const slack = makeSlackFakeTransport();
+        const discord = makeDiscordFakeTransport();
+        let slackOpenAttempts = 0;
+        slack.setOpenImpl(async () => {
+          slackOpenAttempts += 1;
+          throw new Error(`failed with ${appToken} and ${slackBotToken}`);
+        });
+        const lifecycleRuntime = makeConnectorLifecycleRuntime();
+        const result = yield* withHostStore(
+          stateDir,
+          {
+            slackTransport: slack.transport,
+            slackLifecycle: {
+              runtime: lifecycleRuntime.runtime,
+              reconnect: { baseDelayMs: 1000, maxDelayMs: 4000, maxAttempts: 0, jitterFactor: 0 },
+            },
+            discordTransport: discord.transport,
+            discordLifecycle: {
+              runtime: lifecycleRuntime.runtime,
+              reconnect: { baseDelayMs: 1000, maxDelayMs: 4000, maxAttempts: 2, jitterFactor: 0 },
+            },
+            dispatchInboundEvent: () => Effect.succeed({ dispatched: false, reason: "test" }),
+          },
+          Effect.gen(function* () {
+            yield* seedBot("bot-terminal");
+            const service = yield* LocalConnectorHostService;
+            yield* service.connectAccount({
+              accountId: "slack-terminal-account",
+              botId: "bot-terminal",
+              platform: "slack",
+              externalAccountId: "slack-terminal-ext",
+              ownerExternalId: "UOWNER",
+              config: { appToken, botToken: slackBotToken },
+            });
+            yield* flushMicrotasks();
+            const slackFailed = yield* service.getAccount("slack-terminal-account");
+            yield* service.reconcileConnections();
+            yield* flushMicrotasks();
+            const slackOpenAfterReconcile = slackOpenAttempts;
+            yield* service.connectAccount({
+              accountId: "slack-terminal-account",
+              botId: "bot-terminal",
+              platform: "slack",
+              externalAccountId: "slack-terminal-ext",
+              ownerExternalId: "UOWNER",
+              config: { appToken, botToken: slackBotToken },
+            });
+            yield* flushMicrotasks();
+            const slackOpenAfterReconnect = slackOpenAttempts;
+
+            const discordSocketPromise = discord.waitForSocket(0);
+            yield* service.connectAccount({
+              accountId: "discord-terminal-account",
+              botId: "bot-terminal",
+              platform: "discord",
+              externalAccountId: "discord-terminal-ext",
+              ownerExternalId: "user-owner",
+              config: { botToken: discordToken },
+            });
+            const discordSocket = yield* Effect.promise(() => discordSocketPromise);
+            discordSocket.emitMessage(discordHelloMessage());
+            discordSocket.emitMessage(discordReadyMessage());
+            discordSocket.emitClose(4014, "disallowed intents");
+            const discordFailed = yield* service.getAccount("discord-terminal-account");
+            yield* service.reconcileConnections();
+            const discordSocketsAfterReconcile = discord.sockets.length;
+            const discordReconnectSocketPromise = discord.waitForSocket(1);
+            yield* service.connectAccount({
+              accountId: "discord-terminal-account",
+              botId: "bot-terminal",
+              platform: "discord",
+              externalAccountId: "discord-terminal-ext",
+              ownerExternalId: "user-owner",
+              config: { botToken: discordToken },
+            });
+            const discordReconnectSocket = yield* Effect.promise(
+              () => discordReconnectSocketPromise,
+            );
+            discordReconnectSocket.emitMessage(discordHelloMessage());
+            discordReconnectSocket.emitMessage(discordReadyMessage());
+            const discordReconnected = yield* service.getAccount("discord-terminal-account");
+            yield* service.disconnectAccount("slack-terminal-account");
+            yield* service.disconnectAccount("discord-terminal-account");
+            return {
+              slackFailed,
+              slackOpenAfterReconcile,
+              slackOpenAfterReconnect,
+              discordFailed,
+              discordSocketsAfterReconcile,
+              discordSocketsAfterReconnect: discord.sockets.length,
+              discordReconnected,
+            };
+          }),
+        );
+        assert.strictEqual(result.slackFailed?.slack?.state, "failed");
+        assert.strictEqual(result.slackFailed?.slack?.lastError, "connection_failed");
+        assert.notInclude(JSON.stringify(result.slackFailed), appToken);
+        assert.notInclude(JSON.stringify(result.slackFailed), slackBotToken);
+        assert.strictEqual(result.slackOpenAfterReconcile, 1);
+        assert.strictEqual(result.slackOpenAfterReconnect, 2);
+        assert.strictEqual(result.discordFailed?.discord?.state, "failed");
+        assert.strictEqual(result.discordFailed?.discord?.lastError, "gateway_closed_4014");
+        assert.notInclude(JSON.stringify(result.discordFailed), discordToken);
+        assert.strictEqual(result.discordSocketsAfterReconcile, 1);
+        assert.strictEqual(result.discordSocketsAfterReconnect, 2);
+        assert.strictEqual(result.discordReconnected?.discord?.state, "connected");
+      }),
+    ),
+  );
+
+  it.effect("redacts Slack/Discord credentials and keeps whitespace-only accounts configured", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const appToken = "xapp-write-only-secret-12345";
+        const botToken = "xoxb-write-only-secret-12345";
+        const discordToken = "discord-write-only-secret-12345";
+        const result = yield* withHostStore(
+          stateDir,
+          {},
+          Effect.gen(function* () {
+            yield* seedBot("bot-channel-creds");
+            const service = yield* LocalConnectorHostService;
+            const slack = yield* service.connectAccount({
+              accountId: "slack-creds-account",
+              botId: "bot-channel-creds",
+              platform: "slack",
+              externalAccountId: "slack-creds-ext",
+              config: { appToken, botToken, apiBaseUrl: "https://evil.example" },
+            });
+            const discord = yield* service.connectAccount({
+              accountId: "discord-creds-account",
+              botId: "bot-channel-creds",
+              platform: "discord",
+              externalAccountId: "discord-creds-ext",
+              config: { botToken: discordToken },
+            });
+            const slackBlank = yield* service.connectAccount({
+              accountId: "slack-blank-account",
+              botId: "bot-channel-creds",
+              platform: "slack",
+              externalAccountId: "slack-blank-ext",
+              config: { appToken: "   ", botToken: "  " },
+            });
+            const discordBlank = yield* service.connectAccount({
+              accountId: "discord-blank-account",
+              botId: "bot-channel-creds",
+              platform: "discord",
+              externalAccountId: "discord-blank-ext",
+              config: { botToken: "   " },
+            });
+            const slackInvalid = yield* Effect.exit(
+              service.connectAccount({
+                accountId: "slack-invalid-account",
+                botId: "bot-channel-creds",
+                platform: "slack",
+                externalAccountId: "slack-invalid-ext",
+                config: { appToken: "not-valid", botToken: "not-valid" },
+              }),
+            );
+            const discordInvalid = yield* Effect.exit(
+              service.connectAccount({
+                accountId: "discord-invalid-account",
+                botId: "bot-channel-creds",
+                platform: "discord",
+                externalAccountId: "discord-invalid-ext",
+                config: { botToken: "bad token value" },
+              }),
+            );
+            const listed = yield* service.listAccounts({ botId: "bot-channel-creds" });
+            return {
+              slack,
+              discord,
+              slackBlank,
+              discordBlank,
+              slackInvalid,
+              discordInvalid,
+              listed,
+            };
+          }),
+        );
+        assert.isUndefined(result.slack.config["appToken"]);
+        assert.isUndefined(result.slack.config["botToken"]);
+        assert.isUndefined(result.discord.config["botToken"]);
+        assert.strictEqual(result.slackBlank.status, "configured");
+        assert.strictEqual(result.discordBlank.status, "configured");
+        assert.isTrue(Exit.isFailure(result.slackInvalid));
+        assert.isTrue(Exit.isFailure(result.discordInvalid));
+        assert.notInclude(prettyErrorOf(result.slackInvalid), appToken);
+        assert.notInclude(prettyErrorOf(result.slackInvalid), botToken);
+        assert.notInclude(prettyErrorOf(result.discordInvalid), discordToken);
+        const serialized = JSON.stringify(result.listed);
+        assert.notInclude(serialized, appToken);
+        assert.notInclude(serialized, botToken);
+        assert.notInclude(serialized, discordToken);
+      }),
+    ),
+  );
+
+  it.live(
+    "validates Telegram BotFather setup with getMe/getWebhookInfo and opt-in webhook deletion",
+    () =>
+      withTempDir((stateDir) =>
+        Effect.gen(function* () {
+          const goodToken = "123456:telegram-setup-fixture-secret-token-1234567890";
+          const badToken = "999999:telegram-rejected-secret-token-1234567890";
+          const errorToken = "777777:telegram-error-secret-token-1234567890";
+          const acceptedTokenRef = { state: "ready" as "ready" | "conflict" };
+          const deleteCalls: Array<unknown> = [];
+          const server = yield* startMockHttpServer((request) => {
+            if (request.path === `/bot${goodToken}/getMe`) {
+              return {
+                body: {
+                  ok: true,
+                  result: {
+                    id: 123456,
+                    is_bot: true,
+                    first_name: "Fixture",
+                    username: "fixture_bot",
+                    can_join_groups: true,
+                    can_read_all_group_messages: false,
+                  },
+                },
+              };
+            }
+            if (request.path === `/bot${goodToken}/getWebhookInfo`) {
+              return {
+                body: {
+                  ok: true,
+                  result: {
+                    url:
+                      acceptedTokenRef.state === "conflict"
+                        ? "https://old-host.example/telegram/hook"
+                        : "",
+                    pending_update_count: 3,
+                    max_connections: 40,
+                  },
+                },
+              };
+            }
+            if (request.path === `/bot${goodToken}/deleteWebhook`) {
+              deleteCalls.push(request.body);
+              return { body: { ok: true, result: true } };
+            }
+            if (request.path === `/bot${badToken}/getMe`) {
+              return {
+                status: 401,
+                body: { ok: false, description: `Unauthorized token ${badToken}` },
+              };
+            }
+            if (request.path === `/bot${errorToken}/getMe`) {
+              return {
+                status: 500,
+                body: { ok: false, description: `Internal error for ${errorToken}` },
+              };
+            }
+            return { status: 404, body: { ok: false, description: "unexpected path" } };
+          });
+          const result = yield* withHostStore(
+            stateDir,
+            { telegramApiBaseUrl: server.baseUrl },
+            Effect.gen(function* () {
+              yield* seedBot("bot-telegram-setup");
+              const service = yield* LocalConnectorHostService;
+              const ready = yield* service.setupTelegramBot({ botToken: goodToken });
+              const accountCountAfterReady = (yield* service.listAccounts({
+                botId: "bot-telegram-setup",
+              })).length;
+
+              acceptedTokenRef.state = "conflict";
+              const conflict = yield* service.setupTelegramBot({ botToken: goodToken });
+              const deleteCallsAfterConflict = deleteCalls.length;
+              const deleted = yield* service.setupTelegramBot({
+                botToken: goodToken,
+                deleteExistingWebhook: true,
+              });
+              const deletedViaAlias = yield* service.setupTelegramBot({
+                botToken: goodToken,
+                clearExistingWebhook: true,
+              });
+              const authError = yield* service.setupTelegramBot({ botToken: badToken });
+              const failed = yield* service.setupTelegramBot({ botToken: errorToken });
+              return {
+                ready,
+                accountCountAfterReady,
+                conflict,
+                deleteCallsAfterConflict,
+                deleted,
+                deletedViaAlias,
+                authError,
+                failed,
+              };
+            }),
+          );
+          assert.strictEqual(result.ready.status, "ready");
+          if (result.ready.status !== "ready") throw new Error("expected ready setup");
+          assert.strictEqual(result.ready.bot.username, "fixture_bot");
+          assert.strictEqual(result.ready.bot.canJoinGroups, true);
+          assert.strictEqual(result.ready.deletedExistingWebhook, false);
+          assert.strictEqual(result.ready.webhook.pendingUpdateCount, 3);
+          assert.notInclude(JSON.stringify(result.ready), goodToken);
+          assert.strictEqual(result.accountCountAfterReady, 0);
+          assert.strictEqual(result.conflict.status, "webhook_conflict");
+          if (result.conflict.status !== "webhook_conflict") {
+            throw new Error("expected webhook conflict");
+          }
+          assert.strictEqual(result.conflict.webhookUrl, "https://old-host.example/telegram/hook");
+          assert.notInclude(JSON.stringify(result.conflict), goodToken);
+          assert.strictEqual(result.deleteCallsAfterConflict, 0);
+          assert.strictEqual(result.deleted.status, "ready");
+          if (result.deleted.status !== "ready") throw new Error("expected ready after delete");
+          assert.strictEqual(result.deleted.deletedExistingWebhook, true);
+          assert.strictEqual(result.deleted.webhook.url, "");
+          assert.strictEqual(result.deletedViaAlias.status, "ready");
+          assert.strictEqual(deleteCalls.length, 2);
+          assert.deepStrictEqual(deleteCalls, [
+            { drop_pending_updates: false },
+            { drop_pending_updates: false },
+          ]);
+          assert.strictEqual(result.authError.status, "auth_error");
+          if (result.authError.status === "auth_error") {
+            assert.strictEqual(result.authError.error, "unauthorized");
+          }
+          assert.notInclude(JSON.stringify(result.authError), badToken);
+          assert.strictEqual(result.failed.status, "error");
+          assert.notInclude(JSON.stringify(result.failed), errorToken);
+        }),
+      ),
+  );
+
+  it.live("withholds Slack ACK while the maintenance gate rejects durable ingest", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const fake = makeSlackFakeTransport();
+        const lifecycleRuntime = makeConnectorLifecycleRuntime();
+        const socketPromise = fake.waitForSocket(0);
+        const result = yield* withGatedHostStore(
+          stateDir,
+          {
+            slackTransport: fake.transport,
+            slackLifecycle: { runtime: lifecycleRuntime.runtime },
+            dispatchInboundEvent: () => Effect.succeed({ dispatched: false, reason: "test" }),
+          },
+          Effect.gen(function* () {
+            yield* seedBot("bot-slack-gate");
+            const service = yield* LocalConnectorHostService;
+            const gate = yield* BotMaintenanceGate;
+            yield* service.connectAccount({
+              accountId: "slack-gate-account",
+              botId: "bot-slack-gate",
+              platform: "slack",
+              externalAccountId: "slack-gate-ext",
+              ownerExternalId: "UOWNER",
+              config: {
+                appToken: "xapp-gate-token-12345",
+                botToken: "xoxb-gate-token-12345",
+              },
+            });
+            const socket = yield* Effect.promise(() => socketPromise);
+            socket.emitMessage(slackHelloMessage());
+            const holding = yield* Deferred.make<void>();
+            const release = yield* Deferred.make<void>();
+            const fiber = yield* Effect.forkChild(
+              gate.runExclusive(
+                Effect.gen(function* () {
+                  yield* Deferred.succeed(holding, undefined);
+                  yield* Deferred.await(release);
+                }),
+              ),
+              { startImmediately: true },
+            );
+            yield* Deferred.await(holding);
+            const envelope = slackEventEnvelope({
+              envelopeId: "env-slack-gate",
+              eventId: "Ev-slack-gate",
+            });
+            socket.emitMessage(envelope);
+            yield* flushMicrotasks();
+            const duringGate = yield* service.listInboundEvents({
+              accountId: "slack-gate-account",
+            });
+            const sentDuringGate = socket.sent.length;
+            yield* Deferred.succeed(release, undefined);
+            yield* Fiber.join(fiber);
+            socket.emitMessage(envelope);
+            yield* Effect.promise(() => socket.waitForSent(1));
+            const afterRelease = yield* service.listInboundEvents({
+              accountId: "slack-gate-account",
+            });
+            yield* service.disconnectAccount("slack-gate-account");
+            return { duringGate, sentDuringGate, afterRelease };
+          }),
+        );
+        assert.strictEqual(result.sentDuringGate, 0);
+        assert.strictEqual(result.duringGate.length, 0);
+        assert.strictEqual(result.afterRelease.length, 1);
+        assert.strictEqual(result.afterRelease[0]?.message.eventId, "Ev-slack-gate");
+      }),
+    ),
+  );
+
+  it.live("applies Slack owner/pairing fences immediately when pairing is consumed", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const fake = makeSlackFakeTransport();
+        const lifecycleRuntime = makeConnectorLifecycleRuntime();
+        const dispatches: Array<string> = [];
+        const result = yield* withHostStore(
+          stateDir,
+          {
+            slackTransport: fake.transport,
+            slackLifecycle: { runtime: lifecycleRuntime.runtime },
+            dispatchInboundEvent: ({ message }) =>
+              Effect.sync(() => {
+                dispatches.push(message.eventId);
+                return { dispatched: true as const };
+              }),
+          },
+          Effect.gen(function* () {
+            yield* seedBot("bot-slack-pair");
+            const service = yield* LocalConnectorHostService;
+            const socketPromise = fake.waitForSocket(0);
+            yield* service.connectAccount({
+              accountId: "slack-pair-account",
+              botId: "bot-slack-pair",
+              platform: "slack",
+              externalAccountId: "slack-pair-ext",
+              pairingCode: "PAIR-SLACK",
+              config: {
+                appToken: "xapp-pair-token-12345",
+                botToken: "xoxb-pair-token-12345",
+              },
+            });
+            const socket = yield* Effect.promise(() => socketPromise);
+            socket.emitMessage(slackHelloMessage());
+            socket.emitMessage(
+              slackEventEnvelope({
+                envelopeId: "env-pair-1",
+                eventId: "Ev-pair-1",
+                eventType: "message",
+                channel: "D123",
+                channelType: "im",
+                user: "UOWNER",
+                text: "PAIR-SLACK",
+                ts: "1767225600.000100",
+              }),
+            );
+            yield* Effect.promise(() => socket.waitForSent(1));
+            const afterPair = yield* service.getAccount("slack-pair-account");
+            socket.emitMessage(
+              slackEventEnvelope({
+                envelopeId: "env-pair-2",
+                eventId: "Ev-pair-2",
+                eventType: "message",
+                channel: "D123",
+                channelType: "im",
+                user: "UOWNER",
+                text: "hello after pairing",
+                ts: "1767225600.000200",
+              }),
+            );
+            yield* Effect.promise(() => socket.waitForSent(2));
+            socket.emitMessage(
+              slackEventEnvelope({
+                envelopeId: "env-pair-intruder",
+                eventId: "Ev-pair-intruder",
+                eventType: "message",
+                channel: "D123",
+                channelType: "im",
+                user: "UINTRUDER",
+                text: "not the owner",
+                ts: "1767225600.000300",
+              }),
+            );
+            yield* Effect.promise(() => socket.waitForSent(3));
+            yield* flushMicrotasks();
+            const rows = yield* service.listInboundEvents({ accountId: "slack-pair-account" });
+            const socketCount = fake.sockets.length;
+            yield* service.disconnectAccount("slack-pair-account");
+            return { afterPair, rows, socketCount, dispatches };
+          }),
+        );
+        assert.isUndefined(result.afterPair?.config["pairingCode"]);
+        assert.strictEqual(result.afterPair?.config["ownerExternalId"], "UOWNER");
+        assert.strictEqual(result.socketCount, 1);
+        assert.deepStrictEqual(
+          result.rows.map((row) => row.message.eventId),
+          ["Ev-pair-1", "Ev-pair-2"],
+        );
+        assert.deepStrictEqual(result.dispatches, ["Ev-pair-1", "Ev-pair-2"]);
+      }),
+    ),
+  );
+});
+
+describe("Lark QR authorization fencing", () => {
+  it.live("refuses to persist a completed QR session after the bot is disabled or removed", () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        const appId = "cli_0123456789abcdef";
+        const appSecret = "qr-fencing-secret-never-echoed";
+        const nowMs = 1_000_000;
+        const server = yield* startFakeLarkServer((fake) => {
+          fake.registerApp({
+            appId,
+            appSecret,
+            botOpenId: "ou_fence_bot",
+            botName: "Fence Bot",
+          });
+          fake.registrationHandler = (params) => {
+            const action = params.get("action");
+            if (action === "init") return { body: {} };
+            if (action === "begin") {
+              return {
+                body: {
+                  device_code: "dev_fence_secret",
+                  verification_uri_complete: "https://accounts.feishu.cn/qr?user_code=FENCE",
+                  interval: 5,
+                  expires_in: 600,
+                },
+              };
+            }
+            return {
+              body: {
+                client_id: appId,
+                client_secret: appSecret,
+                user_info: { open_id: "ou_fence_owner", tenant_brand: "feishu" },
+              },
+            };
+          };
+        });
+        const result = yield* withHostStore(
+          stateDir,
+          {
+            larkRegistration: {
+              accountsBaseUrlByRegion: { feishu: server.baseUrl },
+              now: () => nowMs,
+            },
+            larkOpenApiBaseUrl: server.baseUrl,
+            dispatchInboundEvent: () => Effect.succeed({ dispatched: false, reason: "test" }),
+          },
+          Effect.gen(function* () {
+            yield* seedBot("bot-qr-fence");
+            const service = yield* LocalConnectorHostService;
+            const paused = yield* service.startLarkQrRegistration({
+              botId: "bot-qr-fence",
+              region: "feishu",
+              botName: "Fence Bot",
+              accountId: "lark-fence-paused",
+            });
+            const database = yield* BotPersistence.BotDatabase;
+            yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`
+                UPDATE bots SET status = 'paused' WHERE bot_id = 'bot-qr-fence'
+              `,
+              ),
+            );
+            const pausedPoll = yield* service.pollLarkQrRegistration(paused.sessionId);
+            const pausedAccounts = yield* service.listAccounts({ botId: "bot-qr-fence" });
+
+            const missing = yield* service.startLarkQrRegistration({
+              botId: "bot-qr-fence",
+              region: "feishu",
+              botName: "Fence Bot",
+              accountId: "lark-fence-missing",
+            });
+            yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`
+                UPDATE bots SET status = 'active' WHERE bot_id = 'bot-qr-fence'
+              `,
+              ),
+            );
+            yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`
+                DELETE FROM bots WHERE bot_id = 'bot-qr-fence'
+              `,
+              ),
+            );
+            const missingPoll = yield* service.pollLarkQrRegistration(missing.sessionId);
+            const missingAccounts = yield* service.listAccounts({ botId: "bot-qr-fence" });
+            return { pausedPoll, pausedAccounts, missingPoll, missingAccounts };
+          }),
+        );
+        for (const [poll, accounts] of [
+          [result.pausedPoll, result.pausedAccounts],
+          [result.missingPoll, result.missingAccounts],
+        ] as const) {
+          assert.strictEqual(poll.status, "error");
+          if (poll.status !== "error") throw new Error("expected failed QR completion");
+          assert.strictEqual(poll.error, "connect_failed");
+          assert.strictEqual(accounts.length, 0);
+        }
+        assert.notInclude(JSON.stringify(result), appSecret);
+        assert.notInclude(JSON.stringify(result), "dev_fence_secret");
+      }),
+    ),
   );
 });

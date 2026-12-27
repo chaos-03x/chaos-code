@@ -98,6 +98,7 @@ import {
   preferredRecordedHomeMachineId,
   resolveReconfirmTargetMachineId,
 } from "./BotWorkspaceView";
+import { BotAppCatalogView, botConnectorAccountPresentation } from "./settings/BotAppCatalog";
 import { BotSettingsDrawer } from "./settings/BotSettingsDrawer";
 import { BotMemoryEditorStatusText, botMemoryEditorStatus } from "./settings/BotMemoryPanel";
 import { buildBotCustomTemplateDefinition } from "./settings/BotBackupImportPanel";
@@ -654,7 +655,20 @@ function seedSelectedBot(botId: BotId = BOT_ID) {
 }
 
 function mockInvoker(overrides: Partial<BotRpcInvoker>): BotRpcInvoker {
-  const base = { ...makeDefaultBotRpcInvoker(ENVIRONMENT_ID) };
+  const base = {
+    ...makeDefaultBotRpcInvoker(ENVIRONMENT_ID),
+    connectorsTelegramSetup: async (input: {
+      readonly deleteExistingWebhook?: boolean;
+    }): Promise<Awaited<ReturnType<BotRpcInvoker["connectorsTelegramSetup"]>>> => ({
+      ok: true,
+      value: {
+        status: "ready",
+        bot: { id: "bot-1", username: "test_bot", firstName: "Test Bot" },
+        webhook: { url: "" },
+        deletedExistingWebhook: input.deleteExistingWebhook === true,
+      },
+    }),
+  };
   delete base.summariesList;
   delete base.botThreadResolve;
   return { ...base, ...overrides };
@@ -5811,23 +5825,32 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(larkWebhookUrl("", "https://app.example.com")).toBe("");
     expect(
       clearBotConnectorSecretFields({
+        ...EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS,
         botToken: "tg-secret",
+        appToken: "xapp-secret",
         apiBaseUrl: "https://api.telegram.org",
         appId: "cli_123",
         appSecret: "app-secret",
         verificationToken: "verify-me",
         signingSecret: "sign-me",
+        botUserId: "UBOT",
+        botUsername: "fixture_bot",
       }),
     ).toEqual({
+      ...EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS,
       botToken: "",
+      appToken: "",
       apiBaseUrl: "https://api.telegram.org",
       appId: "cli_123",
       appSecret: "",
       verificationToken: "",
       signingSecret: "",
+      botUserId: "UBOT",
+      botUsername: "fixture_bot",
     });
 
     const submitted = {
+      ...EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS,
       botToken: "write-only-secret-token",
       apiBaseUrl: " https://api.telegram.org ",
       appId: "cli_123",
@@ -5841,6 +5864,7 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     });
     // Building the write-only payload never mutates the form fields, so a failed connect keeps them.
     expect(submitted).toEqual({
+      ...EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS,
       botToken: "write-only-secret-token",
       apiBaseUrl: " https://api.telegram.org ",
       appId: "cli_123",
@@ -5850,6 +5874,7 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     });
     // Success clears only the secrets from the form helper, keeping non-secret fields.
     expect(clearBotConnectorSecretFields(submitted)).toEqual({
+      ...EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS,
       botToken: "",
       apiBaseUrl: " https://api.telegram.org ",
       appId: "cli_123",
@@ -5857,6 +5882,39 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
       verificationToken: "",
       signingSecret: "",
     });
+    // Lark long connections only send app credentials; legacy webhook keeps its challenge secrets.
+    expect(
+      buildBotConnectorCredentials(
+        "lark",
+        { ...submitted, appId: "cli_123", appSecret: " app-secret " },
+        { larkConnectionMode: "long_connection" },
+      ),
+    ).toEqual({
+      appId: "cli_123",
+      appSecret: "app-secret",
+      apiBaseUrl: "https://api.telegram.org",
+    });
+    expect(
+      buildBotConnectorCredentials("slack", {
+        ...EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS,
+        appToken: " xapp-secret ",
+        botToken: " xoxb-secret ",
+        botUserId: " UBOT ",
+        botUsername: " fixture_bot ",
+      }),
+    ).toEqual({
+      appToken: "xapp-secret",
+      botToken: "xoxb-secret",
+      botUserId: "UBOT",
+      botUsername: "fixture_bot",
+    });
+    expect(
+      buildBotConnectorCredentials("discord", {
+        ...EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS,
+        appToken: "must-not-travel",
+        botToken: " discord-secret ",
+      }),
+    ).toEqual({ botToken: "discord-secret" });
 
     const connectInputs: unknown[] = [];
     let failConnect = false;
@@ -6481,7 +6539,7 @@ describe("desktop Bot settings drawer and modular panels", () => {
     }
   };
 
-  it("renders inline settings with every section and no scrim overlay", () => {
+  it("renders inline settings as a grouped directory with every section and no scrim overlay", () => {
     const controller: BotsControllerState = {
       ...createInitialBotsControllerState(),
       environmentId: ENVIRONMENT_ID,
@@ -6502,10 +6560,17 @@ describe("desktop Bot settings drawer and modular panels", () => {
         settingsDrawerTab: "memory",
       },
     });
-    const memoryHtml = renderWithSession(createElement(BotSettingsDrawer));
-    expect(memoryHtml).toContain('data-testid="bot-settings-drawer"');
-    expect(memoryHtml).not.toContain("bot-settings-scrim");
-    expect(memoryHtml).not.toContain("aria-modal");
+    const directoryHtml = renderWithSession(createElement(BotSettingsDrawer));
+    expect(directoryHtml).toContain('data-testid="bot-settings-drawer"');
+    expect(directoryHtml).not.toContain("bot-settings-scrim");
+    expect(directoryHtml).not.toContain("aria-modal");
+    expect(directoryHtml).not.toContain('role="tablist"');
+    expect(directoryHtml).not.toContain('data-testid="bot-settings-tab-');
+    expect(directoryHtml).toContain('data-testid="bot-settings-body-directory"');
+    expect(directoryHtml).toContain('data-testid="bot-settings-directory"');
+    expect(directoryHtml).toContain('data-testid="bot-settings-group-bot"');
+    expect(directoryHtml).toContain('data-testid="bot-settings-group-work"');
+    expect(directoryHtml).toContain('data-testid="bot-settings-group-maintenance"');
     for (const section of [
       "general",
       "organization",
@@ -6516,63 +6581,10 @@ describe("desktop Bot settings drawer and modular panels", () => {
       "groups",
       "backup",
     ] as const) {
-      expect(memoryHtml).toContain(`data-testid="bot-settings-tab-${section}"`);
+      expect(directoryHtml).toContain(`data-testid="bot-settings-row-${section}"`);
     }
-    expect(memoryHtml).toContain('data-testid="bot-settings-body-memory"');
-    expect(memoryHtml).toContain('data-testid="bot-memory-panel"');
-
-    const tabs = [
-      "general",
-      "organization",
-      "machine",
-      "automations",
-      "connectors",
-      "backup",
-    ] as const;
-    for (const tab of tabs) {
-      useBotsStore.setState((state) => ({
-        ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: tab },
-      }));
-      const html = renderWithSession(createElement(BotSettingsDrawer));
-      expect(html).toContain(`data-testid="bot-settings-body-${tab}"`);
-    }
-    useBotsStore.setState((state) => ({
-      ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "general" },
-    }));
-    expect(renderWithSession(createElement(BotSettingsDrawer))).toContain(
-      'data-testid="bot-general-panel"',
-    );
-    useBotsStore.setState((state) => ({
-      ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "organization" },
-    }));
-    expect(renderWithSession(createElement(BotSettingsDrawer))).toContain(
-      'data-testid="bot-folders-panel"',
-    );
-    useBotsStore.setState((state) => ({
-      ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "machine" },
-    }));
-    const machineHtml = renderWithSession(createElement(BotSettingsDrawer));
-    expect(machineHtml).toContain('data-testid="bot-machine-section"');
-    expect(machineHtml).toContain('data-testid="bot-home-authority-panel"');
-    expect(machineHtml).toContain('data-testid="bot-diagnostics"');
-    useBotsStore.setState((state) => ({
-      ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "backup" },
-    }));
-    expect(renderWithSession(createElement(BotSettingsDrawer))).toContain(
-      'data-testid="bot-backup-panel"',
-    );
-    useBotsStore.setState((state) => ({
-      ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "connectors" },
-    }));
-    const connectorsHtml = renderWithSession(createElement(BotSettingsDrawer));
-    expect(connectorsHtml).toContain('data-testid="bot-connector-apps"');
-    expect(connectorsHtml).not.toContain('data-testid="bot-pr-watches"');
-    useBotsStore.setState((state) => ({
-      ui: { ...state.ui, settingsDrawerOpen: true, settingsDrawerTab: "automations" },
-    }));
-    const automationsHtml = renderWithSession(createElement(BotSettingsDrawer));
-    expect(automationsHtml).toContain('data-testid="bot-automation-runs"');
-    expect(automationsHtml).toContain('data-testid="bot-pr-watches"');
+    expect(directoryHtml).toContain("Profile, avatar and purpose");
+    expect(directoryHtml).toContain("Manage connected apps");
   });
 
   it("renders cross-machine members, overlapping ceramic avatars, mentions and a user-only composer", () => {
@@ -7226,6 +7238,19 @@ describe("Bot pop-out window behavior", () => {
     expect(portalTarget.querySelector('[data-testid="bot-settings-scrim"]')).toBeNull();
     expect(reactRoot.querySelector('[data-testid="bot-settings-drawer"]')).not.toBeNull();
     expect(portalTarget.querySelector('[data-testid="bot-settings-drawer"]')).toBeNull();
+    expect(reactRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
+    await act(async () => {
+      reactRoot
+        .querySelector<HTMLButtonElement>('[data-testid="bot-settings-row-memory"]')
+        ?.click();
+      await Promise.resolve();
+    });
+    expect(reactRoot.querySelector('[data-testid="bot-settings-body-memory"]')).not.toBeNull();
+    await act(async () => {
+      reactRoot.querySelector<HTMLButtonElement>('[data-testid="bot-settings-back"]')?.click();
+      await Promise.resolve();
+    });
+    expect(reactRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
 
     await act(async () => {
       ownerWindow.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
@@ -8433,6 +8458,22 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     await clickSelector('[data-testid="bot-create-mascot-material-plush"]');
     await clickSelector('[data-testid="bot-create-mascot-shape-bear"]');
     await clickSelector('[data-testid="bot-create-mascot-glaze-obsidian"]');
+    const createObsidianSwatch = document.querySelector<HTMLButtonElement>(
+      '[data-testid="bot-create-mascot-glaze-obsidian"]',
+    );
+    expect(createObsidianSwatch?.getAttribute("aria-pressed")).toBe("true");
+    expect(createObsidianSwatch?.querySelector("svg")).not.toBeNull();
+    expect(createObsidianSwatch?.querySelector("span")).toBeNull();
+    const createIvorySwatch = document.querySelector<HTMLButtonElement>(
+      '[data-testid="bot-create-mascot-glaze-ivory"]',
+    );
+    expect(createIvorySwatch?.getAttribute("aria-pressed")).toBe("false");
+    expect(createIvorySwatch?.querySelector("svg")).toBeNull();
+    const createObsidianPreview = document.querySelector<HTMLElement>(
+      '[data-bot-mascot-glaze="obsidian"]',
+    );
+    expect(createObsidianPreview?.style.getPropertyValue("--bm-mid")).toBe("#232732");
+    expect(createObsidianPreview?.style.getPropertyValue("--bm-eye-light")).toBe("#fbf9f5");
     await clickSelector('[data-testid="bot-create-submit"]');
     await act(async () => {
       await Promise.resolve();
@@ -8566,7 +8607,26 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     });
     await clickSelector('[data-testid="bot-general-mascot-material-plush"]');
     await clickSelector('[data-testid="bot-general-mascot-shape-bear"]');
+    const initialPreview = document.querySelector<HTMLElement>('[data-bot-mascot-glaze="celadon"]');
+    expect(initialPreview?.style.getPropertyValue("--bm-mid")).toBe("#9fdcc3");
+    expect(initialPreview?.style.getPropertyValue("--bm-eye-light")).toBe("#1b1e26");
     await clickSelector('[data-testid="bot-general-mascot-glaze-obsidian"]');
+    const obsidianSwatch = document.querySelector<HTMLButtonElement>(
+      '[data-testid="bot-general-mascot-glaze-obsidian"]',
+    );
+    expect(obsidianSwatch?.getAttribute("aria-pressed")).toBe("true");
+    expect(obsidianSwatch?.querySelector("svg")).not.toBeNull();
+    expect(obsidianSwatch?.querySelector("span")).toBeNull();
+    const ivorySwatch = document.querySelector<HTMLButtonElement>(
+      '[data-testid="bot-general-mascot-glaze-ivory"]',
+    );
+    expect(ivorySwatch?.getAttribute("aria-pressed")).toBe("false");
+    expect(ivorySwatch?.querySelector("svg")).toBeNull();
+    const obsidianPreview = document.querySelector<HTMLElement>(
+      '[data-bot-mascot-glaze="obsidian"]',
+    );
+    expect(obsidianPreview?.style.getPropertyValue("--bm-mid")).toBe("#232732");
+    expect(obsidianPreview?.style.getPropertyValue("--bm-eye-light")).toBe("#fbf9f5");
     await clickSelector('[data-testid="bot-general-save"]');
     await act(async () => {
       await drain();
@@ -11054,12 +11114,17 @@ describe("desktop Bot batch 2 UX flows", () => {
     const controller = baseHomeController();
     useBotsStore.setState({ controller });
     const panelRoot = await mount(
-      createElement(BotHomePanel, {
-        threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
-        controller,
-        machines: [],
-        onOpenThread: noop,
-      }),
+      createElement(
+        Fragment,
+        null,
+        createElement(BotHomePanel, {
+          threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+          controller,
+          machines: [],
+          onOpenThread: noop,
+        }),
+        createElement(ConfirmDialogHost),
+      ),
     );
     expect(panelRoot.querySelector('[data-testid="bot-home-settings"]')).not.toBeNull();
     expect(panelRoot.querySelector('[data-testid="bot-home-connectors"]')).not.toBeNull();
@@ -11069,8 +11134,15 @@ describe("desktop Bot batch 2 UX flows", () => {
     await act(async () => {
       await drain();
     });
-    expect(panelRoot.querySelector('[data-testid="bot-settings-body-general"]')).not.toBeNull();
+    expect(panelRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
+    expect(panelRoot.querySelector('[data-testid="bot-dock-settings-directory"]')).not.toBeNull();
     expect(panelRoot.querySelector('[data-testid="bot-settings-back"]')).not.toBeNull();
+    expect(panelRoot.querySelector('[role="tablist"]')).toBeNull();
+    expect(panelRoot.querySelector('[data-testid="bot-dock-settings-group-bot"]')).not.toBeNull();
+    expect(panelRoot.querySelector('[data-testid="bot-dock-settings-group-work"]')).not.toBeNull();
+    expect(
+      panelRoot.querySelector('[data-testid="bot-dock-settings-group-maintenance"]'),
+    ).not.toBeNull();
     for (const section of [
       "general",
       "organization",
@@ -11082,10 +11154,29 @@ describe("desktop Bot batch 2 UX flows", () => {
       "backup",
     ] as const) {
       expect(
-        panelRoot.querySelector(`[data-testid="bot-dock-settings-tab-${section}"]`),
+        panelRoot.querySelector(`[data-testid="bot-dock-settings-row-${section}"]`),
       ).not.toBeNull();
     }
-    await click('[data-testid="bot-dock-settings-tab-connectors"]');
+    expect(panelRoot.textContent).toContain("Profile, avatar and purpose");
+    expect(panelRoot.textContent).toContain("Manage connected apps");
+    await click('[data-testid="bot-dock-settings-row-connectors"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(panelRoot.querySelector('[data-testid="bot-settings-body-connectors"]')).not.toBeNull();
+    expect(panelRoot.querySelector('[data-testid="bot-connector-apps"]')).not.toBeNull();
+    await click('[data-testid="bot-settings-back"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(panelRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
+    await click('[data-testid="bot-settings-back"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(panelRoot.querySelector('[data-testid="bot-home-connectors"]')).not.toBeNull();
+
+    await click('[data-testid="bot-home-connectors"]');
     await act(async () => {
       await drain();
     });
@@ -11101,6 +11192,10 @@ describe("desktop Bot batch 2 UX flows", () => {
     await act(async () => {
       await drain();
     });
+    await click('[data-testid="bot-dock-settings-row-general"]');
+    await act(async () => {
+      await drain();
+    });
     await setInputElement(
       document.querySelector<HTMLInputElement>("#bot-general-name")!,
       "Unsaved",
@@ -11110,13 +11205,22 @@ describe("desktop Bot batch 2 UX flows", () => {
     await act(async () => {
       await drain();
     });
+    await clickDialogButton("Cancel");
     expect(panelRoot.querySelector('[data-testid="bot-settings-body-general"]')).not.toBeNull();
     expect(document.querySelector<HTMLInputElement>("#bot-general-name")?.value).toBe("Unsaved");
-    await click('[data-testid="bot-dock-settings-tab-connectors"]');
+    expect(isBotProfileDraftDirty(String(BOT_ID))).toBe(true);
+    await click('[data-testid="bot-settings-back"]');
     await act(async () => {
       await drain();
     });
-    expect(panelRoot.querySelector('[data-testid="bot-settings-body-general"]')).not.toBeNull();
+    await clickDialogButton("Confirm");
+    expect(panelRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
+    expect(isBotProfileDraftDirty(String(BOT_ID))).toBe(false);
+    await click('[data-testid="bot-dock-settings-row-connectors"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(panelRoot.querySelector('[data-testid="bot-settings-body-connectors"]')).not.toBeNull();
   });
 
   it("guards unsaved memory drafts across settings and resets after explicit discard", async () => {
@@ -11159,7 +11263,7 @@ describe("desktop Bot batch 2 UX flows", () => {
     await act(async () => {
       await drain();
     });
-    await click('[data-testid="bot-dock-settings-tab-memory"]');
+    await click('[data-testid="bot-dock-settings-row-memory"]');
     await act(async () => {
       await drain();
     });
@@ -11169,7 +11273,7 @@ describe("desktop Bot batch 2 UX flows", () => {
     await setInputElement(memoryTextarea()!, "Draft memory");
     expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(true);
 
-    await click('[data-testid="bot-dock-settings-tab-connectors"]');
+    await click('[data-testid="bot-settings-back"]');
     await act(async () => {
       await drain();
     });
@@ -11178,20 +11282,25 @@ describe("desktop Bot batch 2 UX flows", () => {
     expect(memoryTextarea()?.value).toBe("Draft memory");
     expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(true);
 
-    await click('[data-testid="bot-dock-settings-tab-connectors"]');
+    await click('[data-testid="bot-settings-back"]');
     await act(async () => {
       await drain();
     });
     await clickDialogButton("Confirm");
-    expect(panelRoot.querySelector('[data-testid="bot-settings-body-connectors"]')).not.toBeNull();
+    expect(panelRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
     expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
 
-    await click('[data-testid="bot-dock-settings-tab-memory"]');
+    await click('[data-testid="bot-dock-settings-row-memory"]');
     await act(async () => {
       await drain();
     });
     expect(memoryTextarea()?.value).toBe("Server memory");
     expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
+    await click('[data-testid="bot-settings-back"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(panelRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
     await click('[data-testid="bot-settings-back"]');
     await act(async () => {
       await drain();
@@ -11242,7 +11351,7 @@ describe("desktop Bot batch 2 UX flows", () => {
     await act(async () => {
       await drain();
     });
-    await click('[data-testid="bot-dock-settings-tab-automations"]');
+    await click('[data-testid="bot-dock-settings-row-automations"]');
     await act(async () => {
       await drain();
     });
@@ -11279,7 +11388,7 @@ describe("desktop Bot batch 2 UX flows", () => {
     await click('[data-testid="bot-automation-new"]');
     expect(automationTitle()?.value).toBe("");
     await setInputElement(automationTitle()!, "Keep this draft");
-    await click('[data-testid="bot-dock-settings-tab-connectors"]');
+    await click('[data-testid="bot-settings-back"]');
     await act(async () => {
       await drain();
     });
@@ -11293,14 +11402,19 @@ describe("desktop Bot batch 2 UX flows", () => {
       await drain();
     });
     await clickDialogButton("Confirm");
-    expect(panelRoot.querySelector('[data-testid="bot-home-connectors"]')).not.toBeNull();
+    expect(panelRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
     expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
+    await click('[data-testid="bot-settings-back"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(panelRoot.querySelector('[data-testid="bot-home-connectors"]')).not.toBeNull();
 
     await click('[data-testid="bot-home-settings"]');
     await act(async () => {
       await drain();
     });
-    await click('[data-testid="bot-dock-settings-tab-automations"]');
+    await click('[data-testid="bot-dock-settings-row-automations"]');
     await act(async () => {
       await drain();
     });
@@ -11346,6 +11460,7 @@ describe("desktop Bot batch 2 UX flows", () => {
       await drain();
     });
     await click('[data-testid="bot-connector-add-telegram"]');
+    await click('[data-testid="bot-telegram-continue"]');
     const token = () =>
       panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-token"]');
     await setInputElement(token()!, "secret-token-1");
@@ -11366,6 +11481,8 @@ describe("desktop Bot batch 2 UX flows", () => {
     expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
 
     await click('[data-testid="bot-connector-add-lark"]');
+    expect(panelRoot.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
+    await click('[data-testid="bot-lark-qr-manual"]');
     await setInputElement(
       panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-lark-app-secret"]')!,
       "secret-token-2",
@@ -11700,6 +11817,21 @@ describe("desktop Bot batch 2 UX flows", () => {
     expect(document.querySelector('[data-testid="bot-connector-apps"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="bot-connector-app-telegram"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="bot-connector-app-lark"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-github"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-vercel"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-custom-url"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-app-slack"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-app-discord"]')).not.toBeNull();
+    expect(
+      document.querySelector('[data-testid="bot-connector-app-slack"]')?.textContent,
+    ).toContain("Slack Socket Mode");
+    expect(
+      document.querySelector('[data-testid="bot-connector-app-discord"]')?.textContent,
+    ).toContain("Discord Gateway");
+    expect(document.querySelector('[data-testid="bot-app-slack"]')?.textContent).toContain(
+      "Search channels and send messages",
+    );
+    expect(document.querySelector('[data-testid="bot-pr-watches"]')).toBeNull();
 
     await click('[data-testid="bot-connector-add-lark"]');
     expect(
@@ -11707,8 +11839,12 @@ describe("desktop Bot batch 2 UX flows", () => {
         .querySelector('[data-testid="bot-connector-add-flow"]')
         ?.getAttribute("data-platform"),
     ).toBe("lark");
+    expect(document.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
+    await click('[data-testid="bot-lark-qr-manual"]');
     expect(document.querySelector('[data-testid="bot-connector-lark-app-id"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="bot-connector-lark-app-secret"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-lark-verification"]')).toBeNull();
+    await click('[data-testid="bot-lark-mode-webhook"]');
     expect(
       document.querySelector('[data-testid="bot-connector-lark-verification"]'),
     ).not.toBeNull();
@@ -11729,6 +11865,11 @@ describe("desktop Bot batch 2 UX flows", () => {
     expect(document.querySelector('[data-testid="bot-connector-apps"]')).not.toBeNull();
 
     await click('[data-testid="bot-connector-add-telegram"]');
+    expect(document.querySelector('[data-testid="bot-telegram-walkthrough"]')).not.toBeNull();
+    expect(document.body.textContent).toContain("@BotFather");
+    expect(document.body.textContent).toContain("/newbot");
+    expect(document.querySelector('[data-testid="bot-connector-token"]')).toBeNull();
+    await click('[data-testid="bot-telegram-continue"]');
     const token = document.querySelector<HTMLInputElement>('[data-testid="bot-connector-token"]');
     expect(token?.type).toBe("password");
     expect(token?.autocomplete).toBe("off");
@@ -11757,6 +11898,14 @@ describe("desktop Bot batch 2 UX flows", () => {
       document.querySelector<HTMLInputElement>('[data-testid="bot-connector-token"]')!,
       "write-only-secret-token",
     );
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-pairing-code"]')!,
+      "PAIR-1234",
+    );
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-allowed-senders"]')!,
+      "111, 222",
+    );
     await click('[data-testid="bot-connector-submit"]');
     await act(async () => {
       await drain();
@@ -11765,10 +11914,201 @@ describe("desktop Bot batch 2 UX flows", () => {
       botId: BOT_ID,
       platform: "telegram",
       accountId: "tg-2",
+      pairingCode: "PAIR-1234",
+      allowedSenderIds: ["111", "222"],
       credentials: { botToken: "write-only-secret-token" },
     });
+    expect(document.querySelector('[data-testid="bot-telegram-pairing"]')).not.toBeNull();
+    expect(document.body.textContent).toContain("Pair your Telegram account");
+    expect(document.body.textContent).toContain("PAIR-1234");
+    expect(document.body.textContent).toContain("111, 222");
+    expect(document.body.textContent).toContain("first Telegram account");
+    expect(document.body.textContent).not.toContain("write-only-secret-token");
+    await click('[data-testid="bot-telegram-done"]');
     expect(document.querySelector('[data-testid="bot-connector-add-flow"]')).toBeNull();
     expect(document.querySelector('[data-testid="bot-connector-apps"]')).not.toBeNull();
+  });
+
+  it("unifies local connectors, remote MCP templates and Custom URL in one searchable catalog", async () => {
+    const added: Array<{
+      readonly id: string;
+      readonly variables: Readonly<Record<string, string>>;
+    }> = [];
+    let customOpened = 0;
+    await mount(
+      createElement(BotAppCatalogView, {
+        accounts: [
+          connectorFixture(),
+          connectorFixture({
+            accountId: "lark-1",
+            platform: "lark",
+            displayName: "Lark Bot",
+            status: "disconnected",
+          }),
+        ],
+        busy: null,
+        scope: { kind: "environment", label: "Studio Mac" },
+        mcpAvailable: true,
+        onOpenConnector: noop,
+        onDisconnect: noop,
+        onAddCatalog: (entry, variables) => added.push({ id: entry.id, variables }),
+        onAddCustomUrl: () => {
+          customOpened += 1;
+        },
+      }),
+    );
+    const catalog = document.querySelector('[data-testid="bot-app-catalog"]');
+    expect(catalog).not.toBeNull();
+    expect(catalog?.textContent).toContain("every agent in Studio Mac gets this server");
+    expect(catalog?.textContent).toContain("shared by server name and address");
+    expect(catalog?.innerHTML).toContain("grid-cols-2");
+    expect(document.querySelector('[data-testid="bot-connector-app-telegram"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-app-lark"]')?.textContent).toContain(
+      "Disconnected",
+    );
+    expect(document.querySelectorAll('[data-testid^="bot-app-"]').length).toBeGreaterThanOrEqual(
+      29,
+    );
+    expect(document.querySelector('[data-testid="bot-connector-app-slack"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-app-discord"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-slack"]')?.textContent).toContain(
+      "Search channels and send messages",
+    );
+    expect(catalog?.textContent).not.toContain("QR");
+
+    const search = () =>
+      document.querySelector<HTMLInputElement>('input[aria-label="Search apps"]');
+    await setInputElement(search()!, "sentry");
+    expect(document.querySelector('[data-testid="bot-app-sentry"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-datadog"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-app-telegram"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-custom-url"]')).toBeNull();
+    await setInputElement(search()!, "custom url");
+    expect(document.querySelector('[data-testid="bot-app-custom-url"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-sentry"]')).toBeNull();
+    await setInputElement(search()!, "");
+
+    const categoryButton = (label: string) =>
+      [...(catalog?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
+        (button) => button.textContent?.trim() === label,
+      );
+    await act(async () => {
+      categoryButton("Chat connectors")?.click();
+    });
+    expect(document.querySelector('[data-testid="bot-connector-app-telegram"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-sentry"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-custom-url"]')).toBeNull();
+    await act(async () => {
+      categoryButton("All")?.click();
+    });
+
+    const datadog = document.querySelector<HTMLElement>('[data-testid="bot-app-datadog"]')!;
+    const datadogSetup = [...datadog.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Set up",
+    );
+    await act(async () => {
+      datadogSetup?.click();
+    });
+    expect(datadog.textContent).toContain("Datadog site");
+    expect(datadog.textContent).toContain("https://mcp.datadoghq.com/v1/mcp");
+    const datadogContinue = [...datadog.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Continue",
+    );
+    await act(async () => {
+      datadogContinue?.click();
+    });
+    expect(added.at(-1)).toEqual({ id: "datadog", variables: { site: "datadoghq.com" } });
+    expect(datadog.querySelector('input[type="password"]')).toBeNull();
+
+    const github = document.querySelector<HTMLElement>('[data-testid="bot-app-github"]')!;
+    expect(github.textContent).toContain("Access token");
+    expect(github.textContent).toContain("stays write-only");
+    const githubAdd = [...github.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Add",
+    );
+    await act(async () => {
+      githubAdd?.click();
+    });
+    expect(added.at(-1)).toEqual({ id: "github", variables: {} });
+
+    await setInputElement(search()!, "custom url");
+    const customCard = document.querySelector<HTMLElement>('[data-testid="bot-app-custom-url"]')!;
+    const customSetUp = [...customCard.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Set up",
+    );
+    await act(async () => {
+      customSetUp?.click();
+    });
+    expect(customOpened).toBe(1);
+  });
+
+  it("passes the Bot's environment scope to the native MCP server dialog", async () => {
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        connectorsList: async () => ({ ok: true, value: { accounts: [] } }),
+      }),
+    );
+    seedSelectedBot();
+    useBotsStore.setState({
+      machines: [
+        {
+          environmentId: ENVIRONMENT_ID,
+          label: "Studio Mac",
+          connected: true,
+          machine: "mac-mini",
+        },
+      ],
+    });
+    const base = useBotsStore.getState().controller;
+    useBotsStore.setState({
+      controller: {
+        ...base,
+        selectedBotId: BOT_ID,
+        selectedBot: botRecord(),
+        shell: { ...base.shell, bots: [botSummary()] },
+      },
+    });
+    const LiveConnectors = () => {
+      const controller = useBotsStore((state) => state.controller);
+      return createElement(ConnectorsPanel, { controller, botId: BOT_ID });
+    };
+    await mount(
+      createElement(
+        Fragment,
+        null,
+        createElement(LiveConnectors),
+        createElement(ConfirmDialogHost),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    expect(document.body.textContent).toContain(
+      "Environment scope: every agent in Studio Mac gets this server.",
+    );
+    expect(document.body.textContent).toContain("shared by server name and address");
+    expect(document.querySelector('[data-testid="bot-app-vercel"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-app-slack"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-app-discord"]')).not.toBeNull();
+    expect(document.body.textContent).not.toContain("Scan QR");
+    expect(document.querySelector('[data-testid="bot-pr-watches"]')).toBeNull();
+
+    const linear = document.querySelector<HTMLElement>('[data-testid="bot-app-linear"]')!;
+    const linearAdd = [...linear.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Add",
+    );
+    await act(async () => {
+      linearAdd?.click();
+      await drain();
+    });
+    const dialog = document.querySelector('[data-slot="dialog-popup"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain("Add an MCP server");
+    expect(dialog?.textContent).toContain("Every agent in this environment gets it.");
+    expect(dialog?.textContent).toContain("shared by server name and address");
+    const dialogInputs = [...(dialog?.querySelectorAll<HTMLInputElement>("input") ?? [])];
+    expect(dialogInputs.some((input) => input.value === "linear")).toBe(true);
+    expect(dialogInputs.some((input) => input.value === "https://mcp.linear.app/mcp")).toBe(true);
   });
 
   it("creates a Bot once when first-chat preparation fails and retries only the chat", async () => {
@@ -11816,5 +12156,822 @@ describe("desktop Bot batch 2 UX flows", () => {
     expect(retry.ok).toBe(true);
     expect(createCalls).toBe(1);
     expect(openCalls).toBe(2);
+  });
+
+  it("wires Lark QR start, poll and cancel to the selected environment and cancels on scope change", async () => {
+    const calls: Array<{ readonly method: string; readonly env: string; readonly input: unknown }> =
+      [];
+    let pollStatus: "pending" | "pending_enable" = "pending";
+    const qrAccount = connectorFixture({
+      accountId: "lark-qr",
+      platform: "lark",
+      externalAccountId: "cli_qr_1",
+      displayName: "QR Lark",
+      status: "paired",
+      lark: {
+        region: "feishu",
+        connectionMode: "long_connection",
+        wsState: "disconnected",
+        appEnabled: false,
+        groupMsgStatus: "pending_admin",
+        botName: "QR Lark",
+      },
+    });
+    setBotRpcInvokerFactoryForTest((environmentId) =>
+      mockInvoker({
+        workspaceGet: async () => ({
+          ok: true,
+          value: workspaceSnapshotFixture({ connectors: [] }),
+        }),
+        connectorsLarkStartQr: async (input) => {
+          calls.push({ method: "start", env: String(environmentId), input });
+          return {
+            ok: true,
+            value: {
+              sessionId: "session-1",
+              verificationUriComplete:
+                "https://accounts.feishu.cn/oauth/v1/app/registration?user_code=ABCD-EFGH",
+              intervalSec: 1,
+              expiresAt: 1_700_000_060_000,
+              expiresInSec: 60,
+              region: input.region,
+            },
+          };
+        },
+        connectorsLarkPollQr: async (input) => {
+          calls.push({ method: "poll", env: String(environmentId), input });
+          return pollStatus === "pending"
+            ? {
+                ok: true,
+                value: { status: "pending", region: "feishu", nextIntervalSec: 1 },
+              }
+            : {
+                ok: true,
+                value: { status: "pending_enable", account: qrAccount },
+              };
+        },
+        connectorsLarkCancelQr: async (input) => {
+          calls.push({ method: "cancel", env: String(environmentId), input });
+          return { ok: true, value: { cancelled: true } };
+        },
+      }),
+    );
+    seedSelectedBot();
+    const started = await useBotsStore.getState().startLarkQr({
+      botId: BOT_ID,
+      region: "lark",
+      accountId: "lark-1",
+      displayName: "Team bot",
+      botName: "Alpha",
+      botDesc: "Ask Alpha",
+    });
+    expect(started).toMatchObject({ ok: true, value: { sessionId: "session-1", region: "lark" } });
+    expect(calls[0]).toEqual({
+      method: "start",
+      env: String(ENVIRONMENT_ID),
+      input: {
+        botId: BOT_ID,
+        region: "lark",
+        accountId: "lark-1",
+        displayName: "Team bot",
+        botName: "Alpha",
+        botDesc: "Ask Alpha",
+      },
+    });
+    const pending = await useBotsStore.getState().pollLarkQr({ sessionId: "session-1" });
+    expect(pending).toMatchObject({ ok: true, value: { status: "pending" } });
+    pollStatus = "pending_enable";
+    const settled = await useBotsStore.getState().pollLarkQr({ sessionId: "session-1" });
+    expect(settled).toMatchObject({ ok: true, value: { status: "pending_enable" } });
+    expect(useBotsStore.getState().controller.connectors).toContainEqual(
+      expect.objectContaining({ accountId: "lark-qr", status: "paired" }),
+    );
+
+    // A scope change cancels the QR registration on the environment that owns it.
+    const restarted = await useBotsStore.getState().startLarkQr({
+      botId: BOT_ID,
+      region: "feishu",
+      botName: "Alpha",
+    });
+    expect(restarted).toMatchObject({ ok: true });
+    await useBotsStore.getState().selectBot(OTHER_BOT_ID);
+    expect(calls).toContainEqual({
+      method: "cancel",
+      env: String(ENVIRONMENT_ID),
+      input: { sessionId: "session-1" },
+    });
+    // A late cancel from the dismissed QR surface is answered locally without a second RPC.
+    const cancelCount = calls.filter((call) => call.method === "cancel").length;
+    const lateCancel = await useBotsStore.getState().cancelLarkQr({ sessionId: "session-1" });
+    expect(lateCancel).toEqual({ ok: true, value: { cancelled: false } });
+    expect(calls.filter((call) => call.method === "cancel")).toHaveLength(cancelCount);
+
+    // Capability loss wakes the same cancellation path.
+    seedSelectedBot();
+    const onCapableHost = await useBotsStore.getState().startLarkQr({
+      botId: BOT_ID,
+      region: "feishu",
+      botName: "Alpha",
+    });
+    expect(onCapableHost).toMatchObject({ ok: true });
+    useBotsStore.getState().setBotCapableEnvironments([]);
+    expect(calls.filter((call) => call.method === "cancel")).toHaveLength(cancelCount + 1);
+  });
+
+  it("opens Lark QR by default and sends manual long-connection or legacy webhook payloads", async () => {
+    const connectInputs: unknown[] = [];
+    const startInputs: unknown[] = [];
+    const cancelInputs: unknown[] = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        workspaceGet: async () => ({
+          ok: true,
+          value: workspaceSnapshotFixture({ connectors: [] }),
+        }),
+        connectorsList: async () => ({ ok: true, value: { accounts: [] } }),
+        connectorsLarkStartQr: async (input) => {
+          startInputs.push(input);
+          return {
+            ok: true,
+            value: {
+              sessionId: "session-ui",
+              verificationUriComplete:
+                "https://accounts.feishu.cn/oauth/v1/app/registration?user_code=ABCD-EFGH",
+              intervalSec: 1,
+              expiresAt: 1_700_000_060_000,
+              expiresInSec: 60,
+              region: input.region,
+            },
+          };
+        },
+        connectorsLarkPollQr: async () => ({
+          ok: true,
+          value: { status: "pending", region: "feishu", nextIntervalSec: 1 },
+        }),
+        connectorsLarkCancelQr: async (input) => {
+          cancelInputs.push(input);
+          return { ok: true, value: { cancelled: true } };
+        },
+        connectorsConnect: async (input) => {
+          connectInputs.push(input);
+          return {
+            ok: true,
+            value: {
+              account: connectorFixture({
+                accountId: input.accountId,
+                platform: "lark",
+                externalAccountId: "cli_lark",
+              }),
+            },
+          };
+        },
+      }),
+    );
+    seedSelectedBot();
+    const base = useBotsStore.getState().controller;
+    useBotsStore.setState({
+      controller: {
+        ...base,
+        selectedBotId: BOT_ID,
+        selectedBot: botRecord(),
+        shell: { ...base.shell, bots: [botSummary()] },
+        connectors: [],
+      },
+    });
+    const LiveConnectors = () => {
+      const controller = useBotsStore((state) => state.controller);
+      return createElement(ConnectorsPanel, { controller, botId: BOT_ID });
+    };
+    await mount(
+      createElement(
+        Fragment,
+        null,
+        createElement(LiveConnectors),
+        createElement(ConfirmDialogHost),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+
+    await click('[data-testid="bot-connector-add-lark"]');
+    expect(document.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
+    await click('[data-testid="bot-lark-qr-start"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(startInputs[0]).toEqual({ botId: BOT_ID, region: "feishu", botName: "Alpha" });
+    expect(document.querySelector('[data-testid="bot-lark-qr-waiting"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-lark-qr-open"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-lark-qr-copy"]')).not.toBeNull();
+    await click('[data-testid="bot-lark-qr-manual"]');
+    expect(cancelInputs[0]).toEqual({ sessionId: "session-ui" });
+
+    // Manual long connection: region + app credentials, no legacy verification token.
+    expect(document.querySelector('[data-testid="bot-connector-lark-verification"]')).toBeNull();
+    await click('[data-testid="bot-lark-region-lark"]');
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-account-id"]')!,
+      "lark-long",
+    );
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-lark-app-id"]')!,
+      "cli_lark_123",
+    );
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-lark-app-secret"]')!,
+      "lark-app-secret",
+    );
+    await click('[data-testid="bot-connector-submit"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(connectInputs[0]).toEqual({
+      botId: BOT_ID,
+      platform: "lark",
+      accountId: "lark-long",
+      region: "lark",
+      connectionMode: "long_connection",
+      credentials: { appId: "cli_lark_123", appSecret: "lark-app-secret" },
+    });
+    expect(document.querySelector('[data-testid="bot-connector-add-flow"]')).toBeNull();
+
+    // Legacy webhook retains verification token + signing secret and the webhook URL.
+    await click('[data-testid="bot-connector-add-lark"]');
+    await click('[data-testid="bot-lark-qr-manual"]');
+    await click('[data-testid="bot-lark-mode-webhook"]');
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-account-id"]')!,
+      "lark-hook",
+    );
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-lark-app-id"]')!,
+      "cli_hook_123",
+    );
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-lark-app-secret"]')!,
+      "hook-secret",
+    );
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-lark-verification"]')!,
+      "verify-token",
+    );
+    await act(async () => {
+      document.querySelector<HTMLDetailsElement>('[data-testid="bot-connector-advanced"]')!.open =
+        true;
+    });
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-lark-signing"]')!,
+      "signing-secret",
+    );
+    expect(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-connector-webhook-hint"]')?.value,
+    ).toContain("/bot-connectors/lark/webhook/lark-hook");
+    await click('[data-testid="bot-connector-submit"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(connectInputs[1]).toEqual({
+      botId: BOT_ID,
+      platform: "lark",
+      accountId: "lark-hook",
+      region: "feishu",
+      connectionMode: "webhook",
+      credentials: {
+        appId: "cli_hook_123",
+        appSecret: "hook-secret",
+        verificationToken: "verify-token",
+        signingSecret: "signing-secret",
+      },
+    });
+  });
+
+  it("falls back to legacy manual Lark webhook setup when QR is unknown on an older host", async () => {
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        workspaceGet: async () => ({
+          ok: true,
+          value: workspaceSnapshotFixture({ connectors: [] }),
+        }),
+        connectorsList: async () => ({ ok: true, value: { accounts: [] } }),
+        connectorsLarkStartQr: async () => ({
+          ok: false,
+          error: { kind: "unknown", message: "Unknown method: bots.connectors.lark.startQr" },
+        }),
+      }),
+    );
+    seedSelectedBot();
+    const base = useBotsStore.getState().controller;
+    useBotsStore.setState({
+      controller: {
+        ...base,
+        selectedBotId: BOT_ID,
+        selectedBot: botRecord(),
+        shell: { ...base.shell, bots: [botSummary()] },
+        connectors: [],
+      },
+    });
+    const LiveConnectors = () => {
+      const controller = useBotsStore((state) => state.controller);
+      return createElement(ConnectorsPanel, { controller, botId: BOT_ID });
+    };
+    await mount(
+      createElement(
+        Fragment,
+        null,
+        createElement(LiveConnectors),
+        createElement(ConfirmDialogHost),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    await click('[data-testid="bot-connector-add-lark"]');
+    await click('[data-testid="bot-lark-qr-start"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(document.querySelector('[data-testid="bot-lark-qr-error"]')).not.toBeNull();
+    await click('[data-testid="bot-lark-qr-manual"]');
+    expect(
+      document.querySelector('[data-testid="bot-connector-lark-verification"]'),
+    ).not.toBeNull();
+  });
+
+  it("presents pending Lark approval, live runtime state and Slack/Discord status without false connected labels", () => {
+    const larkBase = connectorFixture({ platform: "lark", accountId: "lark-1" });
+    expect(
+      botConnectorAccountPresentation({
+        ...larkBase,
+        lark: {
+          region: "feishu",
+          connectionMode: "long_connection",
+          wsState: "connected",
+          appEnabled: false,
+          groupMsgStatus: "pending_admin",
+        },
+      }),
+    ).toMatchObject({ kind: "pending_enable", label: "Needs enable", connected: false });
+    expect(
+      botConnectorAccountPresentation({
+        ...larkBase,
+        lark: {
+          region: "lark",
+          connectionMode: "long_connection",
+          wsState: "failed",
+          wsFailureReason: "auth_error",
+          appEnabled: true,
+          groupMsgStatus: "pending_admin",
+        },
+      }),
+    ).toMatchObject({ kind: "pending_admin", label: "Needs admin approval", connected: false });
+    const failedLark = botConnectorAccountPresentation({
+      ...larkBase,
+      lark: {
+        region: "feishu",
+        connectionMode: "long_connection",
+        wsState: "failed",
+        wsFailureReason: "auth_error",
+        appEnabled: true,
+        groupMsgStatus: "active",
+        canSendReplies: true,
+      },
+      config: { allowedSenderIds: ["ou_1"] },
+    });
+    expect(failedLark).toMatchObject({
+      kind: "failed",
+      label: "Needs attention",
+      connected: false,
+    });
+    expect(failedLark.details.join(" ")).toContain("Feishu · Long connection");
+    expect(failedLark.details.join(" ")).toContain("Live connection: Failed");
+    expect(failedLark.details.join(" ")).toContain("Sign-in failed");
+    expect(failedLark.details.join(" ")).toContain("Allowed senders: ou_1");
+    expect(
+      botConnectorAccountPresentation({
+        ...larkBase,
+        lark: {
+          region: "feishu",
+          connectionMode: "long_connection",
+          wsState: "connected",
+          appEnabled: true,
+          groupMsgStatus: "active",
+          canSendReplies: true,
+        },
+      }),
+    ).toMatchObject({ kind: "connected", label: "Connected", connected: true });
+    expect(
+      botConnectorAccountPresentation({
+        ...larkBase,
+        lark: {
+          region: "feishu",
+          connectionMode: "webhook",
+          wsState: "disconnected",
+        },
+        status: "configured",
+      }),
+    ).toMatchObject({ kind: "configured", label: "Configured", connected: false });
+
+    const slack = botConnectorAccountPresentation({
+      ...connectorFixture({ platform: "slack", accountId: "slack-1" }),
+      config: {
+        ownerExternalId: "UOWNER",
+        allowedSenderIds: ["U1"],
+        allowedChannelIds: ["C1"],
+      },
+      slack: {
+        state: "reconnecting",
+        reconnectAttempts: 3,
+        nextRetryDelayMs: 2_000,
+        lastError: "socket closed",
+        lastDisconnectReason: "network",
+        appTokenConfigured: true,
+        botTokenConfigured: true,
+      },
+    });
+    expect(slack).toMatchObject({ kind: "reconnecting", label: "Reconnecting", connected: false });
+    expect(slack.details.join(" ")).toContain("Reconnect attempts: 3");
+    expect(slack.details.join(" ")).toContain("Next retry in 2s");
+    expect(slack.details.join(" ")).toContain("Last error: socket closed");
+    expect(slack.details.join(" ")).toContain("Owner paired: UOWNER");
+    expect(slack.details.join(" ")).toContain("Allowed channels: C1");
+    const discord = botConnectorAccountPresentation({
+      ...connectorFixture({ platform: "discord", accountId: "discord-1" }),
+      config: {
+        allowedGuildIds: ["G1"],
+        allowedChannelIds: ["C1"],
+        allowDirectMessages: false,
+      },
+      discord: {
+        state: "connected",
+        reconnectAttempts: 0,
+        hasSession: true,
+        resumeAvailable: true,
+        botUserId: "BOTUSER",
+        botTokenConfigured: true,
+      },
+    });
+    expect(discord).toMatchObject({ kind: "connected", label: "Connected", connected: true });
+    expect(discord.details.join(" ")).toContain("Allowed guilds: G1");
+    expect(discord.details.join(" ")).toContain("Direct messages disabled");
+    expect(discord.details.join(" ")).toContain("Session resumable");
+    // Older hosts omit runtime metadata: Slack/Discord are never treated as connected from a
+    // bare paired status, while legacy Lark webhook accounts keep their fallback.
+    expect(
+      botConnectorAccountPresentation({
+        ...connectorFixture({ platform: "slack", accountId: "old-slack" }),
+        status: "paired",
+      }),
+    ).toMatchObject({ kind: "unavailable", connected: false });
+    expect(
+      botConnectorAccountPresentation({
+        ...connectorFixture({ platform: "discord", accountId: "old-discord" }),
+        status: "paired",
+      }),
+    ).toMatchObject({ kind: "unavailable", connected: false });
+    expect(
+      botConnectorAccountPresentation({
+        ...connectorFixture({ platform: "lark", accountId: "old-lark" }),
+        status: "paired",
+      }),
+    ).toMatchObject({ kind: "connected", connected: true });
+    const html = renderToStaticMarkup(
+      createElement(BotAppCatalogView, {
+        accounts: [
+          {
+            ...larkBase,
+            accountId: "lark-pending",
+            lark: {
+              region: "feishu",
+              connectionMode: "long_connection",
+              wsState: "connected",
+              appEnabled: false,
+              groupMsgStatus: "pending_admin",
+            },
+          },
+          {
+            ...connectorFixture({ platform: "slack", accountId: "slack-retry" }),
+            slack: {
+              state: "reconnecting",
+              reconnectAttempts: 2,
+              nextRetryDelayMs: 4_000,
+              lastError: "socket closed",
+              appTokenConfigured: true,
+              botTokenConfigured: true,
+            },
+          },
+        ],
+        busy: null,
+        scope: { kind: "environment", label: "Studio Mac" },
+        mcpAvailable: false,
+        onOpenConnector: noop,
+        onDisconnect: noop,
+        onAddCatalog: noop,
+        onAddCustomUrl: noop,
+      }),
+    );
+    expect(html).toContain("Needs enable");
+    expect(html).toContain("Reconnecting");
+    expect(html).toContain("Reconnect attempts: 2");
+    expect(html).not.toContain("1 connected");
+  });
+
+  it("adds guided Slack Socket Mode and Discord Gateway setup with write-only secrets cleared on discard", async () => {
+    const connectInputs: unknown[] = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        workspaceGet: async () => ({
+          ok: true,
+          value: workspaceSnapshotFixture({ connectors: [] }),
+        }),
+        connectorsList: async () => ({ ok: true, value: { accounts: [] } }),
+        connectorsConnect: async (input) => {
+          connectInputs.push(input);
+          return {
+            ok: true,
+            value: {
+              account: connectorFixture({
+                accountId: input.accountId,
+                platform: input.platform,
+                externalAccountId: input.accountId,
+              }),
+            },
+          };
+        },
+      }),
+    );
+    seedSelectedBot();
+    const base = useBotsStore.getState().controller;
+    useBotsStore.setState({
+      controller: {
+        ...base,
+        selectedBotId: BOT_ID,
+        selectedBot: botRecord(),
+        shell: { ...base.shell, bots: [botSummary()] },
+        connectors: [],
+      },
+    });
+    const LiveConnectors = () => {
+      const controller = useBotsStore((state) => state.controller);
+      return createElement(ConnectorsPanel, { controller, botId: BOT_ID });
+    };
+    const panelRoot = await mount(
+      createElement(
+        Fragment,
+        null,
+        createElement(LiveConnectors),
+        createElement(ConfirmDialogHost),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    const catalog = panelRoot.querySelector('[data-testid="bot-app-catalog"]');
+    expect(catalog?.textContent).toContain("Slack Socket Mode");
+    expect(catalog?.textContent).toContain("Discord Gateway");
+    expect(panelRoot.querySelector('[data-testid="bot-app-slack"]')?.textContent).toContain(
+      "Search channels and send messages",
+    );
+
+    await click('[data-testid="bot-connector-add-slack"]');
+    const slackSetup = panelRoot.querySelector('[data-testid="bot-slack-setup"]');
+    expect(slackSetup?.textContent).toContain("connections:write");
+    expect(slackSetup?.textContent).toContain("app_mentions:read");
+    expect(slackSetup?.textContent).toContain("message.im");
+    expect(slackSetup?.textContent).toContain("separate from the remote Slack MCP app");
+    await setInputElement(
+      panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-account-id"]')!,
+      " slack-local ",
+    );
+    await setInputElement(
+      panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-slack-app-token"]')!,
+      "xapp-write-only",
+    );
+    await setInputElement(
+      panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-slack-bot-token"]')!,
+      "xoxb-write-only",
+    );
+    await click('[data-testid="bot-connector-submit"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(connectInputs[0]).toEqual({
+      botId: BOT_ID,
+      platform: "slack",
+      accountId: "slack-local",
+      credentials: { appToken: "xapp-write-only", botToken: "xoxb-write-only" },
+    });
+    expect(panelRoot.textContent).not.toContain("xapp-write-only");
+    expect(panelRoot.querySelector('[data-testid="bot-connector-add-flow"]')).toBeNull();
+
+    // Confirmed discard wipes a retyped Slack app token from memory.
+    await click('[data-testid="bot-connector-add-slack"]');
+    await setInputElement(
+      panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-slack-app-token"]')!,
+      "xapp-discard-secret",
+    );
+    await click('[data-testid="bot-connector-back"]');
+    await clickDialogButton("Confirm");
+    await click('[data-testid="bot-connector-add-slack"]');
+    expect(
+      panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-slack-app-token"]')
+        ?.value,
+    ).toBe("");
+    await click('[data-testid="bot-connector-back"]');
+
+    await click('[data-testid="bot-connector-add-discord"]');
+    const discordSetup = panelRoot.querySelector('[data-testid="bot-discord-setup"]');
+    expect(discordSetup?.textContent).toContain("Message Content Intent");
+    expect(discordSetup?.textContent).toContain("GUILDS");
+    expect(discordSetup?.textContent).toContain("Send Messages in Threads");
+    await setInputElement(
+      panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-account-id"]')!,
+      "discord-local",
+    );
+    await setInputElement(
+      panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-discord-bot-token"]')!,
+      "discord-write-only",
+    );
+    await click('[data-testid="bot-connector-submit"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(connectInputs[1]).toEqual({
+      botId: BOT_ID,
+      platform: "discord",
+      accountId: "discord-local",
+      credentials: { botToken: "discord-write-only" },
+    });
+    expect(panelRoot.textContent).not.toContain("discord-write-only");
+  });
+
+  it("validates Telegram tokens, requires explicit webhook deletion opt-in and supports old-host fallback", async () => {
+    const connectInputs: unknown[] = [];
+    const setupInputs: unknown[] = [];
+    let setupBehavior: "conflict" | "ready" = "conflict";
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        workspaceGet: async () => ({
+          ok: true,
+          value: workspaceSnapshotFixture({ connectors: [] }),
+        }),
+        connectorsList: async () => ({ ok: true, value: { accounts: [] } }),
+        connectorsTelegramSetup: async (input) => {
+          setupInputs.push(input);
+          if (input.deleteExistingWebhook === true) setupBehavior = "ready";
+          return setupBehavior === "conflict"
+            ? {
+                ok: true,
+                value: {
+                  status: "webhook_conflict",
+                  bot: { id: "42", username: "my_telegram_bot", firstName: "My Bot" },
+                  webhookUrl: "https://old.example.test/hook",
+                },
+              }
+            : {
+                ok: true,
+                value: {
+                  status: "ready",
+                  bot: { id: "42", username: "my_telegram_bot", firstName: "My Bot" },
+                  webhook: { url: "" },
+                  deletedExistingWebhook: input.deleteExistingWebhook === true,
+                },
+              };
+        },
+        connectorsConnect: async (input) => {
+          connectInputs.push(input);
+          return {
+            ok: true,
+            value: {
+              account: connectorFixture({
+                accountId: input.accountId,
+                platform: "telegram",
+                externalAccountId: input.accountId,
+              }),
+            },
+          };
+        },
+      }),
+    );
+    seedSelectedBot();
+    const base = useBotsStore.getState().controller;
+    useBotsStore.setState({
+      controller: {
+        ...base,
+        selectedBotId: BOT_ID,
+        selectedBot: botRecord(),
+        shell: { ...base.shell, bots: [botSummary()] },
+        connectors: [],
+      },
+    });
+    const LiveConnectors = () => {
+      const controller = useBotsStore((state) => state.controller);
+      return createElement(ConnectorsPanel, { controller, botId: BOT_ID });
+    };
+    const panelRoot = await mount(
+      createElement(
+        Fragment,
+        null,
+        createElement(LiveConnectors),
+        createElement(ConfirmDialogHost),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    await click('[data-testid="bot-connector-add-telegram"]');
+    await click('[data-testid="bot-telegram-continue"]');
+    await setInputElement(
+      panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-account-id"]')!,
+      "tg-validate",
+    );
+    await setInputElement(
+      panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-token"]')!,
+      "telegram-write-only-token",
+    );
+    await click('[data-testid="bot-connector-submit"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(setupInputs[0]).toEqual({ botToken: "telegram-write-only-token" });
+    expect(connectInputs).toHaveLength(0);
+    expect(panelRoot.textContent).toContain("https://old.example.test/hook");
+    const deleteButton = panelRoot.querySelector<HTMLButtonElement>(
+      '[data-testid="bot-telegram-delete-webhook"]',
+    )!;
+    expect(deleteButton.disabled).toBe(true);
+    await click('[data-testid="bot-telegram-webhook-optin"]');
+    await click('[data-testid="bot-telegram-delete-webhook"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(setupInputs[1]).toEqual({
+      botToken: "telegram-write-only-token",
+      deleteExistingWebhook: true,
+    });
+    expect(connectInputs[0]).toMatchObject({
+      botId: BOT_ID,
+      platform: "telegram",
+      accountId: "tg-validate",
+      credentials: { botToken: "telegram-write-only-token" },
+    });
+    expect(panelRoot.querySelector('[data-testid="bot-telegram-pairing"]')).not.toBeNull();
+    await click('[data-testid="bot-telegram-done"]');
+
+    // Old host without the setup RPC falls back to the normal connect path, never deleting a webhook.
+    await click('[data-testid="bot-connector-add-telegram"]');
+    await click('[data-testid="bot-telegram-continue"]');
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        workspaceGet: async () => ({
+          ok: true,
+          value: workspaceSnapshotFixture({ connectors: [] }),
+        }),
+        connectorsList: async () => ({ ok: true, value: { accounts: [] } }),
+        connectorsTelegramSetup: async () => ({
+          ok: false,
+          error: { kind: "unknown", message: "Unknown method: bots.connectors.telegram.setup" },
+        }),
+        connectorsConnect: async (input) => {
+          connectInputs.push(input);
+          return {
+            ok: true,
+            value: {
+              account: connectorFixture({
+                accountId: input.accountId,
+                platform: "telegram",
+                externalAccountId: input.accountId,
+              }),
+            },
+          };
+        },
+      }),
+    );
+    await setInputElement(
+      panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-account-id"]')!,
+      "tg-old-host",
+    );
+    await setInputElement(
+      panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-token"]')!,
+      "old-host-token",
+    );
+    await click('[data-testid="bot-connector-submit"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(connectInputs).toHaveLength(1);
+    expect(
+      panelRoot.querySelector('[data-testid="bot-telegram-validation-unavailable"]'),
+    ).not.toBeNull();
+    await click('[data-testid="bot-telegram-connect-without-validation"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(connectInputs[1]).toMatchObject({
+      botId: BOT_ID,
+      platform: "telegram",
+      accountId: "tg-old-host",
+      credentials: { botToken: "old-host-token" },
+    });
   });
 });

@@ -1,12 +1,12 @@
 /**
- * Local connector contracts for Telegram and Feishu / Lark.
+ * Local connector contracts for Telegram, Feishu / Lark, Slack and Discord.
  *
  * Reference model: Orca local connector bot contracts at commit fd496e64a (MIT);
  * adapted here to Effect Schema and a pure, snapshot-friendly ledger.
  */
 import * as Schema from "effect/Schema";
 
-export const ConnectorPlatform = Schema.Literals(["telegram", "lark"]);
+export const ConnectorPlatform = Schema.Literals(["telegram", "lark", "slack", "discord"]);
 export type ConnectorPlatform = typeof ConnectorPlatform.Type;
 
 export const ConnectorSender = Schema.Struct({

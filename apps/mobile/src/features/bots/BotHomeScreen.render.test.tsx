@@ -41,6 +41,9 @@ const mocks = vi.hoisted(() => ({
   navigations: [] as Array<{ readonly name: string; readonly params: unknown }>,
   preventRemove: { prevented: false },
   turnItemsByThreadKey: {} as Record<string, ReadonlyArray<unknown>>,
+  catalogOptions: null as unknown,
+  catalogFormOpens: [] as Array<unknown>,
+  customUrlOpens: 0,
 }));
 
 vi.mock("react-native", async () => {
@@ -322,7 +325,26 @@ vi.mock("../../components/ui/Button", async () => {
 vi.mock("../../components/ui/Chip", async () => {
   const React = await import("react");
   return {
-    Chip: ({ label }: { readonly label: string }) => React.createElement("span", null, label),
+    Chip: (props: {
+      readonly label: string;
+      readonly accessibilityLabel?: string;
+      readonly selected?: boolean;
+      readonly disabled?: boolean;
+      readonly onPress?: () => void;
+    }) =>
+      props.onPress === undefined
+        ? React.createElement("span", null, props.label)
+        : React.createElement(
+            "button",
+            {
+              type: "button",
+              "aria-label": props.accessibilityLabel ?? props.label,
+              "aria-pressed": props.selected ? "true" : "false",
+              disabled: props.disabled,
+              onClick: props.onPress,
+            },
+            props.label,
+          ),
   };
 });
 
@@ -419,6 +441,32 @@ vi.mock("../../state/session", () => ({
   useEnvironmentScopeDenied: () => false,
   readEnvironmentScope: () => mocks.canOperate,
   usePreparedConnection: () => mocks.preparedConnection,
+}));
+
+vi.mock("../settings/McpCatalogSheet", () => ({
+  useMcpServerCatalogSheet: (options: { readonly onFormOpenChange?: (open: boolean) => void }) => {
+    mocks.catalogOptions = options;
+    return {
+      openCatalog: () => {},
+      openForm: (prefill: unknown) => {
+        mocks.catalogFormOpens.push(prefill);
+        options.onFormOpenChange?.(true);
+      },
+      openCustomUrl: () => {
+        mocks.customUrlOpens += 1;
+        options.onFormOpenChange?.(true);
+      },
+      sheet: null,
+    };
+  },
+}));
+
+vi.mock("../settings/SettingsToolsRouteScreen", () => ({
+  useAddedServerSignIn: () => ({
+    added: () => {},
+    start: () => {},
+    sheet: null,
+  }),
 }));
 
 vi.mock("../../state/entities", () => ({
@@ -581,6 +629,10 @@ function botHomeFixture(overrides: Record<string, unknown> = {}) {
     comments: {},
     connectConnector: asyncNoop,
     connectorAccounts: [],
+    startLarkQr: asyncNoop,
+    pollLarkQr: asyncNoop,
+    cancelLarkQr: asyncNoop,
+    setupTelegramBot: undefined,
     coordinatorStatus: null,
     createBackup: asyncNoop,
     createGroup: asyncNoop,
@@ -707,6 +759,9 @@ function configureBotHomeMocks(input: {
   mocks.navigations = [];
   mocks.preventRemove.prevented = false;
   mocks.turnItemsByThreadKey = {};
+  mocks.catalogOptions = null;
+  mocks.catalogFormOpens = [];
+  mocks.customUrlOpens = 0;
   mocks.home = botHomeFixture({
     homeWriteIntents: input.intents ?? [],
     closedHomeWriteIntents: input.closedIntents ?? [],
@@ -1695,17 +1750,95 @@ describe("mobile Bot Home coordinator and turn activity wiring", () => {
 });
 
 describe("mobile Bot connectors and GitHub PR watch placement", () => {
-  it("renders only Telegram and Lark connectors without a pseudo GitHub app", async () => {
+  it("renders the unified Add app catalog with local connectors, remote templates and Custom URL", async () => {
     configureBotHomeMocks({ canOperate: true });
     const mounted = await mountBotSection("connectors");
     try {
       expect(mounted.host.textContent).toContain("Connectors");
+      expect(mounted.host.textContent).toContain("Add app");
+      expect(mounted.host.textContent).toContain(
+        "Environment scope: every agent in Studio Mac gets this server.",
+      );
+      expect(mounted.host.textContent).toContain("shared by server name and address");
       expect(mounted.host.querySelector('[aria-label="Telegram"]')).not.toBeNull();
       expect(mounted.host.querySelector('[aria-label="Lark"]')).not.toBeNull();
-      expect(mounted.host.querySelector('[aria-label="GitHub"]')).toBeNull();
+      expect(mounted.host.querySelector('[aria-label="GitHub"]')).not.toBeNull();
+      expect(mounted.host.querySelector('[data-testid="bot-app-vercel"]')).not.toBeNull();
+      expect(mounted.host.querySelector('[data-testid="bot-app-custom-url"]')).not.toBeNull();
+      expect(mounted.host.querySelector('[data-testid="bot-connector-app-slack"]')).not.toBeNull();
+      expect(
+        mounted.host.querySelector('[data-testid="bot-connector-app-discord"]'),
+      ).not.toBeNull();
+      expect(mounted.host.textContent).toContain("Slack Socket Mode");
+      expect(mounted.host.textContent).toContain("Discord Gateway");
+      expect(mounted.host.querySelector('[data-testid="bot-app-slack"]')).not.toBeNull();
+      expect(mounted.host.textContent).toContain("Chat connectors");
+      expect(mounted.host.textContent).toContain("Coding");
       expect(mounted.host.textContent).not.toContain("GitHub PR Watch");
       expect(mounted.host.textContent).not.toContain("PR watch");
+      expect(mounted.host.textContent).not.toContain("QR");
+      expect(mounted.host.querySelector('input[aria-label="Telegram bot token"]')).toBeNull();
+      await clickElement(mounted.host.querySelector('[aria-label="Telegram"]'));
+      expect(mounted.host.querySelector('[data-testid="bot-telegram-walkthrough"]')).not.toBeNull();
+      expect(mounted.host.textContent).toContain("@BotFather");
+      expect(mounted.host.textContent).toContain("/newbot");
+      expect(mounted.host.querySelector('input[aria-label="Telegram bot token"]')).toBeNull();
+      await clickElement(buttonsWithText(mounted.host, "I have the token")[0]);
       expect(mounted.host.querySelector('input[aria-label="Telegram bot token"]')).not.toBeNull();
+      await clickElement(mounted.host.querySelector('[aria-label="All apps"]'));
+      await clickElement(mounted.host.querySelector('[aria-label="Lark"]'));
+      expect(mounted.host.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
+      expect(mounted.host.textContent).toContain("Set up Feishu or Lark");
+      expect(mounted.host.querySelector('input[aria-label="Lark App ID"]')).toBeNull();
+      expect(mounted.host.querySelector('[data-testid="bot-app-catalog"]')).toBeNull();
+      await clickElement(buttonsWithText(mounted.host, "Set up manually")[0]);
+      expect(mounted.host.querySelector('input[aria-label="Lark App ID"]')).not.toBeNull();
+      await clickElement(mounted.host.querySelector('[data-testid="bot-lark-mode-webhook"]'));
+      expect(
+        mounted.host.querySelector('input[aria-label="Lark verification token"]'),
+      ).not.toBeNull();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("searches and filters apps and opens native MCP prefill for templates and Custom URL", async () => {
+    configureBotHomeMocks({ canOperate: true });
+    const mounted = await mountBotSection("connectors");
+    try {
+      expect(mocks.catalogOptions).toMatchObject({
+        scope: { kind: "environment", label: "Studio Mac" },
+        environmentIds: [ENVIRONMENT_ID],
+      });
+      const search = () =>
+        mounted.host.querySelector<HTMLInputElement>('input[aria-label="Search apps"]');
+      await changeInput(search(), "sentry");
+      expect(mounted.host.querySelector('[aria-label="Sentry"]')).not.toBeNull();
+      expect(mounted.host.querySelector('[aria-label="Datadog"]')).toBeNull();
+      expect(mounted.host.querySelector('[aria-label="Telegram"]')).toBeNull();
+      expect(mounted.host.querySelector('[aria-label="Custom URL"]')).toBeNull();
+      await changeInput(search(), "");
+      await clickElement(mounted.host.querySelector('[aria-label="Chat connectors"]'));
+      expect(mounted.host.querySelector('[aria-label="Telegram"]')).not.toBeNull();
+      expect(mounted.host.querySelector('[aria-label="Sentry"]')).toBeNull();
+      await clickElement(mounted.host.querySelector('[aria-label="All"]'));
+      await clickElement(mounted.host.querySelector('[aria-label="Linear"]'));
+      expect(mocks.catalogFormOpens.at(-1)).toMatchObject({
+        entry: { id: "linear" },
+        variables: {},
+      });
+      await clickElement(mounted.host.querySelector('[aria-label="Datadog"]'));
+      expect(mounted.host.textContent).toContain("Datadog site");
+      expect(mounted.host.textContent).toContain("https://mcp.datadoghq.com/v1/mcp");
+      await clickElement(mounted.host.querySelector('[aria-label="EU1 · Europe"]'));
+      expect(mounted.host.textContent).toContain("https://mcp.datadoghq.eu/v1/mcp");
+      await clickElement(buttonsWithText(mounted.host, "Continue")[0]);
+      expect(mocks.catalogFormOpens.at(-1)).toMatchObject({
+        entry: { id: "datadog" },
+        variables: { site: "datadoghq.eu" },
+      });
+      await clickElement(mounted.host.querySelector('[aria-label="Custom URL"]'));
+      expect(mocks.customUrlOpens).toBe(1);
     } finally {
       await mounted.cleanup();
     }

@@ -23,7 +23,7 @@ import { McpSignInSheet, type McpSignInTarget } from "../threads/McpSignInSheet"
 import { EnvironmentMatrix } from "./components/EnvironmentMatrix";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
 import { SettingsScreen } from "./components/SettingsScreen";
-import { type McpServerForm, McpServerSheet } from "./McpServerSheet";
+import { useMcpServerCatalogSheet } from "./McpCatalogSheet";
 import { pushSettingsPage } from "./settings-navigation";
 import { useTools, useToolsEnvironment } from "./tools";
 import { UnreadToolsSection } from "./UnreadToolsSection";
@@ -39,10 +39,17 @@ export function SettingsToolsRouteScreen() {
   const insets = useSafeAreaInsets();
   const environmentMenu = useSettingsEnvironmentMenu();
   const { environments, online, rows, projectSelected } = useTools();
-  const [form, setForm] = useState<McpServerForm | null>(null);
+  const [formOpen, setFormOpen] = useState(false);
   const addable = online.filter(
     (environment) => toolAddLock(environment, projectSelected) === null,
   );
+  const addEnvironmentIds = addable.map(({ environmentId }) => environmentId);
+  const catalogScope =
+    addable.length === 1
+      ? ({ kind: "environment", label: addable[0]!.label } as const)
+      : addable.length > 1
+        ? ({ kind: "environment", label: gt`each selected environment` } as const)
+        : ({ kind: "environment" } as const);
   const addLock =
     addable.length > 0 || online[0] === undefined || online[0].settings === null
       ? null
@@ -50,7 +57,13 @@ export function SettingsToolsRouteScreen() {
   const footer = [addLock, gatewayOffNote(online)].flatMap((line) => line ?? []);
   const open = (serverKey: string, everywhere = false) =>
     pushSettingsPage(navigation, "SettingsToolsServer", { serverKey, everywhere });
-  const signIn = useAddedServerSignIn(environments, form !== null, open);
+  const signIn = useAddedServerSignIn(environments, formOpen, open);
+  const servers = useMcpServerCatalogSheet({
+    scope: catalogScope,
+    environmentIds: addEnvironmentIds,
+    onAdded: signIn.added,
+    onFormOpenChange: setFormOpen,
+  });
   return (
     <SettingsScreen title={gt`Tools`} menus={[environmentMenu]}>
       <ScrollView
@@ -94,20 +107,13 @@ export function SettingsToolsRouteScreen() {
                 icon="plus"
                 label={gt`Add server`}
                 disabled={addable.length === 0}
-                onPress={() =>
-                  setForm({
-                    mode: { kind: "add" },
-                    environmentIds: addable.map(({ environmentId }) => environmentId),
-                  })
-                }
+                onPress={servers.openCatalog}
               />
             </EnvironmentMatrix>
           </>
         )}
       </ScrollView>
-      {form === null ? null : (
-        <McpServerSheet form={form} onAdded={signIn.added} onClose={() => setForm(null)} />
-      )}
+      {servers.sheet}
       {signIn.sheet}
     </SettingsScreen>
   );

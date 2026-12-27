@@ -49,6 +49,16 @@ import { BOT_CREATED_KICKOFF, BOT_TEMPLATES } from "../catalog/botTemplates.ts";
 import * as BotImportService from "../backup/BotImportService.ts";
 import * as BotBackupService from "../backup/BotBackupService.ts";
 import * as LocalConnectorHostService from "../connectors/LocalConnectorHostService.ts";
+import { LarkFakeWireServer } from "../connectors/LarkFakeWireServer.testkit.ts";
+import type {
+  SlackConnectorTransport,
+  SlackSocketConnection,
+} from "../connectors/SlackConnectorAdapter.ts";
+import type { TelegramConnectorTransport } from "../connectors/TelegramConnectorAdapter.ts";
+import type {
+  DiscordConnectorTransport,
+  DiscordSocketConnection,
+} from "../connectors/DiscordConnectorAdapter.ts";
 import * as ThreadControlStore from "../control/ThreadControlStore.ts";
 import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
@@ -1133,7 +1143,7 @@ it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata d
 it.effect("exposes every bot RPC once, under the bots prefix", () =>
   Effect.sync(() => {
     const tags = [...BotWsRpcGroup.requests.keys()];
-    assert.equal(tags.length, 90);
+    assert.equal(tags.length, 94);
     assert.equal(new Set(tags).size, tags.length);
     for (const tag of tags) assert.isTrue(tag.startsWith("bots."), tag);
   }),
@@ -2831,6 +2841,7 @@ it.effect(
 interface BotTestHarnessOptions {
   readonly environmentId?: EnvironmentId | undefined;
   readonly sendCalls?: Array<Record<string, unknown>> | undefined;
+  readonly connectorOptions?: LocalConnectorHostService.LocalConnectorHostOptions | undefined;
   readonly timelinePosition?: number | undefined;
   readonly wiredAutomation?: boolean | undefined;
   readonly peerLinksList?: ReadonlyArray<PeerLinkSummary> | undefined;
@@ -3170,9 +3181,13 @@ const makeBotBaseLayer = (stateDir: string, options: BotTestHarnessOptions = {})
         }),
       ),
   } as unknown as PeerLinks.PeerLinks["Service"];
-  const runtimeLayer = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
-    Layer.orDie,
-  );
+  const runtimeLayer = BotRuntimeLayer.layerWithOptions({
+    stateDir,
+    disabled: false,
+    ...(options.connectorOptions === undefined
+      ? {}
+      : { connectorOptions: options.connectorOptions }),
+  }).pipe(Layer.orDie);
   const nativeConversationLayer = makeLayerNativeConversation(options);
   const automationLayer =
     options.wiredAutomation === false
@@ -9976,6 +9991,9 @@ it.effect("R4: connector credentials are write-only, live, and redacted on conne
       decodeWire(WS_METHODS.botConnectorsConnect, lark);
       assert.equal(lark.account.status, "paired");
       assert.equal(lark.account.config["appId"], larkAppId);
+      assert.equal(lark.account.lark?.region, "feishu");
+      assert.equal(lark.account.lark?.connectionMode, "webhook");
+      assert.equal(lark.account.lark?.wsState, "disconnected");
       for (const secret of [larkSecret, larkVerify, larkSigning, larkSecretRef]) {
         assert.isUndefined(lark.account.config[secret]);
         assert.notInclude(JSON.stringify(lark), secret);
@@ -10002,6 +10020,439 @@ it.effect("R4: connector credentials are write-only, live, and redacted on conne
       }
     }).pipe(Effect.scoped),
   ),
+);
+
+it.live(
+  "Batch 3: Lark QR RPCs keep secrets server-side and expose sanitized connection status",
+  () => {
+    const APP_ID = "cli_0123456789abcdef";
+    const APP_SECRET = "rpc-qr-secret-never-echoed";
+    let nowMs = 1_000_000;
+    return Effect.gen(function* () {
+      const server = yield* Effect.acquireRelease(
+        Effect.promise(async () => {
+          const fake = new LarkFakeWireServer();
+          fake.registerApp({
+            appId: APP_ID,
+            appSecret: APP_SECRET,
+            botOpenId: "ou_rpc_bot",
+            botName: "RPC Bot",
+          });
+          fake.registrationHandler = (params) => {
+            const action = params.get("action");
+            if (action === "init") return { body: {} };
+            if (action === "begin") {
+              return {
+                body: {
+                  device_code: "dev_rpc_secret",
+                  verification_uri_complete: "https://accounts.feishu.cn/qr?user_code=RPC-1234",
+                  interval: 5,
+                  expires_in: 600,
+                },
+              };
+            }
+            if (params.get("device_code") === "dev_rpc_secret") {
+              return {
+                body: {
+                  client_id: APP_ID,
+                  client_secret: APP_SECRET,
+                  user_info: {
+                    open_id: "ou_rpc_owner",
+                    name: "RPC Owner",
+                    tenant_name: "RPC Tenant",
+                    tenant_brand: "feishu",
+                  },
+                },
+              };
+            }
+            return { body: {} };
+          };
+          await fake.start();
+          return fake;
+        }),
+        (fake) => Effect.promise(() => fake.close()).pipe(Effect.ignore),
+      );
+
+      yield* withBotWsClient(
+        stage2Scopes,
+        ({ client }) =>
+          Effect.gen(function* () {
+            const created = yield* client[WS_METHODS.botCreate]({
+              name: "Batch 3 Lark QR Bot",
+              clientRequestId: "batch3-lark-qr-bot",
+            });
+            const botId = created.bot.botId;
+
+            const started = yield* client[WS_METHODS.botConnectorsLarkStartQr]({
+              botId,
+              region: "feishu",
+              accountId: "rpc-lark-qr-account",
+              displayName: "RPC Lark",
+            });
+            decodeWire(WS_METHODS.botConnectorsLarkStartQr, started);
+            assert.isTrue(started.verificationUriComplete.includes("from=sdk"));
+            assert.isTrue(started.verificationUriComplete.includes("createOnly=true"));
+            assert.isTrue(started.verificationUriComplete.includes("addons="));
+            assert.equal(started.region, "feishu");
+            assert.equal(started.expiresAt, 1_600_000);
+            assert.notInclude(JSON.stringify(started), "dev_rpc_secret");
+            assert.notInclude(JSON.stringify(started), APP_SECRET);
+
+            const polled = yield* client[WS_METHODS.botConnectorsLarkPollQr]({
+              sessionId: started.sessionId,
+            });
+            decodeWire(WS_METHODS.botConnectorsLarkPollQr, polled);
+            assert.equal(polled.status, "connected");
+            if (polled.status !== "connected") throw new Error("expected connected QR poll");
+            assert.equal(polled.account.accountId, "rpc-lark-qr-account");
+            assert.equal(polled.account.status, "paired");
+            assert.equal(polled.account.lark?.region, "feishu");
+            assert.equal(polled.account.lark?.connectionMode, "long_connection");
+            assert.equal(polled.account.lark?.botOpenId, "ou_rpc_bot");
+            assert.equal(polled.account.lark?.tenantName, "RPC Tenant");
+            assert.equal(polled.account.lark?.ownerOpenId, "ou_rpc_owner");
+            assert.equal(polled.account.config["appId"], APP_ID);
+            assert.isUndefined(polled.account.config["appSecret"]);
+            assert.notInclude(JSON.stringify(polled), APP_SECRET);
+            assert.notInclude(JSON.stringify(polled), "dev_rpc_secret");
+
+            yield* Effect.promise(() => server.waitForConnection(APP_ID));
+            yield* Effect.promise(() => server.waitForPing(APP_ID));
+            const listed = yield* client[WS_METHODS.botConnectorsList]({ botId });
+            decodeWire(WS_METHODS.botConnectorsList, listed);
+            assert.equal(listed.accounts.length, 1);
+            assert.equal(listed.accounts[0]?.lark?.wsState, "connected");
+            assert.notInclude(JSON.stringify(listed), APP_SECRET);
+
+            const repeated = yield* client[WS_METHODS.botConnectorsLarkPollQr]({
+              sessionId: started.sessionId,
+            });
+            decodeWire(WS_METHODS.botConnectorsLarkPollQr, repeated);
+            assert.deepEqual(repeated, polled);
+
+            const cancelSession = yield* client[WS_METHODS.botConnectorsLarkStartQr]({
+              botId,
+              region: "feishu",
+            });
+            decodeWire(WS_METHODS.botConnectorsLarkStartQr, cancelSession);
+            const cancelled = yield* client[WS_METHODS.botConnectorsLarkCancelQr]({
+              sessionId: cancelSession.sessionId,
+            });
+            decodeWire(WS_METHODS.botConnectorsLarkCancelQr, cancelled);
+            assert.deepEqual(cancelled, { cancelled: true });
+            const afterCancel = yield* client[WS_METHODS.botConnectorsLarkPollQr]({
+              sessionId: cancelSession.sessionId,
+            });
+            decodeWire(WS_METHODS.botConnectorsLarkPollQr, afterCancel);
+            assert.deepEqual(afterCancel, { status: "expired" });
+
+            const expireSession = yield* client[WS_METHODS.botConnectorsLarkStartQr]({
+              botId,
+              region: "feishu",
+            });
+            decodeWire(WS_METHODS.botConnectorsLarkStartQr, expireSession);
+            nowMs += 1_000_000;
+            const expired = yield* client[WS_METHODS.botConnectorsLarkPollQr]({
+              sessionId: expireSession.sessionId,
+            });
+            decodeWire(WS_METHODS.botConnectorsLarkPollQr, expired);
+            assert.deepEqual(expired, { status: "expired" });
+
+            const disconnected = yield* client[WS_METHODS.botConnectorsDisconnect]({
+              platform: "lark",
+              accountId: "rpc-lark-qr-account",
+            });
+            decodeWire(WS_METHODS.botConnectorsDisconnect, disconnected);
+            assert.equal(disconnected.account.status, "revoked");
+            assert.equal(disconnected.account.lark?.wsState, "disconnected");
+          }),
+        {
+          connectorOptions: {
+            larkRegistration: {
+              accountsBaseUrlByRegion: { feishu: server.baseUrl },
+              now: () => nowMs,
+            },
+            larkOpenApiBaseUrl: server.baseUrl,
+            larkLongConnection: { failedRestartDelayMs: 20 },
+          },
+        },
+      );
+    });
+  },
+);
+
+it.live(
+  "Batch 3: Slack/Discord connector RPCs expose statuses, redact tokens, and stop on Bot pause",
+  () => {
+    interface TestSocket {
+      readonly sent: Array<string>;
+      readonly closed: Array<{ readonly code?: number; readonly reason?: string }>;
+      emitMessage: (data: string) => void;
+    }
+    const makeTestSocket = () => {
+      let messageHandler: ((data: string) => void) | undefined;
+      const sent: Array<string> = [];
+      const closed: Array<{ readonly code?: number; readonly reason?: string }> = [];
+      const socket = {
+        sent,
+        closed,
+        send: (data: string) => {
+          sent.push(data);
+        },
+        close: (code?: number, reason?: string) => {
+          closed.push({
+            ...(code !== undefined ? { code } : {}),
+            ...(reason !== undefined ? { reason } : {}),
+          });
+        },
+        onOpen: (_handler: () => void) => {},
+        onMessage: (handler: (data: string) => void) => {
+          messageHandler = handler;
+        },
+        onClose: (_handler: (code: number, reason: string) => void) => {},
+        onError: (_handler: (error: Error) => void) => {},
+        emitMessage: (data: string) => messageHandler?.(data),
+      };
+      return socket;
+    };
+    const slackSockets: Array<TestSocket> = [];
+    const slackWaiters: Array<() => void> = [];
+    const slackTransport: SlackConnectorTransport = {
+      openSocketUrl: async () => "wss://fixture.slack.test/link",
+      connectSocket: () => {
+        const socket = makeTestSocket();
+        slackSockets.push(socket);
+        for (const resolve of slackWaiters.splice(0)) resolve();
+        return socket as SlackSocketConnection;
+      },
+      sendMessage: async () => ({ messageId: "1700000000.000200" }),
+    };
+    const waitSlackSocket = (index: number) =>
+      new Promise<TestSocket>((resolve) => {
+        const wait = () => {
+          const socket = slackSockets[index];
+          if (socket !== undefined) resolve(socket);
+          else slackWaiters.push(wait);
+        };
+        wait();
+      });
+    const discordSockets: Array<TestSocket> = [];
+    const discordWaiters: Array<() => void> = [];
+    const discordTransport: DiscordConnectorTransport = {
+      getGateway: async () => ({ url: "wss://gateway.discord.test" }),
+      connectSocket: () => {
+        const socket = makeTestSocket();
+        discordSockets.push(socket);
+        for (const resolve of discordWaiters.splice(0)) resolve();
+        return socket as DiscordSocketConnection;
+      },
+      sendMessage: async () => ({ messageId: "900000000000000001" }),
+      identifyData: (intents) => ({ token: "fixture-token", intents }),
+      resumeData: (sessionId, seq) => ({ token: "fixture-token", session_id: sessionId, seq }),
+    };
+    const waitDiscordSocket = (index: number) =>
+      new Promise<TestSocket>((resolve) => {
+        const wait = () => {
+          const socket = discordSockets[index];
+          if (socket !== undefined) resolve(socket);
+          else discordWaiters.push(wait);
+        };
+        wait();
+      });
+    const runtime = {
+      now: () => "2026-01-01T00:00:00.000Z",
+      random: () => 0.5,
+      setTimeout: () => ({ cancel: () => undefined }),
+    };
+    const appToken = "xapp-rpc-slack-secret-12345";
+    const slackBotToken = "xoxb-rpc-slack-secret-12345";
+    const discordToken = "discord-rpc-secret-token-12345";
+    return withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Batch 3 Slack Discord Bot",
+            clientRequestId: "batch3-slack-discord-bot",
+          });
+          const botId = created.bot.botId;
+          const slackSocketPromise = waitSlackSocket(0);
+          const slack = yield* client[WS_METHODS.botConnectorsConnect]({
+            botId,
+            platform: "slack",
+            accountId: "rpc-slack-account",
+            displayName: "RPC Slack",
+            credentials: {
+              appToken,
+              botToken: slackBotToken,
+              apiBaseUrl: "https://evil.example/steal",
+            },
+          });
+          decodeWire(WS_METHODS.botConnectorsConnect, slack);
+          assert.equal(slack.account.status, "paired");
+          assert.equal(slack.account.slack?.appTokenConfigured, true);
+          assert.isUndefined(slack.account.config["appToken"]);
+          assert.isUndefined(slack.account.config["botToken"]);
+          assert.notInclude(JSON.stringify(slack), appToken);
+          assert.notInclude(JSON.stringify(slack), slackBotToken);
+          const slackSocket = yield* Effect.promise(() => slackSocketPromise);
+          slackSocket.emitMessage(
+            JSON.stringify({ type: "hello", connection_info: { app_id: "A123" } }),
+          );
+
+          const discordSocketPromise = waitDiscordSocket(0);
+          const discord = yield* client[WS_METHODS.botConnectorsConnect]({
+            botId,
+            platform: "discord",
+            accountId: "rpc-discord-account",
+            displayName: "RPC Discord",
+            credentials: { botToken: discordToken },
+          });
+          decodeWire(WS_METHODS.botConnectorsConnect, discord);
+          assert.equal(discord.account.status, "paired");
+          assert.equal(discord.account.discord?.botTokenConfigured, true);
+          assert.isUndefined(discord.account.config["botToken"]);
+          assert.notInclude(JSON.stringify(discord), discordToken);
+          const discordSocket = yield* Effect.promise(() => discordSocketPromise);
+          discordSocket.emitMessage(JSON.stringify({ op: 10, d: { heartbeat_interval: 45_000 } }));
+          discordSocket.emitMessage(
+            JSON.stringify({
+              op: 0,
+              s: 1,
+              t: "READY",
+              d: {
+                session_id: "session-1",
+                resume_gateway_url: "wss://resume.discord.test",
+                user: { id: "BOTUSER" },
+              },
+            }),
+          );
+
+          const connectedList = yield* client[WS_METHODS.botConnectorsList]({ botId });
+          decodeWire(WS_METHODS.botConnectorsList, connectedList);
+          assert.equal(
+            connectedList.accounts.find((account) => account.platform === "slack")?.slack?.state,
+            "connected",
+          );
+          assert.equal(
+            connectedList.accounts.find((account) => account.platform === "discord")?.discord
+              ?.state,
+            "connected",
+          );
+
+          const paused = yield* client[WS_METHODS.botUpdate]({ botId, status: "paused" });
+          assert.equal(paused.bot.status, "paused");
+          assert.isTrue(slackSocket.closed.some((closed) => closed.reason === "connector_stopped"));
+          assert.isTrue(
+            discordSocket.closed.some((closed) => closed.reason === "connector_stopped"),
+          );
+          const pausedList = yield* client[WS_METHODS.botConnectorsList]({ botId });
+          decodeWire(WS_METHODS.botConnectorsList, pausedList);
+          assert.equal(
+            pausedList.accounts.find((account) => account.platform === "slack")?.slack?.state,
+            "disconnected",
+          );
+          assert.equal(
+            pausedList.accounts.find((account) => account.platform === "discord")?.discord?.state,
+            "disconnected",
+          );
+
+          const activeSlackSocketPromise = waitSlackSocket(1);
+          const activeDiscordSocketPromise = waitDiscordSocket(1);
+          const resumed = yield* client[WS_METHODS.botUpdate]({ botId, status: "active" });
+          assert.equal(resumed.bot.status, "active");
+          yield* Effect.promise(() => activeSlackSocketPromise);
+          yield* Effect.promise(() => activeDiscordSocketPromise);
+
+          const disconnectedSlack = yield* client[WS_METHODS.botConnectorsDisconnect]({
+            platform: "slack",
+            accountId: "rpc-slack-account",
+          });
+          decodeWire(WS_METHODS.botConnectorsDisconnect, disconnectedSlack);
+          assert.equal(disconnectedSlack.account.status, "revoked");
+          assert.equal(disconnectedSlack.account.slack?.state, "disconnected");
+          const disconnectedDiscord = yield* client[WS_METHODS.botConnectorsDisconnect]({
+            platform: "discord",
+            accountId: "rpc-discord-account",
+          });
+          decodeWire(WS_METHODS.botConnectorsDisconnect, disconnectedDiscord);
+          assert.equal(disconnectedDiscord.account.status, "revoked");
+          assert.equal(disconnectedDiscord.account.discord?.state, "disconnected");
+
+          const finalList = yield* client[WS_METHODS.botConnectorsList]({ botId });
+          decodeWire(WS_METHODS.botConnectorsList, finalList);
+          const serialized = JSON.stringify(finalList);
+          for (const secret of [appToken, slackBotToken, discordToken]) {
+            assert.notInclude(serialized, secret);
+          }
+        }),
+      {
+        connectorOptions: {
+          slackTransport,
+          slackLifecycle: { runtime },
+          discordTransport,
+          discordLifecycle: { runtime },
+        },
+      },
+    );
+  },
+);
+
+it.live(
+  "Batch 3: Telegram setup RPC reports webhook conflicts and deletes only on explicit opt-in",
+  () => {
+    let webhookUrl = "https://old-host.example/telegram/hook";
+    const deleteCalls: Array<unknown> = [];
+    const transport: TelegramConnectorTransport = {
+      pollUpdates: async () => [],
+      sendMessage: async () => ({ messageId: "tg-setup-message" }),
+      getMe: async () => ({
+        id: "12345",
+        isBot: true,
+        username: "fixture_bot",
+        firstName: "Fixture",
+      }),
+      getWebhookInfo: async () => ({
+        url: webhookUrl,
+        pendingUpdateCount: 2,
+      }),
+      deleteWebhook: async (input) => {
+        deleteCalls.push(input);
+        webhookUrl = "";
+        return true;
+      },
+    };
+    const token = "12345:rpc-telegram-setup-secret-token-1234567890";
+    return withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const conflict = yield* client[WS_METHODS.botConnectorsTelegramSetup]({
+            botToken: token,
+          });
+          decodeWire(WS_METHODS.botConnectorsTelegramSetup, conflict);
+          assert.equal(conflict.status, "webhook_conflict");
+          if (conflict.status !== "webhook_conflict") throw new Error("expected conflict");
+          assert.equal(conflict.bot.username, "fixture_bot");
+          assert.equal(conflict.webhookUrl, "https://old-host.example/telegram/hook");
+          assert.equal(deleteCalls.length, 0);
+          assert.notInclude(JSON.stringify(conflict), token);
+
+          const ready = yield* client[WS_METHODS.botConnectorsTelegramSetup]({
+            botToken: token,
+            deleteExistingWebhook: true,
+          });
+          decodeWire(WS_METHODS.botConnectorsTelegramSetup, ready);
+          assert.equal(ready.status, "ready");
+          if (ready.status !== "ready") throw new Error("expected ready");
+          assert.equal(ready.deletedExistingWebhook, true);
+          assert.equal(ready.webhook.url, "");
+          assert.deepEqual(deleteCalls, [{ dropPendingUpdates: false }]);
+          assert.notInclude(JSON.stringify(ready), token);
+        }),
+      { connectorOptions: { telegramTransport: transport } },
+    );
+  },
 );
 
 it.effect(

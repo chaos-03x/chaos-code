@@ -118,7 +118,7 @@ vi.mock("../../state/use-thread-detail", () => ({
   useQuietVisibleTurnItems: () => [],
 }));
 
-import { BOT_APPS, findBotApp } from "./botApps";
+import { BOT_APPS, filterBotApps, findBotApp } from "./botApps";
 import {
   BOT_PROACTIVE_TIME_ZONE,
   BOT_RECURRING_SCHEDULE_PRESET_KINDS,
@@ -131,6 +131,7 @@ import {
   botChangeTouchesBot,
   botChatThreadState,
   botConnectorAccountCanDisconnect,
+  botConnectorAccountPresentation,
   botConnectorAccountSummaryFromView,
   botConnectorCredentialsForPlatform,
   botLarkWebhookPath,
@@ -973,9 +974,19 @@ describe("bot connector helpers", () => {
       buildBotConnectorConnectPayload({
         botId: String(BOT_ID),
         platform: "discord",
+        accountId: " x ",
+      }),
+    ).toEqual({
+      ok: true,
+      value: { botId: BOT_ID, platform: "discord", accountId: "x" },
+    });
+    expect(
+      buildBotConnectorConnectPayload({
+        botId: String(BOT_ID),
+        platform: "signal",
         accountId: "x",
       }),
-    ).toEqual({ ok: false, message: "Choose Telegram or Lark." });
+    ).toEqual({ ok: false, message: "Choose Telegram, Lark, Slack or Discord." });
     expect(
       buildBotConnectorConnectPayload({
         botId: String(BOT_ID),
@@ -1013,6 +1024,152 @@ describe("bot connector helpers", () => {
     expect(upsertBotConnectorAccount(rows, { ...account, platform: "lark" as const })).toHaveLength(
       2,
     );
+  });
+  it("presents terminal, pending and runtime connector states accurately", () => {
+    expect(botConnectorAccountPresentation(account)).toMatchObject({
+      kind: "connected",
+      label: "Connected",
+      connected: true,
+    });
+    expect(
+      botConnectorAccountPresentation({
+        ...account,
+        platform: "lark",
+        lark: {
+          region: "feishu",
+          connectionMode: "long_connection",
+          wsState: "connected",
+          appEnabled: false,
+          groupMsgStatus: "pending_admin",
+        },
+      }),
+    ).toMatchObject({ kind: "pending_enable", label: "Needs enable", connected: false });
+    expect(
+      botConnectorAccountPresentation({
+        ...account,
+        platform: "lark",
+        lark: {
+          region: "lark",
+          connectionMode: "long_connection",
+          wsState: "failed",
+          wsFailureReason: "auth_error",
+          appEnabled: true,
+          groupMsgStatus: "pending_admin",
+        },
+      }),
+    ).toMatchObject({ kind: "pending_admin", label: "Needs admin approval", connected: false });
+    expect(
+      botConnectorAccountPresentation({
+        ...account,
+        platform: "lark",
+        lark: {
+          region: "feishu",
+          connectionMode: "long_connection",
+          wsState: "failed",
+          wsFailureReason: "auth_error",
+          appEnabled: true,
+          groupMsgStatus: "active",
+          canSendReplies: true,
+        },
+        config: { allowedSenderIds: ["ou_1"] },
+      }),
+    ).toMatchObject({
+      kind: "failed",
+      label: "Needs attention",
+      connected: false,
+    });
+    const failedLark = botConnectorAccountPresentation({
+      ...account,
+      platform: "lark",
+      lark: {
+        region: "feishu",
+        connectionMode: "long_connection",
+        wsState: "failed",
+        wsFailureReason: "auth_error",
+        appEnabled: true,
+        groupMsgStatus: "active",
+      },
+    });
+    expect(failedLark.details.join(" ")).toContain("Live connection: Failed");
+    expect(failedLark.details.join(" ")).toContain("Sign-in failed");
+
+    const slack = botConnectorAccountPresentation({
+      ...account,
+      platform: "slack",
+      config: {
+        ownerExternalId: "UOWNER",
+        allowedSenderIds: ["U1", "U2"],
+        allowedChannelIds: ["C1"],
+      },
+      slack: {
+        state: "reconnecting",
+        reconnectAttempts: 2,
+        nextRetryDelayMs: 4_000,
+        lastError: "socket closed",
+        appTokenConfigured: true,
+        botTokenConfigured: true,
+      },
+    });
+    expect(slack).toMatchObject({
+      kind: "reconnecting",
+      label: "Reconnecting",
+      connected: false,
+    });
+    expect(slack.details.join(" ")).toContain("Reconnect attempts: 2");
+    expect(slack.details.join(" ")).toContain("Next retry in 4s");
+    expect(slack.details.join(" ")).toContain("Last error: socket closed");
+    expect(slack.details.join(" ")).toContain("Allowed senders: U1, U2");
+    expect(slack.details.join(" ")).toContain("Owner paired: UOWNER");
+
+    const discord = botConnectorAccountPresentation({
+      ...account,
+      platform: "discord",
+      config: {
+        allowedGuildIds: ["G1"],
+        allowedChannelIds: ["C1"],
+        allowDirectMessages: false,
+      },
+      discord: {
+        state: "connected",
+        reconnectAttempts: 0,
+        hasSession: true,
+        resumeAvailable: true,
+        botTokenConfigured: true,
+      },
+    });
+    expect(discord).toMatchObject({ kind: "connected", label: "Connected", connected: true });
+    expect(discord.details.join(" ")).toContain("Allowed guilds: G1");
+    expect(discord.details.join(" ")).toContain("Direct messages disabled");
+
+    // An old host that omits live runtime state must never present Slack/Discord as connected.
+    expect(
+      botConnectorAccountPresentation({ ...account, platform: "slack", status: "paired" }),
+    ).toMatchObject({ kind: "unavailable", connected: false });
+    expect(
+      botConnectorAccountPresentation({ ...account, platform: "discord", status: "paired" }),
+    ).toMatchObject({ kind: "unavailable", connected: false });
+    // Legacy Lark webhooks without runtime metadata keep their old-host fallback.
+    expect(
+      botConnectorAccountPresentation({ ...account, platform: "lark", status: "paired" }),
+    ).toMatchObject({ kind: "connected", connected: true });
+    expect(
+      botConnectorAccountPresentation({ ...account, platform: "lark", status: "configured" }),
+    ).toMatchObject({ kind: "configured", connected: false });
+  });
+
+  it("copies runtime connector metadata into account summaries", () => {
+    const summary = botConnectorAccountSummaryFromView({
+      ...account,
+      platform: "lark",
+      config: { allowedSenderIds: ["ou_1"] },
+      lark: {
+        region: "feishu",
+        connectionMode: "long_connection",
+        wsState: "connected",
+      },
+    });
+    expect(summary.lark).toMatchObject({ connectionMode: "long_connection", wsState: "connected" });
+    expect(summary.config).toEqual({ allowedSenderIds: ["ou_1"] });
   });
 });
 
@@ -3249,12 +3406,35 @@ describe("bot profile purpose, template preview and PR watch helpers", () => {
     });
   });
 
-  it("keeps the mobile connector app catalog scoped to Telegram and Lark", () => {
-    expect(BOT_APPS.map((app) => app.id)).toEqual(["telegram", "lark"]);
-    expect(BOT_APPS.map((app) => app.connectorPlatform)).toEqual(["telegram", "lark"]);
+  it("keeps the mobile local connector apps scoped to Telegram, Lark, Slack and Discord and searchable", () => {
+    expect(BOT_APPS.map((app) => app.id)).toEqual(["telegram", "lark", "slack", "discord"]);
+    expect(BOT_APPS.map((app) => app.connectorPlatform)).toEqual([
+      "telegram",
+      "lark",
+      "slack",
+      "discord",
+    ]);
+    expect(BOT_APPS.map((app) => app.setup)).toEqual([
+      "connector",
+      "connector",
+      "connector",
+      "connector",
+    ]);
     expect(BOT_APPS.some((app) => String(app.id) === "github")).toBe(false);
     expect(findBotApp("telegram").name).toBe("Telegram");
     expect(findBotApp("lark").name).toBe("Lark");
+    expect(findBotApp("slack").name).toBe("Slack Socket Mode");
+    expect(findBotApp("discord").name).toBe("Discord Gateway");
+    expect(filterBotApps("botfather").map((app) => app.id)).toEqual(["telegram"]);
+    expect(filterBotApps("feishu").map((app) => app.id)).toEqual(["lark"]);
+    expect(filterBotApps("  ").map((app) => app.id)).toEqual([
+      "telegram",
+      "lark",
+      "slack",
+      "discord",
+    ]);
+    expect(filterBotApps("slack").map((app) => app.id)).toEqual(["slack"]);
+    expect(filterBotApps("intents").map((app) => app.id)).toEqual(["discord"]);
   });
 
   it("builds web-compatible GitHub PR watch automations and recognizes existing watches", () => {
@@ -3820,6 +4000,75 @@ describe("R4 visual schedules, proactive upkeep, write-only credentials and fold
       }),
     ).toEqual({ appId: "cli_123", appSecret: "secret", verificationToken: "verify" });
 
+    expect(
+      botConnectorCredentialsForPlatform(
+        "lark",
+        {
+          appId: " cli_123 ",
+          appSecret: " secret ",
+          verificationToken: " should-not-travel ",
+          signingSecret: " should-not-travel ",
+        },
+        "long_connection",
+      ),
+    ).toEqual({ appId: "cli_123", appSecret: "secret" });
+    expect(
+      botConnectorCredentialsForPlatform("slack", {
+        appToken: " xapp-secret ",
+        botToken: " xoxb-secret ",
+        botUserId: " UBOT ",
+        botUsername: " fixture_bot ",
+        appId: "cli_should_not_travel",
+        verificationToken: "should-not-travel",
+      }),
+    ).toEqual({
+      appToken: "xapp-secret",
+      botToken: "xoxb-secret",
+      botUserId: "UBOT",
+      botUsername: "fixture_bot",
+    });
+    expect(
+      botConnectorCredentialsForPlatform("discord", {
+        botToken: " discord-secret ",
+        appToken: "should-not-travel",
+        appSecret: "should-not-travel",
+      }),
+    ).toEqual({ botToken: "discord-secret" });
+
+    const longConnection = buildBotConnectorConnectPayload({
+      botId: "bot-1",
+      platform: " lark ",
+      accountId: "acct-1",
+      region: "lark",
+      connectionMode: "long_connection",
+      credentials: {
+        appId: " cli_lark ",
+        appSecret: " secret ",
+        verificationToken: "legacy-verification-secret",
+        signingSecret: "legacy-signing-secret",
+      },
+    });
+    expect(longConnection).toEqual({
+      ok: true,
+      value: {
+        botId: BOT_ID,
+        platform: "lark",
+        accountId: "acct-1",
+        region: "lark",
+        connectionMode: "long_connection",
+        credentials: { appId: "cli_lark", appSecret: "secret" },
+      },
+    });
+    expect(
+      buildBotConnectorConnectPayload({
+        botId: "bot-1",
+        platform: "lark",
+        accountId: "acct-1",
+        connectionMode: "long_connection",
+        credentials: { appId: "cli_lark" },
+      }),
+    ).toEqual({ ok: false, message: "Enter the Lark app secret." });
+
     const telegram = buildBotConnectorConnectPayload({
       botId: "bot-1",
       platform: "telegram",
@@ -3848,6 +4097,8 @@ describe("R4 visual schedules, proactive upkeep, write-only credentials and fold
     if (lark.ok) {
       expect(lark.value.pairingCode).toBe("pair");
       expect(lark.value.allowedSenderIds).toEqual(["ou_1"]);
+      expect(lark.value.region).toBe("feishu");
+      expect(lark.value.connectionMode).toBe("webhook");
       expect(lark.value.credentials).toEqual({
         appId: "cli_123",
         appSecret: "secret",
@@ -4154,7 +4405,7 @@ describe("R4 mobile closeout fixes", () => {
     expect(botConnectorAccountCanDisconnect("configured")).toBe(true);
     expect(botConnectorAccountCanDisconnect("disconnected")).toBe(false);
     expect(botConnectorAccountCanDisconnect("revoked")).toBe(false);
-    expect(botConnectorAccountCanDisconnect("error")).toBe(false);
+    expect(botConnectorAccountCanDisconnect("error")).toBe(true);
 
     const account: BotConnectorAccountViewLike = {
       accountId: "telegram-1",

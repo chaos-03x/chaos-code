@@ -14,10 +14,14 @@ const PAIRED_ACCOUNTS = [
   { platform: "telegram", accountId: "tg-fixture-bot-0001" },
   { platform: "telegram", accountId: "tg-fixture-bot-0002" },
   { platform: "lark", accountId: "cli_0123456789abcdef" },
+  { platform: "slack", accountId: "slack-fixture-account" },
+  { platform: "discord", accountId: "discord-fixture-account" },
 ] as const;
 
 const TELEGRAM_SCOPE = { platform: "telegram", accountId: "tg-fixture-bot-0001" } as const;
 const LARK_SCOPE = { platform: "lark", accountId: "cli_0123456789abcdef" } as const;
+const SLACK_SCOPE = { platform: "slack", accountId: "slack-fixture-account" } as const;
+const DISCORD_SCOPE = { platform: "discord", accountId: "discord-fixture-account" } as const;
 
 const makeTelegramEvent = (
   overrides: Partial<ConnectorInboundEvent> = {},
@@ -66,6 +70,56 @@ const makeLarkEvent = (overrides: Partial<ConnectorInboundEvent> = {}): Connecto
       mimeType: "image/png",
     },
   ],
+  receivedAt: "2026-01-01T00:00:00.000Z",
+  isAllowedSender: true,
+  ...overrides,
+});
+
+const makeSlackEvent = (overrides: Partial<ConnectorInboundEvent> = {}): ConnectorInboundEvent => ({
+  eventId: "Ev-slack-fixture-0001",
+  accountId: "slack-fixture-account",
+  platform: "slack",
+  sender: {
+    senderId: "U_FIXTURE_OWNER",
+    displayName: "Fixture Ada",
+    username: "fixture_ada",
+  },
+  origin: {
+    chatId: "C_FIXTURE_CHANNEL",
+    threadId: "1767225600.000050",
+    messageId: "1767225600.000100",
+  },
+  text: "hello from the Slack fixture",
+  attachments: [
+    {
+      attachmentId: "F_FIXTURE_0001",
+      kind: "image",
+      fileName: "fixture.png",
+      mimeType: "image/png",
+    },
+  ],
+  receivedAt: "2026-01-01T00:00:00.000Z",
+  isAllowedSender: true,
+  ...overrides,
+});
+
+const makeDiscordEvent = (
+  overrides: Partial<ConnectorInboundEvent> = {},
+): ConnectorInboundEvent => ({
+  eventId: "discord-message-fixture-0001",
+  accountId: "discord-fixture-account",
+  platform: "discord",
+  sender: {
+    senderId: "discord-user-fixture-0001",
+    displayName: "Fixture Nova",
+    username: "fixture_nova",
+  },
+  origin: {
+    chatId: "discord-channel-fixture-0001",
+    messageId: "discord-message-fixture-0001",
+  },
+  text: "hello from the Discord fixture",
+  attachments: [],
   receivedAt: "2026-01-01T00:00:00.000Z",
   isAllowedSender: true,
   ...overrides,
@@ -376,5 +430,81 @@ describe("local connector replay contracts", () => {
     assert.deepStrictEqual(firstRoute.origin, first.origin);
     const thirdRoute = requireRoute(rehydrated.resolveReplyRoute(third.eventId, scopeOf(third)));
     assert.deepStrictEqual(thirdRoute.origin, third.origin);
+  });
+
+  it("decodes Slack and Discord fixtures and deduplicates their inbound and outbound replay", () => {
+    const slack = makeSlackEvent();
+    const discord = makeDiscordEvent();
+    assert.deepStrictEqual(decodeConnectorInboundEventSync(slack), slack);
+    assert.deepStrictEqual(decodeConnectorInboundEventSync(discord), discord);
+
+    const ledger = makeLedger();
+    const slackResult = requireAccepted(ledger.ingestInbound(slack));
+    const discordResult = requireAccepted(ledger.ingestInbound(discord));
+    assert.deepStrictEqual(slackResult.route, {
+      inboundEventId: slack.eventId,
+      platform: "slack",
+      accountId: slack.accountId,
+      origin: slack.origin,
+    });
+    assert.deepStrictEqual(discordResult.route.origin, discord.origin);
+    assert.strictEqual(ledger.ingestInbound({ ...slack }).disposition, "duplicate");
+    assert.strictEqual(ledger.ingestInbound({ ...discord }).disposition, "duplicate");
+    assert.strictEqual(ledger.resolveReplyRoute(slack.eventId, DISCORD_SCOPE), undefined);
+
+    const slackIntent = decodeConnectorOutboundIntentSync(
+      ledger.planOutboundReply(slack.eventId, "intent-slack-reply-0001", "slack fixture reply"),
+    );
+    const discordIntent = decodeConnectorOutboundIntentSync(
+      ledger.planOutboundReply(
+        discord.eventId,
+        "intent-discord-reply-0001",
+        "discord fixture reply",
+      ),
+    );
+    assert.strictEqual(slackIntent.platform, "slack");
+    assert.strictEqual(discordIntent.platform, "discord");
+    assert.strictEqual(ledger.recordOutboundAttempt(slackIntent.intentId).dispatched, true);
+    assert.strictEqual(
+      ledger.recordOutboundAttempt(slackIntent.intentId).reason,
+      "already_attempted",
+    );
+    ledger.recordOutboundAck(slackIntent.intentId, "2026-01-01T00:00:01.000Z");
+    assert.strictEqual(ledger.recordOutboundAttempt(slackIntent.intentId).reason, "already_sent");
+    assert.strictEqual(ledger.recordOutboundAttempt(discordIntent.intentId).dispatched, true);
+    ledger.markOutboundUnknown(discordIntent.intentId, "2026-01-01T00:00:02.000Z");
+    assert.strictEqual(
+      ledger.recordOutboundAttempt(discordIntent.intentId).reason,
+      "frozen_unknown",
+    );
+    assert.strictEqual(
+      requireOutboundRecord(ledger.getOutboundRecord(slackIntent.intentId)).intent.status,
+      "sent",
+    );
+    assert.strictEqual(
+      requireOutboundRecord(ledger.getOutboundRecord(discordIntent.intentId)).intent.status,
+      "frozen_unknown",
+    );
+
+    const unauthorized = makeSlackEvent({
+      eventId: "Ev-slack-unauthorized-0001",
+      isAllowedSender: false,
+    });
+    const rejected = ledger.ingestInbound(unauthorized);
+    assert.strictEqual(rejected.disposition, "rejected_unauthorized");
+    assert.strictEqual(ledger.resolveReplyRoute(unauthorized.eventId, SLACK_SCOPE), undefined);
+
+    const rehydrated = new LocalConnectorLedger({
+      pairedAccounts: PAIRED_ACCOUNTS,
+      initialSnapshot: ledger.snapshot(),
+    });
+    assert.deepStrictEqual(
+      rehydrated.replayInbound([slack, discord]).map((result) => result.disposition),
+      ["duplicate", "duplicate"],
+    );
+    assert.strictEqual(
+      rehydrated.recordOutboundAttempt(discordIntent.intentId).reason,
+      "frozen_unknown",
+    );
   });
 });

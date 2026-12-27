@@ -329,8 +329,101 @@ export const BotTemplateSummary = Schema.Struct({
 });
 export type BotTemplateSummary = typeof BotTemplateSummary.Type;
 
-export const BotConnectorPlatform = Schema.Literals(["telegram", "lark"]);
+export const BotConnectorPlatform = Schema.Literals(["telegram", "lark", "slack", "discord"]);
 export type BotConnectorPlatform = typeof BotConnectorPlatform.Type;
+
+export const LarkRegion = Schema.Literals(["feishu", "lark"]);
+export type LarkRegion = typeof LarkRegion.Type;
+
+export const LarkConnectionMode = Schema.Literals(["webhook", "long_connection"]);
+export type LarkConnectionMode = typeof LarkConnectionMode.Type;
+
+export const LarkWsConnectionState = Schema.Literals([
+  "connecting",
+  "connected",
+  "reconnecting",
+  "disconnected",
+  "failed",
+]);
+export type LarkWsConnectionState = typeof LarkWsConnectionState.Type;
+
+export const LarkWsFailureReason = Schema.Literals(["auth_error", "config_error", "other"]);
+export type LarkWsFailureReason = typeof LarkWsFailureReason.Type;
+
+export const LarkGroupMsgStatus = Schema.Literals([
+  "active",
+  "pending_admin",
+  "missing",
+  "unknown",
+]);
+export type LarkGroupMsgStatus = typeof LarkGroupMsgStatus.Type;
+
+/** UI-safe Lark status; credentials and registration device codes never appear here. */
+export const BotConnectorLarkStatus = Schema.Struct({
+  region: LarkRegion,
+  connectionMode: LarkConnectionMode,
+  wsState: LarkWsConnectionState,
+  wsFailureReason: Schema.optionalKey(LarkWsFailureReason),
+  wsFailureDetail: Schema.optionalKey(Schema.String),
+  botOpenId: Schema.optionalKey(Schema.String),
+  botName: Schema.optionalKey(Schema.String),
+  tenantName: Schema.optionalKey(Schema.String),
+  ownerOpenId: Schema.optionalKey(Schema.String),
+  ownerName: Schema.optionalKey(Schema.String),
+  groupMsgStatus: Schema.optionalKey(LarkGroupMsgStatus),
+  appEnabled: Schema.optionalKey(Schema.Boolean),
+  canSendReplies: Schema.optionalKey(Schema.Boolean),
+  pairingCode: Schema.optionalKey(Schema.String),
+});
+export type BotConnectorLarkStatus = typeof BotConnectorLarkStatus.Type;
+
+export const BotConnectorChannelLifecycleState = Schema.Literals([
+  "disconnected",
+  "idle",
+  "connecting",
+  "connected",
+  "reconnecting",
+  "failed",
+  "stopped",
+]);
+export type BotConnectorChannelLifecycleState = typeof BotConnectorChannelLifecycleState.Type;
+
+export const BotConnectorSlackConnection = Schema.Struct({
+  appId: Schema.optionalKey(Schema.String),
+  numConnections: Schema.optionalKey(NonNegativeInt),
+  approximateConnectionTimeSeconds: Schema.optionalKey(Schema.Number),
+});
+export type BotConnectorSlackConnection = typeof BotConnectorSlackConnection.Type;
+
+/** UI-safe Slack Socket Mode status; tokens and transient Socket Mode URLs never appear here. */
+export const BotConnectorSlackStatus = Schema.Struct({
+  state: BotConnectorChannelLifecycleState,
+  reconnectAttempts: NonNegativeInt,
+  nextRetryDelayMs: Schema.optionalKey(NonNegativeInt),
+  lastConnectedAt: Schema.optionalKey(Schema.String),
+  lastEventAt: Schema.optionalKey(Schema.String),
+  lastError: Schema.optionalKey(Schema.String),
+  lastDisconnectReason: Schema.optionalKey(Schema.String),
+  connection: Schema.optionalKey(BotConnectorSlackConnection),
+  appTokenConfigured: Schema.Boolean,
+  botTokenConfigured: Schema.Boolean,
+});
+export type BotConnectorSlackStatus = typeof BotConnectorSlackStatus.Type;
+
+/** UI-safe Discord Gateway status; bot tokens never appear here. */
+export const BotConnectorDiscordStatus = Schema.Struct({
+  state: BotConnectorChannelLifecycleState,
+  reconnectAttempts: NonNegativeInt,
+  nextRetryDelayMs: Schema.optionalKey(NonNegativeInt),
+  hasSession: Schema.Boolean,
+  resumeAvailable: Schema.Boolean,
+  botUserId: Schema.optionalKey(Schema.String),
+  lastConnectedAt: Schema.optionalKey(Schema.String),
+  lastEventAt: Schema.optionalKey(Schema.String),
+  lastError: Schema.optionalKey(Schema.String),
+  botTokenConfigured: Schema.Boolean,
+});
+export type BotConnectorDiscordStatus = typeof BotConnectorDiscordStatus.Type;
 
 export const BotConnectorState = Schema.Literals([
   "connected",

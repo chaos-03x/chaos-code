@@ -21,6 +21,7 @@ export * from "./botHomeWriteIntents.ts";
 export * from "./botGroups.ts";
 export * from "./botGroupDrafts.ts";
 export * from "./botSchedulePresets.ts";
+export * from "./larkQrSetup.ts";
 export {
   friendlyTimeZoneLabel,
   safeSuggestionLink,
@@ -94,6 +95,10 @@ export const BOT_WS_METHODS = {
   connectorsList: "bots.connectors.list",
   connectorsConnect: "bots.connectors.connect",
   connectorsDisconnect: "bots.connectors.disconnect",
+  connectorsLarkStartQr: "bots.connectors.lark.startQr",
+  connectorsLarkPollQr: "bots.connectors.lark.pollQr",
+  connectorsLarkCancelQr: "bots.connectors.lark.cancelQr",
+  connectorsTelegramSetup: "bots.connectors.telegram.setup",
   foldersList: "bots.folders.list",
   foldersUpsert: "bots.folders.upsert",
   foldersDelete: "bots.folders.delete",
@@ -167,6 +172,10 @@ export const BOT_MUTATING_WS_METHODS: ReadonlySet<BotWsMethod> = new Set([
   BOT_WS_METHODS.automationsCancelRun,
   BOT_WS_METHODS.connectorsConnect,
   BOT_WS_METHODS.connectorsDisconnect,
+  BOT_WS_METHODS.connectorsLarkStartQr,
+  BOT_WS_METHODS.connectorsLarkPollQr,
+  BOT_WS_METHODS.connectorsLarkCancelQr,
+  BOT_WS_METHODS.connectorsTelegramSetup,
   BOT_WS_METHODS.foldersUpsert,
   BOT_WS_METHODS.foldersDelete,
   BOT_WS_METHODS.proactiveSave,
