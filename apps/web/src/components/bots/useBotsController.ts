@@ -5,6 +5,7 @@ import {
   applyBotSnapshotUpdate,
   botChangesSyncRpcError,
   botGroupMessageIntentKey,
+  botSoulSeed,
   botGroupMessageSendPayload,
   botHomeAuthorityRebindFailureMessage,
   botHomeWriteIntentAbandon,
@@ -108,6 +109,7 @@ import { appAtomRegistry } from "../../rpc/atomRegistry";
 
 /** The pooled client helpers moved to the shared runtime; re-exported for existing importers. */
 export {
+  botSoulSeed,
   createBotRpcClientPool,
   isBotRpcTransportFailure,
   normalizeBotRpcSocketUrl,
@@ -1052,23 +1054,6 @@ export function disabledBotsMessage(failure: BotFailureInfo): string {
       ? msg`Bots are unavailable on this environment: ${{ detail }}`
       : msg`Bots are unavailable on this environment. The server's bot runtime is disabled or could not start (CHAOS_BOTS_DISABLED=1 turns bots off).`,
   );
-}
-
-export function botSoulSeed(input: {
-  readonly existing: string | null;
-  readonly goal: string;
-  readonly timeZone: string;
-}): string | null {
-  const goal = input.goal.trim();
-  const timeZone = input.timeZone.trim();
-  const sections = [
-    ...(goal.length === 0 ? [] : [`## Goal\n${goal}`]),
-    ...(timeZone.length === 0 ? [] : [`## Time zone\n${timeZone}`]),
-  ];
-  if (sections.length === 0) return null;
-  const addition = sections.join("\n\n");
-  const existing = (input.existing ?? "").trimEnd();
-  return existing.length === 0 ? addition : `${existing}\n\n${addition}`;
 }
 
 const botTemplateCategories = new Set<BotTemplateCategory>([
@@ -4659,7 +4644,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     });
     // A blank Bot seeds its SOUL.md from the purpose; a template keeps its own soul.
     const soulContent =
-      draft.templateId === null ? botSoulSeed({ existing: null, goal: purpose, timeZone }) : null;
+      draft.templateId === null ? botSoulSeed({ existing: null, goal: purpose }) : null;
     const modelSelection = input.modelSelection ?? null;
     const result = await invoker.create({
       ...(draft.name === null ? {} : { name: draft.name }),

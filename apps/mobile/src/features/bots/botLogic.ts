@@ -20,6 +20,7 @@ import {
   botGroupMessageSendPayload,
   botIsApprovalWaitKind,
   botQueryKeys,
+  botSoulSeed,
   buildBotCreateDraft,
   friendlyTimeZoneLabel,
   humanizeBotSchedule,
@@ -31,6 +32,8 @@ import {
   type BotCreateDraftInput,
 } from "@t3tools/client-runtime/bots";
 import { msg, mSource } from "gt-react-native";
+
+export { botSoulSeed } from "@t3tools/client-runtime/bots";
 
 const BOT_REQUEST_FAILED = msg("The bot request failed.");
 const BOT_AUTOMATION_TITLE_REQUIRED = msg("Enter an automation title.");
@@ -346,9 +349,7 @@ export function botCreateInputFromDraft(
   const timeZone = trimmedOrNull(conversation.timeZone);
   // A template ships its own SOUL.md, so only a blank bot seeds one at creation.
   const soulContent =
-    draft.templateId === null
-      ? botSoulSeed({ existing: null, goal: goal ?? "", timeZone: timeZone ?? "" })
-      : null;
+    draft.templateId === null ? botSoulSeed({ existing: null, goal: goal ?? "" }) : null;
   return {
     clientRequestId: draft.clientRequestId,
     projectIds: draft.projectIds,
@@ -2501,22 +2502,6 @@ export function buildBotImportApplyPayload(input: {
       ...(selectedIds === undefined ? {} : { selectedIds }),
     },
   };
-}
-
-export function botSoulSeed(input: {
-  readonly existing: string | null;
-  readonly goal: string;
-  readonly timeZone: string;
-}): string | null {
-  const goal = input.goal.trim();
-  const timeZone = input.timeZone.trim();
-  if (goal.length === 0 && timeZone.length === 0) return null;
-  const sections: string[] = [];
-  if (goal.length > 0) sections.push(`## Goal\n${goal}`);
-  if (timeZone.length > 0) sections.push(`## Time zone\n${timeZone}`);
-  const addition = sections.join("\n\n");
-  const existing = (input.existing ?? "").trimEnd();
-  return existing.length === 0 ? addition : `${existing}\n\n${addition}`;
 }
 
 export const BOT_SCHEDULE_PRESET_KINDS = [

@@ -10,6 +10,7 @@ import {
   BOT_WORKSPACE_WS_METHODS,
   BOT_WS_METHODS,
   botChangesPageHasMore,
+  botSoulSeed,
   createBotEnvironmentController,
   createBotGroupDrafts,
   nextBotChangesCursor,
@@ -199,5 +200,15 @@ describe("bot group drafts", () => {
     drafts.clear(roomA);
     expect(drafts.get(roomB)).toBe("");
     expect(notified).toBe(2);
+  });
+});
+
+describe("bot soul seed", () => {
+  it("seeds only the goal and leaves a blank soul empty", () => {
+    expect(botSoulSeed({ existing: null, goal: " " })).toBeNull();
+    expect(botSoulSeed({ existing: null, goal: "Watch releases" })).toBe("## Goal\nWatch releases");
+    expect(botSoulSeed({ existing: "# Soul\n", goal: "Watch releases" })).toBe(
+      "# Soul\n\n## Goal\nWatch releases",
+    );
   });
 });

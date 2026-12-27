@@ -955,7 +955,7 @@ describe("bots controller state transitions", () => {
 });
 
 describe("bot helpers normalized for the desktop UI", () => {
-  it("normalizes create drafts and seeds goal/time zone into SOUL.md", () => {
+  it("normalizes create drafts and seeds only the goal into SOUL.md", () => {
     const draft = buildBotCreateDraft({
       name: "  Release helper  ",
       templateId: "  dependency-updates ",
@@ -986,10 +986,9 @@ describe("bot helpers normalized for the desktop UI", () => {
       botSoulSeed({
         existing: "# Soul\n",
         goal: "Watch releases",
-        timeZone: "Asia/Shanghai",
       }),
-    ).toBe("# Soul\n\n## Goal\nWatch releases\n\n## Time zone\nAsia/Shanghai");
-    expect(botSoulSeed({ existing: null, goal: " ", timeZone: "" })).toBeNull();
+    ).toBe("# Soul\n\n## Goal\nWatch releases");
+    expect(botSoulSeed({ existing: null, goal: " " })).toBeNull();
   });
 
   it("converts server item views, now needs, and thread control into shared shell models", () => {
@@ -2951,17 +2950,19 @@ describe("bots Stage 1 Wave 1-B shared client runtime", () => {
     expect((await useBotsStore.getState().createBot(form)).ok).toBe(false);
     expect((await useBotsStore.getState().createBot(form)).ok).toBe(true);
 
-    // The goal and zone ride inside bots.create; no follow-up memory round trip.
+    // The goal rides inside bots.create; the time zone stays for scheduling only.
     expect(memoryCalls).toEqual([]);
     expect(createInputs).toHaveLength(2);
     expect(createInputs[0]?.timeZone).toBe("Asia/Shanghai");
     expect(createInputs[0]?.goal).toBe("Watch releases");
-    expect(createInputs[0]?.soulContent).toContain("## Goal\nWatch releases");
-    expect(createInputs[1]?.soulContent).toContain("## Time zone\nAsia/Shanghai");
+    expect(createInputs[0]?.soulContent).toBe("## Goal\nWatch releases");
+    expect(createInputs[1]?.soulContent).toBe("## Goal\nWatch releases");
+    expect(createInputs[1]?.soulContent).not.toContain("Time zone");
     expect(createInputs[1]?.clientRequestId).toBe(createInputs[0]?.clientRequestId);
 
     await useBotsStore.getState().createBot({ name: "Beta", clientRequestId: "create-2" });
     expect(createInputs[2]?.timeZone).toBe(defaultAutomationTimeZone());
+    expect(createInputs[2]?.soulContent).toBeUndefined();
   });
 
   it("ignores a delayed A -> B -> A answer and a stale failure", async () => {
@@ -3607,8 +3608,8 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
     expect(input.projectIds).toEqual([ProjectId.make("project-1")]);
     expect(input.goal).toBe("Own release notes and watch CI");
     expect(input.timeZone).toBe(defaultAutomationTimeZone());
-    expect(input.soulContent).toContain("## Goal\nOwn release notes and watch CI");
-    expect(input.soulContent).toContain(`## Time zone\n${defaultAutomationTimeZone()}`);
+    expect(input.soulContent).toBe("## Goal\nOwn release notes and watch CI");
+    expect(input.soulContent).not.toContain("Time zone");
 
     const templates = [
       template({

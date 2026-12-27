@@ -644,15 +644,14 @@ describe("bot create draft building", () => {
     expect("defaultMachine" in wire).toBe(false);
   });
 
-  it("seeds SOUL.md only when goal or time zone is provided", () => {
-    expect(botSoulSeed({ existing: null, goal: " ", timeZone: "" })).toBeNull();
+  it("seeds SOUL.md only when a goal is provided, without the time zone", () => {
+    expect(botSoulSeed({ existing: null, goal: " " })).toBeNull();
     expect(
       botSoulSeed({
         existing: "# Soul\n\nBe kind.",
         goal: "Watch releases",
-        timeZone: "Asia/Shanghai",
       }),
-    ).toBe("# Soul\n\nBe kind.\n\n## Goal\nWatch releases\n\n## Time zone\nAsia/Shanghai");
+    ).toBe("# Soul\n\nBe kind.\n\n## Goal\nWatch releases");
   });
 });
 
@@ -1860,7 +1859,7 @@ describe("single-request bot creation", () => {
     expect(wire.name).toBe("Ops");
     expect(wire.timeZone).toBe("Asia/Shanghai");
     expect(wire.goal).toBe("Watch releases");
-    expect(wire.soulContent).toBe("## Goal\nWatch releases\n\n## Time zone\nAsia/Shanghai");
+    expect(wire.soulContent).toBe("## Goal\nWatch releases");
 
     const retry = botCreateWireInput({
       name: "Ops",
@@ -1872,7 +1871,8 @@ describe("single-request bot creation", () => {
 
     const zoneOnly = botCreateWireInput({ name: "Ops" });
     expect(zoneOnly.timeZone).toBe(deviceTimeZone());
-    expect(zoneOnly.soulContent).toBe(`## Time zone\n${deviceTimeZone()}`);
+    expect(zoneOnly.soulContent).toBeUndefined();
+    expect("soulContent" in zoneOnly).toBe(false);
     expect(
       "soulContent" in botCreateWireInput({ name: "Ops", templateId: "dependency-updates" }),
     ).toBe(false);
@@ -3146,14 +3146,13 @@ describe("Orca bot create semantics", () => {
     expect(wire.modelSelection).toEqual(modelSelection);
     expect(wire.goal).toBe("Keeps releases moving and drafts release notes");
     expect(wire.timeZone).toBe("Asia/Shanghai");
-    expect(wire.soulContent).toBe(
-      "## Goal\nKeeps releases moving and drafts release notes\n\n## Time zone\nAsia/Shanghai",
-    );
+    expect(wire.soulContent).toBe("## Goal\nKeeps releases moving and drafts release notes");
 
     const automatic = botCreateWireInput({ name: "Ops", purpose: "Watches deploys" });
     expect(automatic.timeZone).toBe(deviceTimeZone());
     expect(automatic.goal).toBe("Watches deploys");
-    expect(automatic.soulContent).toContain(deviceTimeZone());
+    expect(automatic.soulContent).toBe("## Goal\nWatches deploys");
+    expect(automatic.soulContent).not.toContain(deviceTimeZone());
   });
 });
 
