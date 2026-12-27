@@ -52,6 +52,7 @@ Status: CI builds the APK and verifies its embedded JS bundle, package name, lab
 [`.github/workflows/chaos-ci.yml`](./.github/workflows/chaos-ci.yml) runs sharded tests (8 server shards, 2 web shards, packages) and builds four unsigned artifacts from change-detected paths:
 
 - Linux server/web bundle (`chaos-server-web-bundle`, Node 26);
+- self-contained Linux x64 runtime archive (`chaos-linux-x64-runtime`, `chaos-<version>-linux-x64.tar.gz`): a Node 26 single-executable with the embedded web UI, bundled `libatomic.so.1`, runtime native externals, and `resource-monitor`, smoke-tested in CI;
 - macOS x64 DMG + ZIP (`chaos-desktop-mac-x64`, unsigned);
 - Windows x64 NSIS installer (`chaos-desktop-win-x64`, unsigned);
 - Android standalone APK (`chaos-android-standalone-apk`, debug-signed as described above).
