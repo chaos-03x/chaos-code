@@ -14,20 +14,25 @@ import {
 } from "./appLinking";
 
 describe("shouldHandleAppLink", () => {
-  it.each(["t3code://"])("ignores scheme-only URL %s", (url) => {
+  it.each(["chaos-code://", "t3code://"])("ignores scheme-only URL %s", (url) => {
     expect(shouldHandleAppLink(url, true)).toBe(false);
   });
 
-  it.each(["t3code://threads/env-1/thread-1", "t3code://pair?pairingUrl=x"])(
-    "handles path-bearing URL %s",
+  it.each([
+    "chaos-code://threads/env-1/thread-1",
+    "chaos-code://pair?pairingUrl=x",
+    "t3code://threads/env-1/thread-1",
+    "t3code://pair?pairingUrl=x",
+  ])("handles path-bearing URL %s", (url) => {
+    expect(shouldHandleAppLink(url, true)).toBe(true);
+  });
+
+  it.each(["chaos-code://expo-sharing/anything", "t3code://expo-sharing/anything"])(
+    "ignores lifecycle URL %s",
     (url) => {
-      expect(shouldHandleAppLink(url, true)).toBe(true);
+      expect(shouldHandleAppLink(url, true)).toBe(false);
     },
   );
-
-  it.each(["t3code://expo-sharing/anything"])("ignores lifecycle URL %s", (url) => {
-    expect(shouldHandleAppLink(url, true)).toBe(false);
-  });
 });
 
 describe("consumeInitialAppURL", () => {
@@ -138,20 +143,27 @@ describe("takeCachedAndroidNotificationPath", () => {
   }
 
   it("opens a notification tap that arrived before navigation was ready, once", () => {
-    const linking = cachedLinking("t3code-preview://threads/env-1/thread-1");
+    const linking = cachedLinking("chaos-code-preview://threads/env-1/thread-1");
 
     expect(takeCachedAndroidNotificationPath(linking)).toBe("/threads/env-1/thread-1");
     expect(takeCachedAndroidNotificationPath(linking)).toBeUndefined();
     expect(linking.clearInitialURL).toHaveBeenCalledTimes(1);
   });
 
+  it("accepts legacy t3code notification links", () => {
+    const linking = cachedLinking("t3code-preview://threads/env-1/thread-1");
+
+    expect(takeCachedAndroidNotificationPath(linking)).toBe("/threads/env-1/thread-1");
+    expect(linking.clearInitialURL).toHaveBeenCalledTimes(1);
+  });
+
   it("leaves other cached links and a newer cached tap alone", () => {
-    const other = cachedLinking("t3code://pair?pairingUrl=x");
+    const other = cachedLinking("chaos-code://pair?pairingUrl=x");
     expect(takeCachedAndroidNotificationPath(other)).toBeUndefined();
 
-    const newer = cachedLinking("t3code://threads/env-1/thread-2");
+    const newer = cachedLinking("chaos-code://threads/env-1/thread-2");
     expect(
-      takeCachedAndroidNotificationPath(newer, "t3code://threads/env-1/thread-1"),
+      takeCachedAndroidNotificationPath(newer, "chaos-code://threads/env-1/thread-1"),
     ).toBeUndefined();
     expect(other.clearInitialURL).not.toHaveBeenCalled();
     expect(newer.clearInitialURL).not.toHaveBeenCalled();
@@ -185,12 +197,12 @@ describe("file deep links", () => {
 });
 
 describe("cloud-only deep links", () => {
-  it.each(["t3code://connect-onboarding"])("ignores %s without cloud config", (url) => {
+  it.each(["chaos-code://connect-onboarding"])("ignores %s without cloud config", (url) => {
     expect(shouldHandleAppLink(url, false)).toBe(false);
     expect(shouldHandleAppLink(url, true)).toBe(true);
   });
 
-  it.each(["t3code://settings"])("still handles %s without cloud config", (url) => {
+  it.each(["chaos-code://settings"])("still handles %s without cloud config", (url) => {
     expect(shouldHandleAppLink(url, false)).toBe(true);
   });
 });

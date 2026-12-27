@@ -264,6 +264,14 @@ describe("isTemporaryWorktreeBranch", () => {
     expect(isTemporaryWorktreeBranch("main")).toBe(false);
     expect(isTemporaryWorktreeBranch(`${WORKTREE_BRANCH_PREFIX}/deadbeef-extra`)).toBe(false);
   });
+
+  it("keeps matching legacy t3/ and t3code/ temporary worktree branches", () => {
+    expect(WORKTREE_BRANCH_PREFIX).toBe("chaos");
+    expect(isTemporaryWorktreeBranch("t3/deadbeef")).toBe(true);
+    expect(isTemporaryWorktreeBranch("t3-deadbeef")).toBe(true);
+    expect(isTemporaryWorktreeBranch("t3code/deadbeef")).toBe(true);
+    expect(isTemporaryWorktreeBranch("t3code/deadbeef-1111-4222-8333-444444444444")).toBe(true);
+  });
 });
 
 describe("applyGitStatusStreamEvent", () => {

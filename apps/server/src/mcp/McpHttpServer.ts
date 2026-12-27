@@ -1,4 +1,6 @@
 import { graphemePrefix } from "@t3tools/shared/graphemes";
+import { CHAOS_PRODUCT_NAME } from "@t3tools/shared/chaosIdentity";
+import { CHAOS_VERSION } from "@t3tools/shared/chaosRelease";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -177,7 +179,7 @@ const unauthorized = (input: {
   return HttpServerResponse.jsonUnsafe(
     {
       error: "invalid_mcp_credential",
-      message: "A valid T3 Code MCP credential is required.",
+      message: "A valid Chaos MCP credential is required.",
     },
     {
       status: 401,
@@ -1869,8 +1871,8 @@ export const layerInProcessMcpServer = McpServer.middleware<{
 
 export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) =>
   McpServer.layerHttp({
-    name: "T3 Code",
-    version: packageJson.version,
+    name: CHAOS_PRODUCT_NAME,
+    version: CHAOS_VERSION,
     path: MCP_HTTP_PATH,
     protocols: mcpProtocols,
     allowSessionTermination: true,
@@ -1968,8 +1970,7 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
   yield* server.addTool({
     tool: new McpSchema.Tool({
       name: McpToolExposure.TOOL_CALL,
-      description:
-        "Invoke any T3 Code MCP tool by exact name (find schemas with tool_search first).",
+      description: "Invoke any Chaos MCP tool by exact name (find schemas with tool_search first).",
       inputSchema: {
         type: "object",
         properties: {
@@ -1993,7 +1994,7 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
         if (invocation?.thread === undefined) {
           return Effect.fail(
             new McpSchema.InvalidParams({
-              message: "tool_call requires an active T3 thread session.",
+              message: "tool_call requires an active Chaos thread session.",
             }),
           );
         }

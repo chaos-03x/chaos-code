@@ -155,7 +155,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
     );
 
     it.effect(
-      "holds an untrusted T3 Connect device until it is approved, and revocation cuts it off",
+      "holds an untrusted Chaos Connect device until it is approved, and revocation cuts it off",
       () =>
         Effect.gen(function* () {
           const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -230,7 +230,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           const [oldestDeviceSession, newestDeviceSession] = yield* deviceSessions();
           expect(newestDeviceSession).toBeDefined();
           // Authorized clients lists T3 Connect sessions under this name.
-          expect(newestDeviceSession?.client.label).toBe("T3 Connect");
+          expect(newestDeviceSession?.client.label).toBe("Chaos Connect");
           // Revoking any one of the device's sessions ends all of them and its trust.
           expect(
             yield* serverAuth.revokeClientSession(admin.sessionId, oldestDeviceSession!.sessionId),
@@ -267,11 +267,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         }).pipe(Effect.provide(layerEnvironmentAuth())),
     );
 
-    it.effect("lists each T3 Connect client under the name it sent", () =>
+    it.effect("lists each Chaos Connect client under the name it sent", () =>
       Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
         const admin = yield* serverAuth.issueSession({ label: "Owner" });
-        const names = ["T3 Code Desktop", "T3 Code Web"];
+        const names = ["Chaos Desktop", "Chaos Web"];
         for (const label of names) {
           const { thumbprint: proofKeyThumbprint } = makeDpopKey();
           const { credential } = yield* serverAuth.issueConnectCredential({
@@ -456,7 +456,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         const day = 24 * 60 * 60 * 1000;
         const issue = (peerLink: boolean) =>
           serverAuth.issueMcpClientSession({
-            label: peerLink ? "T3 Code · A" : "ChatGPT",
+            label: peerLink ? "Chaos · A" : "ChatGPT",
             access: "auto",
             peerLink,
             client: requestMetadata,
@@ -518,7 +518,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         Effect.gen(function* () {
           const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
           const issued = yield* serverAuth.issueMcpClientSession({
-            label: "T3 Code · A",
+            label: "Chaos · A",
             access: "auto",
             peerLink: true,
             peerEnvironmentId: "machine-A",
@@ -530,7 +530,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
 
           // Re-pairing the same environment id after a reinstall is not blocked by any pin.
           const again = yield* serverAuth.issueMcpClientSession({
-            label: "T3 Code · A again",
+            label: "Chaos · A again",
             access: "auto",
             peerLink: true,
             peerEnvironmentId: "machine-A",
@@ -543,7 +543,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
 
           // A peer link without a claimed environment id still authenticates, with no penv claim.
           const anonymous = yield* serverAuth.issueMcpClientSession({
-            label: "T3 Code · plain link",
+            label: "Chaos · plain link",
             access: "auto",
             peerLink: true,
             client: requestMetadata,
@@ -721,7 +721,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         const paired = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
           pairing.credential,
           undefined,
-          { ...requestMetadata, label: "T3 Code Desktop" },
+          { ...requestMetadata, label: "Chaos Desktop" },
         );
         const first = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
           "desktop-bootstrap-token",
@@ -948,7 +948,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           origin: "https://box.tail1234.ts.net",
           "x-forwarded-host": "box.tail1234.ts.net",
         });
-        yield* upgrade({ origin: "t3code://app" });
+        yield* upgrade({ origin: "chaos-code://app" });
         yield* upgrade({ origin: "http://localhost:5733" });
         yield* upgrade({});
 

@@ -10,7 +10,7 @@ const isDevelopment = Boolean(process.env.VITE_DEV_SERVER_URL);
 const __dirname = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 export const desktopDir = NodePath.resolve(__dirname, "..");
 const repoRoot = NodePath.resolve(desktopDir, "..", "..");
-const APP_DISPLAY_NAME = isDevelopment ? "Chaos Code (Dev)" : "Chaos Code (Beta)";
+const APP_DISPLAY_NAME = isDevelopment ? "Chaos (Dev)" : "Chaos (Beta)";
 const APP_BUNDLE_ID = isDevelopment ? "com.chaoscode.desktop.dev" : "com.chaoscode.desktop";
 const APP_PROTOCOL_SCHEMES = isDevelopment ? ["chaos-code-dev"] : ["chaos-code"];
 const LAUNCHER_VERSION = 22;
@@ -263,9 +263,8 @@ function resolveMacBundleInfoPlistStrings(executableName) {
     CFBundleExecutable: executableName,
     CFBundleIconFile: "icon.icns",
     NSScreenCaptureUsageDescription:
-      "Chaos Code captures the active window when you use the snapshot shortcut.",
-    NSDocumentsFolderUsageDescription:
-      "Chaos Code reads project files you open in the desktop app.",
+      "Chaos captures the active window when you use the snapshot shortcut.",
+    NSDocumentsFolderUsageDescription: "Chaos reads project files you open in the desktop app.",
   };
 }
 

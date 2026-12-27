@@ -1,6 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Schema from "effect/Schema";
+import { CHAOS_DEV_PROTOCOL_SCHEME, CHAOS_PROTOCOL_SCHEME } from "./chaosIdentity.ts";
 import { oauthCallbackUrl } from "./oauthCallback.ts";
 import { providerAuthReturnUrl } from "./providerAuthReturnUrl.ts";
 
@@ -66,7 +67,8 @@ export function codexCallbackUrl(value: string, redirectUri: string, state: stri
 }
 
 export function codexAuthHandoffUrl(input: CodexAuthHandoff, development = false) {
-  const url = new URL(`${development ? "t3code-dev" : "t3code"}://auth/codex`);
+  const scheme = development ? CHAOS_DEV_PROTOCOL_SCHEME : CHAOS_PROTOCOL_SCHEME;
+  const url = new URL(`${scheme}://auth/codex`);
   url.searchParams.set("request", encodeHandoff(input));
   return url.toString();
 }
@@ -74,9 +76,12 @@ export function codexAuthHandoffUrl(input: CodexAuthHandoff, development = false
 export function readCodexAuthHandoff(value: string, development: boolean) {
   try {
     const url = new URL(value);
+    const scheme = development ? CHAOS_DEV_PROTOCOL_SCHEME : CHAOS_PROTOCOL_SCHEME;
+    // Desktop translates its scheme to the shared `t3code://` form at one boundary.
+    const legacyScheme = development ? "t3code-dev" : "t3code";
     if (
       value.length > 32_768 ||
-      url.protocol !== (development ? "t3code-dev:" : "t3code:") ||
+      (url.protocol !== `${scheme}:` && url.protocol !== `${legacyScheme}:`) ||
       url.host !== "auth" ||
       url.pathname !== "/codex" ||
       url.username ||
@@ -99,7 +104,7 @@ export function codexAuthDeliveryUrl(input: CodexAuthHandoff, callbackUrl: strin
   const request = codexAuthorizationRequest(input.authorizationUrl);
   codexCallbackUrl(callbackUrl, request.redirectUri, request.state);
   const destination = providerAuthReturnUrl(input.returnUrl);
-  if (!destination) throw new Error("Invalid T3 Code return address.");
+  if (!destination) throw new Error("Invalid Chaos return address.");
   const url = new URL(destination);
   const delivery = {
     environmentId: input.environmentId,

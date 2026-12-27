@@ -4,6 +4,8 @@ import type { DesktopUpdateState } from "@t3tools/contracts/ipc";
 import {
   getDesktopUpdateButtonTooltip,
   getDesktopUpdateActionError,
+  getDesktopUpdateReleaseHistoryUrl,
+  getDesktopUpdateReleaseUrl,
   installDesktopUpdate,
   resolveDesktopUpdateButtonAction,
 } from "./desktopUpdate.logic";
@@ -26,6 +28,17 @@ const baseState: DesktopUpdateState = {
   errorContext: null,
   canRetry: false,
 };
+
+describe("desktop update links", () => {
+  it("points release links at the Chaos repository", () => {
+    expect(getDesktopUpdateReleaseHistoryUrl(undefined)).toBe(
+      "https://github.com/chaos-03x/chaos-code/releases",
+    );
+    expect(getDesktopUpdateReleaseUrl("1.2.0", undefined)).toBe(
+      "https://github.com/chaos-03x/chaos-code/releases/tag/v1.2.0",
+    );
+  });
+});
 
 describe("desktop update button state", () => {
   it("explains a restart refused because the downloaded version changed", () => {

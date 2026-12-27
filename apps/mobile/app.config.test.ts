@@ -8,6 +8,9 @@ import assetLinks from "../web/public/.well-known/assetlinks.json";
 vi.mock("../../scripts/lib/public-config.ts", () => ({
   loadRepoEnv: () => ({
     APP_VARIANT: process.env.APP_VARIANT,
+    ...(process.env.CHAOS_CODE_APPLE_TEAM_ID === undefined
+      ? {}
+      : { CHAOS_CODE_APPLE_TEAM_ID: process.env.CHAOS_CODE_APPLE_TEAM_ID }),
     ...(process.env.T3CODE_MOBILE_VERSION === undefined
       ? {}
       : { T3CODE_MOBILE_VERSION: process.env.T3CODE_MOBILE_VERSION }),
@@ -68,10 +71,12 @@ it.each([
 it("builds Chaos as a production-mode standalone app without upstream updates", async () => {
   const config = await loadConfig("chaos");
   expect(config.extra?.appVariant).toBe("chaos");
-  expect(config.version).toBe("0.2.0-rc.3");
-  expect(config.ios?.buildNumber).toBe("2");
-  expect(config.android?.versionCode).toBe(2);
+  expect(config.version).toBe("0.2.0-rc.4");
+  expect(config.ios?.buildNumber).toBe("3");
+  expect(config.android?.versionCode).toBe(3);
   expect(config.ios?.associatedDomains).not.toContain("applinks:app.t3.codes");
+  expect(config.ios?.associatedDomains).toEqual([]);
+  expect(config.ios?.appleTeamId).toBeUndefined();
   expect(config.android?.intentFilters).toBeUndefined();
   expect(config.updates).toEqual({ enabled: false });
   expect(config.updates?.url).toBeUndefined();
@@ -84,16 +89,26 @@ it("builds Chaos as a production-mode standalone app without upstream updates", 
   const serialized = JSON.stringify(config);
   expect(serialized).not.toContain("T3 Code");
   expect(serialized).not.toContain("app.t3.codes");
+  expect(serialized).not.toContain("clerk.t3.codes");
   expect(serialized).not.toContain("t3tools");
   expect(serialized).not.toContain("pingdotgg");
+});
+
+it("uses CHAOS_CODE_APPLE_TEAM_ID for Chaos when set", async () => {
+  vi.resetModules();
+  vi.stubEnv("APP_VARIANT", "chaos");
+  vi.stubEnv("CHAOS_CODE_APPLE_TEAM_ID", "ABCDE12345");
+  const config = (await import("./app.config.ts")).default;
+  expect(config.ios?.appleTeamId).toBe("ABCDE12345");
+  expect(config.ios?.associatedDomains).toEqual([]);
 });
 
 it("allows overriding the Chaos version for local builds", async () => {
   vi.resetModules();
   vi.stubEnv("APP_VARIANT", "chaos");
-  vi.stubEnv("T3CODE_MOBILE_VERSION", "0.2.0-rc.4");
+  vi.stubEnv("T3CODE_MOBILE_VERSION", "0.2.0-rc.5");
   const config = (await import("./app.config.ts")).default;
-  expect(config.version).toBe("0.2.0-rc.4");
+  expect(config.version).toBe("0.2.0-rc.5");
 });
 
 it("keeps Chaos identifiers distinct from the official apps", async () => {

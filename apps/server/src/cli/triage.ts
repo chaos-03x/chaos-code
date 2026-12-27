@@ -20,6 +20,7 @@ import * as ServerConfig from "../config.ts";
 import { resolveBaseDir } from "../os-jank.ts";
 import { buildTriageLaunchPrompt } from "../triage/triagePrompt.ts";
 import { describeServerProcess, writeTriageSession } from "../triage/triageSession.ts";
+import { CHAOS_TRIAGE_REFUSAL_MESSAGE } from "../triage/TriageService.ts";
 import { baseDirFlag } from "./config.ts";
 import { interactiveStdin } from "./consoleStdin.ts";
 import { resolveCliCommand, resolveHostCliHint } from "./invocation.ts";
@@ -198,10 +199,20 @@ export const triageCommand = Command.make("triage", {
   model: modelFlag,
 }).pipe(
   Command.withDescription(
-    "Investigate a T3 Code problem on this machine with Claude Code, Codex, or Antigravity, and help file a good issue.",
+    "Investigate a Chaos problem on this machine with Claude Code, Codex, or Antigravity, and help file a good issue.",
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
+      // Upstream triage files issues against pingdotgg/t3code. Chaos is a fork, so refuse unless
+      // the user explicitly opts in by naming a repository for triage.
+      const triageRepository = Option.getOrUndefined(
+        yield* Config.String("CHAOS_CODE_TRIAGE_REPOSITORY").pipe(Config.option),
+      )?.trim();
+      if (!triageRepository) {
+        process.exitCode = 1;
+        yield* Console.error(CHAOS_TRIAGE_REFUSAL_MESSAGE);
+        return;
+      }
       // Triage is a user-facing feature: always the userdata state, never dev.
       const explicitBaseDir = Option.getOrUndefined(flags.baseDir);
       const envHome = yield* Config.String("T3CODE_HOME").pipe(Config.option);

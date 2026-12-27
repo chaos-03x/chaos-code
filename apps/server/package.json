@@ -1,14 +1,14 @@
 {
   "name": "t3",
-  "version": "0.1.18",
+  "version": "0.2.0-rc.4",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/pingdotgg/t3code",
+    "url": "https://github.com/chaos-03x/chaos-code",
     "directory": "apps/server"
   },
   "bin": {
-    "t3": "./dist/bin.mjs"
+    "chaos": "./dist/bin.mjs"
   },
   "files": [
     "dist"

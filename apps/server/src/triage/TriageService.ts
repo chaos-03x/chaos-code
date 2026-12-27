@@ -8,7 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 export const CHAOS_TRIAGE_REFUSAL_MESSAGE =
-  "Chaos Code is an unofficial fork of T3 Code, so triage cannot file issues against pingdotgg/t3code. Report problems in the Chaos Code repository instead.";
+  "Chaos is an unofficial fork of T3 Code, so triage cannot file issues against pingdotgg/t3code. Report problems in the Chaos repository instead.";
 
 /** Refuses upstream T3 Code triage in Chaos so fork issues are never filed to pingdotgg/t3code. */
 export class TriageService extends Context.Service<

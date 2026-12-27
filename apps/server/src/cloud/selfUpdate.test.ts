@@ -84,7 +84,7 @@ const releaseHttpClient = (
         return HttpClientResponse.fromWeb(
           request,
           new Response(
-            versions.map((version) => `${hex}  t3-${version}-linux-x64.tar.gz\n`).join(""),
+            versions.map((version) => `${hex}  chaos-${version}-linux-x64.tar.gz\n`).join(""),
           ),
         );
       }
@@ -305,7 +305,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       for (const harness of [service, desktop]) {
         expect(
           (yield* harness.selfUpdate.update({ targetVersion: "1.1.0" }).pipe(Effect.flip)).reason,
-        ).toBe("Example Corp manages T3 Code updates.");
+        ).toBe("Example Corp manages Chaos updates.");
       }
       yield* TestClock.adjust("1 hour");
       expect([...service.urls, ...desktop.urls]).toEqual([]);
@@ -331,7 +331,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       expect(
         (yield* selfUpdate.update({ targetVersion: "1.2.0-nightly.20261028.1" }).pipe(Effect.flip))
           .reason,
-      ).toBe("Example Corp manages T3 Code updates. Only stable releases can be installed.");
+      ).toBe("Example Corp manages Chaos updates. Only stable releases can be installed.");
       expect(order).toEqual([]);
       // The mirror lists only 1.1.0's archive.
       expect((yield* selfUpdate.update({ targetVersion: "1.2.0" }).pipe(Effect.flip)).reason).toBe(
@@ -604,7 +604,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       ]) {
         const error = yield* selfUpdate.update(input).pipe(Effect.flip);
         expect(error.reason).toBe(
-          "Chaos updates are distributed as Chaos builds; upstream T3 Code auto-updates are disabled.",
+          "Chaos updates are distributed as Chaos builds; upstream Chaos auto-updates are disabled.",
         );
       }
       expect(urls).toEqual([]);

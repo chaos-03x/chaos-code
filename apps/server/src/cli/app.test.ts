@@ -204,24 +204,36 @@ describe("t3 app", () => {
       }),
   );
 
-  it.effect("uses T3CODE_HOME or --base-dir and sends the default or explicit path", () =>
-    withTempDirectory("t3-app-command-test-", (root) =>
-      Effect.gen(function* () {
-        const baseDir = NodePath.join(root, "t3-home");
-        const explicitPath = NodePath.join(root, "project");
-        const platform = yield* HostProcess.Platform;
-        const workingDirectory = yield* HostProcess.WorkingDirectory;
-        const desktop = yield* fakeDesktop({ baseDir });
+  it.effect(
+    "uses CHAOS_CODE_HOME, T3CODE_HOME or --base-dir and sends the default or explicit path",
+    () =>
+      withTempDirectory("t3-app-command-test-", (root) =>
+        Effect.gen(function* () {
+          const baseDir = NodePath.join(root, "t3-home");
+          const chaosHome = NodePath.join(root, "chaos-home");
+          const explicitPath = NodePath.join(root, "project");
+          const platform = yield* HostProcess.Platform;
+          const workingDirectory = yield* HostProcess.WorkingDirectory;
+          const desktop = yield* fakeDesktop({ baseDir });
+          const chaosDesktop = yield* fakeDesktop({ baseDir: chaosHome });
 
-        yield* runCli(["app"], { T3CODE_HOME: baseDir });
-        yield* runCli(["app", explicitPath, "--base-dir", baseDir]);
+          yield* runCli(["app"], { T3CODE_HOME: baseDir });
+          yield* runCli(["app", explicitPath, "--base-dir", baseDir]);
+          yield* runCli(["app"], { CHAOS_CODE_HOME: chaosHome, T3CODE_HOME: baseDir });
 
-        expect(desktop.received.map((request) => request.workspaceRoot)).toEqual([
-          workingDirectory,
-          explicitPath,
-        ]);
-        expect(desktop.received.every((request) => request.platform === platform)).toBe(true);
-      }).pipe(Effect.scoped),
-    ),
+          expect(desktop.received.map((request) => request.workspaceRoot)).toEqual([
+            workingDirectory,
+            explicitPath,
+          ]);
+          expect(chaosDesktop.received.map((request) => request.workspaceRoot)).toEqual([
+            workingDirectory,
+          ]);
+          expect(
+            [...desktop.received, ...chaosDesktop.received].every(
+              (request) => request.platform === platform,
+            ),
+          ).toBe(true);
+        }).pipe(Effect.scoped),
+      ),
   );
 });

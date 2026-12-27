@@ -1,10 +1,18 @@
+import { CHAOS_DEV_PROTOCOL_SCHEME, CHAOS_PROTOCOL_SCHEME } from "./chaosIdentity.ts";
 import { isLoopbackHost } from "./preview.ts";
 
 export function providerAuthReturnUrl(value: string | undefined): string | undefined {
   if (!value) return undefined;
   try {
     const url = new URL(value);
-    const desktop = ["t3code:", "t3code-dev:"].includes(url.protocol) && url.host === "app";
+    // Desktop translates its scheme to the shared `t3code://` form at one boundary.
+    const desktop =
+      [
+        `${CHAOS_PROTOCOL_SCHEME}:`,
+        `${CHAOS_DEV_PROTOCOL_SCHEME}:`,
+        "t3code:",
+        "t3code-dev:",
+      ].includes(url.protocol) && url.host === "app";
     const web =
       ["http:", "https:"].includes(url.protocol) &&
       (isLoopbackHost(url.hostname) || url.origin === "https://app.t3.codes");

@@ -50,6 +50,7 @@ async function fixture(commands: ReadonlyArray<string>) {
               ...process.env,
               PATH: bin,
               TRIAGE_TEST_RECORD: record,
+              CHAOS_CODE_TRIAGE_REPOSITORY: "chaos-03x/chaos-code",
             },
             stdio: ["ignore", "pipe", "pipe"],
           },
@@ -66,6 +67,38 @@ async function fixture(commands: ReadonlyArray<string>) {
     },
   };
 }
+
+it.live("refuses to run triage without an explicit CHAOS_CODE_TRIAGE_REPOSITORY", () =>
+  Effect.promise(async () => {
+    await using setup = await fixture(["agy"]);
+    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+      (resolve, reject) => {
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          PATH: NodePath.join(setup.root, "bin"),
+          TRIAGE_TEST_RECORD: setup.record,
+        };
+        delete env.CHAOS_CODE_TRIAGE_REPOSITORY;
+        const child = NodeChildProcess.spawn(
+          process.execPath,
+          [cliPath, "triage", "--base-dir", NodePath.join(setup.root, "home with spaces")],
+          { env, stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (data) => (stdout += String(data)));
+        child.stderr.on("data", (data) => (stderr += String(data)));
+        child.once("error", reject);
+        child.once("close", (code) => resolve({ code, stdout, stderr }));
+      },
+    );
+    const output = result.stdout + result.stderr;
+    expect(result.code).toBe(1);
+    expect(output).toContain("Chaos is an unofficial fork of T3 Code");
+    expect(output).toContain("pingdotgg/t3code");
+    await expect(NodeFSP.stat(setup.record)).rejects.toMatchObject({ code: "ENOENT" });
+  }),
+);
 
 it.live.each([
   { commands: ["agy"], agent: undefined, command: "agy", model: undefined },
@@ -90,7 +123,8 @@ it.live.each([
         ...(model === undefined ? [] : ["--model", model]),
         ...(command === "agy" ? ["--prompt-interactive"] : []),
       ]);
-      expect(launch.args.at(-1)).toContain(NodePath.join(launch.cwd, "triage-playbook.md"));
+      expect(launch.args.at(-1)).toContain(NodePath.join("home with spaces", "userdata", "triage"));
+      expect(launch.args.at(-1)).toContain("triage-playbook.md");
       expect(
         await NodeFSP.readFile(NodePath.join(launch.cwd, "triage-playbook.md"), "utf8"),
       ).toContain("context.md");

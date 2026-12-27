@@ -1,8 +1,23 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { cliArchiveTarCommand, newestCliReleaseVersion, parseChecksums } from "./cliRelease.ts";
+import {
+  cliArchiveFileName,
+  cliArchiveTarCommand,
+  CLI_RELEASES_PAGE_URL,
+  desktopDownloadPage,
+  newestCliReleaseVersion,
+  parseChecksums,
+} from "./cliRelease.ts";
 
 describe("cliRelease", () => {
+  it("points releases at the Chaos repository", () => {
+    expect(CLI_RELEASES_PAGE_URL).toBe("https://github.com/chaos-03x/chaos-code/releases");
+    expect(desktopDownloadPage("latest")).toBe("https://github.com/chaos-03x/chaos-code/releases");
+    expect(desktopDownloadPage("nightly")).toBe("https://github.com/chaos-03x/chaos-code/releases");
+    expect(cliArchiveFileName("1.2.3", "linux-x64")).toBe("chaos-1.2.3-linux-x64.tar.gz");
+    expect(cliArchiveFileName("1.2.3", "win32-x64")).toBe("chaos-1.2.3-win32-x64.zip");
+  });
+
   it("parses sha256sum output including binary-mode markers", () => {
     const checksums = parseChecksums(
       [

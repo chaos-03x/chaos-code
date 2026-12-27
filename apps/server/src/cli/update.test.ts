@@ -231,7 +231,7 @@ it.layer(NodeServices.layer)("t3 update under a managed policy", (it) => {
   it.effect("refuses to update when updates are off", () =>
     Effect.gen(function* () {
       const error = yield* runWithPolicy({ mode: "off" });
-      assert.equal(error.message, "Example Corp manages T3 Code updates.");
+      assert.equal(error.message, "Example Corp manages Chaos updates.");
     }),
   );
 
@@ -248,7 +248,7 @@ it.layer(NodeServices.layer)("t3 update under a managed policy", (it) => {
       for (const error of [byChannel, byVersion]) {
         assert.equal(
           error.message,
-          "Example Corp manages T3 Code updates. Only stable releases can be installed.",
+          "Example Corp manages Chaos updates. Only stable releases can be installed.",
         );
       }
     }),
@@ -315,8 +315,8 @@ it.layer(NodeServices.layer)("t3 update upstream cutoff", (it) => {
 
 it.layer(NodeServices.layer)("t3 update launcher", (it) => {
   it.effect.each([
-    { via: "the physical T3 home", symlinked: false },
-    { via: "a symlink to the T3 home", symlinked: true },
+    { via: "the physical Chaos home", symlinked: false },
+    { via: "a symlink to the Chaos home", symlinked: true },
     { via: "an alias to the launcher", symlinked: false, throughAlias: true },
   ])("updates the version a legacy symlink runs using $via", ({ symlinked, throughAlias }) =>
     Effect.gen(function* () {
@@ -707,7 +707,7 @@ it.layer(NodeServices.layer)("t3 update checks the database before switching", (
       launcherProtocol: 3,
       preflight: preflightOutput("", 1),
       failure:
-        "t3@0.1.8 could not confirm it supports this database (its check exited with code 1), so t3 did not switch to it.",
+        "t3@0.1.8 could not confirm it supports this database (its check exited with code 1), so chaos did not switch to it.",
     },
     {
       // Newer builds keep accepting the current launcher protocol, which may drop 3.
