@@ -333,7 +333,7 @@ export function ChaosDataImportCard({ mode }: { readonly mode: "welcome" | "sett
                 disabled={!canImport || active}
                 onClick={() => runImport("full_snapshot")}
               >
-                {gt`Import full T3 snapshot`}
+                {gt`Import full T3 Code snapshot`}
               </Button>
               <Button size="sm" variant="outline" disabled={active} onClick={chooseFolder}>
                 {gt`Choose another folder`}

@@ -144,7 +144,7 @@ describe("ChaosDataImportCard", () => {
       );
     });
     expect(button(container, "Import settings only (instant)")).toBeTruthy();
-    expect(button(container, "Import full T3 snapshot")).toBeTruthy();
+    expect(button(container, "Import full T3 Code snapshot")).toBeTruthy();
     expect(button(container, "Choose another folder")).toBeTruthy();
     expect(button(container, "Skip and start fresh")).toBeTruthy();
     expect(container.textContent).toContain("Never imported: auth_*");
@@ -228,9 +228,9 @@ describe("ChaosDataImportCard", () => {
     const container = await mount("welcome");
 
     await vi.waitFor(() => {
-      expect(button(container, "Import full T3 snapshot")).toBeTruthy();
+      expect(button(container, "Import full T3 Code snapshot")).toBeTruthy();
     });
-    await click(container, "Import full T3 snapshot");
+    await click(container, "Import full T3 Code snapshot");
     await vi.waitFor(() => {
       expect(container.textContent).toContain("T3 Code database could not be copied.");
     });

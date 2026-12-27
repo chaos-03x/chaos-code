@@ -7808,7 +7808,7 @@
   "bb7edee393c1a520": "Your import is ready to finish on restart.",
   "beed4b4f5e653526": "Relaunch Chaos to finish",
   "242694cbe76545dc": "Import settings only (instant)",
-  "b4fea814eaad97d9": "Import full T3 snapshot",
+  "7dea42a4bbc22196": "Import full T3 Code snapshot",
   "ed5b74230605f7c2": "Choose another folder",
   "39857986bc60caea": "Skip and start fresh",
   "3bef7e4a990ff594": "Never imported: auth_*, peer_environment_links, environment-id, secrets/.",
