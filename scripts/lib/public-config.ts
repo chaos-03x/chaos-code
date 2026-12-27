@@ -4,7 +4,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 
-import { applyChaosEnvAliases } from "@t3tools/shared/chaosEnv";
+import { applyChaosEnvAliases } from "../../packages/shared/src/chaosEnv.ts";
 
 export interface T3CodePublicConfig {
   readonly clerkPublishableKey: string | undefined;

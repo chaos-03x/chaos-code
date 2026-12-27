@@ -323,11 +323,11 @@ jobs:
           cache: true
           run-install: false
 
-      - name: Check Chaos identity and upstream drift
-        run: node scripts/check-chaos-identity.mjs
-
       - name: Install dependencies
         run: vp install --frozen-lockfile
+
+      - name: Check Chaos identity and upstream drift
+        run: node scripts/check-chaos-identity.mjs
 
       # electron's install.js (run by ensure:electron) reads this cache before it
       # downloads from GitHub. The key changes only with the Electron version.

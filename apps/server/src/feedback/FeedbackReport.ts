@@ -232,6 +232,11 @@ const T3_CLI_COMMANDS: ReadonlyArray<string> = [
   "t3 connect unlink",
 ];
 
+/** Listed `chaos` command paths, the CLI Chaos ships. */
+const CHAOS_CLI_COMMANDS: ReadonlyArray<string> = T3_CLI_COMMANDS.map((cmd) =>
+  cmd.replace(/^t3\b/, "chaos"),
+);
+
 export type FeedbackInput = typeof FeedbackInput.Type;
 export type FeedbackReport = typeof FeedbackReport.Type;
 
@@ -257,6 +262,6 @@ export const resolveT3ToolName = (name: string, toolNames: ReadonlyArray<string>
  */
 export const resolveFeedbackSubject = (value: string, toolNames: ReadonlyArray<string>) => {
   const subject = value.trim();
-  if (T3_CLI_COMMANDS.includes(subject)) return subject;
+  if (CHAOS_CLI_COMMANDS.includes(subject) || T3_CLI_COMMANDS.includes(subject)) return subject;
   return resolveT3ToolName(subject, toolNames) ?? "general";
 };

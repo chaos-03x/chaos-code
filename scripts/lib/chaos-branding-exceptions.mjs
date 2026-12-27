@@ -215,6 +215,16 @@ export const CHAOS_BRANDING_EXCEPTIONS = [
     reason: "The t3.json JSON Schema id that editors fetch from upstream.",
   },
   {
+    path: "apps/server/testkit/ReplayRuntimeInstructions.ts",
+    line: /replaceAll\("T3 Code", CHAOS_PRODUCT_NAME\)/,
+    reason: "Replay fixtures recorded upstream's product name; the testkit rewrites it to Chaos.",
+  },
+  {
+    path: "apps/server/testkit/story/ThreadCommands.ts",
+    line: /pingdotgg\/t3code/,
+    reason: "Story fixture uses upstream's repository name.",
+  },
+  {
     path: "apps/server/src/provider/ModelManifest.ts",
     line: /raw\.githubusercontent\.com\/pingdotgg\/t3code\/main\//,
     reason: "The model manifest comes from upstream on purpose; it sends no user data.",
