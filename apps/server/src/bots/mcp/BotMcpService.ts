@@ -742,6 +742,36 @@ export const upsertBotSessionBindingWithSql = Effect.fn(
   `;
 });
 
+export interface RebindBotSessionBindingInput {
+  readonly botId: string;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly bindingId: string;
+  readonly controlVersion: number;
+}
+
+/**
+ * Updates an active work session binding to match the thread's rotated control binding on
+ * same-bot worker re-dispatch. Never revives `revoked` or placeholder rows.
+ */
+export const rebindBotSessionBindingWithSql = Effect.fn(
+  "BotMcpService.rebindBotSessionBindingWithSql",
+)(function* (sql: SqlClient.SqlClient, input: RebindBotSessionBindingInput) {
+  const nowIso = DateTime.formatIso(yield* DateTime.now);
+  yield* sql`
+    UPDATE bot_session_bindings
+    SET
+      binding_id = ${input.bindingId},
+      control_version = ${input.controlVersion},
+      updated_at = ${nowIso}
+    WHERE bot_id = ${input.botId}
+      AND environment_id = ${input.environmentId}
+      AND thread_id = ${input.threadId}
+      AND role_kind = 'work'
+      AND status = 'active'
+  `;
+});
+
 interface ThreadControlCheckRow {
   readonly state: string;
   readonly bot_id: string | null;
@@ -1251,6 +1281,30 @@ const upsertMonotonicHomeFileMirror = Effect.fnUntraced(function* (
     `;
   }
   return true;
+});
+
+const appendMcpBotChangeWithSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  resourceKind: "item" | "wait",
+  resourceId: string,
+  version: number,
+) {
+  const changeTable = yield* sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'bot_changes' LIMIT 1
+  `;
+  if (changeTable.length === 0) return;
+  const maxRows = yield* sql<{ readonly max_version: number | null }>`
+    SELECT MAX(version) AS max_version
+    FROM bot_changes
+    WHERE resource_kind = ${resourceKind} AND resource_id = ${resourceId}
+  `;
+  const effectiveVersion = Math.max(version, Number(maxRows[0]?.max_version ?? 0));
+  const createdAt = DateTime.formatIso(yield* DateTime.now);
+  yield* sql`
+    INSERT INTO bot_changes (resource_kind, resource_id, bot_id, version, deleted, created_at)
+    VALUES (${resourceKind}, ${resourceId}, ${botId}, ${effectiveVersion}, 0, ${createdAt})
+  `;
 });
 
 const mapStorageFailure = (
@@ -3873,6 +3927,13 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     if (created === undefined) {
       return yield* invalidRequest(`Bot item "${itemId}" was not found after creating.`);
     }
+    yield* appendMcpBotChangeWithSql(
+      sql,
+      binding.botId,
+      "item",
+      created.item_id,
+      Number(created.version),
+    );
     return {
       botId: binding.botId,
       epoch: binding.epoch,
@@ -3969,6 +4030,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     if (row === undefined) {
       return yield* invalidRequest(`Bot item "${input.itemId}" was not found for the bound bot.`);
     }
+    yield* appendMcpBotChangeWithSql(sql, binding.botId, "item", row.item_id, Number(row.version));
     return { botId: binding.botId, epoch: binding.epoch, item: toItemView(row) };
   });
 
@@ -4058,6 +4120,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     if (row === undefined) {
       return yield* invalidRequest(`Bot item comment "${commentId}" was not found after saving.`);
     }
+    yield* appendMcpBotChangeWithSql(sql, binding.botId, "item", row.item_id, 1);
     return {
       botId: binding.botId,
       epoch: binding.epoch,
@@ -4356,6 +4419,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       ownedWaitId === undefined ? watchInput : { ...watchInput, waitId: ownedWaitId },
     );
     if (prKey === null || headSha === null || Option.isNone(bridge)) {
+      yield* appendMcpBotChangeWithSql(sql, binding.botId, "wait", wait.waitId, 1);
       return { botId: binding.botId, epoch: binding.epoch, wait };
     }
     const registration =
@@ -4378,10 +4442,14 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
               deadlineAt: wait.dueAt,
             })
             .pipe(Effect.mapError(mapPrWatchFailure));
+    const registeredWait = toWaitView(
+      yield* requireOwnedWaitRow(sql, binding.botId, registration.wait.waitId),
+    );
+    yield* appendMcpBotChangeWithSql(sql, binding.botId, "wait", registeredWait.waitId, 1);
     return {
       botId: binding.botId,
       epoch: binding.epoch,
-      wait: toWaitView(yield* requireOwnedWaitRow(sql, binding.botId, registration.wait.waitId)),
+      wait: registeredWait,
     };
   });
 
@@ -4440,6 +4508,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     if (row === undefined) {
       return yield* invalidRequest(`Bot wait "${input.waitId}" was not found for the bound bot.`);
     }
+    yield* appendMcpBotChangeWithSql(sql, binding.botId, "wait", row.wait_id, 1);
     // Ending the wait ends the watch it was standing on: a cancelled or closed watch must
     // stop waking the bot, and expiry stays with the deadline sweep so it reports a reason.
     const bridge = yield* Effect.serviceOption(BotPrWatchBridge.BotPrWatchBridge);
@@ -4737,6 +4806,16 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           `;
       const refreshed = refreshedRows[0];
       if (refreshed !== undefined) itemRow = refreshed;
+    }
+    yield* appendMcpBotChangeWithSql(
+      sql,
+      binding.botId,
+      "item",
+      itemRow.item_id,
+      Number(itemRow.version),
+    );
+    if (wait !== null) {
+      yield* appendMcpBotChangeWithSql(sql, binding.botId, "wait", wait.waitId, 1);
     }
     return {
       botId: binding.botId,

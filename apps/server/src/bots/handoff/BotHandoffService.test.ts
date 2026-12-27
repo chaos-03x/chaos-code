@@ -638,6 +638,331 @@ describe("BotHandoffService", () => {
   );
 
   it.effect(
+    "re-dispatches a worker thread owned by the same bot and rejects taken-over or foreign threads",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const control = yield* ThreadControlStore.ThreadControlStore;
+
+            const createdBot = yield* bots.createBotBlank({ name: "Redispatch Bot" });
+            const bot = createdBot.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Run sequentially",
+            });
+            const workerThread = ThreadId.make("thread-redispatch-1");
+            const first = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: workerEnvironment,
+              workerThreadId: workerThread,
+              commandId: "command-redispatch-1",
+              payload: { prompt: "First pass" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-redispatch-1",
+            });
+            assert.equal(first.controlVersion, 1);
+            const afterFirst = yield* control.getState(workerEnvironment, workerThread);
+            assert.equal(afterFirst.state, "bot_managed");
+            assert.equal(afterFirst.botId, bot.botId);
+            assert.equal(afterFirst.bindingId, first.bindingId);
+
+            const database = yield* BotPersistence.BotDatabase;
+            yield* database.transaction(
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                const nowIso = "2026-01-01T00:00:00.000Z";
+                yield* sql`
+                  INSERT INTO bot_session_bindings (
+                    bot_id,
+                    session_id,
+                    created_at,
+                    environment_id,
+                    thread_id,
+                    provider_instance_id,
+                    provider_session_id,
+                    epoch,
+                    binding_id,
+                    bot_epoch,
+                    role_kind,
+                    control_version,
+                    status,
+                    revoked_at,
+                    updated_at
+                  ) VALUES
+                  (
+                    ${bot.botId},
+                    ${"session-redispatch-active"},
+                    ${nowIso},
+                    ${workerEnvironment},
+                    ${workerThread},
+                    ${"codex"},
+                    ${"provider-session-redispatch-active"},
+                    ${bot.activeEpoch},
+                    ${first.bindingId},
+                    ${bot.activeEpoch},
+                    ${"work"},
+                    ${first.controlVersion},
+                    ${"active"},
+                    NULL,
+                    ${nowIso}
+                  ),
+                  (
+                    ${bot.botId},
+                    ${"session-redispatch-revoked"},
+                    ${nowIso},
+                    ${workerEnvironment},
+                    ${workerThread},
+                    ${"codex"},
+                    ${"provider-session-redispatch-revoked"},
+                    ${bot.activeEpoch},
+                    ${"revoked-binding"},
+                    ${bot.activeEpoch},
+                    ${"work"},
+                    ${first.controlVersion},
+                    ${"revoked"},
+                    ${nowIso},
+                    ${nowIso}
+                  )
+                `;
+              }),
+            );
+
+            const second = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: workerEnvironment,
+              workerThreadId: workerThread,
+              commandId: "command-redispatch-2",
+              payload: { prompt: "Second pass" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-redispatch-2",
+            });
+            assert.equal(second.replayed, false);
+            assert.notEqual(second.workerId, first.workerId);
+            assert.notEqual(second.bindingId, first.bindingId);
+            assert.equal(second.controlVersion, 2);
+            const afterSecond = yield* control.getState(workerEnvironment, workerThread);
+            assert.equal(afterSecond.state, "bot_managed");
+            assert.equal(afterSecond.botId, bot.botId);
+            assert.equal(afterSecond.bindingId, second.bindingId);
+            assert.equal(afterSecond.controlVersion, 2);
+            const sessionRows = yield* database.transaction(
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                return yield* sql<{
+                  readonly session_id: string;
+                  readonly status: string;
+                  readonly binding_id: string;
+                  readonly control_version: number;
+                }>`
+                  SELECT session_id, status, binding_id, control_version
+                  FROM bot_session_bindings
+                  WHERE bot_id = ${bot.botId}
+                    AND environment_id = ${workerEnvironment}
+                    AND thread_id = ${workerThread}
+                  ORDER BY session_id ASC
+                `;
+              }),
+            );
+            const activeRow = sessionRows.find(
+              (row) => row.session_id === "session-redispatch-active",
+            );
+            assert.deepEqual(activeRow, {
+              session_id: "session-redispatch-active",
+              status: "active",
+              binding_id: second.bindingId,
+              control_version: second.controlVersion,
+            });
+            const revokedRow = sessionRows.find(
+              (row) => row.session_id === "session-redispatch-revoked",
+            );
+            assert.deepEqual(revokedRow, {
+              session_id: "session-redispatch-revoked",
+              status: "revoked",
+              binding_id: "revoked-binding",
+              control_version: first.controlVersion,
+            });
+            const workers = yield* handoff.listWorkers({ itemId: item.itemId });
+            assert.deepEqual(
+              workers.map((worker) => worker.workerId).sort(),
+              [first.workerId, second.workerId].sort(),
+            );
+            assert.equal(
+              workers.find((worker) => worker.workerId === second.workerId)?.bindingId,
+              second.bindingId,
+            );
+
+            // A user takeover keeps the thread out of the bot's reach on re-dispatch.
+            yield* handoff.takeOverWorker({
+              workerEnvironmentId: workerEnvironment,
+              workerThreadId: workerThread,
+            });
+            const takenOverState = yield* control.getState(workerEnvironment, workerThread);
+            assert.equal(takenOverState.state, "user_taken_over");
+            const takenError = yield* Effect.flip(
+              handoff.dispatchWorkerForItem({
+                botId: bot.botId,
+                itemId: item.itemId,
+                chatId: home.chatId,
+                workerEnvironmentId: workerEnvironment,
+                workerThreadId: workerThread,
+                commandId: "command-redispatch-taken",
+                payload: { prompt: "After takeover" },
+                botEpoch: bot.activeEpoch,
+                idempotencyKey: "dispatch-redispatch-taken",
+              }),
+            );
+            assert.equal(takenError._tag, "ThreadControlInvalidTransitionError");
+            assert.equal(
+              (yield* control.getState(workerEnvironment, workerThread)).state,
+              "user_taken_over",
+            );
+
+            // A thread managed by another bot is rejected without stealing it.
+            const foreignThread = ThreadId.make("thread-redispatch-foreign");
+            yield* control.bindToBot(
+              workerEnvironment,
+              foreignThread,
+              "other-bot",
+              "other-binding",
+              0,
+            );
+            const foreignError = yield* Effect.flip(
+              handoff.dispatchWorkerForItem({
+                botId: bot.botId,
+                itemId: item.itemId,
+                chatId: home.chatId,
+                workerEnvironmentId: workerEnvironment,
+                workerThreadId: foreignThread,
+                commandId: "command-redispatch-foreign",
+                payload: { prompt: "Foreign thread" },
+                botEpoch: bot.activeEpoch,
+                idempotencyKey: "dispatch-redispatch-foreign",
+              }),
+            );
+            assert.equal(foreignError._tag, "ThreadControlInvalidTransitionError");
+            const foreignState = yield* control.getState(workerEnvironment, foreignThread);
+            assert.equal(foreignState.state, "bot_managed");
+            assert.equal(foreignState.botId, "other-bot");
+            assert.equal(foreignState.controlVersion, 1);
+          }),
+        ),
+      ),
+  );
+
+  it.effect("appends item bot_changes for worker dispatch, report, takeover and handback", () =>
+    withTempDir((stateDir) =>
+      withHandoff(
+        stateDir,
+        Effect.gen(function* () {
+          const handoff = yield* BotHandoffService.BotHandoffService;
+          const repository = yield* BotRepository.BotRepository;
+          const bots = yield* BotService.BotService;
+          const database = yield* BotPersistence.BotDatabase;
+
+          const createdBot = yield* bots.createBotBlank({ name: "Worker Changes Bot" });
+          const bot = createdBot.bot;
+          const home = yield* bots.openOrGetHomeChat(bot.botId);
+          const item = yield* repository.createItem({
+            botId: bot.botId,
+            chatId: home.chatId,
+            title: "Emit worker changes",
+          });
+          const workerThread = ThreadId.make("thread-worker-changes-1");
+
+          const readItemChanges = () =>
+            database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{
+                    readonly resource_kind: string;
+                    readonly resource_id: string;
+                    readonly bot_id: string;
+                    readonly version: number;
+                    readonly deleted: number;
+                  }>`
+                    SELECT resource_kind, resource_id, bot_id, version, deleted
+                    FROM bot_changes
+                    WHERE resource_kind = 'item' AND bot_id = ${bot.botId}
+                    ORDER BY seq ASC
+                  `,
+              ),
+            );
+
+          assert.equal((yield* readItemChanges()).length, 0);
+
+          const dispatched = yield* handoff.dispatchWorkerForItem({
+            botId: bot.botId,
+            itemId: item.itemId,
+            chatId: home.chatId,
+            workerEnvironmentId: workerEnvironment,
+            workerThreadId: workerThread,
+            commandId: "command-worker-changes-1",
+            payload: { prompt: "Work the change item" },
+            botEpoch: bot.activeEpoch,
+            idempotencyKey: "dispatch-worker-changes-1",
+          });
+          const afterDispatch = yield* readItemChanges();
+          assert.equal(afterDispatch.length, 1);
+          assert.equal(afterDispatch[0]?.resource_id, `worker:${dispatched.workerId}`);
+          assert.equal(afterDispatch[0]?.bot_id, bot.botId);
+          assert.equal(afterDispatch[0]?.version, 1);
+          assert.equal(afterDispatch[0]?.deleted, 0);
+
+          const report = yield* handoff.routeWorkerReport({
+            botId: bot.botId,
+            workerId: dispatched.workerId,
+            kind: "completed",
+            clientRequestId: "worker-changes-report-1",
+            body: "Finished the change item",
+          });
+          assert.equal(report.ok, true);
+          const afterReport = yield* readItemChanges();
+          assert.equal(afterReport.length, 2);
+          assert.equal(afterReport[1]?.resource_id, `worker:${dispatched.workerId}`);
+          assert.equal(afterReport[1]?.bot_id, bot.botId);
+          assert.isAtLeast(afterReport[1]?.version ?? 0, afterDispatch[0]?.version ?? 0);
+
+          const taken = yield* handoff.takeOverWorker({
+            workerEnvironmentId: workerEnvironment,
+            workerThreadId: workerThread,
+          });
+          const afterTakeOver = yield* readItemChanges();
+          assert.equal(afterTakeOver.length, 3);
+          assert.equal(afterTakeOver[2]?.resource_id, `thread:${workerThread}`);
+          assert.equal(afterTakeOver[2]?.bot_id, bot.botId);
+          assert.equal(afterTakeOver[2]?.version, 2);
+
+          const handedBack = yield* handoff.handBackWorker({
+            workerEnvironmentId: workerEnvironment,
+            workerThreadId: workerThread,
+            botId: bot.botId,
+            bindingId: dispatched.bindingId,
+            expectedVersion: taken.control.controlVersion,
+          });
+          assert.equal(handedBack.control.state, "bot_managed");
+          const afterHandBack = yield* readItemChanges();
+          assert.equal(afterHandBack.length, 4);
+          assert.equal(afterHandBack[3]?.resource_id, `thread:${workerThread}`);
+          assert.equal(afterHandBack[3]?.bot_id, bot.botId);
+          assert.equal(afterHandBack[3]?.version, 3);
+        }),
+      ),
+    ),
+  );
+
+  it.effect(
     "quarantines queued bot commands on takeover and does not revive them on handback",
     () =>
       withTempDir((stateDir) =>

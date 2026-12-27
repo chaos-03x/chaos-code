@@ -1630,6 +1630,45 @@ it.effect("streams bot_changes from a cursor after create, home writes and delet
       assert.isFalse(homeChange?.deleted);
       assert.isTrue((homeChange?.seq ?? 0) > cursor);
 
+      const changeItem = yield* client[WS_METHODS.botItemCreate]({
+        botId,
+        chatId: created.homeChat.chatId,
+        title: "Worker change item",
+      });
+      const changeItemId = changeItem.item.itemId;
+      const handoff = yield* BotHandoffService.BotHandoffService;
+      const dispatched = yield* handoff.dispatchWorkerForItem({
+        botId,
+        itemId: changeItemId,
+        chatId: created.homeChat.chatId,
+        workerEnvironmentId: environmentId,
+        workerThreadId: ThreadId.make("thread:change-worker"),
+        commandId: "command:change-worker",
+        payload: { prompt: "Work the change item" },
+        botEpoch: created.bot.activeEpoch,
+        idempotencyKey: "change-worker-dispatch",
+      });
+      const reported = yield* handoff.routeWorkerReport({
+        botId,
+        workerId: dispatched.workerId,
+        kind: "completed",
+        clientRequestId: "change-worker-report",
+        body: "Finished the change item",
+      });
+      assert.isTrue(reported.ok);
+      const afterWorker = yield* client[WS_METHODS.botChangesList]({
+        sinceSeq: afterWrite.latestSeq,
+        botId,
+      });
+      const itemChanges = afterWorker.changes.filter(
+        (change) =>
+          change.resourceKind === "item" && change.resourceId === `worker:${dispatched.workerId}`,
+      );
+      assert.isAtLeast(itemChanges.length, 2);
+      assert.isTrue(itemChanges.every((change) => change.botId === botId));
+      assert.isTrue((itemChanges[0]?.seq ?? 0) > afterWrite.latestSeq);
+      assert.isTrue((itemChanges[1]?.seq ?? 0) > (itemChanges[0]?.seq ?? 0));
+
       const other = yield* client[WS_METHODS.botCreate]({
         name: "Other Change Bot",
         clientRequestId: "change-create-2",
@@ -1663,6 +1702,154 @@ it.effect("streams bot_changes from a cursor after create, home writes and delet
       assert.isTrue(ahead.resetRequired);
       assert.deepEqual(ahead.changes, []);
       assert.equal(ahead.latestSeq, afterDelete.latestSeq);
+    }),
+  ),
+);
+
+it.effect("MCP item, comment and wait mutations append bot_changes for live refresh", () =>
+  withRuntime(() =>
+    Effect.gen(function* () {
+      const bots = yield* BotService.BotService;
+      const mcp = yield* BotMcpService.BotMcpService;
+      const database = yield* BotDatabase.BotDatabase;
+      const { bot, homeChat } = yield* bots.createBotBlank({ name: "MCP Changes Bot" });
+      const mcpThreadId = ThreadId.make("thread:mcp-changes-home");
+      const providerSessionId = "session-mcp-changes";
+      const bindingId = `chat:${homeChat.chatId}:g1`;
+      yield* database.transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
+            yield* sql`
+              UPDATE chat_bindings
+              SET is_current = 0
+              WHERE chat_id = ${homeChat.chatId} AND is_current = 1
+            `;
+            yield* sql`
+              INSERT INTO chat_bindings (
+                chat_id, generation, bot_id, environment_id, thread_id, status,
+                operation_id, is_current, failure_json, created_at, updated_at
+              ) VALUES (
+                ${homeChat.chatId}, 1, ${bot.botId}, ${String(environmentId)},
+                ${String(mcpThreadId)}, 'ready', NULL, 1, NULL, ${nowIso}, ${nowIso}
+              )
+              ON CONFLICT (chat_id, generation) DO UPDATE SET
+                bot_id = excluded.bot_id,
+                environment_id = excluded.environment_id,
+                thread_id = excluded.thread_id,
+                status = excluded.status,
+                is_current = excluded.is_current,
+                updated_at = excluded.updated_at
+            `;
+            yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+              botId: bot.botId,
+              environmentId: String(environmentId),
+              threadId: String(mcpThreadId),
+              providerInstanceId: "codex",
+              providerSessionId,
+              bindingId,
+              botEpoch: bot.activeEpoch,
+              roleKind: "conversation",
+              controlVersion: 0,
+            });
+          }),
+        ),
+      );
+      const scope = {
+        environmentId,
+        requestNamespace: providerSessionId,
+        thread: {
+          threadId: mcpThreadId,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerSessionId,
+        },
+        client: undefined,
+        issuedAt: 0,
+        capabilities: new Set(["orchestration"] as const),
+      } as never;
+      const readChanges = (resourceKind: "item" | "wait", resourceId: string) =>
+        database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly resource_kind: string;
+                readonly resource_id: string;
+                readonly bot_id: string;
+                readonly version: number;
+                readonly deleted: number;
+              }>`
+              SELECT resource_kind, resource_id, bot_id, version, deleted
+              FROM bot_changes
+              WHERE resource_kind = ${resourceKind} AND resource_id = ${resourceId}
+              ORDER BY seq ASC
+            `,
+          ),
+        );
+
+      const createdItem = yield* mcp.createItem(scope, {
+        clientRequestId: "mcp-change-item-create",
+        title: "MCP item",
+      });
+      const itemId = createdItem.item.itemId;
+      const afterCreate = yield* readChanges("item", itemId);
+      assert.lengthOf(afterCreate, 1);
+      assert.equal(afterCreate[0]?.bot_id, bot.botId);
+      assert.equal(afterCreate[0]?.version, 1);
+      assert.equal(afterCreate[0]?.deleted, 0);
+
+      const updated = yield* mcp.updateItem(scope, {
+        itemId,
+        expectedVersion: createdItem.item.version,
+        title: "MCP item updated",
+      });
+      assert.equal(updated.item.version, 2);
+      const afterUpdate = yield* readChanges("item", itemId);
+      assert.lengthOf(afterUpdate, 2);
+      assert.equal(afterUpdate[1]?.version, 2);
+
+      yield* mcp.addItemComment(scope, {
+        itemId,
+        clientRequestId: "mcp-change-item-comment",
+        body: "MCP comment",
+      });
+      const afterComment = yield* readChanges("item", itemId);
+      assert.lengthOf(afterComment, 3);
+      assert.equal(afterComment[2]?.version, 2);
+
+      const wait = yield* mcp.upsertWait(scope, {
+        itemId,
+        chatId: homeChat.chatId,
+        kind: "decision",
+        reason: "Ship it?",
+      });
+      const afterWait = yield* readChanges("wait", wait.wait.waitId);
+      assert.lengthOf(afterWait, 1);
+      assert.equal(afterWait[0]?.bot_id, bot.botId);
+      assert.equal(afterWait[0]?.version, 1);
+
+      yield* mcp.resolveWait(scope, {
+        waitId: wait.wait.waitId,
+        status: "resolved",
+        resolution: "ship",
+      });
+      const afterResolve = yield* readChanges("wait", wait.wait.waitId);
+      assert.lengthOf(afterResolve, 2);
+
+      const asked = yield* mcp.askOwner(scope, {
+        title: "Ask owner about rollout",
+        question: "Roll out now?",
+        clientRequestId: "mcp-change-ask",
+        chatId: homeChat.chatId,
+      });
+      assert.isNotNull(asked.wait);
+      const askedItemChanges = yield* readChanges("item", asked.item.itemId);
+      assert.lengthOf(askedItemChanges, 1);
+      assert.equal(askedItemChanges[0]?.version, 1);
+      if (asked.wait !== null) {
+        const askedWaitChanges = yield* readChanges("wait", asked.wait.waitId);
+        assert.lengthOf(askedWaitChanges, 1);
+      }
     }),
   ),
 );
@@ -5243,6 +5430,495 @@ it.effect(
     ),
 );
 
+it.effect(
+  "bots.actions.list correlates concurrent worker dispatches and out-of-order reports by persisted worker rows",
+  () =>
+    withBotWsClient(stage2Scopes, ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "Worker Correlation Bot",
+          clientRequestId: "worker-correlation-create",
+        });
+        const botId = created.bot.botId;
+        const chatId = created.homeChat.chatId;
+        const itemA = yield* client[WS_METHODS.botItemCreate]({
+          botId,
+          chatId,
+          title: "Worker A item",
+        });
+        const itemB = yield* client[WS_METHODS.botItemCreate]({
+          botId,
+          chatId,
+          title: "Worker B item",
+        });
+        const itemIdA = itemA.item.itemId;
+        const itemIdB = itemB.item.itemId;
+        const database = yield* BotDatabase.BotDatabase;
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              const insertWorker = (input: {
+                readonly workerId: string;
+                readonly bindingId: string;
+                readonly dispatchId: string;
+                readonly outboxActionId: string;
+                readonly threadId: string;
+                readonly itemId: string;
+                readonly createdAt: string;
+              }) =>
+                sql`
+                  INSERT INTO bot_workers (
+                    worker_id, idempotency_key, bot_id, item_id, chat_id, origin_chat_id,
+                    worker_environment_id, worker_thread_id, target_environment_id, dispatch_id,
+                    project_id, workspace_root, command_id, command_type, binding_id,
+                    outbox_action_id, bot_epoch, control_version, dispatch_status,
+                    attachments_json, payload_json, created_at, updated_at
+                  ) VALUES (
+                    ${input.workerId}, ${`idem:${input.workerId}`}, ${botId}, ${input.itemId},
+                    ${chatId}, ${chatId}, ${String(environmentId)}, ${input.threadId},
+                    ${String(environmentId)}, ${input.dispatchId}, NULL, NULL,
+                    ${`command:bot:worker-dispatch:${input.dispatchId}`}, 'bot.worker.dispatch',
+                    ${input.bindingId}, ${input.outboxActionId}, ${created.bot.activeEpoch}, 0,
+                    'launched', '[]', '{"prompt":"worker"}', ${input.createdAt}, ${input.createdAt}
+                  )
+                `;
+              const insertAction = (input: {
+                readonly actionId: string;
+                readonly commandType: string;
+                readonly status: string;
+                readonly itemId: string | null;
+                readonly bindingId: string | null;
+                readonly operationId: string | null;
+                readonly stepKey: string | null;
+                readonly commandId: string | null;
+                readonly targetThreadId: string | null;
+                readonly payload: unknown;
+                readonly createdAt: string;
+              }) =>
+                sql`
+                  INSERT INTO bot_outbox_actions (
+                    action_id, idempotency_key, target_environment_id, target_thread_id,
+                    command_type, payload_json, payload_digest, operation_id, step_key,
+                    command_id, item_id, bot_id, bot_epoch, binding_id, status,
+                    created_at, updated_at
+                  ) VALUES (
+                    ${input.actionId}, ${`idem:${input.actionId}`}, ${String(environmentId)},
+                    ${input.targetThreadId}, ${input.commandType}, ${JSON.stringify(input.payload)},
+                    ${`digest:${input.actionId}`}, ${input.operationId}, ${input.stepKey},
+                    ${input.commandId}, ${input.itemId}, ${botId}, ${created.bot.activeEpoch},
+                    ${input.bindingId}, ${input.status}, ${input.createdAt}, ${input.createdAt}
+                  )
+                `;
+              yield* insertWorker({
+                workerId: "worker-trace-a",
+                bindingId: "binding-trace-a",
+                dispatchId: "dispatch-trace-a",
+                outboxActionId: "dispatch-action-a",
+                threadId: "thread:worker-trace-a",
+                itemId: itemIdA,
+                createdAt: "2026-01-01T00:00:01.000Z",
+              });
+              yield* insertWorker({
+                workerId: "worker-trace-b",
+                bindingId: "binding-trace-b",
+                dispatchId: "dispatch-trace-b",
+                outboxActionId: "dispatch-action-b",
+                threadId: "thread:worker-trace-b",
+                itemId: itemIdB,
+                createdAt: "2026-01-01T00:00:02.000Z",
+              });
+              yield* insertWorker({
+                workerId: "worker-trace-a2",
+                bindingId: "binding-trace-a2",
+                dispatchId: "dispatch-trace-a2",
+                outboxActionId: "dispatch-action-a2",
+                threadId: "thread:worker-trace-a",
+                itemId: itemIdA,
+                createdAt: "2026-01-01T00:00:05.000Z",
+              });
+              yield* insertAction({
+                actionId: "dispatch-action-a",
+                commandType: "bot.worker.dispatch",
+                status: "completed",
+                itemId: itemIdA,
+                bindingId: "binding-trace-a",
+                operationId: "dispatch-trace-a",
+                stepKey: "dispatch",
+                commandId: "command:bot:worker-dispatch:dispatch-trace-a",
+                targetThreadId: "thread:worker-trace-a",
+                payload: { prompt: "Worker A" },
+                createdAt: "2026-01-01T00:00:01.000Z",
+              });
+              yield* insertAction({
+                actionId: "dispatch-action-b",
+                commandType: "bot.worker.dispatch",
+                status: "completed",
+                itemId: itemIdB,
+                bindingId: "binding-trace-b",
+                operationId: "dispatch-trace-b",
+                stepKey: "dispatch",
+                commandId: "command:bot:worker-dispatch:dispatch-trace-b",
+                targetThreadId: "thread:worker-trace-b",
+                payload: { prompt: "Worker B" },
+                createdAt: "2026-01-01T00:00:02.000Z",
+              });
+              yield* insertAction({
+                actionId: "report-action-b",
+                commandType: "worker.report",
+                status: "accepted",
+                itemId: itemIdB,
+                bindingId: null,
+                operationId: null,
+                stepKey: null,
+                commandId: null,
+                targetThreadId: null,
+                payload: {
+                  workerId: "worker-trace-b",
+                  itemId: itemIdB,
+                  kind: "completed",
+                  body: "Worker B finished",
+                },
+                createdAt: "2026-01-01T00:00:03.000Z",
+              });
+              yield* insertAction({
+                actionId: "report-action-a",
+                commandType: "worker.report",
+                status: "completed",
+                itemId: itemIdA,
+                bindingId: null,
+                operationId: null,
+                stepKey: null,
+                commandId: null,
+                targetThreadId: null,
+                payload: {
+                  workerId: "worker-trace-a",
+                  itemId: itemIdA,
+                  kind: "failed",
+                  body: "Worker A failed",
+                },
+                createdAt: "2026-01-01T00:00:04.000Z",
+              });
+              yield* insertAction({
+                actionId: "dispatch-action-a2",
+                commandType: "bot.worker.dispatch",
+                status: "completed",
+                itemId: itemIdA,
+                bindingId: "binding-trace-a2",
+                operationId: "dispatch-trace-a2",
+                stepKey: "dispatch",
+                commandId: "command:bot:worker-dispatch:dispatch-trace-a2",
+                targetThreadId: "thread:worker-trace-a",
+                payload: { prompt: "Worker A again" },
+                createdAt: "2026-01-01T00:00:05.000Z",
+              });
+              yield* insertAction({
+                actionId: "report-action-a2",
+                commandType: "worker.report",
+                status: "accepted",
+                itemId: itemIdA,
+                bindingId: null,
+                operationId: null,
+                stepKey: null,
+                commandId: null,
+                targetThreadId: null,
+                payload: {
+                  workerId: "worker-trace-a2",
+                  itemId: itemIdA,
+                  kind: "progress",
+                  body: "Worker A2 is still running",
+                },
+                createdAt: "2026-01-01T00:00:06.000Z",
+              });
+            }),
+          ),
+        );
+
+        const listed = yield* client[WS_METHODS.botActionsList]({ botId, limit: 50 });
+        decodeWire(WS_METHODS.botActionsList, listed);
+        const byId = new Map(listed.actions.map((action) => [action.actionId, action] as const));
+        const dispatchA = byId.get("dispatch-action-a");
+        const dispatchB = byId.get("dispatch-action-b");
+        const dispatchA2 = byId.get("dispatch-action-a2");
+        const reportA = byId.get("report-action-a");
+        const reportB = byId.get("report-action-b");
+        const reportA2 = byId.get("report-action-a2");
+        assert.isDefined(dispatchA);
+        assert.isDefined(dispatchB);
+        assert.isDefined(dispatchA2);
+        assert.isDefined(reportA);
+        assert.isDefined(reportB);
+        assert.isDefined(reportA2);
+
+        assert.equal(dispatchA?.workerId, "worker-trace-a");
+        assert.equal(dispatchA?.itemId, itemIdA);
+        assert.equal(dispatchA?.delegationId, "binding-trace-a");
+        assert.isNull(dispatchA?.reportKind);
+        assert.isFalse(dispatchA?.reportConfirmed);
+
+        assert.equal(dispatchB?.workerId, "worker-trace-b");
+        assert.equal(dispatchB?.itemId, itemIdB);
+        assert.equal(dispatchB?.delegationId, "binding-trace-b");
+        assert.isNull(dispatchB?.reportKind);
+        assert.isFalse(dispatchB?.reportConfirmed);
+
+        assert.equal(reportB?.workerId, "worker-trace-b");
+        assert.equal(reportB?.itemId, itemIdB);
+        assert.equal(reportB?.delegationId, dispatchB?.delegationId);
+        assert.equal(reportB?.reportKind, "completed");
+        assert.isTrue(reportB?.reportConfirmed);
+
+        assert.equal(reportA?.workerId, "worker-trace-a");
+        assert.equal(reportA?.itemId, itemIdA);
+        assert.equal(reportA?.delegationId, dispatchA?.delegationId);
+        assert.equal(reportA?.reportKind, "failed");
+        assert.isTrue(reportA?.reportConfirmed);
+
+        assert.equal(dispatchA2?.workerId, "worker-trace-a2");
+        assert.equal(dispatchA2?.itemId, itemIdA);
+        assert.equal(dispatchA2?.delegationId, "binding-trace-a2");
+        assert.notEqual(dispatchA2?.delegationId, dispatchA?.delegationId);
+        assert.equal(reportA2?.workerId, "worker-trace-a2");
+        assert.equal(reportA2?.delegationId, dispatchA2?.delegationId);
+        assert.equal(reportA2?.reportKind, "progress");
+        assert.isTrue(reportA2?.reportConfirmed);
+
+        assert.notEqual(dispatchA?.workerId, dispatchB?.workerId);
+        assert.notEqual(dispatchA?.itemId, dispatchB?.itemId);
+        assert.notEqual(dispatchA?.delegationId, dispatchB?.delegationId);
+
+        const snapshot = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
+        decodeWire(WS_METHODS.botWorkspaceGet, snapshot);
+        const snapshotReportB = snapshot.actions?.find(
+          (action) => action.actionId === "report-action-b",
+        );
+        assert.equal(snapshotReportB?.workerId, "worker-trace-b");
+        assert.equal(snapshotReportB?.itemId, itemIdB);
+        assert.equal(snapshotReportB?.delegationId, "binding-trace-b");
+        assert.equal(snapshotReportB?.reportKind, "completed");
+        assert.isTrue(snapshotReportB?.reportConfirmed);
+        assert.isTrue(snapshot.workers.some((worker) => worker.workerId === "worker-trace-a"));
+        assert.isTrue(snapshot.workers.some((worker) => worker.workerId === "worker-trace-b"));
+        assert.isTrue(snapshot.workers.some((worker) => worker.workerId === "worker-trace-a2"));
+      }),
+    ),
+);
+
+it.effect("worker report traces confirm only accepted or completed verified report payloads", () =>
+  withBotWsClient(stage2Scopes, ({ client }) =>
+    Effect.gen(function* () {
+      const created = yield* client[WS_METHODS.botCreate]({
+        name: "Worker Report Confirmation Bot",
+        clientRequestId: "worker-report-confirm-create",
+      });
+      const botId = created.bot.botId;
+      const chatId = created.homeChat.chatId;
+      const item = yield* client[WS_METHODS.botItemCreate]({
+        botId,
+        chatId,
+        title: "Report status item",
+      });
+      const itemId = item.item.itemId;
+      const database = yield* BotDatabase.BotDatabase;
+      const control = yield* ThreadControlStore.ThreadControlStore;
+      const nowIso = "2026-01-01T00:00:10.000Z";
+      yield* control.bindToBot(
+        environmentId,
+        ThreadId.make("thread:worker-trace-c"),
+        botId,
+        "binding-trace-c",
+        0,
+      );
+      yield* control.bindToBot(
+        environmentId,
+        ThreadId.make("thread:worker-trace-taken"),
+        botId,
+        "binding-trace-taken",
+        0,
+      );
+      yield* control.takeOverByUser(environmentId, ThreadId.make("thread:worker-trace-taken"));
+      yield* database.transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            yield* sql`
+                INSERT INTO bot_workers (
+                  worker_id, idempotency_key, bot_id, item_id, chat_id, origin_chat_id,
+                  worker_environment_id, worker_thread_id, target_environment_id, dispatch_id,
+                  project_id, workspace_root, command_id, command_type, binding_id,
+                  outbox_action_id, bot_epoch, control_version, dispatch_status,
+                  attachments_json, payload_json, created_at, updated_at
+                ) VALUES (
+                  'worker-trace-c', 'idem:worker-trace-c', ${botId}, ${itemId}, ${chatId},
+                  ${chatId}, ${String(environmentId)}, 'thread:worker-trace-c',
+                  ${String(environmentId)}, 'dispatch-trace-c', NULL, NULL,
+                  'command:bot:worker-dispatch:dispatch-trace-c', 'bot.worker.dispatch',
+                  'binding-trace-c', 'dispatch-action-c', ${created.bot.activeEpoch}, 0,
+                  'launched', '[]', '{"prompt":"worker C"}', ${nowIso}, ${nowIso}
+                )
+              `;
+            yield* sql`
+                INSERT INTO bot_workers (
+                  worker_id, idempotency_key, bot_id, item_id, chat_id, origin_chat_id,
+                  worker_environment_id, worker_thread_id, target_environment_id, dispatch_id,
+                  project_id, workspace_root, command_id, command_type, binding_id,
+                  outbox_action_id, bot_epoch, control_version, dispatch_status,
+                  attachments_json, payload_json, created_at, updated_at
+                ) VALUES (
+                  'worker-trace-taken', 'idem:worker-trace-taken', ${botId}, ${itemId}, ${chatId},
+                  ${chatId}, ${String(environmentId)}, 'thread:worker-trace-taken',
+                  ${String(environmentId)}, 'dispatch-trace-taken', NULL, NULL,
+                  'command:bot:worker-dispatch:dispatch-trace-taken', 'bot.worker.dispatch',
+                  'binding-trace-taken', 'dispatch-action-taken', ${created.bot.activeEpoch}, 0,
+                  'launched', '[]', '{"prompt":"worker taken"}', ${nowIso}, ${nowIso}
+                )
+              `;
+            const insertReport = (input: {
+              readonly actionId: string;
+              readonly status: string;
+              readonly payloadJson: string;
+              readonly commandType?: string;
+              readonly commandId?: string | null;
+            }) =>
+              sql`
+                  INSERT INTO bot_outbox_actions (
+                    action_id, idempotency_key, target_environment_id, target_thread_id,
+                    command_type, payload_json, payload_digest, command_id, item_id, bot_id,
+                    bot_epoch, binding_id, status, created_at, updated_at
+                  ) VALUES (
+                    ${input.actionId}, ${`idem:${input.actionId}`}, ${String(environmentId)},
+                    NULL, ${input.commandType ?? "worker.report"}, ${input.payloadJson},
+                    ${`digest:${input.actionId}`}, ${input.commandId ?? null}, ${itemId},
+                    ${botId}, ${created.bot.activeEpoch}, NULL, ${input.status},
+                    ${nowIso}, ${nowIso}
+                  )
+                `;
+            const validPayload = JSON.stringify({
+              workerId: "worker-trace-c",
+              itemId,
+              kind: "completed",
+              body: "Worker C finished",
+            });
+            for (const status of [
+              "pending",
+              "claimed",
+              "dispatched_unknown",
+              "frozen_unknown",
+              "cancelled",
+              "rejected",
+            ] as const) {
+              yield* insertReport({
+                actionId: `report-${status}`,
+                status,
+                payloadJson: validPayload,
+                ...(status === "frozen_unknown"
+                  ? { commandId: "command:report-frozen-unknown" }
+                  : {}),
+              });
+            }
+            yield* insertReport({
+              actionId: "report-accepted",
+              status: "accepted",
+              payloadJson: validPayload,
+            });
+            yield* insertReport({
+              actionId: "report-completed",
+              status: "completed",
+              payloadJson: validPayload,
+            });
+            yield* insertReport({
+              actionId: "report-malformed",
+              status: "accepted",
+              payloadJson: "{not-json",
+            });
+            yield* insertReport({
+              actionId: "report-missing-worker",
+              status: "completed",
+              payloadJson: JSON.stringify({ itemId, kind: "completed", body: "missing" }),
+            });
+            yield* insertReport({
+              actionId: "report-invalid-kind",
+              status: "accepted",
+              payloadJson: JSON.stringify({
+                workerId: "worker-trace-c",
+                itemId,
+                kind: "unknown",
+                body: "bad kind",
+              }),
+            });
+            yield* insertReport({
+              actionId: "report-taken-over",
+              status: "completed",
+              payloadJson: JSON.stringify({
+                workerId: "worker-trace-taken",
+                itemId,
+                kind: "completed",
+                body: "taken over worker",
+              }),
+            });
+            yield* insertReport({
+              actionId: "report-unknown-worker",
+              status: "completed",
+              payloadJson: JSON.stringify({
+                workerId: "worker-does-not-exist",
+                itemId,
+                kind: "completed",
+                body: "unknown worker",
+              }),
+            });
+            yield* insertReport({
+              actionId: "report-other-command",
+              status: "completed",
+              commandType: "handoff.notify",
+              payloadJson: validPayload,
+            });
+          }),
+        ),
+      );
+
+      const listed = yield* client[WS_METHODS.botActionsList]({ botId, limit: 50 });
+      decodeWire(WS_METHODS.botActionsList, listed);
+      const byId = new Map(listed.actions.map((action) => [action.actionId, action] as const));
+      for (const status of [
+        "pending",
+        "claimed",
+        "dispatched_unknown",
+        "frozen_unknown",
+        "cancelled",
+        "rejected",
+      ] as const) {
+        const action = byId.get(`report-${status}`);
+        assert.isDefined(action);
+        assert.equal(action?.reportKind, "completed");
+        assert.isFalse(action?.reportConfirmed, `${status} must not confirm a report`);
+      }
+      assert.isTrue(byId.get("report-accepted")?.reportConfirmed);
+      assert.isTrue(byId.get("report-completed")?.reportConfirmed);
+      assert.isFalse(byId.get("report-taken-over")?.reportConfirmed);
+      assert.equal(byId.get("report-taken-over")?.workerId, "worker-trace-taken");
+      assert.equal(byId.get("report-taken-over")?.delegationId, "binding-trace-taken");
+      assert.isFalse(byId.get("report-unknown-worker")?.reportConfirmed);
+      assert.equal(byId.get("report-unknown-worker")?.workerId, "worker-does-not-exist");
+      assert.isFalse(byId.get("report-malformed")?.reportConfirmed);
+      assert.isNull(byId.get("report-malformed")?.reportKind);
+      assert.isFalse(byId.get("report-missing-worker")?.reportConfirmed);
+      assert.isFalse(byId.get("report-invalid-kind")?.reportConfirmed);
+      assert.isNull(byId.get("report-invalid-kind")?.reportKind);
+      assert.isFalse(byId.get("report-other-command")?.reportConfirmed);
+      assert.isNull(byId.get("report-other-command")?.reportKind);
+
+      const rechecked = yield* client[WS_METHODS.botActionsRecheck]({
+        botId,
+        actionId: "report-frozen_unknown",
+      });
+      decodeWire(WS_METHODS.botActionsRecheck, rechecked);
+      assert.isFalse(rechecked.resolved);
+      assert.equal(rechecked.action.workerId, "worker-trace-c");
+      assert.equal(rechecked.action.delegationId, "binding-trace-c");
+      assert.equal(rechecked.action.reportKind, "completed");
+      assert.isFalse(rechecked.action.reportConfirmed);
+    }),
+  ),
+);
+
 it.effect("bots.chats.ensureReady relaunches a failed side chat onto a ready thread", () =>
   withBotWsClient(
     stage2Scopes,
@@ -6958,6 +7634,38 @@ it.effect(
           });
           assert.equal(handedBack.state, "bot_managed");
           assert.equal(handedBack.controlVersion, takenOver.controlVersion + 1);
+          const database = yield* BotDatabase.BotDatabase;
+          const changes = yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{
+                  readonly resource_kind: string;
+                  readonly resource_id: string;
+                  readonly bot_id: string;
+                  readonly version: number;
+                }>`
+                  SELECT resource_kind, resource_id, bot_id, version
+                  FROM bot_changes
+                  WHERE resource_kind = 'item' AND resource_id = ${String(threadId)}
+                  ORDER BY seq ASC
+                `,
+            ),
+          );
+          assert.deepEqual(changes, [
+            {
+              resource_kind: "item",
+              resource_id: String(threadId),
+              bot_id: botId,
+              version: takenOver.controlVersion,
+            },
+            {
+              resource_kind: "item",
+              resource_id: String(threadId),
+              bot_id: botId,
+              version: handedBack.controlVersion,
+            },
+          ]);
         }),
       { wiredAutomation: false },
     ),

@@ -28,7 +28,10 @@ import {
   type MailRouteFailureCode,
   type MailRouteResult,
 } from "../domain/mailRouting.ts";
-import { upsertBotSessionBindingWithSql } from "../mcp/BotMcpService.ts";
+import {
+  rebindBotSessionBindingWithSql,
+  upsertBotSessionBindingWithSql,
+} from "../mcp/BotMcpService.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
@@ -1176,6 +1179,40 @@ export class BotHandoffService extends Context.Service<
   }
 >()("t3/bots/handoff/BotHandoffService") {}
 
+const appendHandoffChangeWithSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  change: {
+    readonly resourceKind: string;
+    readonly resourceId: string;
+    readonly botId: string | null;
+    readonly version: number;
+    readonly deleted: boolean;
+  },
+) {
+  const changeTable = yield* sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'bot_changes' LIMIT 1
+  `;
+  if (changeTable.length === 0) return;
+  const maxRows = yield* sql<{ readonly max_version: number | null }>`
+    SELECT MAX(version) AS max_version
+    FROM bot_changes
+    WHERE resource_kind = ${change.resourceKind} AND resource_id = ${change.resourceId}
+  `;
+  const effectiveVersion = Math.max(change.version, Number(maxRows[0]?.max_version ?? 0));
+  const createdAt = DateTime.formatIso(yield* DateTime.now);
+  yield* sql`
+    INSERT INTO bot_changes (resource_kind, resource_id, bot_id, version, deleted, created_at)
+    VALUES (
+      ${change.resourceKind},
+      ${change.resourceId},
+      ${change.botId},
+      ${effectiveVersion},
+      ${change.deleted ? 1 : 0},
+      ${createdAt}
+    )
+  `;
+});
+
 const make = Effect.gen(function* () {
   const repository = yield* BotRepository.BotRepository;
   const bots = yield* BotService.BotService;
@@ -2149,13 +2186,23 @@ const make = Effect.gen(function* () {
           dispatch.targetEnvironmentId,
           dispatch.workerThreadId as ThreadId,
         );
-        const bound = yield* controlStore.bindToBot(
-          dispatch.targetEnvironmentId,
-          dispatch.workerThreadId as ThreadId,
-          dispatch.botId,
-          bindingId,
-          currentControl.controlVersion,
-        );
+        const rebinding =
+          currentControl.state === "bot_managed" && currentControl.botId === dispatch.botId;
+        const bound = rebinding
+          ? yield* controlStore.rebindToBot(
+              dispatch.targetEnvironmentId,
+              dispatch.workerThreadId as ThreadId,
+              dispatch.botId,
+              bindingId,
+              currentControl.controlVersion,
+            )
+          : yield* controlStore.bindToBot(
+              dispatch.targetEnvironmentId,
+              dispatch.workerThreadId as ThreadId,
+              dispatch.botId,
+              bindingId,
+              currentControl.controlVersion,
+            );
         // The worker thread acts through the bot's tools: write its pending binding now so its
         // first MCP call can pin the provider session it actually runs in.
         yield* upsertBotSessionBindingWithSql(sql, {
@@ -2163,6 +2210,15 @@ const make = Effect.gen(function* () {
           environmentId: dispatch.targetEnvironmentId,
           threadId: dispatch.workerThreadId as ThreadId,
         });
+        if (rebinding) {
+          yield* rebindBotSessionBindingWithSql(sql, {
+            botId: dispatch.botId,
+            environmentId: dispatch.targetEnvironmentId,
+            threadId: dispatch.workerThreadId as ThreadId,
+            bindingId,
+            controlVersion: bound.controlVersion,
+          });
+        }
 
         const action: BotActionOutbox.BotOutboxActionInput = {
           actionId: outboxActionId,
@@ -2260,6 +2316,15 @@ const make = Effect.gen(function* () {
             reason: "worker row disappeared after insert",
           });
         }
+        if (adapter === undefined) {
+          yield* appendHandoffChangeWithSql(sql, {
+            resourceKind: "item",
+            resourceId: `worker:${workerId}`,
+            botId: dispatch.botId,
+            version: Math.max(1, bound.controlVersion),
+            deleted: false,
+          });
+        }
         return {
           kind: "fresh" as const,
           result: {
@@ -2321,6 +2386,13 @@ const make = Effect.gen(function* () {
           if (knownThread) {
             yield* BotActionOutbox.reject(persisted.outboxActionId, outcome.message);
           }
+          yield* appendHandoffChangeWithSql(sql, {
+            resourceKind: "item",
+            resourceId: `worker:${persisted.result.workerId}`,
+            botId: dispatch.botId,
+            version: 1,
+            deleted: false,
+          });
         }),
       );
       return yield* new BotHandoffCapabilityError({
@@ -2346,6 +2418,13 @@ const make = Effect.gen(function* () {
             persisted.outboxActionId,
             `dispatch adapter accepted thread ${acceptedThreadId}, not the reserved ${dispatch.workerThreadId}`,
           );
+          yield* appendHandoffChangeWithSql(sql, {
+            resourceKind: "item",
+            resourceId: `worker:${persisted.result.workerId}`,
+            botId: dispatch.botId,
+            version: 1,
+            deleted: false,
+          });
         }),
       );
       return yield* new BotHandoffCapabilityError({
@@ -2391,6 +2470,13 @@ const make = Effect.gen(function* () {
               persisted.outboxActionId,
               `Thread ${acceptedThreadId} belongs to ${currentControl.state}; the dispatch did not start there.`,
             ).pipe(Effect.ignore);
+            yield* appendHandoffChangeWithSql(sql, {
+              resourceKind: "item",
+              resourceId: `worker:${persisted.result.workerId}`,
+              botId: dispatch.botId,
+              version: 1,
+              deleted: false,
+            });
           }),
         );
         return yield* new BotHandoffCapabilityError({
@@ -2466,6 +2552,13 @@ const make = Effect.gen(function* () {
             if (knownThread) {
               yield* BotActionOutbox.reject(persisted.outboxActionId, promptOutcome.message);
             }
+            yield* appendHandoffChangeWithSql(sql, {
+              resourceKind: "item",
+              resourceId: `worker:${persisted.result.workerId}`,
+              botId: dispatch.botId,
+              version: 1,
+              deleted: false,
+            });
           }),
         );
         return yield* new BotHandoffCapabilityError({
@@ -2551,6 +2644,13 @@ const make = Effect.gen(function* () {
             reason: "worker row disappeared after launch",
           });
         }
+        yield* appendHandoffChangeWithSql(sql, {
+          resourceKind: "item",
+          resourceId: `worker:${persisted.result.workerId}`,
+          botId: dispatch.botId,
+          version: Math.max(1, boundVersion),
+          deleted: false,
+        });
         return rowToWorkerDispatchResult(row, false);
       }),
     );
@@ -2592,6 +2692,17 @@ const make = Effect.gen(function* () {
       effectiveEnvironmentOf(row),
       input.workerThreadId,
     );
+    yield* database.transaction(
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        appendHandoffChangeWithSql(sql, {
+          resourceKind: "item",
+          resourceId: `thread:${input.workerThreadId}`,
+          botId: row.bot_id,
+          version: Math.max(1, control.controlVersion),
+          deleted: false,
+        }),
+      ),
+    );
     return { ...rowToWorkerRecord(row), control } satisfies WorkerWithControl;
   });
 
@@ -2618,6 +2729,17 @@ const make = Effect.gen(function* () {
       input.botId,
       input.bindingId,
       input.expectedVersion,
+    );
+    yield* database.transaction(
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        appendHandoffChangeWithSql(sql, {
+          resourceKind: "item",
+          resourceId: `thread:${input.workerThreadId}`,
+          botId: row.bot_id,
+          version: Math.max(1, control.controlVersion),
+          deleted: false,
+        }),
+      ),
     );
     return { ...rowToWorkerRecord(row), control } satisfies WorkerWithControl;
   });
@@ -2908,6 +3030,17 @@ const make = Effect.gen(function* () {
     if (comment === null) {
       comment = yield* addComment;
     }
+    yield* database.transaction(
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        appendHandoffChangeWithSql(sql, {
+          resourceKind: "item",
+          resourceId: `worker:${worker.worker_id}`,
+          botId: worker.bot_id,
+          version: 1,
+          deleted: false,
+        }),
+      ),
+    );
     const wakeDelivered =
       wakeAction !== null &&
       (wakeAction.status === "accepted" || wakeAction.status === "completed");

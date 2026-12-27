@@ -158,6 +158,13 @@ export interface ThreadControlStoreShape {
     bindingId: string,
     expectedVersion: number,
   ) => Effect.Effect<ThreadControlStateRecord, ThreadControlError>;
+  readonly rebindToBot: (
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    botId: string,
+    bindingId: string,
+    expectedVersion: number,
+  ) => Effect.Effect<ThreadControlStateRecord, ThreadControlError>;
   readonly takeOverByUser: (
     environmentId: EnvironmentId,
     threadId: ThreadId,
@@ -902,6 +909,61 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
       }),
     ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));
 
+  const rebindToBot: ThreadControlStoreShape["rebindToBot"] = (
+    environmentId,
+    threadId,
+    botId,
+    bindingId,
+    expectedVersion,
+  ) =>
+    runTransaction(
+      "rebindToBot",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const current = yield* loadControl(sql, environmentId, threadId);
+        if (current.state !== "bot_managed" || current.botId !== botId) {
+          return yield* new ThreadControlInvalidTransitionError({
+            environmentId,
+            threadId,
+            state: current.state,
+            operation: "rebindToBot",
+          });
+        }
+        if (current.controlVersion !== expectedVersion) {
+          return yield* new ThreadControlVersionConflictError({
+            environmentId,
+            threadId,
+            expectedVersion,
+            actualVersion: current.controlVersion,
+          });
+        }
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const updated = yield* sql<ThreadControlRow>`
+          UPDATE bot_thread_control
+          SET binding_id = ${bindingId},
+              control_version = ${expectedVersion + 1},
+              updated_at = ${nowIso}
+          WHERE environment_id = ${environmentId}
+            AND thread_id = ${threadId}
+            AND state = 'bot_managed'
+            AND bot_id = ${botId}
+            AND control_version = ${expectedVersion}
+          RETURNING environment_id, thread_id, state, bot_id, binding_id, control_version, updated_at
+        `;
+        const row = updated[0];
+        if (row === undefined) {
+          const latest = yield* loadControl(sql, environmentId, threadId);
+          return yield* new ThreadControlVersionConflictError({
+            environmentId,
+            threadId,
+            expectedVersion,
+            actualVersion: latest.controlVersion,
+          });
+        }
+        return rowToControl(row);
+      }),
+    ).pipe(Effect.provideService(BotPersistence.BotDatabase, database));
+
   const takeOverByUser: ThreadControlStoreShape["takeOverByUser"] = (environmentId, threadId) =>
     runTransaction(
       "takeOverByUser",
@@ -1367,6 +1429,7 @@ const makeStore = (database: BotPersistence.BotDatabase["Service"]): ThreadContr
   return ThreadControlStore.of({
     getState,
     bindToBot,
+    rebindToBot,
     takeOverByUser,
     handBackToBot,
     transferToBot,

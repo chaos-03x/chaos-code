@@ -520,6 +520,123 @@ const parseWsMetadata = (value: string): Readonly<Record<string, unknown>> => {
   }
 };
 
+const parseWsJsonObject = (value: string): Readonly<Record<string, unknown>> | null => {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+};
+
+const wsNonEmptyString = (value: unknown): string | null => {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+};
+
+type WsWorkerReportKind = "progress" | "completed" | "failed" | "needs_input";
+
+const WS_WORKER_REPORT_KINDS: ReadonlySet<string> = new Set([
+  "progress",
+  "completed",
+  "failed",
+  "needs_input",
+]);
+
+const parseWsWorkerReportKind = (value: unknown): WsWorkerReportKind | null =>
+  typeof value === "string" && WS_WORKER_REPORT_KINDS.has(value)
+    ? (value as WsWorkerReportKind)
+    : null;
+
+interface WsWorkerCorrelationRow {
+  readonly worker_id: string;
+  readonly outbox_action_id: string;
+  readonly binding_id: string;
+  readonly dispatch_id: string;
+  readonly item_id: string;
+  readonly control_state: string | null;
+}
+
+interface WsWorkerCorrelationIndex {
+  readonly byWorkerId: ReadonlyMap<string, WsWorkerCorrelationRow>;
+  readonly byOutboxActionId: ReadonlyMap<string, WsWorkerCorrelationRow>;
+  readonly byBindingId: ReadonlyMap<string, WsWorkerCorrelationRow>;
+}
+
+interface WsActionCorrelationSource {
+  readonly actionId: string;
+  readonly operationId: string | null;
+  readonly commandType: string;
+  readonly status: string;
+  readonly itemId: string | null;
+  readonly bindingId: string | null;
+  readonly payloadJson: string;
+}
+
+/**
+ * Correlates a worker dispatch with its reports without guessing from comments or item status.
+ * The binding id is minted per worker dispatch (including a sequential re-dispatch of the same
+ * thread), so it is the shared, collision-free delegation id; payload fields override it when a
+ * caller persists them explicitly.
+ */
+const wsActionCorrelationFields = (
+  source: WsActionCorrelationSource,
+  workers: WsWorkerCorrelationIndex,
+) => {
+  const payload = parseWsJsonObject(source.payloadJson);
+  const payloadWorkerId = wsNonEmptyString(payload?.["workerId"]);
+  const payloadItemId = wsNonEmptyString(payload?.["itemId"]);
+  const payloadDelegationId = wsNonEmptyString(payload?.["delegationId"]);
+  const payloadReportKind =
+    payload === null
+      ? null
+      : (parseWsWorkerReportKind(payload["reportKind"]) ??
+        parseWsWorkerReportKind(payload["kind"]));
+  const rowBindingId = wsNonEmptyString(source.bindingId);
+  const worker =
+    (payloadWorkerId === null ? undefined : workers.byWorkerId.get(payloadWorkerId)) ??
+    workers.byOutboxActionId.get(source.actionId) ??
+    (rowBindingId === null ? undefined : workers.byBindingId.get(rowBindingId));
+  const commandType = source.commandType.trim();
+  const isWorkerDispatch =
+    commandType === "bot.worker.dispatch" || commandType === "worker.dispatch";
+  const isWorkerReport = commandType === "worker.report";
+  const isWorkerAction = isWorkerDispatch || isWorkerReport;
+  const workerId = isWorkerAction
+    ? (payloadWorkerId ?? wsNonEmptyString(worker?.worker_id) ?? null)
+    : null;
+  const itemId =
+    wsNonEmptyString(source.itemId) ?? payloadItemId ?? wsNonEmptyString(worker?.item_id) ?? null;
+  const delegationId = !isWorkerAction
+    ? null
+    : (payloadDelegationId ??
+      rowBindingId ??
+      wsNonEmptyString(worker?.binding_id) ??
+      wsNonEmptyString(worker?.dispatch_id) ??
+      (isWorkerDispatch ? wsNonEmptyString(source.operationId) : null));
+  const reportKind = isWorkerReport ? payloadReportKind : null;
+  const reportConfirmed =
+    isWorkerReport &&
+    (source.status === "accepted" || source.status === "completed") &&
+    payload !== null &&
+    payloadWorkerId !== null &&
+    payloadReportKind !== null &&
+    itemId !== null &&
+    worker !== undefined &&
+    delegationId !== null &&
+    worker.control_state !== "user_taken_over";
+  return {
+    itemId,
+    workerId,
+    delegationId,
+    reportKind,
+    reportConfirmed,
+  };
+};
+
 const toWsWaitStatus = (value: string): BotRepository.WaitStatus =>
   (BotRepository.WAIT_STATUSES as ReadonlyArray<string>).includes(value)
     ? (value as BotRepository.WaitStatus)
@@ -831,6 +948,143 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             );
           },
           { concurrency: "unbounded" },
+        );
+
+      const loadWorkerCorrelationIndex = Effect.fn("ws.loadWorkerCorrelationIndex")(function* (
+        sql: SqlClient.SqlClient,
+        botId: string,
+      ) {
+        const controlTable = yield* sql<{ readonly name: string }>`
+          SELECT name FROM sqlite_schema
+          WHERE type = 'table' AND name = 'bot_thread_control'
+          LIMIT 1
+        `;
+        const rows =
+          controlTable.length > 0
+            ? yield* sql<WsWorkerCorrelationRow>`
+                SELECT
+                  bw.worker_id,
+                  bw.outbox_action_id,
+                  bw.binding_id,
+                  bw.dispatch_id,
+                  bw.item_id,
+                  btc.state AS control_state
+                FROM bot_workers bw
+                LEFT JOIN bot_thread_control btc
+                  ON btc.environment_id = COALESCE(NULLIF(bw.target_environment_id, ''), bw.worker_environment_id)
+                 AND btc.thread_id = bw.worker_thread_id
+                WHERE bw.bot_id = ${botId}
+              `
+            : yield* sql<WsWorkerCorrelationRow>`
+                SELECT
+                  worker_id,
+                  outbox_action_id,
+                  binding_id,
+                  dispatch_id,
+                  item_id,
+                  NULL AS control_state
+                FROM bot_workers
+                WHERE bot_id = ${botId}
+              `;
+        const byWorkerId = new Map<string, WsWorkerCorrelationRow>();
+        const byOutboxActionId = new Map<string, WsWorkerCorrelationRow>();
+        const byBindingId = new Map<string, WsWorkerCorrelationRow>();
+        for (const row of rows) {
+          if (row.worker_id.length > 0) byWorkerId.set(row.worker_id, row);
+          if (row.outbox_action_id.length > 0) byOutboxActionId.set(row.outbox_action_id, row);
+          if (row.binding_id.length > 0) byBindingId.set(row.binding_id, row);
+        }
+        return { byWorkerId, byOutboxActionId, byBindingId };
+      });
+
+      const actionTraceViewsForBot = Effect.fn("ws.actionTraceViewsForBot")(function* (
+        sql: SqlClient.SqlClient,
+        botId: string,
+        actions: ReadonlyArray<BotExecutionService.BotActionTrace>,
+      ) {
+        if (actions.length === 0) return [];
+        const rows = yield* sql<{
+          readonly action_id: string;
+          readonly operation_id: string | null;
+          readonly item_id: string | null;
+          readonly binding_id: string | null;
+          readonly payload_json: string;
+        }>`
+          SELECT action_id, operation_id, item_id, binding_id, payload_json
+          FROM bot_outbox_actions
+          WHERE bot_id = ${botId}
+            AND ${sql.in(
+              "action_id",
+              actions.map((action) => action.actionId),
+            )}
+        `;
+        const rowByActionId = new Map(rows.map((row) => [row.action_id, row] as const));
+        const workers = yield* loadWorkerCorrelationIndex(sql, botId);
+        return actions.map((action) => {
+          const row = rowByActionId.get(action.actionId);
+          if (row === undefined) return action;
+          return {
+            ...action,
+            ...wsActionCorrelationFields(
+              {
+                actionId: action.actionId,
+                operationId: row.operation_id,
+                commandType: action.commandType,
+                status: action.status,
+                itemId: row.item_id,
+                bindingId: row.binding_id,
+                payloadJson: row.payload_json,
+              },
+              workers,
+            ),
+          };
+        });
+      });
+
+      const actionTraceViewForOutboxAction = (
+        sql: SqlClient.SqlClient,
+        botId: string,
+        action: BotActionOutbox.BotOutboxAction,
+      ) =>
+        loadWorkerCorrelationIndex(sql, botId).pipe(
+          Effect.map((workers) => ({
+            ...action,
+            ...wsActionCorrelationFields(
+              {
+                actionId: action.actionId,
+                operationId: action.operationId,
+                commandType: action.commandType,
+                status: action.status,
+                itemId: action.itemId,
+                bindingId: action.bindingId,
+                payloadJson: action.payloadJson,
+              },
+              workers,
+            ),
+          })),
+        );
+
+      const appendThreadControlChange = (botId: string, threadId: ThreadId, version: number) =>
+        botDatabase.transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const changeTable = yield* sql<{ readonly name: string }>`
+              SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'bot_changes' LIMIT 1
+            `;
+            if (changeTable.length === 0) return;
+            const createdAt = DateTime.formatIso(yield* DateTime.now);
+            yield* sql`
+              INSERT INTO bot_changes (resource_kind, resource_id, bot_id, version, deleted, created_at)
+              VALUES (
+                'item',
+                ${String(threadId)},
+                ${botId},
+                ${Math.max(1, version)},
+                0,
+                ${createdAt}
+              )
+            `;
+          }),
         );
 
       const stopBotWorker = Effect.fn("ws.botWorkers.stop")(function* (input: {
@@ -1254,9 +1508,13 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             const connectors = yield* botConnectors.listAccounts({ botId: input.botId });
             const groups = yield* listBotGroupViews(yield* botGroups.listGroups());
             const coordinator = yield* botCoordinatorSwitch.getCoordinatorState(input.botId);
-            const actions = yield* botExecution.listActionsForBot(input.botId, {
-              limit: BOT_WORKSPACE_ACTION_LIMIT,
-            });
+            const actions = yield* actionTraceViewsForBot(
+              sql,
+              input.botId,
+              yield* botExecution.listActionsForBot(input.botId, {
+                limit: BOT_WORKSPACE_ACTION_LIMIT,
+              }),
+            );
             // A result that finished but never reached its chat must stay findable, so the read
             // view carries it with the same delivery verdict the reconciler recorded.
             const undeliveredRows = yield* sql<{
@@ -1897,7 +2155,20 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             localThreadLock(
               input.environmentId,
               input.threadId,
-              threadControl.takeOverByUser(input.environmentId, input.threadId),
+              Effect.gen(function* () {
+                const control = yield* threadControl.takeOverByUser(
+                  input.environmentId,
+                  input.threadId,
+                );
+                if (control.botId !== null) {
+                  yield* appendThreadControlChange(
+                    control.botId,
+                    input.threadId,
+                    control.controlVersion,
+                  );
+                }
+                return control;
+              }),
             ),
           ),
         [WS_METHODS.botThreadControlHandBack]: (input) =>
@@ -1905,13 +2176,23 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             localThreadLock(
               input.environmentId,
               input.threadId,
-              threadControl.handBackToBot(
-                input.environmentId,
-                input.threadId,
-                input.botId,
-                input.bindingId,
-                input.expectedVersion,
-              ),
+              Effect.gen(function* () {
+                const control = yield* threadControl.handBackToBot(
+                  input.environmentId,
+                  input.threadId,
+                  input.botId,
+                  input.bindingId,
+                  input.expectedVersion,
+                );
+                if (control.botId !== null) {
+                  yield* appendThreadControlChange(
+                    control.botId,
+                    input.threadId,
+                    control.controlVersion,
+                  );
+                }
+                return control;
+              }),
             ),
           ),
         [WS_METHODS.botChatsList]: (input) =>
@@ -2089,9 +2370,13 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         [WS_METHODS.botActionsList]: (input) =>
           botRead(
             botDatabase.transaction(
-              botExecution.listActionsForBot(input.botId, {
-                ...(input.status === undefined ? {} : { status: input.status }),
-                ...(input.limit === undefined ? {} : { limit: input.limit }),
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                const actions = yield* botExecution.listActionsForBot(input.botId, {
+                  ...(input.status === undefined ? {} : { status: input.status }),
+                  ...(input.limit === undefined ? {} : { limit: input.limit }),
+                });
+                return yield* actionTraceViewsForBot(sql, input.botId, actions);
               }),
             ),
           ).pipe(Effect.map((actions) => ({ actions }))),
@@ -2115,8 +2400,13 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   resourceId: input.actionId,
                 });
               }
+              const action = yield* botDatabase.transaction(
+                Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                  actionTraceViewForOutboxAction(sql, input.botId, rechecked.value),
+                ),
+              );
               return {
-                action: rechecked.value,
+                action,
                 resolved: rechecked.value.status !== "frozen_unknown",
               };
             }),

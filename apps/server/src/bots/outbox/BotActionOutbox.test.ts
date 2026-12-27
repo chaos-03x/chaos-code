@@ -1931,3 +1931,129 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "appends bot_changes when worker actions reach observable statuses and skips non-worker commands",
+  () =>
+    runTest((filename) =>
+      Effect.gen(function* () {
+        yield* initDb(filename);
+        yield* withSqlite(
+          filename,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql.unsafe(`
+              CREATE TABLE IF NOT EXISTS bot_changes (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                resource_kind TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                bot_id TEXT,
+                version INTEGER NOT NULL,
+                deleted INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+              )
+            `);
+          }),
+        );
+        const workerReport = makeAction({
+          actionId: "action-worker-report-change",
+          idempotencyKey: "key-worker-report-change",
+          commandType: Outbox.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE,
+          itemId: "item-change-1",
+          botId: "bot-change-1",
+        });
+        const nonWorker = makeAction({
+          actionId: "action-non-worker-change",
+          idempotencyKey: "key-non-worker-change",
+          commandType: "bot.answer.deliver",
+          itemId: "item-change-2",
+          botId: "bot-change-1",
+        });
+        yield* withOutbox(
+          filename,
+          Effect.gen(function* () {
+            const outbox = yield* Outbox.BotActionOutbox;
+            yield* outbox.enqueueWithBusinessEffect(workerReport, Effect.void);
+            yield* outbox.enqueueWithBusinessEffect(nonWorker, Effect.void);
+            yield* outbox.claimPending(workerReport.actionId, 1, { leaseId: "lease-wr" });
+            yield* outbox.markDispatchedUnknown(workerReport.actionId, {
+              leaseId: "lease-wr",
+              commandId: "command:bot:outbox:worker-report-change",
+            });
+            const acceptedWorker = yield* outbox.reconcileWithTargetReceipt(
+              workerReport.actionId,
+              "env-A",
+              () =>
+                Effect.succeed({
+                  state: "found" as const,
+                  receipt: {
+                    commandId: "command:bot:outbox:worker-report-change",
+                    commandType: workerReport.commandType,
+                    targetThreadId: "thread-A",
+                    receiptSequence: 11,
+                    status: "accepted" as const,
+                    acceptedAt: "2026-01-01T00:00:00.000Z",
+                  },
+                }),
+            );
+            assert.equal(acceptedWorker.status, "accepted");
+            const completedWorker = yield* outbox.complete(workerReport.actionId);
+            assert.equal(completedWorker.status, "completed");
+
+            yield* outbox.claimPending(nonWorker.actionId, 1, { leaseId: "lease-nw" });
+            yield* outbox.markDispatchedUnknown(nonWorker.actionId, {
+              leaseId: "lease-nw",
+              commandId: "command:bot:outbox:non-worker-change",
+            });
+            const acceptedNonWorker = yield* outbox.reconcileWithTargetReceipt(
+              nonWorker.actionId,
+              "env-A",
+              () =>
+                Effect.succeed({
+                  state: "found" as const,
+                  receipt: {
+                    commandId: "command:bot:outbox:non-worker-change",
+                    commandType: nonWorker.commandType,
+                    targetThreadId: "thread-A",
+                    receiptSequence: 12,
+                    status: "accepted" as const,
+                    acceptedAt: "2026-01-01T00:00:00.000Z",
+                  },
+                }),
+            );
+            assert.equal(acceptedNonWorker.status, "accepted");
+          }),
+        );
+        const changes = yield* withSqlite(
+          filename,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            return yield* sql<{
+              readonly resource_kind: string;
+              readonly resource_id: string;
+              readonly bot_id: string | null;
+              readonly version: number;
+            }>`
+              SELECT resource_kind, resource_id, bot_id, version
+              FROM bot_changes
+              ORDER BY seq ASC
+            `;
+          }),
+        );
+        assert.deepEqual(changes, [
+          {
+            resource_kind: "item",
+            resource_id: "action:action-worker-report-change",
+            bot_id: "bot-change-1",
+            version: 1,
+          },
+          {
+            resource_kind: "item",
+            resource_id: "action:action-worker-report-change",
+            bot_id: "bot-change-1",
+            version: 2,
+          },
+        ]);
+      }),
+    ),
+);

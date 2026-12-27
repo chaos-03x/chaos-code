@@ -736,6 +736,14 @@ const BotActionTraceView = Schema.Struct({
   lastError: Schema.NullOr(Schema.String),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
+  /** Worker-delegation correlation for worker dispatch/report rows; omitted by older servers. */
+  itemId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  workerId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  delegationId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  reportKind: Schema.optionalKey(
+    Schema.NullOr(Schema.Literals(["progress", "completed", "failed", "needs_input"])),
+  ),
+  reportConfirmed: Schema.optionalKey(Schema.Boolean),
 });
 export type BotActionTraceView = typeof BotActionTraceView.Type;
 

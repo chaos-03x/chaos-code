@@ -4683,6 +4683,7 @@ const disabledThreadControlStore = (() => {
   const store: ThreadControlStore.ThreadControlStoreShape = {
     getState: fail,
     bindToBot: fail,
+    rebindToBot: fail,
     takeOverByUser: fail,
     handBackToBot: fail,
     transferToBot: fail,

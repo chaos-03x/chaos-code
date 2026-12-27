@@ -477,7 +477,45 @@ const writeTransition = (
   `.pipe(
     Effect.flatMap((rows) => {
       const row = rows[0];
-      if (row !== undefined) return Effect.succeed(rowToAction(row));
+      if (row !== undefined) {
+        return Effect.gen(function* () {
+          const isWorkerActionCommand =
+            row.command_type === "worker.report" ||
+            row.command_type === "bot.worker.dispatch" ||
+            row.command_type === "worker.dispatch";
+          const isObservableStatus =
+            status === "accepted" ||
+            status === "completed" ||
+            status === "rejected" ||
+            status === "cancelled" ||
+            status === "frozen_unknown";
+          if (
+            isWorkerActionCommand &&
+            isObservableStatus &&
+            (yield* tableExists(sql, "bot_changes"))
+          ) {
+            const changeResourceId = `action:${row.action_id}`;
+            const maxRows = yield* sql<{ readonly max_version: number | null }>`
+              SELECT MAX(version) AS max_version
+              FROM bot_changes
+              WHERE resource_kind = 'item' AND resource_id = ${changeResourceId}
+            `;
+            const nextVersion = Number(maxRows[0]?.max_version ?? 0) + 1;
+            yield* sql`
+              INSERT INTO bot_changes (resource_kind, resource_id, bot_id, version, deleted, created_at)
+              VALUES (
+                'item',
+                ${changeResourceId},
+                ${row.bot_id},
+                ${nextVersion},
+                0,
+                ${nowIso}
+              )
+            `;
+          }
+          return rowToAction(row);
+        });
+      }
       if (expectedStatus === undefined) {
         return Effect.fail(new BotOutboxNotFoundError({ actionId }));
       }
