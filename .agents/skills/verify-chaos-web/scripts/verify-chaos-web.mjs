@@ -117,6 +117,7 @@ const MODES = [
   "bot-handoff-control",
   "bot-automations-groups-connectors",
   "bots-full",
+  "bots-rc8",
   "restart",
 ];
 
@@ -137,6 +138,10 @@ function usage() {
       "                                    settings Drawer (Automations, Machine & Recovery, Memory & WriteIntents),",
       "                                    Workers and a mobile viewport, captured as eight PNGs plus",
       "                                    screenshots-manifest.json in the artifacts directory.",
+      "  bots-rc8                          rc.8 real-browser scope: desktop/sidebar + narrow group chat room with",
+      "                                    General topic and @Bot reply, hidden backing trace, Bot profile route;",
+      "                                    Bot/Worker model default select/save/reset + reload + runtime execution;",
+      "                                    live offer stream marked missing with separate component/API proof scope.",
       "  restart                           bot-create, then a full stack restart on the same home: history persists and",
       "                                    a follow-up turn still answers.",
       "",
@@ -739,7 +744,7 @@ async function readPersistedThread(home, threadId) {
   const { DatabaseSync } = await import("node:sqlite");
   const dbPath = NodePath.join(home, "userdata", "statev2.sqlite");
   if (!NodeFS.existsSync(dbPath)) {
-    return { dbPath, exists: false, assistantMessages: [], latestRun: null };
+    return { dbPath, exists: false, thread: null, assistantMessages: [], latestRun: null };
   }
   let db = null;
   try {
@@ -752,21 +757,34 @@ async function readPersistedThread(home, threadId) {
           ORDER BY created_at, message_id`,
       )
       .all(threadId);
+    const thread =
+      db
+        .prepare(
+          `SELECT thread_id, title, project_id,
+                  json_extract(payload_json, '$.modelSelection.instanceId') AS model_instance_id,
+                  json_extract(payload_json, '$.modelSelection.model') AS model
+             FROM orchestration_v2_projection_threads
+            WHERE thread_id = ? LIMIT 1`,
+        )
+        .all(threadId)[0] ?? null;
     const latestRun =
       db
         .prepare(
-          `SELECT run_id, ordinal, status, requested_at, completed_at
+          `SELECT run_id, ordinal, status, requested_at, completed_at,
+                  json_extract(payload_json, '$.modelSelection.instanceId') AS model_instance_id,
+                  json_extract(payload_json, '$.modelSelection.model') AS model
              FROM orchestration_v2_projection_runs
             WHERE thread_id = ?
             ORDER BY ordinal DESC LIMIT 1`,
         )
         .all(threadId)[0] ?? null;
-    return { dbPath, exists: true, assistantMessages, latestRun };
+    return { dbPath, exists: true, thread, assistantMessages, latestRun };
   } catch (cause) {
     return {
       dbPath,
       exists: true,
       error: String(cause instanceof Error ? cause.message : cause),
+      thread: null,
       assistantMessages: [],
       latestRun: null,
     };
@@ -1583,6 +1601,7 @@ const BOT_SETTINGS_SECTION_IDS = {
   Automations: "automations",
   Connectors: "connectors",
   Groups: "groups",
+  "Group chats": "groups",
   "Backup & Templates": "backup",
   "Backup & Import": "backup",
 };
@@ -2974,23 +2993,32 @@ async function runAutomationsGroupsConnectorsFlow({
   const groupsPanel = page.getByTestId("bot-groups-panel");
   await groupsPanel.waitFor({ state: "visible", timeout: 30_000 });
   await captureState(page, artifactsDir, "workspace-09-groups-empty", shots, checks);
+  await groupsPanel.getByTestId("bot-groups-open").click();
+  const groupsPage = page.getByTestId("bot-groups-page");
+  await groupsPage.waitFor({ state: "visible", timeout: 30_000 });
+  check(
+    checks,
+    `${prefix}Group chats opens the independent /bot-group route from the Bot settings gateway`,
+    new URL(page.url()).pathname === "/bot-group",
+    page.url(),
+  );
 
   const groupName = `Verification group ${runSuffix}`;
-  const groupDescription = "Group flow verification";
+  await groupsPage.getByTestId("bot-groups-new").click();
+  const groupForm = page.getByTestId("bot-group-new-room-form");
+  await groupForm.waitFor({ state: "visible", timeout: 30_000 });
   await fillInputWithReadback({
-    locator: groupsPanel.getByPlaceholder("Group name"),
+    locator: groupForm.getByTestId("bot-group-name-input"),
     value: groupName,
     label: `${prefix}group name`,
     checks,
   });
-  await fillInputWithReadback({
-    locator: groupsPanel.getByPlaceholder("Description (optional)"),
-    value: groupDescription,
-    label: `${prefix}group description`,
-    checks,
-  });
   for (const memberName of [botName, secondBotName]) {
-    const memberButton = groupsPanel.getByRole("button", { name: memberName, exact: true });
+    const memberButton = groupForm
+      .locator('[data-testid^="bot-group-bot-option-"]')
+      .filter({ hasText: memberName })
+      .first();
+    await memberButton.waitFor({ state: "visible", timeout: 30_000 });
     await memberButton.click();
     check(
       checks,
@@ -2999,7 +3027,7 @@ async function runAutomationsGroupsConnectorsFlow({
       undefined,
     );
   }
-  await groupsPanel.getByRole("button", { name: "Create group", exact: true }).click();
+  await groupForm.getByTestId("bot-group-create-submit").click();
   const groupWait = await waitForValue(
     () =>
       queryBots(home, (db) => {
@@ -3033,27 +3061,44 @@ async function runAutomationsGroupsConnectorsFlow({
     JSON.stringify(groupData),
   );
   if (groupData === null) throw new Error(`Group ${groupName} was not persisted.`);
-  const groupRow = page
-    .locator('[data-testid^="bot-group-"]')
-    .filter({ hasText: groupName })
-    .first();
-  await groupRow.waitFor({ state: "visible", timeout: 30_000 });
+  const generalTopicWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT group_id, thread_id, title
+             FROM bot_group_threads WHERE group_id = ? AND title = 'General' LIMIT 1`,
+          groupData.group.group_id,
+        ),
+      ),
+    (row) => row !== null,
+    30_000,
+  );
+  const generalTopic = generalTopicWait.value;
   check(
     checks,
-    `${prefix}group row renders and is selected`,
-    (await groupRow.getAttribute("aria-pressed")) === "true",
-    (await groupRow.innerText()).replace(/\s+/gu, " ").slice(0, 180),
+    `${prefix}new group starts its General topic`,
+    !generalTopicWait.timedOut && generalTopic !== null,
+    JSON.stringify(generalTopic),
   );
-  const emptyRoomText = await groupsPanel.innerText();
-  const emptyRoomMessagePanels = await groupsPanel.getByTestId("bot-group-messages").count();
+  if (generalTopic === null) throw new Error(`General topic for ${groupName} was not created.`);
+  const roomPage = page.getByTestId("bot-group-room-page");
+  await roomPage.waitFor({ state: "visible", timeout: 60_000 });
+  const roomUrl = new URL(page.url());
   check(
     checks,
-    `${prefix}new group shows an empty room with no threads yet`,
-    emptyRoomText.includes("No threads yet.") && emptyRoomMessagePanels === 0,
-    `${emptyRoomText.replace(/\s+/gu, " ").slice(0, 180)} messagePanels=${emptyRoomMessagePanels}`,
+    `${prefix}new group opens its independent room route on the General topic`,
+    roomUrl.pathname === "/bot-group" &&
+      roomUrl.searchParams.get("environmentId") === String(botA.binding.environment_id) &&
+      roomUrl.searchParams.get("groupId") === groupData.group.group_id &&
+      roomUrl.searchParams.get("topicId") === generalTopic.thread_id &&
+      (await roomPage.getByTestId("bot-group-room-name").innerText()).includes(groupName),
+    roomUrl.pathname + roomUrl.search,
   );
-  await groupsPanel.getByTestId("bot-group-members").locator("summary").click();
-  const memberRows = await groupsPanel
+  await roomPage.getByTestId("bot-group-manage-room").click();
+  const manageSheet = page.getByTestId("bot-group-manage-sheet");
+  await manageSheet.waitFor({ state: "visible", timeout: 15_000 });
+  const memberRows = await manageSheet
     .locator('li[data-testid^="bot-group-member-"]')
     .allInnerTexts();
   check(
@@ -3069,12 +3114,12 @@ async function runAutomationsGroupsConnectorsFlow({
 
   const groupThreadTitle = `Room ${runSuffix}`;
   await fillInputWithReadback({
-    locator: groupsPanel.getByPlaceholder("Thread title (optional)"),
+    locator: manageSheet.getByTestId("bot-group-new-topic-title"),
     value: groupThreadTitle,
     label: `${prefix}group thread title`,
     checks,
   });
-  await groupsPanel.getByRole("button", { name: "New thread", exact: true }).click();
+  await manageSheet.getByTestId("bot-group-create-topic").click();
   const groupThreadWait = await waitForValue(
     () =>
       queryBots(home, (db) =>
@@ -3097,22 +3142,23 @@ async function runAutomationsGroupsConnectorsFlow({
     JSON.stringify(groupThread),
   );
   if (groupThread === null) throw new Error(`Group thread ${groupThreadTitle} was not created.`);
-  await groupsPanel
+  await roomPage
+    .getByTestId("bot-group-topics")
     .getByRole("button", { name: groupThreadTitle, exact: true })
     .waitFor({ state: "visible", timeout: 30_000 });
   await page.getByTestId("bot-group-messages").waitFor({ state: "visible", timeout: 30_000 });
-  const emptyTopicText = await groupsPanel.getByTestId("bot-group-messages").innerText();
-  const botMentionChip = groupsPanel.getByRole("button", {
-    name: `@${botName}`,
+  const emptyTopicText = await roomPage.getByTestId("bot-group-messages").innerText();
+  const botMentionChip = roomPage.getByRole("button", {
+    name: `Mention ${botName}`,
     exact: true,
   });
-  const secondMentionChip = groupsPanel.getByRole("button", {
-    name: `@${secondBotName}`,
+  const secondMentionChip = roomPage.getByRole("button", {
+    name: `Mention ${secondBotName}`,
     exact: true,
   });
   await botMentionChip.waitFor({ state: "visible", timeout: 15_000 });
-  const mentionChipLabels = await groupsPanel
-    .locator('[data-testid="bot-group-chat-panel"] button[title^="@"]')
+  const mentionChipLabels = await roomPage
+    .locator('[data-testid="bot-group-composer"] button[title^="@"]')
     .allInnerTexts();
   check(
     checks,
@@ -3129,16 +3175,14 @@ async function runAutomationsGroupsConnectorsFlow({
   );
   await captureState(page, artifactsDir, "workspace-11-group-thread", shots, checks);
 
-  const groupMessageInput = groupsPanel.getByPlaceholder(
-    "Message text (use @ to mention a member)",
-  );
+  const groupMessageInput = roomPage.getByTestId("bot-group-message-input");
   await botMentionChip.click();
   const mentionDraft = await groupMessageInput.inputValue();
   check(
     checks,
-    `${prefix}mention chip inserts the authoritative bot mention key into the room draft`,
-    mentionDraft === `@${botId} `,
-    JSON.stringify(mentionDraft),
+    `${prefix}mention chip inserts the readable Bot handle mention into the room draft`,
+    mentionDraft === `@${botName} `,
+    JSON.stringify({ draft: mentionDraft, expected: `@${botName} ` }),
   );
   const groupMessage = `${mentionDraft.trim()} Hello room ${runSuffix}`;
   await fillInputWithReadback({
@@ -3147,7 +3191,13 @@ async function runAutomationsGroupsConnectorsFlow({
     label: `${prefix}group message`,
     checks,
   });
-  await groupsPanel.getByRole("button", { name: "Send message", exact: true }).click();
+  await roomPage.getByTestId("bot-group-send").click();
+  const stopButton = roomPage.getByTestId("bot-group-stop");
+  const stopVisible = await stopButton
+    .waitFor({ state: "visible", timeout: 5_000 })
+    .then(() => true)
+    .catch(() => false);
+  if (stopVisible) await stopButton.click();
   const messageWait = await waitForValue(
     () =>
       queryBots(home, (db) =>
@@ -3170,14 +3220,14 @@ async function runAutomationsGroupsConnectorsFlow({
   await page
     .waitForFunction(
       (expected) => {
-        const panel = document.querySelector('[data-testid="bot-groups-panel"]');
+        const panel = document.querySelector('[data-testid="bot-group-messages"]');
         return panel !== null && panel.innerText.includes(expected);
       },
       groupMessage,
       { timeout: 30_000 },
     )
     .catch(() => {});
-  const messagePanelText = await groupsPanel.innerText();
+  const messagePanelText = await roomPage.innerText();
   const messageTargets =
     messageRow === null ? [] : JSON.parse(String(messageRow.targets_json ?? "[]"));
   check(
@@ -3203,7 +3253,6 @@ async function runAutomationsGroupsConnectorsFlow({
   );
   await captureState(page, artifactsDir, "workspace-12-group-message", shots, checks);
 
-  await groupsPanel.getByRole("button", { name: "Stop run", exact: true }).click();
   const turnWait = await waitForValue(
     () =>
       queryBots(home, (db) =>
@@ -3220,16 +3269,25 @@ async function runAutomationsGroupsConnectorsFlow({
   );
   check(
     checks,
-    `${prefix}Stop run advances the group turn generation`,
-    !turnWait.timedOut && Number(turnWait.value?.turn_generation) >= 1,
-    JSON.stringify(turnWait.value),
+    `${prefix}Stop replies advances the group turn generation`,
+    stopVisible && !turnWait.timedOut && Number(turnWait.value?.turn_generation) >= 1,
+    JSON.stringify({ stopVisible, turn: turnWait.value }),
   );
-  await groupsPanel
-    .getByText(/Stopped \d+ active turns\./u)
-    .waitFor({ state: "visible", timeout: 15_000 })
-    .catch(() => {});
   await captureState(page, artifactsDir, "workspace-13-group-stopped", shots, checks);
 
+  await openHomeThreadFromBotWorkspace(page, botA.binding, botName);
+  const returnPanel = page.getByTestId("bot-home-panel");
+  await returnPanel.waitFor({ state: "visible", timeout: 60_000 });
+  if ((await returnPanel.getAttribute("data-dock-view")) !== "settings") {
+    await page.getByTestId("bot-home-settings").click();
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="bot-home-panel"]')?.getAttribute("data-dock-view") ===
+        "settings",
+      undefined,
+      { timeout: 30_000 },
+    );
+  }
   await openDockSection(page, "connectors");
   const connectorsPanel = page.getByTestId("bot-connectors-panel");
   await connectorsPanel.waitFor({ state: "visible", timeout: 30_000 });
@@ -4982,6 +5040,1421 @@ async function runBotsFullFlow({
   return { created, second, shots: manifestShots, manifestPath };
 }
 
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+const REPLAY_FIXTURE_ANCHORS = {
+  showcase: ["The project has a single math module", "This turn is a replay"],
+  "multi-turn": ["first fixture turn complete"],
+  "command-output": ["The command printed one JSON line"],
+};
+
+function replayFixtureMatches(model, text) {
+  const anchors = REPLAY_FIXTURE_ANCHORS[String(model)];
+  if (anchors === undefined) return false;
+  const normalized = lettersOnly(text);
+  return anchors.some((anchor) => normalized.includes(lettersOnly(anchor)));
+}
+
+function readProviderSnapshotDefaultModel(home, instanceId) {
+  const path = NodePath.join(home, "caches", `${instanceId}.json`);
+  try {
+    const parsed = JSON.parse(NodeFS.readFileSync(path, "utf8"));
+    const models = Array.isArray(parsed?.models) ? parsed.models : [];
+    const defaultModel = models.find((model) => model?.isDefault === true) ?? models[0];
+    return {
+      path,
+      exists: true,
+      defaultModel: typeof defaultModel?.slug === "string" ? defaultModel.slug : null,
+      models: models.map((model) => model?.slug).filter((slug) => typeof slug === "string"),
+    };
+  } catch (cause) {
+    return { path, exists: false, defaultModel: null, error: String(cause) };
+  }
+}
+
+async function readBotModelPreferences(home, botId) {
+  const row = await queryBots(home, (db) =>
+    queryOne(db, "SELECT model_preferences_json FROM bots WHERE bot_id = ?", botId),
+  );
+  const raw = row?.model_preferences_json ?? null;
+  if (raw === null || String(raw).trim() === "") return {};
+  try {
+    const parsed = JSON.parse(String(raw));
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function waitForModelPreferences(home, botId, predicate, timeoutMs = 30_000) {
+  return waitForValue(
+    () => readBotModelPreferences(home, botId),
+    (preferences) => predicate(preferences),
+    timeoutMs,
+  );
+}
+
+function modelDefaultTrigger(page, field) {
+  return page
+    .getByTestId(`bot-model-defaults-${field}-row`)
+    .locator('[data-chat-provider-model-picker="true"]');
+}
+
+async function waitForModelTriggerLabel(page, field, predicate, timeoutMs = 20_000) {
+  const wait = await waitForValue(
+    async () => {
+      const label = await modelDefaultTrigger(page, field)
+        .getAttribute("aria-label")
+        .catch(() => null);
+      return label ?? "";
+    },
+    (label) => predicate(label),
+    timeoutMs,
+    250,
+  );
+  return wait.value;
+}
+
+async function selectModelDefaultOption(page, field, optionLabel) {
+  const trigger = modelDefaultTrigger(page, field);
+  await trigger.waitFor({ state: "visible", timeout: 20_000 });
+  await trigger.click();
+  const picker = page.locator('[data-model-picker-content="true"]');
+  await picker.waitFor({ state: "visible", timeout: 15_000 });
+  const search = picker.locator('input[role="combobox"]');
+  if (await search.isVisible().catch(() => false)) {
+    await search.fill(optionLabel);
+  }
+  const option = page
+    .getByRole("option", { name: new RegExp(escapeRegExp(optionLabel), "iu") })
+    .first();
+  await option.waitFor({ state: "visible", timeout: 15_000 });
+  await option.click();
+  await picker.waitFor({ state: "hidden", timeout: 10_000 }).catch(() => {});
+  return (await trigger.getAttribute("aria-label")) ?? "";
+}
+
+async function saveModelDefaults(page, home, botId, predicate, timeoutMs = 30_000) {
+  const save = page.getByTestId("bot-model-defaults-save");
+  await save.waitFor({ state: "visible", timeout: 10_000 });
+  if (!(await save.isEnabled().catch(() => false))) {
+    return {
+      clicked: false,
+      wait: { value: await readBotModelPreferences(home, botId), timedOut: true },
+    };
+  }
+  await save.click();
+  const wait = await waitForModelPreferences(home, botId, predicate, timeoutMs);
+  await page
+    .waitForFunction(
+      () => document.querySelector('[data-testid="bot-model-defaults-save"]')?.disabled === true,
+      undefined,
+      { timeout: 20_000 },
+    )
+    .catch(() => {});
+  return { clicked: true, wait };
+}
+
+async function reloadAndOpenGeneralSettings(page, botName, binding, checks) {
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await waitForAppReady(page);
+  await openBotWorkspaceSection({
+    page,
+    botName,
+    binding,
+    section: "General",
+    checks,
+    label: "rc8-models",
+  });
+  await page
+    .getByTestId("bot-model-defaults-editor")
+    .waitFor({ state: "visible", timeout: 30_000 });
+}
+
+async function leaveBotSettingsToHome(page) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (
+      await page
+        .getByTestId("bot-home-new-side-chat")
+        .isVisible()
+        .catch(() => false)
+    ) {
+      return true;
+    }
+    const back = page.getByTestId("bot-settings-back");
+    if (!(await back.isVisible().catch(() => false))) break;
+    await back.click();
+    await sleep(250);
+  }
+  return page
+    .getByTestId("bot-home-new-side-chat")
+    .waitFor({ state: "visible", timeout: 15_000 })
+    .then(() => true)
+    .catch(() => false);
+}
+
+async function createNewSideChatAndWaitBinding(page, home, botId, previousChatId) {
+  const newSideChatButton = page.getByTestId("bot-home-new-side-chat");
+  await newSideChatButton.waitFor({ state: "visible", timeout: 30_000 });
+  const existingSideChatIds = new Set(
+    await queryBots(home, (db) =>
+      queryAll(
+        db,
+        `SELECT chat_id FROM chats WHERE bot_id = ? AND kind = 'side' AND status = 'open'`,
+        botId,
+      ).map((row) => row.chat_id),
+    ),
+  );
+  if (previousChatId !== undefined && previousChatId !== null && previousChatId !== "") {
+    existingSideChatIds.add(previousChatId);
+  }
+  await newSideChatButton.click();
+  const bindingWait = await waitForValue(
+    async () => {
+      const rows = await queryBots(home, (db) =>
+        queryAll(
+          db,
+          `SELECT c.chat_id, c.kind, c.title, c.created_at,
+                  b.environment_id, b.thread_id, b.status AS binding_status,
+                  b.is_current, b.generation
+             FROM chats c
+             JOIN chat_bindings b ON b.chat_id = c.chat_id AND b.is_current = 1
+            WHERE c.bot_id = ? AND c.kind = 'side' AND c.status = 'open'
+              AND b.status = 'ready' AND b.thread_id <> ''
+            ORDER BY c.created_at DESC, c.chat_id DESC`,
+          botId,
+        ),
+      );
+      return rows.find((row) => !existingSideChatIds.has(row.chat_id)) ?? null;
+    },
+    (row) => row !== null,
+    60_000,
+    500,
+  );
+  const binding = bindingWait.value;
+  if (binding === null) {
+    throw new Error(`Side chat binding for ${botId} was not ready after clicking New side chat.`);
+  }
+  await page.waitForFunction(
+    (payload) => {
+      const pathname = decodeURIComponent(location.pathname);
+      return (
+        pathname.includes(String(payload.environmentId)) &&
+        pathname.includes(String(payload.threadId))
+      );
+    },
+    { environmentId: binding.environment_id, threadId: binding.thread_id },
+    { timeout: 90_000 },
+  );
+  await page.getByTestId("composer-editor").waitFor({ state: "visible", timeout: 60_000 });
+  return binding;
+}
+
+async function runBotsRc8Flow({
+  page,
+  origin,
+  home,
+  artifactsDir,
+  checks,
+  shots,
+  state,
+  botName,
+  secondBotName,
+  timeZone,
+  runSuffix,
+}) {
+  const prefix = "rc8: ";
+  const viewports = new Map();
+  const capture = async (label) => {
+    viewports.set(label, page.viewportSize() ?? { width: 1440, height: 900 });
+    return captureState(page, artifactsDir, label, shots, checks);
+  };
+  const scenarioShots = (scenarioPrefix) =>
+    shots
+      .filter((shot) => shot.label.startsWith(scenarioPrefix))
+      .map((shot) => ({
+        ...shot,
+        viewport: viewports.get(shot.label) ?? page.viewportSize() ?? { width: 1440, height: 900 },
+      }));
+  const scenarioSummary = (startIndex, scenarioPrefix) => {
+    const scenarioChecks = checks.slice(startIndex).map((entry) => ({ ...entry }));
+    return {
+      ok: scenarioChecks.every((entry) => entry.ok),
+      checks: scenarioChecks,
+      screenshots: scenarioShots(scenarioPrefix),
+    };
+  };
+
+  const groupStart = checks.length;
+  const botA = await createBotFromDialog({
+    page,
+    origin,
+    artifactsDir,
+    checks,
+    shots,
+    home,
+    botName,
+    timeZone,
+    state,
+    prefix: `${prefix}group: `,
+    templateId: null,
+    purpose: null,
+    showApp: true,
+    dialogScreenshot: "rc8-group-00-create-bot-a",
+    chipScreenshot: "rc8-group-01-bot-a-chip",
+  });
+  const botB = await createBotFromDialog({
+    page,
+    origin,
+    artifactsDir,
+    checks,
+    shots,
+    home,
+    botName: secondBotName,
+    timeZone,
+    state,
+    prefix: `${prefix}group second: `,
+    templateId: null,
+    purpose: null,
+    showApp: false,
+    dialogScreenshot: "rc8-group-02-create-bot-b",
+    chipScreenshot: "rc8-group-03-bot-b-chip",
+  });
+  const botId = botA.snapshot.bot.bot_id;
+  const secondBotId = botB.snapshot.bot.bot_id;
+  const groupName = `RC8 Group ${runSuffix}`;
+
+  const sidebarViewTabs = page.getByRole("tablist", { name: "Sidebar view" });
+  const groupsTab = page.getByTestId("bot-sidebar-tab-groups");
+  await groupsTab.waitFor({ state: "visible", timeout: 30_000 });
+  await groupsTab.click();
+  await page.waitForURL((url) => url.pathname === "/bot-group", { timeout: 30_000 });
+  const directory = page.getByTestId("bot-groups-page");
+  await directory.waitFor({ state: "visible", timeout: 30_000 });
+  check(
+    checks,
+    `${prefix}group: desktop sidebar Group chats tab opens the independent /bot-group directory`,
+    (await groupsTab.getAttribute("aria-selected")) === "true" &&
+      new URL(page.url()).pathname === "/bot-group" &&
+      (await directory.isVisible()),
+    page.url(),
+  );
+  await capture("rc8-group-04-directory-desktop");
+
+  await directory.getByTestId("bot-groups-new").click();
+  const groupForm = page.getByTestId("bot-group-new-room-form");
+  await groupForm.waitFor({ state: "visible", timeout: 30_000 });
+  await fillInputWithReadback({
+    locator: groupForm.getByTestId("bot-group-name-input"),
+    value: groupName,
+    label: `${prefix}group: room name`,
+    checks,
+  });
+  for (const memberName of [botName, secondBotName]) {
+    const memberButton = groupForm
+      .locator('[data-testid^="bot-group-bot-option-"]')
+      .filter({ hasText: memberName })
+      .first();
+    await memberButton.waitFor({ state: "visible", timeout: 30_000 });
+    await memberButton.click();
+    check(
+      checks,
+      `${prefix}group: ${memberName} selected as member`,
+      (await memberButton.getAttribute("aria-pressed")) === "true",
+      undefined,
+    );
+  }
+  await capture("rc8-group-05-new-room-form");
+  await groupForm.getByTestId("bot-group-create-submit").click();
+  const groupWait = await waitForValue(
+    () =>
+      queryBots(home, (db) => {
+        const group = queryOne(
+          db,
+          `SELECT group_id, name, reply_mode_json, scope
+             FROM bot_groups WHERE name = ? ORDER BY created_at DESC LIMIT 1`,
+          groupName,
+        );
+        if (group === null) return null;
+        const members = queryAll(
+          db,
+          `SELECT machine_id, bot_id, handle, active
+             FROM bot_group_members WHERE group_id = ? AND active = 1 ORDER BY bot_id`,
+          group.group_id,
+        );
+        return { group, members };
+      }),
+    (value) => value !== null && value.members.length === 2,
+    30_000,
+  );
+  const groupData = groupWait.value;
+  check(
+    checks,
+    `${prefix}group: room persisted with both active Bot members`,
+    !groupWait.timedOut &&
+      groupData !== null &&
+      groupData.members.some((member) => member.bot_id === botId) &&
+      groupData.members.some((member) => member.bot_id === secondBotId),
+    JSON.stringify(groupData),
+  );
+  if (groupData === null) throw new Error(`rc8 group ${groupName} was not persisted.`);
+  const groupId = groupData.group.group_id;
+  const generalTopicWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT group_id, thread_id, title
+             FROM bot_group_threads WHERE group_id = ? AND title = 'General' LIMIT 1`,
+          groupId,
+        ),
+      ),
+    (row) => row !== null,
+    30_000,
+  );
+  const generalTopic = generalTopicWait.value;
+  check(
+    checks,
+    `${prefix}group: creating the room starts its General topic`,
+    !generalTopicWait.timedOut && generalTopic !== null,
+    JSON.stringify(generalTopic),
+  );
+  if (generalTopic === null) throw new Error(`rc8 General topic for ${groupName} was not created.`);
+  const roomPage = page.getByTestId("bot-group-room-page");
+  await roomPage.waitFor({ state: "visible", timeout: 60_000 });
+  await roomPage.getByTestId("bot-group-messages").waitFor({ state: "visible", timeout: 30_000 });
+  const roomUrl = new URL(page.url());
+  check(
+    checks,
+    `${prefix}group: room route identifies the environment, group and General topic`,
+    roomUrl.pathname === "/bot-group" &&
+      roomUrl.searchParams.get("environmentId") === String(botA.binding.environment_id) &&
+      roomUrl.searchParams.get("groupId") === groupId &&
+      roomUrl.searchParams.get("topicId") === generalTopic.thread_id &&
+      (await roomPage.getByTestId("bot-group-room-name").innerText()).includes(groupName) &&
+      (await roomPage
+        .getByTestId("bot-group-topics")
+        .getByRole("button", { name: "General", exact: true })
+        .getAttribute("aria-pressed")) === "true",
+    roomUrl.pathname + roomUrl.search,
+  );
+  await capture("rc8-group-06-general-topic-room");
+
+  const mentionChip = roomPage.getByRole("button", {
+    name: `Mention ${botName}`,
+    exact: true,
+  });
+  await mentionChip.waitFor({ state: "visible", timeout: 15_000 });
+  await mentionChip.click();
+  const messageInput = roomPage.getByTestId("bot-group-message-input");
+  const mentionDraft = await messageInput.inputValue();
+  const groupMessage = `${mentionDraft.trim()} rc8 shared transcript marker ${runSuffix}`;
+  check(
+    checks,
+    `${prefix}group: mention chip inserts the readable known-Bot handle mention into the room draft`,
+    mentionDraft === `@${botName} `,
+    JSON.stringify({ draft: mentionDraft, expected: `@${botName} ` }),
+  );
+  await fillInputWithReadback({
+    locator: messageInput,
+    value: groupMessage,
+    label: `${prefix}group: @known Bot message`,
+    checks,
+  });
+  await roomPage.getByTestId("bot-group-send").click();
+  const userMessageWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT message_id, group_id, thread_id, sequence, sender_kind, sender_bot_id,
+                  text, scope, mentions_json, targets_json, turn_generation
+             FROM bot_group_messages
+            WHERE group_id = ? AND thread_id = ? AND text = ?
+            ORDER BY sequence DESC LIMIT 1`,
+          groupId,
+          generalTopic.thread_id,
+          groupMessage,
+        ),
+      ),
+    (row) => row !== null,
+    30_000,
+  );
+  const userMessage = userMessageWait.value;
+  const userTargets =
+    userMessage === null ? [] : JSON.parse(String(userMessage.targets_json ?? "[]"));
+  check(
+    checks,
+    `${prefix}group: owner @mention persisted as a group_room message targeting only the known Bot`,
+    !userMessageWait.timedOut &&
+      userMessage !== null &&
+      userMessage.sender_kind === "user" &&
+      userMessage.scope === "group_room" &&
+      Array.isArray(userTargets) &&
+      userTargets.length === 1 &&
+      userTargets[0] === botId &&
+      (await roomPage
+        .getByTestId(`bot-group-message-${userMessage.message_id}`)
+        .isVisible()
+        .catch(() => false)) &&
+      (await roomPage.getByTestId("bot-group-messages").innerText()).includes(groupMessage),
+    JSON.stringify({ row: userMessage, targets: userTargets }),
+  );
+  await capture("rc8-group-07-mention-sent");
+
+  const replyWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT message_id, group_id, thread_id, sequence, sender_kind, sender_bot_id,
+                  text, scope, mentions_json, targets_json, turn_generation
+             FROM bot_group_messages
+            WHERE group_id = ? AND thread_id = ? AND sender_kind = 'bot'
+              AND sender_bot_id = ? AND sequence > ?
+            ORDER BY sequence ASC LIMIT 1`,
+          groupId,
+          generalTopic.thread_id,
+          botId,
+          userMessage?.sequence ?? 0,
+        ),
+      ),
+    (row) => row !== null && String(row.text ?? "").trim().length > 0,
+    180_000,
+    1_000,
+  );
+  const botReply = replyWait.value;
+  const replyArticleText =
+    botReply === null
+      ? ""
+      : await roomPage
+          .getByTestId(`bot-group-message-${botReply.message_id}`)
+          .waitFor({ state: "visible", timeout: 30_000 })
+          .then(() => roomPage.getByTestId(`bot-group-message-${botReply.message_id}`).innerText())
+          .catch(() => "");
+  const transcriptText = await roomPage.getByTestId("bot-group-messages").innerText();
+  check(
+    checks,
+    `${prefix}group: @known Bot reply persisted and rendered in the shared transcript`,
+    !replyWait.timedOut &&
+      botReply !== null &&
+      botReply.sender_kind === "bot" &&
+      botReply.sender_bot_id === botId &&
+      botReply.scope === "group_room" &&
+      replyArticleText.includes(botReply.text) &&
+      replyArticleText.includes(botName) &&
+      transcriptText.includes(groupMessage),
+    JSON.stringify({
+      reply: botReply,
+      rendered: replyArticleText.replace(/\s+/gu, " ").slice(0, 180),
+      timedOut: replyWait.timedOut,
+    }),
+  );
+  const secondBotReply = await queryBots(home, (db) =>
+    queryOne(
+      db,
+      `SELECT message_id FROM bot_group_messages
+        WHERE group_id = ? AND thread_id = ? AND sender_kind = 'bot' AND sender_bot_id = ? LIMIT 1`,
+      groupId,
+      generalTopic.thread_id,
+      secondBotId,
+    ),
+  );
+  check(
+    checks,
+    `${prefix}group: only the @mentioned Bot answered in the shared transcript`,
+    secondBotReply === null,
+    JSON.stringify(secondBotReply),
+  );
+  await capture("rc8-group-08-bot-reply");
+
+  const backing = await queryBots(home, (db) => {
+    const mapping = queryOne(
+      db,
+      `SELECT group_id, group_thread_id, machine_id, bot_id, chat_id
+         FROM bot_group_member_chats
+        WHERE group_id = ? AND group_thread_id = ? AND bot_id = ?
+        ORDER BY created_at DESC LIMIT 1`,
+      groupId,
+      generalTopic.thread_id,
+      botId,
+    );
+    if (mapping === null) return { mapping: null, chat: null, binding: null, secondMapping: null };
+    const chat = queryOne(
+      db,
+      `SELECT chat_id, bot_id, kind, title, status, metadata_json
+         FROM chats WHERE chat_id = ? LIMIT 1`,
+      mapping.chat_id,
+    );
+    const binding = queryOne(
+      db,
+      `SELECT chat_id, generation, environment_id, thread_id, status, is_current
+         FROM chat_bindings WHERE chat_id = ? AND is_current = 1 LIMIT 1`,
+      mapping.chat_id,
+    );
+    const secondMapping = queryOne(
+      db,
+      `SELECT chat_id FROM bot_group_member_chats
+        WHERE group_id = ? AND group_thread_id = ? AND bot_id = ? LIMIT 1`,
+      groupId,
+      generalTopic.thread_id,
+      secondBotId,
+    );
+    return { mapping, chat, binding, secondMapping };
+  });
+  const backingThreadId = backing.binding?.thread_id ?? "";
+  check(
+    checks,
+    `${prefix}group: mention started only the known Bot's group chat backing mapping`,
+    backing.mapping !== null &&
+      backing.mapping.group_thread_id === generalTopic.thread_id &&
+      backing.mapping.bot_id === botId &&
+      backing.chat?.bot_id === botId &&
+      backing.chat?.kind === "group" &&
+      backing.chat?.status === "open" &&
+      backing.binding?.status === "ready" &&
+      Number(backing.binding?.is_current) === 1 &&
+      Boolean(backingThreadId) &&
+      backing.secondMapping === null,
+    JSON.stringify(backing),
+  );
+  const backingPersistedWait = backingThreadId
+    ? await waitForValue(
+        () => readPersistedThread(home, backingThreadId),
+        (snapshot) =>
+          snapshot.assistantMessages.some(
+            (message) =>
+              Number(message.streaming) === 0 && String(message.text ?? "").trim().length > 0,
+          ) && TERMINAL_RUN_STATUSES.has(String(snapshot.latestRun?.status ?? "")),
+        60_000,
+        500,
+      )
+    : { value: null, timedOut: true };
+  const backingPersisted = backingPersistedWait.value;
+  check(
+    checks,
+    `${prefix}group: backing native trace persisted the devReplay group turn without becoming the user transcript`,
+    !backingPersistedWait.timedOut &&
+      backingPersisted !== null &&
+      backingPersisted.exists === true &&
+      backingPersisted.assistantMessages.some(
+        (message) =>
+          Number(message.streaming) === 0 && String(message.text ?? "").trim().length > 0,
+      ) &&
+      TERMINAL_RUN_STATUSES.has(String(backingPersisted.latestRun?.status ?? "")) &&
+      backingPersisted.thread?.model_instance_id === "devReplay" &&
+      backingPersisted.latestRun?.model_instance_id === "devReplay" &&
+      backingPersisted.thread?.model === backingPersisted.latestRun?.model,
+    JSON.stringify({
+      backingThreadId,
+      thread: backingPersisted?.thread ?? null,
+      latestRun: backingPersisted?.latestRun ?? null,
+      assistantMessages: backingPersisted?.assistantMessages?.length ?? 0,
+    }),
+  );
+  const configuredServerDefaultModel = "multi-turn";
+  const environmentDefaultModel = String(backingPersisted?.latestRun?.model ?? "");
+  check(
+    checks,
+    `${prefix}group: free devReplay backing turn uses the configured server-default ${configuredServerDefaultModel}`,
+    environmentDefaultModel === configuredServerDefaultModel &&
+      backingPersisted?.thread?.model === configuredServerDefaultModel &&
+      botReply !== null &&
+      replayFixtureMatches(environmentDefaultModel, botReply.text),
+    JSON.stringify({
+      expected: configuredServerDefaultModel,
+      model: environmentDefaultModel,
+      reply: botReply?.text?.slice(0, 120) ?? null,
+    }),
+  );
+
+  await sidebarViewTabs.getByRole("tab", { name: "Projects", exact: true }).click();
+  await page.waitForFunction(
+    () => {
+      const tab = [...document.querySelectorAll('[role="tab"]')].find(
+        (element) => element.textContent?.trim() === "Projects",
+      );
+      return tab?.getAttribute("aria-selected") === "true";
+    },
+    undefined,
+    { timeout: 15_000 },
+  );
+  await page
+    .waitForFunction(
+      (threadId) => {
+        try {
+          const raw = window.localStorage.getItem("t3code.known-bot-threads.v1");
+          if (raw === null) return false;
+          const parsed = JSON.parse(raw);
+          const threads = parsed?.threads ?? parsed ?? {};
+          return Object.values(threads).some(
+            (entry) => entry?.threadId === threadId && entry?.chatKind === "group",
+          );
+        } catch {
+          return false;
+        }
+      },
+      backingThreadId,
+      { timeout: 15_000 },
+    )
+    .catch(() => {});
+  const sidebarLeak = await page.evaluate(
+    ({ threadId, title }) => {
+      const root = document.querySelector('[data-sidebar="sidebar"]');
+      if (root === null)
+        return { root: false, rows: [], textHasTitle: false, htmlHasThreadId: false };
+      const text = root.innerText ?? "";
+      const html = root.innerHTML ?? "";
+      const rows = [...root.querySelectorAll('[data-testid="sidebar-row-card"]')].map((row) =>
+        row.innerText.trim(),
+      );
+      const normalizedTitle = title.replace(/\s+/gu, " ").trim();
+      return {
+        root: true,
+        textHasTitle: text.replace(/\s+/gu, " ").includes(normalizedTitle),
+        htmlHasThreadId: html.includes(threadId) || html.includes(encodeURIComponent(threadId)),
+        rows: rows.filter((row) => row.includes(normalizedTitle) || row.includes(threadId)),
+        normalizedTitle,
+      };
+    },
+    { threadId: backingThreadId, title: backing.chat?.title ?? `${groupName} · General` },
+  );
+  check(
+    checks,
+    `${prefix}group: backing group thread stays out of normal project sidebar rows`,
+    sidebarLeak.root === true &&
+      !sidebarLeak.textHasTitle &&
+      !sidebarLeak.htmlHasThreadId &&
+      sidebarLeak.rows.length === 0,
+    JSON.stringify(sidebarLeak),
+  );
+  await capture("rc8-group-09-project-sidebar-hidden");
+
+  await openHomeThreadFromBotWorkspace(page, botA.binding, botName);
+  const botHomePanel = page.getByTestId("bot-home-panel");
+  await botHomePanel.waitFor({ state: "visible", timeout: 60_000 });
+  const groupToggle = page.getByTestId("bot-home-groups-toggle");
+  await groupToggle.waitFor({ state: "visible", timeout: 30_000 });
+  if ((await groupToggle.getAttribute("aria-expanded")) !== "true") await groupToggle.click();
+  await page
+    .getByTestId(`bot-home-group-${groupId}`)
+    .waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId(`bot-home-group-${groupId}`).click();
+  await page.waitForURL(
+    (url) => url.pathname === "/bot-group" && url.searchParams.get("groupId") === groupId,
+    { timeout: 30_000 },
+  );
+  await page.waitForFunction(
+    ({ expectedGroupId, expectedTopicId }) => {
+      const current = new URL(location.href);
+      return (
+        current.pathname === "/bot-group" &&
+        current.searchParams.get("groupId") === expectedGroupId &&
+        current.searchParams.get("topicId") === expectedTopicId
+      );
+    },
+    { expectedGroupId: groupId, expectedTopicId: generalTopic.thread_id },
+    { timeout: 30_000 },
+  );
+  await roomPage.waitFor({ state: "visible", timeout: 30_000 });
+  await roomPage.getByTestId("bot-group-messages").waitFor({ state: "visible", timeout: 30_000 });
+  const profileRoomText = await roomPage.getByTestId("bot-group-messages").innerText();
+  const profileSameRoomUrl = new URL(page.url());
+  check(
+    checks,
+    `${prefix}group: Bot profile group link opens the same room and topic`,
+    profileSameRoomUrl.pathname === "/bot-group" &&
+      profileSameRoomUrl.searchParams.get("environmentId") ===
+        String(botA.binding.environment_id) &&
+      profileSameRoomUrl.searchParams.get("groupId") === groupId &&
+      profileSameRoomUrl.searchParams.get("topicId") === generalTopic.thread_id &&
+      profileRoomText.includes(groupMessage) &&
+      botReply !== null &&
+      profileRoomText.includes(botReply.text),
+    profileSameRoomUrl.pathname + profileSameRoomUrl.search,
+  );
+  await capture("rc8-group-10-bot-profile-same-room");
+
+  await openHomeThreadFromBotWorkspace(page, botA.binding, botName);
+  await openBotWorkspaceSection({
+    page,
+    botName,
+    binding: botA.binding,
+    section: "Groups",
+    checks,
+    shots,
+    artifactsDir,
+    label: "rc8-group-profile",
+  });
+  const groupsGateway = page.getByTestId("bot-groups-panel");
+  await groupsGateway.waitFor({ state: "visible", timeout: 30_000 });
+  await page.getByTestId(`bot-group-${groupId}`).click();
+  await page.waitForFunction(
+    ({ expectedGroupId, expectedTopicId }) => {
+      const current = new URL(location.href);
+      return (
+        current.pathname === "/bot-group" &&
+        current.searchParams.get("groupId") === expectedGroupId &&
+        current.searchParams.get("topicId") === expectedTopicId
+      );
+    },
+    { expectedGroupId: groupId, expectedTopicId: generalTopic.thread_id },
+    { timeout: 30_000 },
+  );
+  await roomPage.waitFor({ state: "visible", timeout: 30_000 });
+  await roomPage.getByTestId("bot-group-messages").waitFor({ state: "visible", timeout: 30_000 });
+  const settingsRoomText = await roomPage.getByTestId("bot-group-messages").innerText();
+  check(
+    checks,
+    `${prefix}group: Bot profile Settings > Group chats points to the same room`,
+    new URL(page.url()).pathname === "/bot-group" &&
+      new URL(page.url()).searchParams.get("groupId") === groupId &&
+      new URL(page.url()).searchParams.get("topicId") === generalTopic.thread_id &&
+      settingsRoomText.includes(groupMessage) &&
+      botReply !== null &&
+      settingsRoomText.includes(botReply.text),
+    page.url(),
+  );
+  await capture("rc8-group-11-bot-settings-same-room");
+
+  const sameRoomUrl = page.url();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await roomPage.waitFor({ state: "visible", timeout: 30_000 });
+  await roomPage.getByTestId("bot-group-messages").waitFor({ state: "visible", timeout: 30_000 });
+  await roomPage
+    .getByTestId(`bot-group-message-${botReply?.message_id ?? "missing"}`)
+    .waitFor({ state: "visible", timeout: 30_000 })
+    .catch(() => {});
+  const narrowTranscript = await roomPage.getByTestId("bot-group-messages").innerText();
+  const narrowOverflow = await page.evaluate(() => ({
+    viewport: window.innerWidth,
+    document: document.documentElement.scrollWidth,
+    body: document.body ? document.body.scrollWidth : 0,
+  }));
+  check(
+    checks,
+    `${prefix}group: narrow viewport shows the shared transcript and composer within 390px`,
+    narrowOverflow.viewport === 390 &&
+      narrowOverflow.document <= 391 &&
+      narrowOverflow.body <= 391 &&
+      narrowTranscript.includes(groupMessage) &&
+      botReply !== null &&
+      narrowTranscript.includes(botReply.text) &&
+      (await roomPage
+        .getByTestId("bot-group-composer")
+        .isVisible()
+        .catch(() => false)),
+    JSON.stringify({
+      overflow: narrowOverflow,
+      transcript: narrowTranscript.replace(/\s+/gu, " ").slice(0, 160),
+    }),
+  );
+  await capture("rc8-group-12-narrow-room");
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  const groupScenario = {
+    ...scenarioSummary(groupStart, "rc8-group-"),
+    details: {
+      botIds: [botId, secondBotId],
+      group: groupData.group,
+      generalTopic,
+      userMessage,
+      botReply,
+      backing: { ...backing, threadId: backingThreadId, persisted: backingPersisted },
+      roomUrl: sameRoomUrl,
+    },
+  };
+
+  const modelsStart = checks.length;
+  await openHomeThreadFromBotWorkspace(page, botA.binding, botName);
+  await openBotWorkspaceSection({
+    page,
+    botName,
+    binding: botA.binding,
+    section: "General",
+    checks,
+    shots,
+    artifactsDir,
+    label: "rc8-models",
+  });
+  const modelEditor = page.getByTestId("bot-model-defaults-editor");
+  await modelEditor.waitFor({ state: "visible", timeout: 30_000 });
+  check(
+    checks,
+    `${prefix}models: model defaults editor is editable in the runtime environment`,
+    (await modelEditor.getAttribute("data-read-only")) !== "true" &&
+      (await modelDefaultTrigger(page, "bot")
+        .isEnabled()
+        .catch(() => false)) &&
+      (await modelDefaultTrigger(page, "worker")
+        .isEnabled()
+        .catch(() => false)),
+    JSON.stringify({
+      readOnly: await modelEditor.getAttribute("data-read-only"),
+      botLabel: await modelDefaultTrigger(page, "bot")
+        .getAttribute("aria-label")
+        .catch(() => null),
+      workerLabel: await modelDefaultTrigger(page, "worker")
+        .getAttribute("aria-label")
+        .catch(() => null),
+    }),
+  );
+  await capture("rc8-models-00-initial");
+
+  const botSelectedLabel = await selectModelDefaultOption(page, "bot", "Command output");
+  check(
+    checks,
+    `${prefix}models: Bot default model can be selected from the Replay (dev) catalog`,
+    botSelectedLabel.includes("Command output") && botSelectedLabel.includes("Replay (dev)"),
+    botSelectedLabel,
+  );
+  await capture("rc8-models-01-bot-selected");
+  const botSave = await saveModelDefaults(
+    page,
+    home,
+    botId,
+    (preferences) =>
+      preferences.botDefaultModelSelection?.instanceId === "devReplay" &&
+      preferences.botDefaultModelSelection?.model === "command-output",
+  );
+  check(
+    checks,
+    `${prefix}models: Bot default saves to bots.sqlite as devReplay/command-output`,
+    botSave.clicked &&
+      !botSave.wait.timedOut &&
+      botSave.wait.value.botDefaultModelSelection?.model === "command-output",
+    JSON.stringify(botSave.wait.value),
+  );
+  await capture("rc8-models-02-bot-saved");
+  await reloadAndOpenGeneralSettings(page, botName, botA.binding, checks);
+  const botReloadLabel = await waitForModelTriggerLabel(page, "bot", (label) =>
+    label.includes("Command output"),
+  );
+  const botReloadDb = await readBotModelPreferences(home, botId);
+  check(
+    checks,
+    `${prefix}models: saved Bot default survives a full page reload`,
+    botReloadLabel.includes("Command output") &&
+      botReloadDb.botDefaultModelSelection?.instanceId === "devReplay" &&
+      botReloadDb.botDefaultModelSelection?.model === "command-output",
+    JSON.stringify({ label: botReloadLabel, preferences: botReloadDb }),
+  );
+  await capture("rc8-models-03-bot-saved-reloaded");
+
+  const workerSelectedLabel = await selectModelDefaultOption(page, "worker", "Showcase");
+  check(
+    checks,
+    `${prefix}models: Worker default model can be selected from the Replay (dev) catalog`,
+    workerSelectedLabel.includes("Showcase") && workerSelectedLabel.includes("Replay (dev)"),
+    workerSelectedLabel,
+  );
+  await capture("rc8-models-04-worker-selected");
+  const workerSave = await saveModelDefaults(
+    page,
+    home,
+    botId,
+    (preferences) =>
+      preferences.workerDefaultModelSelection?.instanceId === "devReplay" &&
+      preferences.workerDefaultModelSelection?.model === "showcase" &&
+      preferences.botDefaultModelSelection?.model === "command-output",
+  );
+  check(
+    checks,
+    `${prefix}models: Worker default saves independently and preserves the Bot default`,
+    workerSave.clicked &&
+      !workerSave.wait.timedOut &&
+      workerSave.wait.value.workerDefaultModelSelection?.model === "showcase" &&
+      workerSave.wait.value.botDefaultModelSelection?.model === "command-output",
+    JSON.stringify(workerSave.wait.value),
+  );
+  await capture("rc8-models-05-worker-saved");
+  await reloadAndOpenGeneralSettings(page, botName, botA.binding, checks);
+  const bothReloadLabels = {
+    bot: await waitForModelTriggerLabel(page, "bot", (label) => label.includes("Command output")),
+    worker: await waitForModelTriggerLabel(page, "worker", (label) => label.includes("Showcase")),
+  };
+  const bothReloadDb = await readBotModelPreferences(home, botId);
+  check(
+    checks,
+    `${prefix}models: both saved model defaults survive a full page reload`,
+    bothReloadLabels.bot.includes("Command output") &&
+      bothReloadLabels.worker.includes("Showcase") &&
+      bothReloadDb.botDefaultModelSelection?.model === "command-output" &&
+      bothReloadDb.workerDefaultModelSelection?.model === "showcase",
+    JSON.stringify({ labels: bothReloadLabels, preferences: bothReloadDb }),
+  );
+  await capture("rc8-models-06-both-saved-reloaded");
+
+  await page.getByTestId("bot-model-defaults-bot-clear").click();
+  const botResetSelectedLabel = await waitForModelTriggerLabel(page, "bot", (label) =>
+    label.includes("Server default"),
+  );
+  const botResetSave = await saveModelDefaults(
+    page,
+    home,
+    botId,
+    (preferences) =>
+      preferences.botDefaultModelSelection === null &&
+      preferences.workerDefaultModelSelection?.model === "showcase",
+  );
+  check(
+    checks,
+    `${prefix}models: resetting Bot default clears only that setting`,
+    botResetSelectedLabel.includes("Server default") &&
+      botResetSave.clicked &&
+      !botResetSave.wait.timedOut &&
+      botResetSave.wait.value.botDefaultModelSelection === null &&
+      botResetSave.wait.value.workerDefaultModelSelection?.model === "showcase",
+    JSON.stringify({ label: botResetSelectedLabel, preferences: botResetSave.wait.value }),
+  );
+  await capture("rc8-models-07-bot-reset");
+  await reloadAndOpenGeneralSettings(page, botName, botA.binding, checks);
+  const botResetReloadLabel = await waitForModelTriggerLabel(page, "bot", (label) =>
+    label.includes("Server default"),
+  );
+  const workerAfterBotResetLabel = await waitForModelTriggerLabel(page, "worker", (label) =>
+    label.includes("Showcase"),
+  );
+  const botResetReloadDb = await readBotModelPreferences(home, botId);
+  check(
+    checks,
+    `${prefix}models: reset Bot default stays durable across reload while Worker default remains`,
+    botResetReloadLabel.includes("Server default") &&
+      workerAfterBotResetLabel.includes("Showcase") &&
+      botResetReloadDb.botDefaultModelSelection === null &&
+      botResetReloadDb.workerDefaultModelSelection?.model === "showcase",
+    JSON.stringify({
+      labels: { bot: botResetReloadLabel, worker: workerAfterBotResetLabel },
+      preferences: botResetReloadDb,
+    }),
+  );
+  await capture("rc8-models-08-bot-reset-reloaded");
+
+  await page.getByTestId("bot-model-defaults-worker-clear").click();
+  const workerResetSelectedLabel = await waitForModelTriggerLabel(page, "worker", (label) =>
+    label.includes("Inherit current Bot run"),
+  );
+  const workerResetSave = await saveModelDefaults(
+    page,
+    home,
+    botId,
+    (preferences) =>
+      preferences.botDefaultModelSelection === null &&
+      preferences.workerDefaultModelSelection === null,
+  );
+  check(
+    checks,
+    `${prefix}models: resetting Worker default clears only that setting`,
+    workerResetSelectedLabel.includes("Inherit current Bot run") &&
+      workerResetSave.clicked &&
+      !workerResetSave.wait.timedOut &&
+      workerResetSave.wait.value.botDefaultModelSelection === null &&
+      workerResetSave.wait.value.workerDefaultModelSelection === null,
+    JSON.stringify({ label: workerResetSelectedLabel, preferences: workerResetSave.wait.value }),
+  );
+  await capture("rc8-models-09-both-reset");
+  await reloadAndOpenGeneralSettings(page, botName, botA.binding, checks);
+  const bothResetReloadLabels = {
+    bot: await waitForModelTriggerLabel(page, "bot", (label) => label.includes("Server default")),
+    worker: await waitForModelTriggerLabel(page, "worker", (label) =>
+      label.includes("Inherit current Bot run"),
+    ),
+  };
+  const bothResetReloadDb = await readBotModelPreferences(home, botId);
+  const clearButtonsAfterReset = await page
+    .locator(
+      '[data-testid="bot-model-defaults-bot-clear"], [data-testid="bot-model-defaults-worker-clear"]',
+    )
+    .count();
+  check(
+    checks,
+    `${prefix}models: both reset model defaults stay durable across reload`,
+    bothResetReloadLabels.bot.includes("Server default") &&
+      bothResetReloadLabels.worker.includes("Inherit current Bot run") &&
+      bothResetReloadDb.botDefaultModelSelection === null &&
+      bothResetReloadDb.workerDefaultModelSelection === null &&
+      clearButtonsAfterReset === 0,
+    JSON.stringify({
+      labels: bothResetReloadLabels,
+      preferences: bothResetReloadDb,
+      clearButtons: clearButtonsAfterReset,
+    }),
+  );
+  await capture("rc8-models-10-both-reset-reloaded");
+
+  const leftSettings = await leaveBotSettingsToHome(page);
+  check(
+    checks,
+    `${prefix}models: Bot home exposes New side chat after reset`,
+    leftSettings,
+    JSON.stringify({ leftSettings }),
+  );
+  const resetSideChat = await createNewSideChatAndWaitBinding(page, home, botId, "");
+  const resetExecutionTurn = await sendThreadTurn({
+    page,
+    message: `rc8 reset execution ${runSuffix}`,
+    artifactsDir,
+    checks,
+    shots,
+    label: "rc8-models-reset-default-execution",
+    home,
+    binding: {
+      ...botA.binding,
+      botName,
+      chat_id: resetSideChat.chat_id,
+      thread_id: resetSideChat.thread_id,
+      environment_id: resetSideChat.environment_id,
+    },
+  });
+  const resetExecutionText = String(resetExecutionTurn.persisted.latest?.text ?? "");
+  const resetExecutionModel = String(resetExecutionTurn.persisted.latestRun?.model ?? "");
+  check(
+    checks,
+    `${prefix}models: reset Bot default executes the configured server default ${configuredServerDefaultModel} on a new side chat`,
+    resetExecutionModel === configuredServerDefaultModel &&
+      resetExecutionTurn.persisted.latestRun?.model_instance_id === "devReplay" &&
+      resetExecutionTurn.persisted.thread?.model === configuredServerDefaultModel &&
+      replayFixtureMatches(resetExecutionModel, resetExecutionText),
+    JSON.stringify({
+      expectedServerDefault: configuredServerDefaultModel,
+      reply: resetExecutionText.slice(0, 160),
+      runModel: resetExecutionTurn.persisted.latestRun,
+      threadModel: resetExecutionTurn.persisted.thread,
+    }),
+  );
+  await capture("rc8-models-11-reset-executed");
+
+  await openBotWorkspaceSection({
+    page,
+    botName,
+    binding: botA.binding,
+    section: "General",
+    checks,
+    shots,
+    artifactsDir,
+    label: "rc8-models",
+  });
+  await modelEditor.waitFor({ state: "visible", timeout: 30_000 });
+  const botReselectedLabel = await selectModelDefaultOption(page, "bot", "Command output");
+  check(
+    checks,
+    `${prefix}models: Bot default can be re-selected after reset`,
+    botReselectedLabel.includes("Command output") && botReselectedLabel.includes("Replay (dev)"),
+    botReselectedLabel,
+  );
+  const botResave = await saveModelDefaults(
+    page,
+    home,
+    botId,
+    (preferences) =>
+      preferences.botDefaultModelSelection?.instanceId === "devReplay" &&
+      preferences.botDefaultModelSelection?.model === "command-output" &&
+      (preferences.workerDefaultModelSelection ?? null) === null,
+  );
+  check(
+    checks,
+    `${prefix}models: re-selected Bot default saves while Worker stays reset`,
+    botResave.clicked &&
+      !botResave.wait.timedOut &&
+      botResave.wait.value.botDefaultModelSelection?.model === "command-output" &&
+      (botResave.wait.value.workerDefaultModelSelection ?? null) === null,
+    JSON.stringify(botResave.wait.value),
+  );
+  await capture("rc8-models-12-bot-reselected-saved");
+  await reloadAndOpenGeneralSettings(page, botName, botA.binding, checks);
+  const botReselectedReloadLabel = await waitForModelTriggerLabel(page, "bot", (label) =>
+    label.includes("Command output"),
+  );
+  const workerStillResetLabel = await waitForModelTriggerLabel(page, "worker", (label) =>
+    label.includes("Inherit current Bot run"),
+  );
+  const botReselectedReloadDb = await readBotModelPreferences(home, botId);
+  check(
+    checks,
+    `${prefix}models: re-selected Bot default survives reload while Worker remains reset`,
+    botReselectedReloadLabel.includes("Command output") &&
+      workerStillResetLabel.includes("Inherit current Bot run") &&
+      botReselectedReloadDb.botDefaultModelSelection?.model === "command-output" &&
+      (botReselectedReloadDb.workerDefaultModelSelection ?? null) === null,
+    JSON.stringify({
+      labels: { bot: botReselectedReloadLabel, worker: workerStillResetLabel },
+      preferences: botReselectedReloadDb,
+    }),
+  );
+  await capture("rc8-models-13-bot-reselected-reloaded");
+
+  const leftSettingsAgain = await leaveBotSettingsToHome(page);
+  check(
+    checks,
+    `${prefix}models: Bot home is reachable for saved Bot default execution`,
+    leftSettingsAgain,
+    JSON.stringify({ leftSettingsAgain }),
+  );
+  const sideChat = await createNewSideChatAndWaitBinding(page, home, botId, resetSideChat.chat_id);
+  const botExecutionTurn = await sendThreadTurn({
+    page,
+    message: `rc8 model execution ${runSuffix}`,
+    artifactsDir,
+    checks,
+    shots,
+    label: "rc8-models-bot-default-execution",
+    home,
+    binding: {
+      ...botA.binding,
+      botName,
+      chat_id: sideChat.chat_id,
+      thread_id: sideChat.thread_id,
+      environment_id: sideChat.environment_id,
+    },
+  });
+  const botExecutionText = String(botExecutionTurn.persisted.latest?.text ?? "");
+  check(
+    checks,
+    `${prefix}models: owner model run after Bot settings edit executes command-output on a new side chat`,
+    botExecutionText.includes("The command printed one JSON line.") &&
+      botExecutionTurn.persisted.latestRun?.model_instance_id === "devReplay" &&
+      botExecutionTurn.persisted.latestRun?.model === "command-output" &&
+      botExecutionTurn.persisted.thread?.model === "command-output",
+    JSON.stringify({
+      reply: botExecutionText.slice(0, 160),
+      runModel: botExecutionTurn.persisted.latestRun,
+      threadModel: botExecutionTurn.persisted.thread,
+    }),
+  );
+  await capture("rc8-models-14-bot-default-executed");
+  const snapshotAfterCommandOutputWait = await waitForValue(
+    () => readProviderSnapshotDefaultModel(home, "devReplay"),
+    (snapshot) => snapshot.defaultModel === "command-output",
+    15_000,
+    250,
+  );
+  const snapshotAfterCommandOutput = snapshotAfterCommandOutputWait.value;
+  check(
+    checks,
+    `${prefix}models: live command-output owner run moved the devReplay provider snapshot default to command-output`,
+    !snapshotAfterCommandOutputWait.timedOut &&
+      snapshotAfterCommandOutput.exists &&
+      snapshotAfterCommandOutput.defaultModel === "command-output",
+    JSON.stringify(snapshotAfterCommandOutput),
+  );
+
+  await openBotWorkspaceSection({
+    page,
+    botName,
+    binding: botA.binding,
+    section: "General",
+    checks,
+    shots,
+    artifactsDir,
+    label: "rc8-models",
+  });
+  await modelEditor.waitFor({ state: "visible", timeout: 30_000 });
+  await page.getByTestId("bot-model-defaults-bot-clear").click();
+  const finalBotResetLabel = await waitForModelTriggerLabel(page, "bot", (label) =>
+    label.includes("Server default"),
+  );
+  const finalBotResetSave = await saveModelDefaults(
+    page,
+    home,
+    botId,
+    (preferences) =>
+      preferences.botDefaultModelSelection === null &&
+      (preferences.workerDefaultModelSelection ?? null) === null,
+  );
+  check(
+    checks,
+    `${prefix}models: final Bot reset saves clean null defaults`,
+    finalBotResetLabel.includes("Server default") &&
+      finalBotResetSave.clicked &&
+      !finalBotResetSave.wait.timedOut &&
+      finalBotResetSave.wait.value.botDefaultModelSelection === null &&
+      (finalBotResetSave.wait.value.workerDefaultModelSelection ?? null) === null,
+    JSON.stringify({ label: finalBotResetLabel, preferences: finalBotResetSave.wait.value }),
+  );
+  await reloadAndOpenGeneralSettings(page, botName, botA.binding, checks);
+  const finalLabels = {
+    bot: await waitForModelTriggerLabel(page, "bot", (label) => label.includes("Server default")),
+    worker: await waitForModelTriggerLabel(page, "worker", (label) =>
+      label.includes("Inherit current Bot run"),
+    ),
+  };
+  const finalDb = await readBotModelPreferences(home, botId);
+  check(
+    checks,
+    `${prefix}models: final reset state survives reload`,
+    finalLabels.bot.includes("Server default") &&
+      finalLabels.worker.includes("Inherit current Bot run") &&
+      finalDb.botDefaultModelSelection === null &&
+      (finalDb.workerDefaultModelSelection ?? null) === null,
+    JSON.stringify({ labels: finalLabels, preferences: finalDb }),
+  );
+  await capture("rc8-models-15-final-reset-reloaded");
+
+  const leftSettingsFinal = await leaveBotSettingsToHome(page);
+  check(
+    checks,
+    `${prefix}models: Bot home is reachable after final reset while provider snapshot stayed command-output`,
+    leftSettingsFinal && snapshotAfterCommandOutput.defaultModel === "command-output",
+    JSON.stringify({ leftSettingsFinal, snapshot: snapshotAfterCommandOutput }),
+  );
+  const finalSideChat = await createNewSideChatAndWaitBinding(page, home, botId, sideChat.chat_id);
+  const finalExecutionTurn = await sendThreadTurn({
+    page,
+    message: `rc8 configured default after snapshot ${runSuffix}`,
+    artifactsDir,
+    checks,
+    shots,
+    label: "rc8-models-configured-default-after-snapshot",
+    home,
+    binding: {
+      ...botA.binding,
+      botName,
+      chat_id: finalSideChat.chat_id,
+      thread_id: finalSideChat.thread_id,
+      environment_id: finalSideChat.environment_id,
+    },
+  });
+  const finalExecutionText = String(finalExecutionTurn.persisted.latest?.text ?? "");
+  const finalExecutionModel = String(finalExecutionTurn.persisted.latestRun?.model ?? "");
+  check(
+    checks,
+    `${prefix}models: clearing Bot default executes configured server default ${configuredServerDefaultModel} after the command-output provider snapshot was in use`,
+    finalExecutionModel === configuredServerDefaultModel &&
+      finalExecutionTurn.persisted.latestRun?.model_instance_id === "devReplay" &&
+      finalExecutionTurn.persisted.thread?.model === configuredServerDefaultModel &&
+      replayFixtureMatches(finalExecutionModel, finalExecutionText),
+    JSON.stringify({
+      expectedServerDefault: configuredServerDefaultModel,
+      providerSnapshotDefault: snapshotAfterCommandOutput.defaultModel,
+      reply: finalExecutionText.slice(0, 160),
+      runModel: finalExecutionTurn.persisted.latestRun,
+      threadModel: finalExecutionTurn.persisted.thread,
+    }),
+  );
+  await capture("rc8-models-16-configured-default-after-snapshot");
+
+  const modelScenario = {
+    ...scenarioSummary(modelsStart, "rc8-models-"),
+    details: {
+      configuredServerDefaultModel,
+      environmentDefaultModel,
+      providerSnapshotAfterCommandOutput: snapshotAfterCommandOutput,
+      botDefault: {
+        selected: botSelectedLabel,
+        saved: botSave.wait.value,
+        reloaded: { label: botReloadLabel, preferences: botReloadDb },
+        reselected: {
+          selected: botReselectedLabel,
+          saved: botResave.wait.value,
+          reloaded: botReselectedReloadDb,
+        },
+        executed: {
+          reply: botExecutionText,
+          runModel: botExecutionTurn.persisted.latestRun,
+          threadModel: botExecutionTurn.persisted.thread,
+        },
+        reset: {
+          saved: botResetSave.wait.value,
+          reloaded: botResetReloadDb,
+          finalSaved: finalBotResetSave.wait.value,
+          finalReloaded: finalDb,
+        },
+      },
+      workerDefault: {
+        selected: workerSelectedLabel,
+        saved: workerSave.wait.value,
+        reloaded: { labels: bothReloadLabels, preferences: bothReloadDb },
+        reset: { saved: workerResetSave.wait.value, reloaded: bothResetReloadDb },
+      },
+      resetExecution: {
+        reply: resetExecutionText,
+        runModel: resetExecutionTurn.persisted.latestRun,
+        threadModel: resetExecutionTurn.persisted.thread,
+      },
+      finalConfiguredExecution: {
+        reply: finalExecutionText,
+        runModel: finalExecutionTurn.persisted.latestRun,
+        threadModel: finalExecutionTurn.persisted.thread,
+      },
+      workerExecution: {
+        status: "not-exercised",
+        reason:
+          "Worker default execution requires a model-initiated worker dispatch (bot_worker_dispatch MCP tool). Free devReplay only streams recorded fixtures and cannot invoke MCP tools; no paid model was enabled and no RPC injection or DB writes were used. Persistence and reset are verified; live worker execution is not claimed.",
+      },
+      observations: [
+        "The isolated stack configures settings.json defaultModelSelection = devReplay/multi-turn. BotConversationService's server-default resolution honors that configured setting over the ACP provider snapshot default, so unconfigured Bot chats run multi-turn. A live command-output owner run moves the devReplay provider snapshot default to command-output; after the Bot default is cleared, a new side-chat owner run still resolves the configured server default multi-turn.",
+      ],
+    },
+  };
+
+  const offerScenario = {
+    ok: null,
+    status: "missing",
+    liveOfferStream: {
+      status: "missing",
+      attempted: false,
+      reason:
+        "Free devReplay ACP fixtures only replay recorded session frames and do not invoke the bot_offer_create MCP tool; SCENARIOS in apps/server/scripts/dev-replay-agent.ts has no offer tool-call fixture. --real-model is not enabled (paid model disallowed), and the verifier does not inject offer RPCs or insert DB rows. A genuine live offer card therefore cannot be produced through the normal UI in this isolated stack.",
+    },
+    separateProof: {
+      scope: "separate component/API proof run beside this report (not a live offer stream pass)",
+      componentCommand:
+        "vp test run apps/web/src/components/chat/MessagesTimeline.browser.test.tsx -t 'MessagesTimeline Bot offer card'",
+      apiCommand: "vp test run apps/server/src/bots/offers/BotOffers.test.ts",
+      expectedLogs: ["offer-component-proof.log", "offer-api-proof.log"],
+      coverage:
+        "Component browser proof covers template details/preview, Edit + Preview changes, confirm/retry and exact Open Bot target; API proof covers template preview/edit/confirm, one created Bot in isolated SQLite, idempotent replay and concurrent confirmation. Neither substitutes for the missing live offer stream/two-page UI.",
+    },
+    screenshots: [],
+    checks: [],
+  };
+  const missing = [
+    {
+      id: "live-offer-stream",
+      scenario: "offer",
+      status: "missing",
+      reason: offerScenario.liveOfferStream.reason,
+      separateProof: offerScenario.separateProof,
+    },
+  ];
+  const scenarios = {
+    groupChat: groupScenario,
+    modelDefaults: modelScenario,
+    offer: offerScenario,
+  };
+  const scenariosPath = NodePath.join(artifactsDir, "rc8-scenarios.json");
+  NodeFS.writeFileSync(
+    scenariosPath,
+    `${JSON.stringify(
+      {
+        generatedAt: new Date().toISOString(),
+        mode: "bots-rc8",
+        runSuffix,
+        scenarios,
+        missing,
+      },
+      null,
+      2,
+    )}\n`,
+  );
+
+  return {
+    scenarios,
+    missing,
+    scenariosPath,
+    flow: {
+      bots: [botA.snapshot.bot, botB.snapshot.bot],
+      group: groupScenario.details,
+      modelDefaults: modelScenario.details,
+      offer: offerScenario,
+      scenariosPath,
+      missing,
+    },
+  };
+}
+
 async function main() {
   let options;
   try {
@@ -5044,6 +6517,7 @@ async function main() {
     },
     realModel: null,
     teardown: null,
+    missing: [],
     error: null,
   };
   let codexHome = null;
@@ -5454,6 +6928,38 @@ async function main() {
         path: result.created.snapshot.dbPath,
         bot: result.created.snapshot.bot,
         binding: result.created.binding,
+      });
+    } else if (options.mode === "bots-rc8") {
+      const result = await runBotsRc8Flow({
+        page,
+        origin: origin(),
+        home,
+        artifactsDir,
+        checks: report.checks,
+        shots: report.screenshots,
+        state: consoleState,
+        botName: `RC8 Bot ${runId.slice(-6)}`,
+        secondBotName: `RC8 Second ${runId.slice(-6)}`,
+        timeZone,
+        runSuffix: runId.slice(-6).toUpperCase(),
+      });
+      report.flow = result.flow;
+      report.scenarios = result.scenarios;
+      report.missing = result.missing;
+      report.scenariosPath = result.scenariosPath;
+      report.sqlite.push({
+        path: NodePath.join(home, "bots", "userdata", "bots.sqlite"),
+        bots: result.flow.bots,
+        group: result.flow.group.group,
+        generalTopic: result.flow.group.generalTopic,
+        groupUserMessage: result.flow.group.userMessage,
+        groupBotReply: result.flow.group.botReply,
+        backingGroupChat: result.flow.group.backing.chat,
+        backingGroupBinding: result.flow.group.backing.binding,
+        modelDefaults: {
+          bot: result.flow.modelDefaults.botDefault,
+          worker: result.flow.modelDefaults.workerDefault,
+        },
       });
     } else {
       const created = await createBlankBot({
