@@ -3,6 +3,8 @@ import type { BotFolderId, BotFolderView } from "@t3tools/contracts/bots";
 import type { BotId } from "@t3tools/contracts/botMcp";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   BOT_MASCOT_GLAZES,
   BOT_MASCOT_MATERIALS,
@@ -20,6 +22,8 @@ import {
   type BotMascotMaterial,
   type BotMascotShapeId,
 } from "@t3tools/client-runtime/bots";
+import { atomCommandFailureMessage } from "@t3tools/client-runtime/state/runtime";
+import { useAtomValue } from "@effect/atom-react";
 import { useGT } from "gt-react";
 import {
   CheckIcon,
@@ -34,8 +38,25 @@ import {
 import { useEffect, useState, type ReactNode } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
+import { useEnvironmentSettings } from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
+import type { ModelEsque } from "../../chat/providerIconUtils";
+import { getAppModelOptionsForInstance } from "~/modelSelection";
+import { providerInstanceEntriesFor } from "~/providerInstances";
+import {
+  botModelDefaultsEnvironment,
+  botModelDefaultsFromRecord,
+  botModelDefaultsFromUpdateValue,
+  botModelDefaultsProjectId,
+  canEditBotModelDefaults,
+  sameBotModelSelection,
+  type BotModelDefaults,
+} from "~/state/botModelDefaults";
+import { useServerConfigs } from "~/state/entities";
+import { useEnvironmentConnected, useEnvironments } from "~/state/environments";
+import { providersIgnoringCheckedAtAtom } from "~/state/server";
 import { useEnvironmentScope } from "~/state/session";
+import { useAtomCommand } from "~/state/use-atom-command";
 import { Alert, AlertAction, AlertDescription } from "../../ui/alert";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
@@ -56,6 +77,7 @@ import { Spinner } from "../../ui/spinner";
 import { Textarea } from "../../ui/textarea";
 import { useBotDraftDiscard, useBotDraftRegistration } from "../botDraftGuard";
 import { BotMachineSwitcher, resolveReconfirmTargetMachineId } from "../BotMachineSwitcher";
+import { BotModelDefaultsEditor, type BotModelDefaultsSaveInput } from "./BotModelDefaultsEditor";
 import {
   BotMascot,
   botMascotGlazeLabel,
@@ -207,6 +229,105 @@ function MascotPicker({
   );
 }
 
+export type BotGeneralPanelBot = BotRecord & {
+  readonly botDefaultModelSelection?: ModelSelection | null | undefined;
+  readonly workerDefaultModelSelection?: ModelSelection | null | undefined;
+};
+
+function BotModelDefaultsSection({
+  bot,
+  environmentId,
+  activeMachineId,
+  saved,
+  canOperate,
+  disabled,
+  saving,
+  error,
+  resetKey,
+  onSave,
+  onDirtyChange,
+}: {
+  readonly bot: BotGeneralPanelBot;
+  readonly environmentId: EnvironmentId;
+  readonly activeMachineId: string | null;
+  readonly saved: BotModelDefaults;
+  readonly canOperate: boolean;
+  readonly disabled: boolean;
+  readonly saving: boolean;
+  readonly error: string | null;
+  readonly resetKey: number;
+  readonly onSave: (changes: BotModelDefaultsSaveInput) => void;
+  readonly onDirtyChange: (dirty: boolean) => void;
+}) {
+  const { environments } = useEnvironments();
+  const serverConfigs = useServerConfigs();
+  const candidateMachineId = activeMachineId?.trim() ?? "";
+  const executionEnvironment =
+    candidateMachineId.length === 0
+      ? null
+      : (environments.find(
+          (environment) => String(environment.environmentId) === candidateMachineId,
+        ) ?? null);
+  const executionEnvironmentId = executionEnvironment?.environmentId ?? environmentId;
+  const executionConfig = serverConfigs.get(executionEnvironmentId) ?? null;
+  const saveConfig = serverConfigs.get(environmentId) ?? null;
+  const saveConnected = useEnvironmentConnected(environmentId);
+  const executionConnected = useEnvironmentConnected(executionEnvironmentId);
+  const settings = useEnvironmentSettings(executionEnvironmentId);
+  const providers = useAtomValue(providersIgnoringCheckedAtAtom(executionEnvironmentId));
+  const projectId = botModelDefaultsProjectId(bot);
+  const instanceEntries = providerInstanceEntriesFor(providers, settings, projectId);
+  const modelOptionsByInstance: ReadonlyMap<
+    ProviderInstanceId,
+    ReadonlyArray<ModelEsque>
+  > = new Map(
+    instanceEntries.map((entry) => {
+      const savedSelection =
+        saved.botDefaultModelSelection?.instanceId === entry.instanceId
+          ? saved.botDefaultModelSelection
+          : saved.workerDefaultModelSelection?.instanceId === entry.instanceId
+            ? saved.workerDefaultModelSelection
+            : null;
+      return [
+        entry.instanceId,
+        getAppModelOptionsForInstance(settings, entry, savedSelection?.model ?? null, {
+          keepHiddenSelection: true,
+        }),
+      ] as const;
+    }),
+  );
+  const editable =
+    !disabled &&
+    canEditBotModelDefaults({
+      canOperate,
+      saveConnected,
+      executionConnected,
+      saveCapabilities: saveConfig?.environment.capabilities,
+      executionCapabilities: executionConfig?.environment.capabilities,
+    });
+
+  return (
+    <div className="flex flex-col gap-2" data-testid="bot-general-model-defaults">
+      {error !== null ? (
+        <Alert variant="error" size="compact" data-testid="bot-model-defaults-error">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      ) : null}
+      <BotModelDefaultsEditor
+        key={resetKey}
+        botDefaultModelSelection={saved.botDefaultModelSelection}
+        workerDefaultModelSelection={saved.workerDefaultModelSelection}
+        instanceEntries={instanceEntries}
+        modelOptionsByInstance={modelOptionsByInstance}
+        editable={editable}
+        saving={saving}
+        onSave={onSave}
+        onDirtyChange={onDirtyChange}
+      />
+    </div>
+  );
+}
+
 export function BotGeneralPanel({
   bot,
   environmentId,
@@ -215,7 +336,7 @@ export function BotGeneralPanel({
   onCopy,
   onDelete,
 }: {
-  readonly bot: BotRecord;
+  readonly bot: BotGeneralPanelBot;
   readonly environmentId: EnvironmentId | null;
   readonly pendingAction: string | null;
   readonly onPause?: (() => void) | undefined;
@@ -240,8 +361,53 @@ export function BotGeneralPanel({
   const [copyName, setCopyName] = useState(`${bot.name} copy`);
   const [copyIncludeMemory, setCopyIncludeMemory] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
-  const dirty =
+  const profileDirty =
     name.trim() !== savedName || mascot.trim() !== savedMascot.trim() || purpose !== savedPurpose;
+  const sourceModelDefaults = botModelDefaultsFromRecord(bot);
+  const [savedModelDefaultsState, setSavedModelDefaultsState] = useState(() => ({
+    botId: bot.botId,
+    source: sourceModelDefaults,
+    values: sourceModelDefaults,
+  }));
+  const savedModelDefaultsMatchSource =
+    savedModelDefaultsState.botId === bot.botId &&
+    sameBotModelSelection(
+      savedModelDefaultsState.source.botDefaultModelSelection,
+      sourceModelDefaults.botDefaultModelSelection,
+    ) &&
+    sameBotModelSelection(
+      savedModelDefaultsState.source.workerDefaultModelSelection,
+      sourceModelDefaults.workerDefaultModelSelection,
+    );
+  if (!savedModelDefaultsMatchSource) {
+    setSavedModelDefaultsState({
+      botId: bot.botId,
+      source: sourceModelDefaults,
+      values: sourceModelDefaults,
+    });
+  }
+  const savedModelDefaults = savedModelDefaultsMatchSource
+    ? savedModelDefaultsState.values
+    : sourceModelDefaults;
+  const [modelDefaultsSaving, setModelDefaultsSaving] = useState(false);
+  const [modelDefaultsError, setModelDefaultsError] = useState<string | null>(null);
+  const [modelDefaultsDirty, setModelDefaultsDirty] = useState(false);
+  const [modelDefaultsResetKey, setModelDefaultsResetKey] = useState(0);
+  const updateBotModelDefaults = useAtomCommand(botModelDefaultsEnvironment.update, {
+    reportFailure: false,
+  });
+  const modelDefaultsPermission = useAtomValue(
+    botModelDefaultsEnvironment.update.permissionAtom(environmentId),
+  );
+  const canOperateModelDefaults =
+    useEnvironmentScope(environmentId, AuthOrchestrationOperateScope) &&
+    modelDefaultsPermission === true;
+  const coordinatorActiveMachineId = useBotsSelector((state) => {
+    const coordinator = state.controller.coordinatorState;
+    return coordinator !== null && coordinator.botId === bot.botId
+      ? coordinator.activeMachineId
+      : null;
+  });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads SOUL.md to show the Bot purpose for editing
   useEffect(() => {
@@ -268,7 +434,7 @@ export function BotGeneralPanel({
     environmentId,
     botId: bot.botId,
     kind: "profile",
-    dirty,
+    dirty: profileDirty || modelDefaultsDirty,
   });
   useBotDraftDiscard(environmentId, bot.botId, () => {
     setName(savedName);
@@ -279,6 +445,9 @@ export function BotGeneralPanel({
     setError(null);
     setSavedNotice(null);
     setCopyError(null);
+    setModelDefaultsError(null);
+    setModelDefaultsDirty(false);
+    setModelDefaultsResetKey((key) => key + 1);
   });
 
   const reloadPurpose = async () => {
@@ -309,7 +478,7 @@ export function BotGeneralPanel({
   };
 
   const saveAll = async () => {
-    if (busy !== null || environmentId === null || !dirty) return;
+    if (busy !== null || environmentId === null || !profileDirty) return;
     const nextName = name.trim();
     if (nextName.length === 0) {
       setError(gt`Name is required.`);
@@ -388,6 +557,57 @@ export function BotGeneralPanel({
         description: gt`Your changes to ${{ name: nextName }} were saved.`,
       });
     }
+  };
+
+  const saveModelDefaults = async (changes: BotModelDefaultsSaveInput) => {
+    if (
+      environmentId === null ||
+      modelDefaultsSaving ||
+      busy !== null ||
+      pendingAction !== null ||
+      !canOperateModelDefaults
+    ) {
+      return;
+    }
+    setModelDefaultsSaving(true);
+    setModelDefaultsError(null);
+    const result = await updateBotModelDefaults({
+      environmentId,
+      input: { botId: bot.botId, ...changes },
+    });
+    setModelDefaultsSaving(false);
+    if (result._tag !== "Success") {
+      const message = atomCommandFailureMessage(result);
+      setModelDefaultsError(message);
+      toastManager.add({
+        type: "error",
+        title: gt`Could not save model defaults`,
+        description: message,
+      });
+      return;
+    }
+    const receiptDefaults = botModelDefaultsFromUpdateValue(result.value);
+    if (receiptDefaults === null) {
+      const message = gt`The environment did not return the saved model defaults.`;
+      setModelDefaultsError(message);
+      toastManager.add({
+        type: "error",
+        title: gt`Could not save model defaults`,
+        description: message,
+      });
+      return;
+    }
+    setSavedModelDefaultsState({
+      botId: bot.botId,
+      source: sourceModelDefaults,
+      values: receiptDefaults,
+    });
+    void useBotsStore.getState().refreshSelectedBot();
+    toastManager.add({
+      type: "success",
+      title: gt`Model defaults saved`,
+      description: gt`Defaults for new work on this Bot were updated.`,
+    });
   };
 
   const togglePaused = async () => {
@@ -521,7 +741,7 @@ export function BotGeneralPanel({
         </div>
         <div className="flex flex-col gap-1.5"><Label htmlFor="bot-general-purpose">{gt`Purpose`}</Label><Textarea id="bot-general-purpose" rows={3} value={purpose} disabled={disabled} placeholder={gt`What is this bot responsible for?`} onChange={(event) => { setPurpose(event.currentTarget.value); setSavedNotice(null); }} /></div>
         <div className="flex flex-wrap items-center gap-2">
-          {btn(gt`Save changes`, () => void saveAll(), { v: "default", t: "bot-general-save", d: disabled || !dirty || name.trim().length === 0 })}
+          {btn(gt`Save changes`, () => void saveAll(), { v: "default", t: "bot-general-save", d: disabled || !profileDirty || name.trim().length === 0 })}
           {busy === "save" || busy === "reload-purpose" ? <Spinner size="xs" tone="muted" /> : null}
           <span className="min-w-0 flex-1" />
           {btn(bot.status === "active" ? gt`Pause` : gt`Resume`, () => void togglePaused(), { t: "bot-general-toggle-status", d: disabled })}
@@ -529,6 +749,33 @@ export function BotGeneralPanel({
           {btn(gt`Delete`, () => void deleteBot(), { t: "bot-general-delete", v: "ghost-destructive", d: disabled })}
         </div>
       </section>
+      {environmentId === null ? (
+        <BotModelDefaultsEditor
+          key={modelDefaultsResetKey}
+          botDefaultModelSelection={savedModelDefaults.botDefaultModelSelection}
+          workerDefaultModelSelection={savedModelDefaults.workerDefaultModelSelection}
+          instanceEntries={[]}
+          modelOptionsByInstance={new Map()}
+          editable={false}
+          saving={false}
+          onSave={() => undefined}
+          onDirtyChange={setModelDefaultsDirty}
+        />
+      ) : (
+        <BotModelDefaultsSection
+          bot={bot}
+          environmentId={environmentId}
+          activeMachineId={coordinatorActiveMachineId}
+          saved={savedModelDefaults}
+          canOperate={canOperateModelDefaults}
+          disabled={pendingAction !== null || busy !== null}
+          saving={modelDefaultsSaving}
+          error={modelDefaultsError}
+          resetKey={modelDefaultsResetKey}
+          onSave={(changes) => void saveModelDefaults(changes)}
+          onDirtyChange={setModelDefaultsDirty}
+        />
+      )}
       <Dialog open={copyOpen} onOpenChange={(open) => !busy && setCopyOpen(open)}>
         <DialogPopup className="max-w-md">
           <DialogHeader><DialogTitle>{gt`Copy Bot`}</DialogTitle><DialogDescription>{gt`Create an independent copy of ${{ name: bot.name }}.`}</DialogDescription></DialogHeader>

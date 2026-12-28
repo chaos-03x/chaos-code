@@ -5,10 +5,12 @@ import {
   applyBotSnapshotUpdate,
   botChangesSyncRpcError,
   botGroupMessageIntentKey,
+  botOfferRpcCalls,
   botSoulSeed,
   configureKnownBotThreadStorage,
   forgetKnownBotThreads,
   observeKnownBotChats,
+  observeKnownBotGroupChats,
   reconcileKnownBotIds,
   rememberKnownBotChat,
   resetKnownBotThreadsForTest,
@@ -56,11 +58,20 @@ import {
   type BotConnectorsLarkStartQrResult,
   type BotConnectorsTelegramSetupInput,
   type BotHomeWriteIntentView,
+  type BotOffersConfirmInput,
+  type BotOffersConfirmResult,
+  type BotOffersDismissInput,
+  type BotOffersDismissResult,
+  type BotOffersGetInput,
+  type BotOffersGetResult,
+  type BotOffersPreviewInput,
+  type BotOffersPreviewResult,
   type BotProactiveKind,
   type BotProactiveLookAroundSettings,
   type BotProactiveSaveInput,
   type BotProactiveSettingsView,
   type BotProactiveTidyUpSettings,
+  type BotResourceChangeView,
   type BotSuggestionStatus,
   type BotSuggestionView,
   type BotSuggestionsListResult,
@@ -159,6 +170,10 @@ export interface BotRecord {
   readonly pinned?: boolean;
   readonly folderId?: BotFolderId | null;
   readonly timeZone?: string | null;
+  /** Saved Bot default; explicit null selects the environment default. */
+  readonly botDefaultModelSelection?: ModelSelection | null;
+  /** Saved Worker default; explicit null inherits the caller selection. */
+  readonly workerDefaultModelSelection?: ModelSelection | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -459,6 +474,10 @@ export type BotSuggestionAcceptResult =
   | { readonly ok: false; readonly error: BotFailureInfo };
 export type BotGroupView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsList>["groups"][number];
 export type BotGroupThreadView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsThreadNew>["thread"];
+export interface BotGroupCreateResultView {
+  readonly group: BotGroupView;
+  readonly initialThread?: BotGroupThreadView | undefined;
+}
 export type BotGroupThreadsListResultView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsThreadsList>;
 export type BotGroupMessagesListResultView = BotRpcSuccess<
   typeof BOT_WS_METHODS.groupsMessagesList
@@ -590,11 +609,13 @@ export interface BotGroupMemberInput {
 }
 
 export interface BotGroupsCreateRpcInput {
+  readonly id?: string;
   readonly name: string;
   readonly memberBotIds?: ReadonlyArray<string>;
   readonly members?: ReadonlyArray<BotGroupMemberInput>;
   readonly description?: string | null;
   readonly maxBotHopDepth?: number;
+  readonly initialTopicTitle?: string;
 }
 
 export interface BotGroupMemberAddInput extends BotGroupMemberInput {
@@ -641,6 +662,8 @@ export interface BotRpcInvoker {
     readonly position?: number | null;
     readonly pinned?: boolean | null;
     readonly folderId?: BotFolderId | null;
+    readonly botDefaultModelSelection?: ModelSelection | null;
+    readonly workerDefaultModelSelection?: ModelSelection | null;
     readonly clientRequestId?: string;
   }) => Promise<BotRpcResult<{ readonly bot: BotRecord }>>;
   readonly remove: (
@@ -931,12 +954,22 @@ export interface BotRpcInvoker {
     readonly botId: BotId;
     readonly revisionId: number;
   }) => Promise<BotRpcResult<BotTidyUpUndoResult>>;
+  readonly botOffersGet: (input: BotOffersGetInput) => Promise<BotRpcResult<BotOffersGetResult>>;
+  readonly botOffersPreview: (
+    input: BotOffersPreviewInput,
+  ) => Promise<BotRpcResult<BotOffersPreviewResult>>;
+  readonly botOffersConfirm: (
+    input: BotOffersConfirmInput,
+  ) => Promise<BotRpcResult<BotOffersConfirmResult>>;
+  readonly botOffersDismiss: (
+    input: BotOffersDismissInput,
+  ) => Promise<BotRpcResult<BotOffersDismissResult>>;
   readonly groupsList: () => Promise<
     BotRpcResult<{ readonly groups: ReadonlyArray<BotGroupView> }>
   >;
   readonly groupsCreate: (
     input: BotGroupsCreateRpcInput,
-  ) => Promise<BotRpcResult<{ readonly group: BotGroupView }>>;
+  ) => Promise<BotRpcResult<BotGroupCreateResultView>>;
   readonly groupsThreadNew: (input: {
     readonly groupId: string;
     readonly title?: string;
@@ -3299,6 +3332,12 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           ...(input.position === undefined ? {} : { position: input.position }),
           ...(input.pinned === undefined ? {} : { pinned: input.pinned }),
           ...(input.folderId === undefined ? {} : { folderId: input.folderId }),
+          ...(input.botDefaultModelSelection === undefined
+            ? {}
+            : { botDefaultModelSelection: input.botDefaultModelSelection }),
+          ...(input.workerDefaultModelSelection === undefined
+            ? {}
+            : { workerDefaultModelSelection: input.workerDefaultModelSelection }),
           ...(input.clientRequestId === undefined
             ? {}
             : { clientRequestId: input.clientRequestId }),
@@ -3769,10 +3808,19 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           revisionId: input.revisionId,
         }),
       ),
+    botOffersGet: (input) =>
+      wrapBotRpc(environmentId, (client) => botOfferRpcCalls.get(client, input)),
+    botOffersPreview: (input) =>
+      wrapBotRpc(environmentId, (client) => botOfferRpcCalls.preview(client, input)),
+    botOffersConfirm: (input) =>
+      wrapBotRpc(environmentId, (client) => botOfferRpcCalls.confirm(client, input)),
+    botOffersDismiss: (input) =>
+      wrapBotRpc(environmentId, (client) => botOfferRpcCalls.dismiss(client, input)),
     groupsList: () => wrapBotRpc(environmentId, (client) => client[BOT_WS_METHODS.groupsList]({})),
     groupsCreate: (input) =>
       wrapBotRpc(environmentId, (client) =>
         client[BOT_WS_METHODS.groupsCreate]({
+          ...(input.id === undefined ? {} : { id: input.id }),
           name: input.name,
           ...(input.memberBotIds === undefined ? {} : { memberBotIds: [...input.memberBotIds] }),
           ...(input.members === undefined
@@ -3787,6 +3835,9 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
               }),
           ...(input.description === undefined ? {} : { description: input.description }),
           ...(input.maxBotHopDepth === undefined ? {} : { maxBotHopDepth: input.maxBotHopDepth }),
+          ...(input.initialTopicTitle === undefined
+            ? {}
+            : { initialTopicTitle: input.initialTopicTitle }),
         }),
       ),
     groupsThreadNew: (input) =>
@@ -3987,8 +4038,10 @@ export interface HandoffFormInput {
 
 export type BotSettingsDrawerTab = BotWorkspaceSection;
 
+export type BotsSidebarView = "projects" | "workers" | "groups";
+
 export interface BotsUiState {
-  readonly view: "projects" | "workers";
+  readonly view: BotsSidebarView;
   readonly workerQuery: string;
   readonly createDialogOpen: boolean;
   readonly handToBotOpen: boolean;
@@ -4060,6 +4113,8 @@ export interface BotsStore {
     readonly position?: number | null;
     readonly pinned?: boolean | null;
     readonly folderId?: BotFolderId | null;
+    readonly botDefaultModelSelection?: ModelSelection | null;
+    readonly workerDefaultModelSelection?: ModelSelection | null;
   }) => Promise<BotRpcResult<BotRecord>>;
   readonly copyBot: (input: {
     readonly sourceBotId: BotId;
@@ -4214,7 +4269,9 @@ export interface BotsStore {
     revisionId: number,
   ) => Promise<BotRpcResult<BotTidyUpUndoResult>>;
   readonly loadGroups: () => Promise<void>;
-  readonly createGroup: (input: BotGroupsCreateRpcInput) => Promise<BotRpcResult<BotGroupView>>;
+  readonly createGroup: (
+    input: BotGroupsCreateRpcInput,
+  ) => Promise<BotRpcResult<BotGroupCreateResultView>>;
   readonly loadGroupMembers: (groupId: string) => Promise<void>;
   readonly addGroupMember: (
     input: BotGroupMemberAddInput,
@@ -4289,7 +4346,8 @@ export interface BotsStore {
   readonly applyImport: (
     input: BotImportApplyRpcInput,
   ) => Promise<BotRpcResult<BotImportApplyResultView>>;
-  readonly setView: (view: "projects" | "workers") => void;
+  readonly setView: (view: BotsSidebarView) => void;
+  readonly refreshKnownGroupChats: () => Promise<void>;
   readonly setWorkerQuery: (query: string) => void;
   readonly openCreateDialog: () => void;
   readonly closeCreateDialog: () => void;
@@ -4319,6 +4377,20 @@ export const resolveBotRpcInvoker = (environmentId: EnvironmentId): BotRpcInvoke
   botRpcInvokerFactoryForTest?.(environmentId) ?? makeDefaultBotRpcInvoker(environmentId);
 
 const defaultInvokerFor = resolveBotRpcInvoker;
+
+type BotOfferChangeListener = (
+  environmentId: EnvironmentId,
+  changes: ReadonlyArray<BotResourceChangeView>,
+) => void;
+const botOfferChangeListeners = new Set<BotOfferChangeListener>();
+
+/** Platform offer adapters subscribe here to receive applied `bot_offer` change rows. */
+export function subscribeBotOfferChanges(listener: BotOfferChangeListener): () => void {
+  botOfferChangeListeners.add(listener);
+  return () => {
+    botOfferChangeListeners.delete(listener);
+  };
+}
 
 const noEnvironmentFailure = (): { readonly ok: false; readonly error: BotFailureInfo } => ({
   ok: false,
@@ -4405,6 +4477,8 @@ for (const binding of Object.values(loadPersistedBotThreadBindings())) {
 }
 
 let changesSyncRef: BotChangesSync | null = null;
+let botChangesSyncRetainers = 0;
+let stopBotChangesSyncRetaining: (() => void) | null = null;
 let aggregatedRequestSeq = 0;
 const resolvedBotThreadKeys = new Set<string>();
 const pendingBotThreadResolutions = new Map<string, Promise<boolean>>();
@@ -4425,6 +4499,51 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
   const supportsBotsEnvironment = (environmentId: EnvironmentId): boolean => {
     const capable = get().botCapableEnvironmentIds;
     return capable !== null && capable.some((id) => String(id) === String(environmentId));
+  };
+
+  const refreshKnownGroupChatsForEnvironment = async (
+    environmentId: EnvironmentId,
+    botIds: ReadonlyArray<BotId | string>,
+  ): Promise<void> => {
+    const uniqueBotIds = [...new Set(botIds.map(String).filter((id) => id.length > 0))];
+    if (uniqueBotIds.length === 0 || !supportsBotsEnvironment(environmentId)) return;
+    const invoker = defaultInvokerFor(environmentId);
+    await Promise.allSettled(
+      uniqueBotIds.map(async (botId) => {
+        const result = await invoker.chatsList({ botId: botId as BotId, kind: "group" });
+        if (!result.ok) return;
+        observeKnownBotGroupChats({
+          homeEnvironmentId: String(environmentId),
+          botId,
+          chats: result.value.chats.map((chat) => ({
+            chatId: chat.chatId,
+            kind: chat.kind,
+            environmentId: chat.environmentId ?? null,
+            threadId: chat.threadId ?? null,
+          })),
+        });
+      }),
+    );
+  };
+
+  const refreshKnownGroupChats = async (): Promise<void> => {
+    const machines = get().machines.filter(
+      (machine) => machine.connected && supportsBotsEnvironment(machine.environmentId),
+    );
+    await Promise.allSettled(
+      machines.map(async (machine) => {
+        const environmentKey = String(machine.environmentId);
+        const aggregationBotIds = get()
+          .aggregatedBots.filter((entry) => String(entry.environmentId) === environmentKey)
+          .map((entry) => entry.bot.id);
+        const activeBotIds =
+          get().controller.environmentId === machine.environmentId
+            ? get().controller.shell.bots.map((bot) => bot.id)
+            : [];
+        const botIds = aggregationBotIds.length > 0 ? aggregationBotIds : activeBotIds;
+        await refreshKnownGroupChatsForEnvironment(machine.environmentId, botIds);
+      }),
+    );
   };
 
   const unsupportedBotsFailure = (): { readonly ok: false; readonly error: BotFailureInfo } => ({
@@ -4611,6 +4730,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       get().machines.map((machine) => [String(machine.environmentId), machine] as const),
     );
     const successfulEnvironmentIds = new Set<string>();
+    const successfulBotIdsByEnvironment = new Map<string, Array<BotId>>();
     const nextEntries: AggregatedBotEntry[] = [];
     for (const outcome of settled) {
       if (outcome.status !== "fulfilled") continue;
@@ -4618,9 +4738,11 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       if (!result.ok) continue;
       if (!isCapable(String(machine.environmentId))) continue;
       successfulEnvironmentIds.add(String(machine.environmentId));
+      const botIds = result.value.summaries.map((summary) => summary.bot.botId);
+      successfulBotIdsByEnvironment.set(String(machine.environmentId), botIds);
       reconcileKnownBotIds(
         String(machine.environmentId),
-        result.value.summaries.map((summary) => String(summary.bot.botId)),
+        botIds.map((id) => String(id)),
       );
       for (const summary of result.value.summaries) {
         nextEntries.push({
@@ -4629,6 +4751,14 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           connected: machine.connected,
           bot: botSummaryFromRecord(summary.bot, summary.now),
         });
+      }
+    }
+    for (const [environmentKey, botIds] of successfulBotIdsByEnvironment) {
+      const machine = targetMachines.find(
+        (candidate) => String(candidate.environmentId) === environmentKey,
+      );
+      if (machine !== undefined) {
+        void refreshKnownGroupChatsForEnvironment(machine.environmentId, botIds);
       }
     }
     const preserved = get().aggregatedBots.flatMap((entry) => {
@@ -4669,6 +4799,10 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       String(environmentId),
       summariesResult.value.summaries.map((entry) => String(entry.bot.botId)),
     );
+    void refreshKnownGroupChatsForEnvironment(
+      environmentId,
+      summariesResult.value.summaries.map((entry) => entry.bot.botId),
+    );
     if (!templatesResult.ok) {
       markFailure(templatesResult.error, environmentId);
       return;
@@ -4701,6 +4835,10 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     reconcileKnownBotIds(
       String(environmentId),
       result.value.summaries.map((entry) => String(entry.bot.botId)),
+    );
+    void refreshKnownGroupChatsForEnvironment(
+      environmentId,
+      result.value.summaries.map((entry) => entry.bot.botId),
     );
     set((state) => ({
       controller: reduceBotsControllerState(state.controller, {
@@ -5256,6 +5394,9 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         : options.beforeSequence !== undefined
           ? "older"
           : "replace";
+    if (options.afterSequence !== undefined && result.value.messages.length > 0) {
+      void get().refreshKnownGroupChats();
+    }
     set((state) => ({
       controller: reduceBotsControllerState(state.controller, {
         type: "group-messages-loaded",
@@ -5287,7 +5428,19 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       if (!result.ok) throw botChangesSyncRpcError(result.error);
       return result.value;
     },
-    guard: environmentGuard,
+    guard: {
+      ...environmentGuard,
+      applyBotChanges: (changes) => {
+        const result = environmentGuard.applyBotChanges(changes);
+        const environmentId = get().controller.environmentId;
+        if (environmentId !== null && result.applied.length > 0) {
+          for (const listener of Array.from(botOfferChangeListeners)) {
+            listener(environmentId, result.applied);
+          }
+        }
+        return result;
+      },
+    },
     getScope: () => ({
       environmentId: get().controller.environmentId,
       selectedBotId: get().controller.selectedBotId,
@@ -5414,6 +5567,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       void loadCurrent();
     },
     loadAggregatedBots: loadAggregatedBotsImpl,
+    refreshKnownGroupChats,
     reload: async () => {
       const environmentId = get().controller.environmentId;
       if (environmentId === null || !supportsBotsEnvironment(environmentId)) return;
@@ -5489,7 +5643,23 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
       }
       return changesSync.pollNow();
     },
-    startBotChangesSync: () => (changesSync === null ? () => undefined : changesSync.start()),
+    startBotChangesSync: () => {
+      if (changesSync === null) return () => undefined;
+      botChangesSyncRetainers += 1;
+      if (botChangesSyncRetainers === 1) {
+        stopBotChangesSyncRetaining = changesSync.start();
+      }
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        botChangesSyncRetainers = Math.max(0, botChangesSyncRetainers - 1);
+        if (botChangesSyncRetainers === 0) {
+          stopBotChangesSyncRetaining?.();
+          stopBotChangesSyncRetaining = null;
+        }
+      };
+    },
     refreshSelectedBot: async () => {
       const botId = get().controller.selectedBotId;
       if (botId === null) return;
@@ -5508,7 +5678,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           error: { kind: "unavailable", message: mSource(msg("No environment is selected.")) },
         };
       }
-      const intentKey = `${input.botId}|${input.status ?? ""}|${input.name ?? ""}|${input.mascot ?? ""}|${input.defaultMachine ?? ""}|${input.folderId ?? ""}|${input.pinned ?? ""}|${input.position ?? ""}`;
+      const intentKey = `${input.botId}|${input.status ?? ""}|${input.name ?? ""}|${input.mascot ?? ""}|${input.defaultMachine ?? ""}|${input.folderId ?? ""}|${input.pinned ?? ""}|${input.position ?? ""}|${input.botDefaultModelSelection === undefined ? "" : JSON.stringify(input.botDefaultModelSelection)}|${input.workerDefaultModelSelection === undefined ? "" : JSON.stringify(input.workerDefaultModelSelection)}`;
       const clientRequestId = idempotency.clientRequestIdFor("bots.update", intentKey);
       const result = await defaultInvokerFor(environmentId).update({ ...input, clientRequestId });
       if (!result.ok) {
@@ -6541,7 +6711,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           group: result.value.group,
         }),
       }));
-      return { ok: true, value: result.value.group } as const;
+      return result;
     },
     loadGroupMembers: async (groupId) => {
       const environmentId = get().controller.environmentId;
@@ -6778,6 +6948,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
             route: result.value,
           }),
         }));
+        void get().refreshKnownGroupChats();
         set((state) => ({
           controller: reduceBotsControllerState(state.controller, {
             type: "group-message-appended",
@@ -7296,6 +7467,8 @@ export function resetBotsStoreForTest(): void {
   aggregatedRequestSeq += 1;
   changesSyncRef?.stop();
   changesSyncRef?.resetCursor();
+  botChangesSyncRetainers = 0;
+  stopBotChangesSyncRetaining = null;
   resolvedBotThreadKeys.clear();
   pendingBotThreadResolutions.clear();
   try {
@@ -7495,6 +7668,16 @@ export function useBotsController() {
     void useBotsStore.getState().loadFolders();
   }, [environmentId, syncConnected]);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refreshes group-backed member chat threads so plain thread lists hide newly created group executions
+  useEffect(() => {
+    if (!botsSupported) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      void useBotsStore.getState().refreshKnownGroupChats();
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [botsSupported]);
+
   const scanCandidates = visibleThreads
     .filter(
       (thread) =>
@@ -7581,7 +7764,7 @@ export function useBotsController() {
     openSettingsDrawer: (tab?: BotSettingsDrawerTab) =>
       useBotsStore.getState().openSettingsDrawer(tab),
     closeSettingsDrawer: () => useBotsStore.getState().closeSettingsDrawer(),
-    setView: (nextView: "projects" | "workers") => useBotsStore.getState().setView(nextView),
+    setView: (nextView: BotsSidebarView) => useBotsStore.getState().setView(nextView),
     setWorkerQuery: (query: string) => useBotsStore.getState().setWorkerQuery(query),
     setNotice: (notice: string | null) => useBotsStore.getState().setNotice(notice),
     clearSelectedBot: () => useBotsStore.getState().selectBot(null),

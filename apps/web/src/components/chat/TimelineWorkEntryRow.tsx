@@ -13,6 +13,7 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { botOfferIdFromNotice } from "@t3tools/client-runtime/bots";
 import { splitThreadNames } from "@t3tools/client-runtime/thread-origin";
 import { useSyncLayout } from "@legendapp/list/react";
 import { Link } from "@tanstack/react-router";
@@ -47,6 +48,7 @@ import { workGroupImageGallery } from "./markdownImageGallery";
 import { McpSignInAction } from "./McpSignInAction";
 import { useMcpServerIcon } from "./McpServerIconsContext";
 import { McpSignInCard } from "./McpSignInCard";
+import { BotOfferCard } from "../bots/BotOfferCard";
 import * as DateTime from "effect/DateTime";
 import {
   ChevronRightIcon,
@@ -490,8 +492,10 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     item?.type === "approval_request" ? ctx.pendingApprovals.get(item.requestId) : undefined;
   if (pendingApproval) return <TimelinePendingApprovalRow approval={pendingApproval} />;
   const notice = workEntry.structuredPayload;
+  const botOfferId = notice?.type === "system_notice" ? botOfferIdFromNotice(notice) : null;
   // The sign-in that finishes a server an agent added for the user; other notices stay rows.
   if (
+    botOfferId === null &&
     notice?.type === "system_notice" &&
     notice.mcpSignIn?.requested === true &&
     notice.providerThreadId !== null
@@ -737,7 +741,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       }
     : undefined;
 
-  return (
+  const normalRow = (
     <WorkLogRow
       data-work-entry-id={workEntry.id}
       data-v2-item-type={workEntry.projectedItem?.item.type}
@@ -981,6 +985,15 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         </WorkLogDetails>
       ) : null}
     </WorkLogRow>
+  );
+  return botOfferId === null ? (
+    normalRow
+  ) : (
+    <BotOfferCard
+      environmentId={ctx.activeThreadEnvironmentId}
+      offerId={botOfferId}
+      fallback={normalRow}
+    />
   );
 }
 

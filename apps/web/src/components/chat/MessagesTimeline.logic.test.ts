@@ -152,6 +152,60 @@ describe("deriveMessagesTimelineRows", () => {
     },
   );
 
+  it.each(["showAll", "hideSuccessful", "zen"] as const)(
+    "keeps a Bot creation offer notice as a standalone work row in %s visibility",
+    (visibility) => {
+      const fixture = makeStreamingTimelineFixture();
+      const source: OrchestrationV2ProjectedTurnItem = {
+        ...fixture.visibleTurnItems[0]!,
+        sourceItemId: TurnItemId.make("bot-offer-notice"),
+        item: {
+          id: TurnItemId.make("bot-offer-notice"),
+          threadId: fixture.threadId,
+          runId: fixture.runId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          startedAt: DateTime.makeUnsafe(fixture.time(1)),
+          completedAt: DateTime.makeUnsafe(fixture.time(1)),
+          updatedAt: DateTime.makeUnsafe(fixture.time(1)),
+          type: "system_notice",
+          message: "Triage Bot suggests a new Bot, Helper: sorts mail.",
+          title: "New Bot suggestion",
+          status: "completed",
+          level: "info",
+          botOffer: { offerId: "bot-offer:offer-1" },
+        },
+      };
+      const entries = deriveTimelineEntriesFromVisibleTurnItems({
+        visibleTurnItems: [source],
+        optimisticMessages: [],
+      });
+      const rows = deriveMessagesTimelineRows({
+        timelineEntries: entries,
+        isWorking: true,
+        runningRunId: fixture.runId,
+        activeTurnStartedAt: fixture.time(1),
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+        toolCallVisibility: visibility,
+      });
+      const workRows = rows.filter((row) => row.kind === "work" || row.kind === "work-live");
+      expect(workRows).toHaveLength(1);
+      const row = workRows[0]!;
+      if (row.kind !== "work") throw new Error("Expected a standalone work row");
+      expect(row.groupedEntries).toHaveLength(1);
+      expect(row.groupedEntries[0]?.structuredPayload).toMatchObject({
+        type: "system_notice",
+        botOffer: { offerId: "bot-offer:offer-1" },
+      });
+      expect(row.isExpandedToolGroup).toBe(false);
+    },
+  );
+
   it.each(["running", "completed", "superseded"] as const)(
     "keeps system notices visible as non-failing warnings through %s work",
     (state) => {

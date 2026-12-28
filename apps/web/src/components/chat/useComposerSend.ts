@@ -1,6 +1,7 @@
 import * as Equal from "effect/Equal";
 import { type M, useMessages, msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { getKnownBotThreadsSnapshot } from "@t3tools/client-runtime/bots";
 
 import {
   isClearComposerCommand,
@@ -67,6 +68,7 @@ import {
   collapseExpandedComposerCursor,
 } from "../../composer-logic";
 import { type ChatMessage, DEFAULT_INTERACTION_MODE } from "../../types";
+import { hasExplicitComposerModelSelection } from "../../lib/chatThreadActions";
 import { recordPromptSent } from "../GitHubStarPrompt";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
@@ -188,6 +190,17 @@ import type { useUsageLimitsPanel } from "./useUsageLimitsPanel";
 import type { useWorktreeSetup } from "./useWorktreeSetup";
 
 const ENVIRONMENT_UNAVAILABLE_SEND_TOAST_TRAIL_SIZE = 3;
+
+/**
+ * A Bot conversation follows the Bot's effective model default until the owner deliberately
+ * chooses a model for that conversation. Ordinary T3 threads keep sending their own selection.
+ */
+export function shouldInheritBotModelSelection(input: {
+  readonly isBotConversationThread: boolean;
+  readonly modelSelectionExplicit: boolean;
+}): boolean {
+  return input.isBotConversationThread && !input.modelSelectionExplicit;
+}
 
 function readEnvironmentPresentation(environmentId: EnvironmentId) {
   return appAtomRegistry.get(environmentPresentations.presentationsAtom).get(environmentId);
@@ -1616,6 +1629,18 @@ export function useComposerSend(input: ComposerSendInput) {
       ctxSelectedModel || activeProjectDefaultModelSelection?.model || DEFAULT_MODEL,
       ctxSelectedModelSelection.options,
     );
+    const botConversationThread =
+      getKnownBotThreadsSnapshot()[`${String(environmentId)}:${String(activeThread.id)}`] !==
+      undefined;
+    const modelSelectionExplicit =
+      sendCtx.selectedModelSelectionExplicit ??
+      hasExplicitComposerModelSelection(
+        useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
+      );
+    const inheritedBotSelection = shouldInheritBotModelSelection({
+      isBotConversationThread: botConversationThread,
+      modelSelectionExplicit,
+    });
 
     let failure: AtomCommandResult<unknown, unknown> | null = null;
 
@@ -1665,6 +1690,7 @@ export function useComposerSend(input: ComposerSendInput) {
             idleCompaction: "onReturn",
           },
           modelSelection: ctxSelectedModelSelection,
+          ...(inheritedBotSelection ? { modelSelectionExplicit: false } : {}),
           runtimeMode,
           interactionMode: DEFAULT_INTERACTION_MODE,
           waitForSession: true,
@@ -1749,6 +1775,7 @@ export function useComposerSend(input: ComposerSendInput) {
             }),
           },
           modelSelection: ctxSelectedModelSelection,
+          ...(inheritedBotSelection ? { modelSelectionExplicit: false } : {}),
           titleSeed: title,
           runtimeMode,
           interactionMode: DEFAULT_INTERACTION_MODE,

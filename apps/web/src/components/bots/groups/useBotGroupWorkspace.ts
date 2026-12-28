@@ -1,0 +1,659 @@
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import {
+  BOT_GROUP_MESSAGE_SEND_OPERATION,
+  botGroupEarliestSequence,
+  botGroupMergeMessages,
+  botGroupMessageIntentKey,
+  botGroupNextAfterSequence,
+  botGroupThreadHasActiveReplies,
+  createBotIdempotencyRegistry,
+  resolveBotGroupActiveThread,
+  sameBotGroupScope,
+} from "@t3tools/client-runtime/bots";
+import { useEffect, useRef, useState } from "react";
+
+import { useOwnerWindow } from "~/lib/ownerWindow";
+import { resolveBotRpcInvoker, useBotsStore } from "../useBotsController";
+import type {
+  BotGroupMemberView,
+  BotGroupMessageView,
+  BotGroupRouteView,
+  BotGroupRunStopView,
+  BotGroupThreadsListResultView,
+  BotGroupThreadView,
+  BotGroupView,
+  BotRpcResult,
+} from "../useBotsController";
+
+interface GroupRoomSnapshot {
+  readonly key: string;
+  readonly room: BotGroupView | null;
+  readonly loaded: boolean;
+  readonly error: string | null;
+}
+
+interface GroupThreadsSnapshot {
+  readonly key: string;
+  readonly threads: ReadonlyArray<BotGroupThreadView>;
+  readonly nextCursor: string | null;
+  readonly loaded: boolean;
+  readonly error: string | null;
+}
+
+interface GroupMembersSnapshot {
+  readonly key: string;
+  readonly members: ReadonlyArray<BotGroupMemberView>;
+  readonly loaded: boolean;
+  readonly error: string | null;
+}
+
+interface GroupMessagesSnapshot {
+  readonly key: string;
+  readonly messages: ReadonlyArray<BotGroupMessageView>;
+  readonly hasMoreOlder: boolean;
+  readonly loaded: boolean;
+  readonly error: string | null;
+}
+
+const groupMessageIntents = createBotIdempotencyRegistry();
+const inFlightGroupSends = new Map<string, Promise<BotRpcResult<BotGroupRouteView>>>();
+
+/**
+ * One room/topic workspace against its explicit environment. Async responses only apply while the
+ * exact environment/room/topic scope is still mounted and selected.
+ */
+export function useBotGroupWorkspace(input: {
+  readonly environmentId: string | null;
+  readonly groupId: string | null;
+  readonly threadId?: string | null | undefined;
+  readonly active?: boolean | undefined;
+}) {
+  const environmentId = input.environmentId?.trim() || null;
+  const groupId = input.groupId?.trim() || null;
+  const requestedThreadId = input.threadId?.trim() || null;
+  const active = input.active ?? true;
+  const enabled = environmentId !== null && groupId !== null;
+  const environmentKey = environmentId ?? "";
+  const roomKey = `${environmentKey}\u0000${groupId ?? ""}`;
+  const ownerWindow = useOwnerWindow();
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [roomSnapshot, setRoomSnapshot] = useState<GroupRoomSnapshot | null>(null);
+  const [threadsSnapshot, setThreadsSnapshot] = useState<GroupThreadsSnapshot | null>(null);
+  const [membersSnapshot, setMembersSnapshot] = useState<GroupMembersSnapshot | null>(null);
+  const [messagesSnapshot, setMessagesSnapshot] = useState<GroupMessagesSnapshot | null>(null);
+  const [runStop, setRunStop] = useState<BotGroupRunStopView | null>(null);
+  const activeScopeRef = useRef<{
+    readonly environmentId: string | null;
+    readonly groupId: string | null;
+    readonly threadId: string | null;
+  }>({ environmentId: null, groupId: null, threadId: null });
+  const afterSequenceRef = useRef<{ readonly key: string; readonly value: number }>({
+    key: "",
+    value: 0,
+  });
+
+  const currentRoom = roomSnapshot?.key === roomKey ? roomSnapshot : null;
+  const room = currentRoom?.room ?? null;
+  const roomLoaded = currentRoom?.loaded === true;
+  const roomError = currentRoom?.error ?? null;
+  const currentThreads = threadsSnapshot?.key === roomKey ? threadsSnapshot : null;
+  const threads = currentThreads?.threads ?? [];
+  const threadsLoaded = currentThreads?.loaded === true;
+  const threadsError = currentThreads?.error ?? null;
+  const threadsNextCursor = currentThreads?.nextCursor ?? null;
+  const currentMembers = membersSnapshot?.key === roomKey ? membersSnapshot : null;
+  const members = currentMembers?.members ?? [];
+  const membersLoaded = currentMembers?.loaded === true;
+  const membersError = currentMembers?.error ?? null;
+  const resolution = resolveBotGroupActiveThread(threads, requestedThreadId);
+  const activeThread = threadsLoaded ? resolution.thread : null;
+  const activeThreadId = activeThread?.id ?? null;
+  const topicMissing = threadsLoaded && resolution.missingRequested;
+  const messagesKey = activeThreadId === null ? null : `${roomKey}\u0000${activeThreadId}`;
+  const currentMessages =
+    messagesKey !== null && messagesSnapshot?.key === messagesKey ? messagesSnapshot : null;
+  const messages = currentMessages?.messages ?? [];
+  const messagesLoaded = currentMessages?.loaded === true;
+  const messagesError = currentMessages?.error ?? null;
+  const messagesHasMoreOlder = currentMessages?.hasMoreOlder === true;
+  const scopedRunStop =
+    runStop !== null &&
+    groupId !== null &&
+    activeThreadId !== null &&
+    runStop.groupId === groupId &&
+    runStop.threadId === activeThreadId
+      ? runStop
+      : null;
+  const repliesActive = botGroupThreadHasActiveReplies({
+    messages,
+    members,
+    runStop: scopedRunStop,
+    groupId,
+    threadId: activeThreadId,
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps async scope checks aligned with the routed room and topic
+  useEffect(() => {
+    activeScopeRef.current = { environmentId: environmentKey, groupId, threadId: activeThreadId };
+  }, [environmentKey, groupId, activeThreadId]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads room metadata, topics and members from the room's environment RPCs
+  useEffect(() => {
+    if (environmentId === null || groupId === null || !enabled) return;
+    let cancelled = false;
+    const targetEnvironmentId = environmentId;
+    const targetGroupId = groupId;
+    const key = `${String(targetEnvironmentId)}\u0000${targetGroupId}`;
+    const invoker = resolveBotRpcInvoker(targetEnvironmentId as EnvironmentId);
+    // oxlint-disable-next-line react/set-state-in-effect -- a new room scope starts loading its snapshots
+    setRoomSnapshot({ key, room: null, loaded: false, error: null });
+    setThreadsSnapshot({ key, threads: [], nextCursor: null, loaded: false, error: null });
+    setMembersSnapshot({ key, members: [], loaded: false, error: null });
+    void Promise.all([
+      invoker.groupsList(),
+      invoker.groupsThreadsList({ groupId: targetGroupId, limit: 30 }),
+      invoker.groupsMembersList({ groupId: targetGroupId }),
+    ]).then(([groupsResult, threadsResult, membersResult]) => {
+      if (cancelled) return;
+      setRoomSnapshot((current) => {
+        if (current?.key !== key) return current;
+        if (!groupsResult.ok) {
+          return { key, room: null, loaded: true, error: groupsResult.error.message };
+        }
+        const nextRoom =
+          groupsResult.value.groups.find((entry) => entry.id === targetGroupId) ?? null;
+        return { key, room: nextRoom, loaded: true, error: null };
+      });
+      setThreadsSnapshot((current) => {
+        if (current?.key !== key) return current;
+        if (!threadsResult.ok) {
+          return {
+            key,
+            threads: [],
+            nextCursor: null,
+            loaded: true,
+            error: threadsResult.error.message,
+          };
+        }
+        return {
+          key,
+          threads: threadsResult.value.threads,
+          nextCursor: threadsResult.value.nextCursor,
+          loaded: true,
+          error: null,
+        };
+      });
+      setMembersSnapshot((current) => {
+        if (current?.key !== key) return current;
+        if (!membersResult.ok) {
+          return { key, members: [], loaded: true, error: membersResult.error.message };
+        }
+        return { key, members: membersResult.value.members, loaded: true, error: null };
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- refreshKey forces a fresh read
+  }, [enabled, environmentId, groupId, refreshKey]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the active topic's messages from the room's environment RPC
+  useEffect(() => {
+    if (environmentId === null || groupId === null || activeThreadId === null || !enabled) {
+      // oxlint-disable-next-line react/set-state-in-effect -- no active topic has no message page
+      setMessagesSnapshot(null);
+      return;
+    }
+    let cancelled = false;
+    const targetEnvironmentId = environmentId;
+    const targetGroupId = groupId;
+    const targetThreadId = activeThreadId;
+    const key = `${String(targetEnvironmentId)}\u0000${targetGroupId}\u0000${targetThreadId}`;
+    const invoker = resolveBotRpcInvoker(targetEnvironmentId as EnvironmentId);
+    setMessagesSnapshot({ key, messages: [], hasMoreOlder: false, loaded: false, error: null });
+    afterSequenceRef.current = { key, value: 0 };
+    void invoker
+      .groupsMessagesList({ groupId: targetGroupId, threadId: targetThreadId })
+      .then((result) => {
+        if (cancelled) return;
+        setMessagesSnapshot((current) => {
+          if (current?.key !== key) return current;
+          if (!result.ok) {
+            return {
+              key,
+              messages: [],
+              hasMoreOlder: false,
+              loaded: true,
+              error: result.error.message,
+            };
+          }
+          afterSequenceRef.current = {
+            key,
+            value: botGroupNextAfterSequence(result.value),
+          };
+          return {
+            key,
+            messages: result.value.messages,
+            hasMoreOlder: result.value.hasMoreOlder,
+            loaded: true,
+            error: null,
+          };
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- refreshKey forces a fresh read
+  }, [enabled, environmentId, groupId, activeThreadId, refreshKey]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls new messages for the active topic while the room is visible
+  useEffect(() => {
+    if (
+      environmentId === null ||
+      groupId === null ||
+      activeThreadId === null ||
+      !messagesLoaded ||
+      !active ||
+      !enabled
+    ) {
+      return;
+    }
+    let cancelled = false;
+    let polling = false;
+    const targetEnvironmentId = environmentId;
+    const key = `${String(targetEnvironmentId)}\u0000${groupId}\u0000${activeThreadId}`;
+    const scope = {
+      environmentId: String(targetEnvironmentId),
+      groupId,
+      threadId: activeThreadId,
+    };
+    const invoker = resolveBotRpcInvoker(targetEnvironmentId as EnvironmentId);
+    const poll = async () => {
+      if (polling || cancelled) return;
+      polling = true;
+      let received = false;
+      let cursor = afterSequenceRef.current.key === key ? afterSequenceRef.current.value : 0;
+      for (let page = 0; page < 50; page += 1) {
+        const result = await invoker.groupsMessagesList({
+          groupId: scope.groupId,
+          threadId: scope.threadId ?? "",
+          afterSequence: cursor,
+        });
+        if (cancelled || !sameBotGroupScope(activeScopeRef.current, scope)) {
+          polling = false;
+          return;
+        }
+        if (!result.ok) break;
+        const pageValue = result.value;
+        if (pageValue.messages.length > 0) {
+          received = true;
+          setMessagesSnapshot((current) =>
+            current?.key === key
+              ? {
+                  ...current,
+                  messages: botGroupMergeMessages(current.messages, pageValue.messages),
+                }
+              : current,
+          );
+        }
+        const next = botGroupNextAfterSequence(pageValue);
+        const advanced = next > cursor;
+        cursor = next;
+        afterSequenceRef.current = { key, value: next };
+        if (!pageValue.hasMoreNewer || !advanced) break;
+      }
+      polling = false;
+      if (received && !cancelled) {
+        void useBotsStore.getState().refreshKnownGroupChats();
+      }
+    };
+    const timer = ownerWindow.setInterval(() => {
+      void poll();
+    }, 2500);
+    return () => {
+      cancelled = true;
+      ownerWindow.clearInterval(timer);
+    };
+  }, [enabled, environmentId, groupId, activeThreadId, messagesLoaded, active, ownerWindow]);
+
+  const refresh = () => setRefreshKey((current) => current + 1);
+
+  const loadMoreThreads = async (): Promise<BotRpcResult<BotGroupThreadsListResultView> | null> => {
+    if (environmentId === null || groupId === null || threadsNextCursor === null) return null;
+    const targetKey = roomKey;
+    const cursor = threadsNextCursor;
+    const result = await resolveBotRpcInvoker(environmentId as EnvironmentId).groupsThreadsList({
+      groupId,
+      cursor,
+    });
+    if (result.ok) {
+      setThreadsSnapshot((current) => {
+        if (current?.key !== targetKey) return current;
+        const seen = new Set(current.threads.map((thread) => thread.id));
+        return {
+          ...current,
+          threads: [
+            ...current.threads,
+            ...result.value.threads.filter((thread) => !seen.has(thread.id)),
+          ],
+          nextCursor: result.value.nextCursor,
+        };
+      });
+    }
+    return result;
+  };
+
+  const createGroupThread = async (title?: string | null) => {
+    if (environmentId === null || groupId === null) return null;
+    const trimmedTitle = title?.trim() ?? "";
+    const targetKey = roomKey;
+    const targetGroupId = groupId;
+    const result = await resolveBotRpcInvoker(environmentId as EnvironmentId).groupsThreadNew({
+      groupId: targetGroupId,
+      ...(trimmedTitle.length === 0 ? {} : { title: trimmedTitle }),
+    });
+    if (
+      result.ok &&
+      sameBotGroupScope(
+        activeScopeRef.current,
+        { environmentId: environmentKey, groupId: targetGroupId },
+        { includeThread: false },
+      )
+    ) {
+      setThreadsSnapshot((current) => {
+        if (current?.key !== targetKey) return current;
+        const exists = current.threads.some((thread) => thread.id === result.value.thread.id);
+        return {
+          ...current,
+          threads: exists
+            ? current.threads.map((thread) =>
+                thread.id === result.value.thread.id ? result.value.thread : thread,
+              )
+            : [...current.threads, result.value.thread],
+        };
+      });
+    }
+    return result;
+  };
+
+  const addGroupMember = async (input: {
+    readonly botId: string;
+    readonly machineId?: string | null | undefined;
+    readonly handle?: string | null | undefined;
+  }) => {
+    if (environmentId === null || groupId === null) return null;
+    const targetKey = roomKey;
+    const targetGroupId = groupId;
+    const payload = {
+      groupId: targetGroupId,
+      botId: input.botId.trim(),
+      ...(input.machineId?.trim() ? { machineId: input.machineId.trim() } : {}),
+      ...(input.handle?.trim() ? { handle: input.handle.trim() } : {}),
+    };
+    const result = await resolveBotRpcInvoker(environmentId as EnvironmentId).groupsMembersAdd(
+      payload,
+    );
+    if (
+      result.ok &&
+      sameBotGroupScope(
+        activeScopeRef.current,
+        { environmentId: environmentKey, groupId: targetGroupId },
+        { includeThread: false },
+      )
+    ) {
+      const member = result.value.member;
+      const sameMember = (candidate: { readonly botId: string; readonly machineId: string }) =>
+        candidate.botId === member.botId && candidate.machineId === member.machineId;
+      setMembersSnapshot((current) => {
+        if (current?.key !== targetKey) return current;
+        const exists = current.members.some(sameMember);
+        return {
+          ...current,
+          members: exists
+            ? current.members.map((candidate) => (sameMember(candidate) ? member : candidate))
+            : [...current.members, member],
+        };
+      });
+      setRoomSnapshot((current) => {
+        if (current?.key !== targetKey || current.room === null) return current;
+        const roomMembers = current.room.members ?? [];
+        const exists = roomMembers.some(sameMember);
+        const nextMembers = exists
+          ? roomMembers.map((candidate) => (sameMember(candidate) ? member : candidate))
+          : [...roomMembers, member];
+        return {
+          ...current,
+          room: {
+            ...current.room,
+            members: nextMembers,
+            memberBotIds: Array.from(
+              new Set(nextMembers.filter((row) => row.active).map((row) => row.botId)),
+            ),
+          },
+        };
+      });
+    }
+    return result;
+  };
+
+  const removeGroupMember = async (input: {
+    readonly botId: string;
+    readonly machineId?: string | null | undefined;
+  }) => {
+    if (environmentId === null || groupId === null) return null;
+    const targetKey = roomKey;
+    const targetGroupId = groupId;
+    const payload = {
+      groupId: targetGroupId,
+      botId: input.botId.trim(),
+      ...(input.machineId?.trim() ? { machineId: input.machineId.trim() } : {}),
+    };
+    const result = await resolveBotRpcInvoker(environmentId as EnvironmentId).groupsMembersRemove(
+      payload,
+    );
+    if (
+      result.ok &&
+      sameBotGroupScope(
+        activeScopeRef.current,
+        { environmentId: environmentKey, groupId: targetGroupId },
+        { includeThread: false },
+      ) &&
+      result.value.removed
+    ) {
+      const removedBotId = result.value.botId;
+      const removedMachineId = result.value.member?.machineId ?? payload.machineId;
+      const matchesRemoved = (member: { readonly botId: string; readonly machineId: string }) =>
+        member.botId === removedBotId &&
+        (removedMachineId === undefined || member.machineId === removedMachineId);
+      setMembersSnapshot((current) => {
+        if (current?.key !== targetKey) return current;
+        const returned = result.value.member;
+        return {
+          ...current,
+          members: current.members.map((member) => {
+            if (!matchesRemoved(member)) return member;
+            return returned === null
+              ? { ...member, active: false }
+              : { ...returned, active: false };
+          }),
+        };
+      });
+      setRoomSnapshot((current) => {
+        if (current?.key !== targetKey || current.room === null) return current;
+        const nextMembers = (current.room.members ?? []).filter(
+          (member) => !matchesRemoved(member),
+        );
+        return {
+          ...current,
+          room: {
+            ...current.room,
+            members: nextMembers,
+            memberBotIds: Array.from(
+              new Set(nextMembers.filter((row) => row.active).map((row) => row.botId)),
+            ),
+          },
+        };
+      });
+    }
+    return result;
+  };
+
+  const sendGroupMessage = async (input: {
+    readonly groupId: string;
+    readonly threadId: string;
+    readonly text: string;
+  }): Promise<BotRpcResult<BotGroupRouteView> | null> => {
+    if (environmentId === null) return null;
+    const targetEnvironmentId = environmentId;
+    const trimmedText = input.text.trim();
+    if (trimmedText.length === 0) return null;
+    const targetScope = {
+      environmentId: environmentKey,
+      groupId: input.groupId.trim(),
+      threadId: input.threadId.trim(),
+    };
+    const intentKey = botGroupMessageIntentKey({
+      groupId: targetScope.groupId,
+      threadId: targetScope.threadId,
+      text: trimmedText,
+    });
+    const clientRequestId = groupMessageIntents.clientRequestIdFor(
+      BOT_GROUP_MESSAGE_SEND_OPERATION,
+      intentKey,
+    );
+    const payload = {
+      groupId: targetScope.groupId,
+      threadId: targetScope.threadId,
+      text: trimmedText,
+      clientRequestId,
+    };
+    const inFlightKey = `${environmentKey}:${clientRequestId}`;
+    const inFlight = inFlightGroupSends.get(inFlightKey);
+    if (inFlight !== undefined) return inFlight;
+    const pending = resolveBotRpcInvoker(targetEnvironmentId as EnvironmentId)
+      .groupsMessageSend(payload)
+      .then((result) => {
+        if (!result.ok) return result;
+        groupMessageIntents.acknowledge(BOT_GROUP_MESSAGE_SEND_OPERATION, intentKey);
+        if (sameBotGroupScope(activeScopeRef.current, targetScope)) {
+          const targetMessagesKey = `${roomKey}\u0000${targetScope.threadId}`;
+          setMessagesSnapshot((current) =>
+            current?.key === targetMessagesKey
+              ? {
+                  ...current,
+                  messages: botGroupMergeMessages(current.messages, [result.value.message]),
+                }
+              : current,
+          );
+          setRunStop(null);
+          void useBotsStore.getState().refreshKnownGroupChats();
+        }
+        return result;
+      });
+    inFlightGroupSends.set(inFlightKey, pending);
+    void pending.finally(() => {
+      if (inFlightGroupSends.get(inFlightKey) === pending) {
+        inFlightGroupSends.delete(inFlightKey);
+      }
+    });
+    return pending;
+  };
+
+  const stopGroupRun = async (input: { readonly groupId: string; readonly threadId: string }) => {
+    if (environmentId === null) return null;
+    const targetScope = {
+      environmentId: environmentKey,
+      groupId: input.groupId.trim(),
+      threadId: input.threadId.trim(),
+    };
+    const result = await resolveBotRpcInvoker(environmentId as EnvironmentId).groupsRunStop({
+      groupId: targetScope.groupId,
+      threadId: targetScope.threadId,
+    });
+    if (result.ok && sameBotGroupScope(activeScopeRef.current, targetScope)) {
+      setRunStop(result.value);
+    }
+    return result;
+  };
+
+  const loadEarlierGroupMessages = async () => {
+    if (
+      environmentId === null ||
+      groupId === null ||
+      activeThreadId === null ||
+      !messagesLoaded ||
+      !messagesHasMoreOlder
+    ) {
+      return null;
+    }
+    const beforeSequence = botGroupEarliestSequence(messages);
+    if (beforeSequence === null) return null;
+    const targetMessagesKey = messagesKey;
+    const targetScope = {
+      environmentId: environmentKey,
+      groupId,
+      threadId: activeThreadId,
+    };
+    const result = await resolveBotRpcInvoker(environmentId as EnvironmentId).groupsMessagesList({
+      groupId,
+      threadId: activeThreadId,
+      beforeSequence,
+    });
+    if (
+      result.ok &&
+      targetMessagesKey !== null &&
+      sameBotGroupScope(activeScopeRef.current, targetScope)
+    ) {
+      setMessagesSnapshot((current) =>
+        current?.key === targetMessagesKey
+          ? {
+              ...current,
+              messages: botGroupMergeMessages(current.messages, result.value.messages),
+              hasMoreOlder: result.value.hasMoreOlder,
+            }
+          : current,
+      );
+    }
+    return result;
+  };
+
+  return {
+    enabled,
+    environmentKey,
+    groupId,
+    requestedThreadId,
+    room,
+    roomLoaded,
+    roomLoading: enabled && !roomLoaded,
+    roomError,
+    threads,
+    threadsLoaded,
+    threadsLoading: enabled && !threadsLoaded,
+    threadsError,
+    threadsNextCursor,
+    members,
+    membersLoaded,
+    membersLoading: enabled && !membersLoaded,
+    membersError,
+    activeThread,
+    activeThreadId,
+    topicMissing,
+    messages,
+    messagesLoaded,
+    messagesLoading: activeThreadId !== null && enabled && !messagesLoaded,
+    messagesError,
+    messagesHasMoreOlder,
+    runStop: scopedRunStop,
+    repliesActive,
+    refresh,
+    loadMoreThreads,
+    createGroupThread,
+    addGroupMember,
+    removeGroupMember,
+    sendGroupMessage,
+    stopGroupRun,
+    loadEarlierGroupMessages,
+  };
+}
+
+export type BotGroupWorkspace = ReturnType<typeof useBotGroupWorkspace>;

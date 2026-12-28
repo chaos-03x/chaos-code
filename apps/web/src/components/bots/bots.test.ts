@@ -2,12 +2,14 @@
 // oxlint-disable t3code/require-disposable-render -- jsdom effects, owner-window timers and portals need a directly managed root and act in this unit environment
 // @vitest-environment jsdom
 import { AuthOrchestrationOperateScope, type AuthSessionState } from "@t3tools/contracts/auth";
-import { BotId } from "@t3tools/contracts/botMcp";
+import { BotId, BotOfferId } from "@t3tools/contracts/botMcp";
 import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type {
   BotFolderView,
   BotNeedSummary,
+  BotOfferPreviewView,
+  BotOfferView,
   BotSummary,
   BotTemplateSummary,
   BotWorkerSummary,
@@ -15,6 +17,7 @@ import type {
 import type {
   BotHomeWriteIntentView,
   BotProactiveSettingsView,
+  BotResourceChangeView,
   BotSuggestionView,
   BotWorkerStopResult,
   BotWorkspaceSnapshotView,
@@ -41,6 +44,7 @@ import {
   botGroupMessageSendPayload,
   computeGlobalNeedsYouBadge,
   filterBotsByQuery,
+  filterKnownBotThreads,
   filterTemplatesByCategoryAndQuery,
   getKnownBotThreadsSnapshot,
   humanizeBotSchedule,
@@ -62,6 +66,7 @@ import { environmentSession } from "../../state/session";
 import { ConfirmDialogHost } from "../ConfirmDialogHost";
 import { PortalContainerContext } from "../ui/portal-container";
 import { BotCreateDialog, type BotCreateSubmitInput } from "./BotCreateDialog";
+import { getBotOfferStore } from "./BotOfferCardRpc";
 import { submitBotCreateOnce } from "./botCreateFlow";
 import {
   clearBotProfileDraftDirty,
@@ -103,6 +108,8 @@ import { BotSettingsDrawer } from "./settings/BotSettingsDrawer";
 import { BotMemoryEditorStatusText, botMemoryEditorStatus } from "./settings/BotMemoryPanel";
 import { buildBotCustomTemplateDefinition } from "./settings/BotBackupImportPanel";
 import { BotWorkerList } from "./BotWorkerList";
+import { botGroupRouteSearch, validateBotGroupRouteSearch } from "./groups/botGroupNavigation";
+import { BotGroupsDirectoryPage } from "./groups/BotGroupsDirectoryPage";
 import {
   type BotActionTraceView,
   type BotAutomationRunView,
@@ -676,10 +683,27 @@ function mockInvoker(overrides: Partial<BotRpcInvoker>): BotRpcInvoker {
 
 beforeEach(() => {
   useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID] });
+  if (typeof window !== "undefined" && typeof window.matchMedia !== "function") {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: (query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }),
+    });
+  }
 });
 
 afterEach(() => {
   setBotRpcInvokerFactoryForTest(null);
+  getBotOfferStore().reset();
   resetBotsStoreForTest();
 });
 
@@ -2870,10 +2894,9 @@ describe("bots Stage 1 Wave 1-B shared client runtime", () => {
       ],
     };
     const html = renderToStaticMarkup(createElement(GroupsPanel, { controller }));
-    expect(html).toContain("From the owner");
-    expect(html).toContain("From Alpha");
-    expect(html).toContain("You");
-    expect(html).toContain("Alpha");
+    expect(html).toContain('data-testid="bot-groups-panel"');
+    expect(html).toContain("Group chats");
+    expect(html).toContain("Release Room");
     expect(html).not.toContain("As bot");
     expect(html).not.toContain("Group sender kind");
     expect(html).not.toContain('value="bot"');
@@ -3862,11 +3885,9 @@ describe("desktop Orca Bot home, create and live sync flows", () => {
     expect(controller.groupMessagesNextAfterSequence).toBe(5);
 
     const html = renderToStaticMarkup(createElement(GroupsPanel, { controller }));
-    expect(html).toContain('data-testid="bot-group-messages"');
+    expect(html).toContain('data-testid="bot-groups-panel"');
+    expect(html).toContain("Release Room");
     expect(html).toContain("Mentions only");
-    expect(html).toContain("You");
-    expect(html).toContain("Older message");
-    expect(html).toContain("Third message");
     expect(html).not.toContain("senderKind");
     expect(html).not.toContain("replyMode");
 
@@ -6653,19 +6674,11 @@ describe("desktop Bot settings drawer and modular panels", () => {
       groupMessagesHasMoreOlder: true,
     };
     const html = renderToStaticMarkup(createElement(BotGroupChatPanel, { controller }));
-    expect(html).toContain('data-testid="bot-group-members"');
-    expect(html).toContain('data-testid="bot-group-member-bot-1-mac-mini"');
-    expect(html).toContain('data-testid="bot-group-add-member"');
-    expect(html).toContain('data-testid="bot-group-add-machine"');
-    expect(html).toContain('data-testid="bot-group-member-remove-bot-1"');
-    expect(html).toContain('data-testid="bot-group-load-older-messages"');
-    expect(html).toContain("Load earlier");
-    expect(html).toContain("Mac Mini");
-    expect(html).toContain("Remote Box");
-    expect(html).toContain("@alpha");
-    expect(html).toContain("bm-mascot");
-    expect(html).toContain("-ml-2");
-    expect(html).toContain("You speak as yourself");
+    expect(html).toContain('data-testid="bot-groups-panel"');
+    expect(html).toContain('data-testid="bot-groups-open"');
+    expect(html).toContain("Release Room");
+    expect(html).toContain("Mentions only");
+    expect(html).not.toContain("Group messages always come from you");
     expect(html).not.toContain("senderKind");
     expect(html).not.toContain("replyMode");
     expect(html).not.toContain("As bot");
@@ -10714,6 +10727,121 @@ describe("known Bot thread cache wiring", () => {
       isKnownBotThread(getKnownBotThreadsSnapshot(), String(ENVIRONMENT_ID), String(sideThreadId)),
     ).toBe(false);
   });
+
+  it("eagerly hides group-backed execution threads and refreshes the cache after a group reply", async () => {
+    const emptyNow = { needsYou: 0, working: 0, needs: [], passiveWaits: [] };
+    const groupThreadA = ThreadId.make("thread-group-a");
+    const groupThreadB = ThreadId.make("thread-group-b");
+    const chatInputs: unknown[] = [];
+    let phase = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        summariesList: async () => ({
+          ok: true,
+          value: { summaries: [{ bot: botRecord(), now: emptyNow }] },
+        }),
+        chatsList: async (input) => {
+          chatInputs.push(input);
+          phase += 1;
+          return {
+            ok: true,
+            value: {
+              chats: [
+                chatFixture({
+                  chatId: "chat-group",
+                  botId: BOT_ID,
+                  kind: "group",
+                  title: "Group",
+                  environmentId: ENVIRONMENT_ID,
+                  threadId: phase === 1 ? groupThreadA : groupThreadB,
+                  generation: 1,
+                  locationState: "ready",
+                }),
+              ],
+            },
+          };
+        },
+        groupsMessageSend: async () => ({ ok: true, value: groupRouteFixture() }),
+      }),
+    );
+    resetBotsStoreForTest();
+    useBotsStore.setState({
+      botCapableEnvironmentIds: [ENVIRONMENT_ID],
+      machines: [
+        {
+          environmentId: ENVIRONMENT_ID,
+          label: "Studio Mac",
+          connected: true,
+          machine: "server",
+        },
+      ],
+      environmentId: ENVIRONMENT_ID,
+      controller: reduceBotsControllerState(createInitialBotsControllerState(), {
+        type: "environment-selected",
+        environmentId: ENVIRONMENT_ID,
+      }),
+    });
+    await useBotsStore.getState().loadAggregatedBots();
+    await drain();
+    expect(chatInputs[0]).toEqual({ botId: BOT_ID, kind: "group" });
+    expect(
+      isKnownBotThread(getKnownBotThreadsSnapshot(), String(ENVIRONMENT_ID), String(groupThreadA)),
+    ).toBe(true);
+    expect(
+      filterKnownBotThreads([
+        { environmentId: String(ENVIRONMENT_ID), id: String(groupThreadA) },
+        { environmentId: String(ENVIRONMENT_ID), id: "thread-normal" },
+      ]).map((thread) => thread.id),
+    ).toEqual(["thread-normal"]);
+
+    await useBotsStore.getState().sendGroupMessage({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "Check the build",
+    });
+    await drain();
+    expect(chatInputs).toHaveLength(2);
+    expect(chatInputs[1]).toEqual({ botId: BOT_ID, kind: "group" });
+    expect(
+      isKnownBotThread(getKnownBotThreadsSnapshot(), String(ENVIRONMENT_ID), String(groupThreadB)),
+    ).toBe(true);
+    expect(
+      isKnownBotThread(getKnownBotThreadsSnapshot(), String(ENVIRONMENT_ID), String(groupThreadA)),
+    ).toBe(false);
+  });
+});
+
+describe("group chat route search", () => {
+  it("normalizes validated group route parameters and drops incomplete identities", () => {
+    expect(
+      validateBotGroupRouteSearch({
+        environmentId: " environment:one ",
+        groupId: " group-1 ",
+        topicId: " topic-1 ",
+        create: "true",
+      }),
+    ).toEqual({
+      environmentId: "environment:one",
+      groupId: "group-1",
+      topicId: "topic-1",
+      create: true,
+    });
+    expect(
+      validateBotGroupRouteSearch({ environmentId: "   ", groupId: "group-1", create: "0" }),
+    ).toEqual({ groupId: "group-1" });
+    expect(
+      botGroupRouteSearch({
+        environmentId: "environment:one",
+        groupId: "group-1",
+        topicId: "topic-1",
+      }),
+    ).toEqual({ environmentId: "environment:one", groupId: "group-1", topicId: "topic-1" });
+    expect(botGroupRouteSearch({ groupId: "group-1", topicId: "topic-1" })).toEqual({});
+    expect(botGroupRouteSearch({ environmentId: "environment:one", create: true })).toEqual({
+      environmentId: "environment:one",
+      create: true,
+    });
+  });
 });
 
 describe("desktop Bot batch 2 UX flows", () => {
@@ -12973,5 +13101,395 @@ describe("desktop Bot batch 2 UX flows", () => {
       accountId: "tg-old-host",
       credentials: { botToken: "old-host-token" },
     });
+  });
+
+  it("creates a group room at its initial topic, retries with the same intent id, and skips legacy thread.new", async () => {
+    const createInputs: Array<Parameters<BotRpcInvoker["groupsCreate"]>[0]> = [];
+    const threadInputs: Array<Record<string, unknown>> = [];
+    const createdGroup = groupFixture({ id: "room-atomic", name: "Ops Room" });
+    const createdThread = groupThreadFixture({
+      groupId: "room-atomic",
+      id: "thread-general",
+      title: "General",
+    });
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        summariesList: async () => ({
+          ok: true,
+          value: {
+            summaries: [
+              {
+                bot: botRecord(),
+                now: { needsYou: 0, working: 0, needs: [], passiveWaits: [] },
+              },
+            ],
+          },
+        }),
+        groupsList: async () => ({ ok: true, value: { groups: [] } }),
+        groupsCreate: async (input) => {
+          createInputs.push(input);
+          if (createInputs.length === 1) {
+            return { ok: false, error: { kind: "unavailable", message: "offline" } };
+          }
+          return { ok: true, value: { group: createdGroup, initialThread: createdThread } };
+        },
+        groupsThreadNew: async (input) => {
+          threadInputs.push({ ...input });
+          return { ok: true, value: { thread: createdThread } };
+        },
+      }),
+    );
+    useBotsStore.setState({
+      botCapableEnvironmentIds: [ENVIRONMENT_ID],
+      machines: [
+        {
+          environmentId: ENVIRONMENT_ID,
+          label: "Studio Mac",
+          connected: true,
+          machine: "server",
+        },
+      ],
+      aggregatedBots: [],
+    });
+    const onOpenRoom = vi.fn();
+    await mount(createElement(BotGroupsDirectoryPage, { initiallyCreate: true, onOpenRoom }));
+    await act(async () => {
+      await drain();
+    });
+    const nameInput = document.querySelector<HTMLInputElement>(
+      '[data-testid="bot-group-name-input"]',
+    )!;
+    await setInputElement(nameInput, "Ops Room");
+    const botOption = document.querySelector<HTMLButtonElement>(
+      '[data-testid^="bot-group-bot-option-"]',
+    );
+    expect(botOption).not.toBeNull();
+    await act(async () => {
+      botOption?.click();
+    });
+    await click('[data-testid="bot-group-create-submit"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(document.querySelector('[data-testid="bot-group-new-room-error"]')).not.toBeNull();
+    expect(createInputs).toHaveLength(1);
+    const firstIntentId = createInputs[0]?.id;
+    expect(typeof firstIntentId).toBe("string");
+    expect(createInputs[0]).toMatchObject({
+      initialTopicTitle: "General",
+      name: "Ops Room",
+      members: [{ botId: String(BOT_ID), machineId: "local", handle: "Alpha" }],
+    });
+    await click('[data-testid="bot-group-create-submit"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(createInputs).toHaveLength(2);
+    expect(createInputs[1]?.id).toBe(firstIntentId);
+    expect(createInputs[1]?.initialTopicTitle).toBe("General");
+    expect(threadInputs).toEqual([]);
+    expect(onOpenRoom).toHaveBeenCalledWith({
+      environmentId: String(ENVIRONMENT_ID),
+      groupId: "room-atomic",
+      topicId: "thread-general",
+    });
+  });
+
+  it("falls back once to thread.new for an older server and keeps retrying only the General topic", async () => {
+    const createInputs: Array<Parameters<BotRpcInvoker["groupsCreate"]>[0]> = [];
+    const threadInputs: Array<Record<string, unknown>> = [];
+    let attempts = 0;
+    const createdGroup = groupFixture({ id: "legacy-room", name: "Legacy Room" });
+    const createdThread = groupThreadFixture({
+      groupId: "legacy-room",
+      id: "thread-general",
+      title: "General",
+    });
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        summariesList: async () => ({
+          ok: true,
+          value: {
+            summaries: [
+              {
+                bot: botRecord(),
+                now: { needsYou: 0, working: 0, needs: [], passiveWaits: [] },
+              },
+            ],
+          },
+        }),
+        groupsList: async () => ({ ok: true, value: { groups: [] } }),
+        groupsCreate: async (input) => {
+          createInputs.push(input);
+          return { ok: true, value: { group: createdGroup } };
+        },
+        groupsThreadNew: async (input) => {
+          threadInputs.push({ ...input });
+          attempts += 1;
+          if (attempts === 1) {
+            return { ok: false, error: { kind: "unavailable", message: "offline" } };
+          }
+          return { ok: true, value: { thread: createdThread } };
+        },
+      }),
+    );
+    useBotsStore.setState({
+      botCapableEnvironmentIds: [ENVIRONMENT_ID],
+      machines: [
+        {
+          environmentId: ENVIRONMENT_ID,
+          label: "Studio Mac",
+          connected: true,
+          machine: "server",
+        },
+      ],
+      aggregatedBots: [],
+    });
+    const onOpenRoom = vi.fn();
+    await mount(createElement(BotGroupsDirectoryPage, { initiallyCreate: true, onOpenRoom }));
+    await act(async () => {
+      await drain();
+    });
+    await setInputElement(
+      document.querySelector<HTMLInputElement>('[data-testid="bot-group-name-input"]')!,
+      "Legacy Room",
+    );
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-testid^="bot-group-bot-option-"]')?.click();
+    });
+    await click('[data-testid="bot-group-create-submit"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(createInputs).toHaveLength(1);
+    expect(typeof createInputs[0]?.id).toBe("string");
+    expect(createInputs[0]?.initialTopicTitle).toBe("General");
+    expect(threadInputs).toEqual([{ groupId: "legacy-room", title: "General" }]);
+    expect(document.querySelector('[data-testid="bot-group-topic-error"]')).not.toBeNull();
+    expect(onOpenRoom).not.toHaveBeenCalled();
+    await click('[data-testid="bot-group-retry-topic"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(createInputs).toHaveLength(1);
+    expect(threadInputs).toEqual([
+      { groupId: "legacy-room", title: "General" },
+      { groupId: "legacy-room", title: "General" },
+    ]);
+    expect(onOpenRoom).toHaveBeenCalledWith({
+      environmentId: String(ENVIRONMENT_ID),
+      groupId: "legacy-room",
+      topicId: "thread-general",
+    });
+  });
+});
+
+describe("Bot offer shared change invalidation and model defaults", () => {
+  const OFFER_ID = BotOfferId.make("bot-offer:web-offer-1");
+  const OTHER_OFFER_ID = BotOfferId.make("bot-offer:web-offer-2");
+
+  function offerFixture(overrides: Record<string, unknown> = {}): BotOfferView {
+    return {
+      offerId: OFFER_ID,
+      proposer: {
+        botId: BOT_ID,
+        botName: "Triage Bot",
+        chatId: "chat-1",
+        threadId: String(THREAD_ID),
+      },
+      state: "open",
+      proposal: {
+        name: "Inbox Helper",
+        purpose: "Triage incoming issues every morning.",
+        templateId: "inbox",
+      },
+      destination: { environmentId: ENVIRONMENT_ID, label: "Mac Studio" },
+      createdAt: T0,
+      updatedAt: T0,
+      createdBotId: null,
+      createdBotExists: false,
+      resolvedAt: null,
+      ...overrides,
+    } as unknown as BotOfferView;
+  }
+
+  function previewFixture(overrides: Record<string, unknown> = {}): BotOfferPreviewView {
+    return {
+      offerId: OFFER_ID,
+      state: "open",
+      proposal: {
+        name: "Inbox Helper",
+        purpose: "Triage incoming issues every morning.",
+        templateId: "inbox",
+      },
+      template: null,
+      destination: { environmentId: ENVIRONMENT_ID, label: "Mac Studio" },
+      issues: [],
+      previewDigest: "digest-1",
+      canConfirm: true,
+      ...overrides,
+    } as unknown as BotOfferPreviewView;
+  }
+
+  it("feeds bot_offer changes into only the matching shared offer controller without unrelated fetches", async () => {
+    const offerGetCalls: Array<{ readonly environmentId: string; readonly offerId: string }> = [];
+    let summariesCalls = 0;
+    let workspaceCalls = 0;
+    let matchingState: "open" | "dismissed" = "open";
+    const changes: ReadonlyArray<BotResourceChangeView> = [
+      {
+        seq: 1,
+        resourceKind: "bot_offer",
+        resourceId: String(OFFER_ID),
+        botId: BOT_ID,
+        version: 1,
+        deleted: false,
+        createdAt: T0,
+      },
+    ];
+    setBotRpcInvokerFactoryForTest((environmentId) =>
+      mockInvoker({
+        summariesList: async () => {
+          summariesCalls += 1;
+          return { ok: true, value: { summaries: [] } };
+        },
+        workspaceGet: async () => {
+          workspaceCalls += 1;
+          return { ok: true, value: workspaceSnapshotFixture() };
+        },
+        changesList: async (input) => ({
+          ok: true,
+          value: {
+            latestSeq: 1,
+            changes: input.sinceSeq >= 1 ? [] : changes,
+            resetRequired: false,
+          },
+        }),
+        botOffersGet: async (input) => {
+          offerGetCalls.push({
+            environmentId: String(environmentId),
+            offerId: String(input.offerId),
+          });
+          const isMatching =
+            String(environmentId) === String(ENVIRONMENT_ID) &&
+            String(input.offerId) === String(OFFER_ID);
+          const state = isMatching ? matchingState : "open";
+          return {
+            ok: true,
+            value: {
+              offer: offerFixture({
+                offerId: input.offerId,
+                state,
+                destination: { environmentId, label: "Mac Studio" },
+                ...(state === "dismissed" ? { resolvedAt: T0 } : {}),
+              }),
+            },
+          };
+        },
+        botOffersPreview: async (input) => ({
+          ok: true,
+          value: {
+            preview: previewFixture({
+              offerId: input.offerId,
+              proposal: {
+                name: input.name ?? "Inbox Helper",
+                purpose: input.purpose ?? "Triage incoming issues every morning.",
+                templateId: "inbox",
+              },
+            }),
+          },
+        }),
+        botOffersConfirm: async () => ({
+          ok: false,
+          error: { kind: "unknown", message: "unused" },
+        }),
+        botOffersDismiss: async () => ({
+          ok: false,
+          error: { kind: "unknown", message: "unused" },
+        }),
+      }),
+    );
+    seedBotsTestEnvironment();
+    const offerStore = getBotOfferStore();
+    const matching = offerStore.controller(ENVIRONMENT_ID, OFFER_ID);
+    const otherOffer = offerStore.controller(ENVIRONMENT_ID, OTHER_OFFER_ID);
+    const otherEnvironment = offerStore.controller(TARGET_ENVIRONMENT_ID, OFFER_ID);
+    for (const controller of [matching, otherOffer, otherEnvironment]) {
+      controller.setAccess({ canRead: true, canOperate: true });
+      await controller.refresh();
+      await drain();
+    }
+    expect(matching.getSnapshot().phase).toBe("open");
+    offerGetCalls.length = 0;
+    summariesCalls = 0;
+    workspaceCalls = 0;
+    matchingState = "dismissed";
+    const result = await useBotsStore.getState().pollBotChanges();
+    await drain();
+    expect(result.error).toBeUndefined();
+    expect(offerGetCalls).toEqual([
+      { environmentId: String(ENVIRONMENT_ID), offerId: String(OFFER_ID) },
+    ]);
+    expect(matching.getSnapshot().phase).toBe("dismissed");
+    expect(otherOffer.getSnapshot().phase).toBe("open");
+    expect(otherEnvironment.getSnapshot().phase).toBe("open");
+    expect(summariesCalls).toBe(0);
+    expect(workspaceCalls).toBe(0);
+  });
+
+  it("keeps saved top-level model defaults on Web BotRecord and forwards bots.update fields", async () => {
+    const botSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" };
+    const workerSelection = { instanceId: ProviderInstanceId.make("claude"), model: "sonnet" };
+    let updateInput: Record<string, unknown> | undefined;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        workspaceGet: async () => ({
+          ok: true,
+          value: workspaceSnapshotFixture({
+            bot: botRecord({
+              botDefaultModelSelection: botSelection,
+              workerDefaultModelSelection: workerSelection,
+            }),
+          }),
+        }),
+        update: async (input) => {
+          updateInput = input as unknown as Record<string, unknown>;
+          return {
+            ok: true,
+            value: {
+              bot: botRecord({
+                botDefaultModelSelection: input.botDefaultModelSelection ?? null,
+                workerDefaultModelSelection: input.workerDefaultModelSelection ?? null,
+              }),
+            },
+          };
+        },
+      }),
+    );
+    seedSelectedBot(BOT_ID);
+    await useBotsStore.getState().selectBot(BOT_ID);
+    expect(useBotsStore.getState().controller.selectedBot?.botDefaultModelSelection).toEqual(
+      botSelection,
+    );
+    expect(useBotsStore.getState().controller.selectedBot?.workerDefaultModelSelection).toEqual(
+      workerSelection,
+    );
+    const result = await useBotsStore.getState().updateBot({
+      botId: BOT_ID,
+      botDefaultModelSelection: botSelection,
+      workerDefaultModelSelection: workerSelection,
+    });
+    expect(result.ok).toBe(true);
+    expect(updateInput).toMatchObject({
+      botId: BOT_ID,
+      botDefaultModelSelection: botSelection,
+      workerDefaultModelSelection: workerSelection,
+    });
+    expect(useBotsStore.getState().controller.selectedBot?.botDefaultModelSelection).toEqual(
+      botSelection,
+    );
+    expect(useBotsStore.getState().controller.selectedBot?.workerDefaultModelSelection).toEqual(
+      workerSelection,
+    );
   });
 });

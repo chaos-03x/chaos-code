@@ -14,6 +14,10 @@ import {
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { BotId, BotOfferId } from "@t3tools/contracts/botMcp";
+import type { BotOfferPreviewView, BotOfferView } from "@t3tools/contracts/bots";
+import { createBotOfferStore, type BotOfferRpcTransport } from "@t3tools/client-runtime/bots";
 import { ComposerContextId, type ResponseContextRecord } from "@t3tools/contracts/composerContext";
 import type { OrchestrationV2Subagent } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -42,6 +46,7 @@ import { observeResize } from "~/lib/observeResize";
 import { findAssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
 import { RevertConfirmHost, openRevertConfirm } from "./ChatOverlayHosts";
 import { MessagesTimeline } from "./MessagesTimeline";
+import { BotOfferCard } from "../bots/BotOfferCard";
 import { SecretRequestCard, fillPendingSecretRequest } from "./SecretRequestCard";
 import { TimelineMinimap } from "./TimelineMinimap";
 import { OwnerWindowContext } from "../../lib/ownerWindow";
@@ -136,6 +141,7 @@ vi.mock(import("~/assets/assetUrls"), async (original) => {
 });
 
 const previewAccess = vi.hoisted(() => ({ granted: false }));
+const offerScopes = vi.hoisted(() => ({ allowed: new Set<string>() }));
 vi.mock(import("~/browser/previewRuntime"), async (original) => {
   const actual = await original();
   return {
@@ -152,6 +158,8 @@ vi.mock(import("~/state/session"), async (original) => {
     readEnvironmentScope: ((...args) =>
       previewAccess.granted ||
       actual.readEnvironmentScope(...args)) as typeof actual.readEnvironmentScope,
+    useEnvironmentScope: ((_environmentId, scope) =>
+      offerScopes.allowed.has(scope)) as typeof actual.useEnvironmentScope,
   };
 });
 
@@ -3279,4 +3287,234 @@ it("fills a secret request field that holds only whitespace from a composer past
   );
   expect(filled).toBe(true);
   expect(input.value).toBe("sk-test-dummy-value");
+});
+
+const BOT_OFFER_ENVIRONMENT_ID = EnvironmentId.make("environment-bot-offer");
+const BOT_OFFER_ID = BotOfferId.make("bot-offer:offer-browser");
+const BOT_OFFER_BOT_ID = BotId.make("bot-created-browser");
+const BOT_OFFER_TIME = "2026-12-28T00:00:00.000Z";
+
+function botOfferFixture(overrides: Record<string, unknown> = {}): BotOfferView {
+  return {
+    offerId: BOT_OFFER_ID,
+    proposer: {
+      botId: BotId.make("bot-proposer"),
+      botName: "Triage Bot",
+      chatId: "chat-1",
+      threadId: "thread-1",
+    },
+    state: "open",
+    proposal: {
+      name: "Inbox Helper",
+      purpose: "Triage incoming issues every morning.",
+      templateId: "inbox",
+    },
+    destination: { environmentId: BOT_OFFER_ENVIRONMENT_ID, label: "Mac Studio" },
+    createdAt: BOT_OFFER_TIME,
+    updatedAt: BOT_OFFER_TIME,
+    createdBotId: null,
+    createdBotExists: false,
+    resolvedAt: null,
+    ...overrides,
+  } as unknown as BotOfferView;
+}
+
+function botOfferPreviewFixture(
+  overrides: {
+    readonly name?: string;
+    readonly digest?: string;
+  } = {},
+): BotOfferPreviewView {
+  return {
+    offerId: BOT_OFFER_ID,
+    state: "open",
+    proposal: {
+      name: overrides.name ?? "Inbox Helper",
+      purpose: "Triage incoming issues every morning.",
+      templateId: "inbox",
+    },
+    template: {
+      templateId: "inbox",
+      name: "Inbox Triage",
+      line: "Sorts the inbox and drafts replies.",
+      firstChat: "Review today's unread issues.",
+      needsSetup: "Connect GitHub before the first run.",
+      skills: ["issue-triage", "daily-digest"],
+      schedules: [{ when: "Weekdays at 09:00", what: "Summarize new issues" }],
+    },
+    destination: { environmentId: BOT_OFFER_ENVIRONMENT_ID, label: "Mac Studio" },
+    issues: [],
+    previewDigest: overrides.digest ?? "digest-1",
+    canConfirm: true,
+  } as unknown as BotOfferPreviewView;
+}
+
+describe("MessagesTimeline Bot offer card", () => {
+  it("edits the preview, retries an uncertain create with the same request, and opens the exact Bot", async () => {
+    offerScopes.allowed.clear();
+    offerScopes.allowed.add(AuthOrchestrationReadScope);
+    offerScopes.allowed.add(AuthOrchestrationOperateScope);
+    using _scopes = { [Symbol.dispose]: () => offerScopes.allowed.clear() };
+    const requests: string[] = [];
+    let confirmCall = 0;
+    let previewCall = 0;
+    const transport: BotOfferRpcTransport = {
+      get: async () => ({ ok: true, value: { offer: botOfferFixture() } }),
+      preview: async (_environmentId, input) => {
+        previewCall += 1;
+        return {
+          ok: true,
+          value: {
+            preview: botOfferPreviewFixture({
+              name: input.name ?? "Inbox Helper",
+              digest: `digest-${previewCall}`,
+            }),
+          },
+        };
+      },
+      confirm: async (_environmentId, input) => {
+        requests.push(input.clientRequestId ?? "");
+        confirmCall += 1;
+        if (confirmCall === 1) {
+          return {
+            ok: false,
+            error: {
+              kind: "unavailable",
+              message: "connection dropped",
+              outcomeUnknown: true,
+            },
+          };
+        }
+        return {
+          ok: true,
+          value: {
+            offer: botOfferFixture({
+              state: "created",
+              createdBotId: BOT_OFFER_BOT_ID,
+              createdBotExists: true,
+            }),
+            outcome: "created",
+            bot: null,
+            homeChat: null,
+          },
+        };
+      },
+      dismiss: async () => ({
+        ok: true,
+        value: { offer: botOfferFixture({ state: "dismissed" }), outcome: "dismissed" },
+      }),
+    };
+    const store = createBotOfferStore({ transport, createId: () => "browser-request-1" });
+    const onOpenBot = vi.fn();
+    await using screen = await render(
+      <BotOfferCard
+        environmentId={BOT_OFFER_ENVIRONMENT_ID}
+        offerId={BOT_OFFER_ID}
+        fallback={<p>Plain legacy notice</p>}
+        onOpenBot={onOpenBot}
+        store={store}
+      />,
+    );
+    await expect.element(screen.getByText("Inbox Helper")).toBeVisible();
+    await expect.element(screen.getByText(/Target host: Mac Studio/)).toBeVisible();
+    await expect.element(screen.getByText("issue-triage")).toBeVisible();
+    await expect.element(screen.getByText(/Connect GitHub before the first run/)).toBeVisible();
+    await expect.element(screen.getByText(/Summarize new issues/)).toBeVisible();
+    await expect.element(screen.getByText("Paused")).toBeVisible();
+
+    await userEvent.click(screen.getByRole("button", { name: "Edit" }));
+    await screen.getByRole("textbox", { name: "Bot name" }).fill("Daily Helper");
+    await userEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+    await expect.element(screen.getByText("Daily Helper")).toBeVisible();
+    const create = screen.getByRole("button", { name: "Create Bot" });
+    await expect.element(create).toBeEnabled();
+    await userEvent.click(create);
+    await expect.element(screen.getByTestId("bot-offer-uncertain")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await expect.element(screen.getByRole("button", { name: /Open Bot/ })).toBeVisible();
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toBe(requests[1]);
+    await userEvent.click(screen.getByRole("button", { name: /Open Bot/ }));
+    expect(onOpenBot).toHaveBeenCalledWith({
+      environmentId: BOT_OFFER_ENVIRONMENT_ID,
+      botId: BOT_OFFER_BOT_ID,
+    });
+  });
+
+  it("is read-only without orchestration:operate and falls back to the plain notice without read permission", async () => {
+    offerScopes.allowed.clear();
+    offerScopes.allowed.add(AuthOrchestrationReadScope);
+    using _scopes = { [Symbol.dispose]: () => offerScopes.allowed.clear() };
+    const transport: BotOfferRpcTransport = {
+      get: async () => ({ ok: true, value: { offer: botOfferFixture() } }),
+      preview: async () => ({ ok: true, value: { preview: botOfferPreviewFixture() } }),
+      confirm: async () => {
+        throw new Error("confirm must not run in read-only mode");
+      },
+      dismiss: async () => {
+        throw new Error("dismiss must not run in read-only mode");
+      },
+    };
+    const store = createBotOfferStore({ transport });
+    await using screen = await render(
+      <BotOfferCard
+        environmentId={BOT_OFFER_ENVIRONMENT_ID}
+        offerId={BOT_OFFER_ID}
+        fallback={<p>Plain legacy notice</p>}
+        store={store}
+      />,
+    );
+    await expect.element(screen.getByText("Inbox Helper")).toBeVisible();
+    expect(screen.container.textContent).toContain("View only.");
+    expect([...screen.container.querySelectorAll("button")]).toHaveLength(0);
+
+    offerScopes.allowed.clear();
+    await using fallbackScreen = await render(
+      <BotOfferCard
+        environmentId={BOT_OFFER_ENVIRONMENT_ID}
+        offerId={BotOfferId.make("bot-offer:offer-browser-2")}
+        fallback={<p>Plain legacy notice</p>}
+        store={store}
+      />,
+    );
+    await expect.element(fallbackScreen.getByText("Plain legacy notice")).toBeVisible();
+  });
+
+  it("renders an offer notice without read permission as the normal plain timeline notice", async () => {
+    offerScopes.allowed.clear();
+    const fixture = makeStreamingTimelineFixture();
+    const notice = {
+      ...fixture.visibleTurnItems[0]!,
+      sourceItemId: TurnItemId.make("bot-offer-fallback"),
+      item: {
+        id: TurnItemId.make("bot-offer-fallback"),
+        threadId: fixture.threadId,
+        runId: fixture.runId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        startedAt: DateTime.makeUnsafe(fixture.time(1)),
+        completedAt: DateTime.makeUnsafe(fixture.time(1)),
+        updatedAt: DateTime.makeUnsafe(fixture.time(1)),
+        type: "system_notice" as const,
+        message: "Triage Bot suggests a new Bot, Helper: sorts mail.",
+        title: "New Bot suggestion",
+        status: "completed" as const,
+        level: "info" as const,
+        botOffer: { offerId: "bot-offer:offer-browser-fallback" },
+      },
+    };
+    const entries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [notice],
+      optimisticMessages: [],
+    });
+    await using screen = await renderElement(
+      <MessagesTimeline {...baseProps()} timelineEntries={entries as Entry[]} />,
+    );
+    await expect.element(screen.getByText(/Triage Bot suggests a new Bot/)).toBeVisible();
+    expect(screen.text()).not.toContain("View only.");
+  });
 });

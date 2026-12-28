@@ -6,11 +6,15 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ServerProviderModel } from "@t3tools/contracts/server";
 import { botMascotAvatarKey } from "@t3tools/client-runtime/bots";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { useLocation, useNavigate } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
-import { SidebarGroup } from "../ui/sidebar";
+import { Button } from "../ui/button";
+import { SidebarGroup, useSidebarMobile } from "../ui/sidebar";
+import { useNavigateToMainApp } from "../sidebar/mainAppLocation";
+import { botGroupRouteSearch, setBotGroupNavigator } from "./groups/botGroupNavigation";
 import {
   BotMascotCoordinatorContext,
   botMascotStateFromSummary,
@@ -75,7 +79,33 @@ export function BotSidebarSection({
 }: BotSidebarSectionProps) {
   const gt = useGT();
   const bots = useBotsController();
+  const navigate = useNavigate();
+  const navigateToMainApp = useNavigateToMainApp();
+  const pathname = useLocation({ select: (location) => location.pathname });
   const routeThreadKey = routeThreadRef === null ? null : scopedThreadKey(routeThreadRef);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the shared group chat destination for Bot home and settings links
+  useEffect(() => {
+    setBotGroupNavigator((target) => {
+      void navigate({ to: "/bot-group", search: botGroupRouteSearch(target) });
+    });
+    return () => setBotGroupNavigator(null);
+  }, [navigate]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the sidebar switcher on Group chats when the group destination is opened directly
+  useEffect(() => {
+    if (pathname !== "/bot-group" || useBotsStore.getState().ui.view === "groups") return;
+    useBotsStore.getState().setView("groups");
+  }, [pathname]);
+
+  const switchSidebarTab = (view: "projects" | "workers") => {
+    bots.setView(view);
+    if (pathname === "/bot-group") navigateToMainApp();
+  };
+  const openGroupsView = () => {
+    bots.setView("groups");
+    if (pathname !== "/bot-group") void navigate({ to: "/bot-group" });
+  };
   const activeThreadIsBotBound = useBotsStore(
     (state) =>
       routeThreadKey !== null && state.controller.threadBindings[routeThreadKey] !== undefined,
@@ -343,7 +373,7 @@ export function BotSidebarSection({
           type="button"
           role="tab"
           aria-selected={bots.view === "projects"}
-          onClick={() => bots.setView("projects")}
+          onClick={() => switchSidebarTab("projects")}
           className={cn(
             "-mb-px border-b-2 px-2 pt-1.5 pb-1.5 text-xs transition-colors",
             bots.view === "projects"
@@ -357,7 +387,7 @@ export function BotSidebarSection({
           type="button"
           role="tab"
           aria-selected={bots.view === "workers"}
-          onClick={() => bots.setView("workers")}
+          onClick={() => switchSidebarTab("workers")}
           className={cn(
             "-mb-px inline-flex items-center gap-1 border-b-2 px-2 pt-1.5 pb-1.5 text-xs transition-colors",
             bots.view === "workers"
@@ -371,6 +401,21 @@ export function BotSidebarSection({
               {workerCount}
             </span>
           ) : null}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={bots.view === "groups"}
+          data-testid="bot-sidebar-tab-groups"
+          onClick={openGroupsView}
+          className={cn(
+            "-mb-px border-b-2 px-2 pt-1.5 pb-1.5 text-xs transition-colors",
+            bots.view === "groups"
+              ? "border-foreground font-medium text-sidebar-foreground"
+              : "border-transparent text-sidebar-muted-foreground hover:text-sidebar-foreground",
+          )}
+        >
+          <T>Group chats</T>
         </button>
       </div>
       {bots.view === "projects" ? projectsHeader : null}
@@ -514,6 +559,97 @@ export function BotSidebarWorkers({ onOpenThread }: BotSidebarWorkersProps) {
           });
         }}
       />
+    </SidebarGroup>
+  );
+}
+
+/** Quick room list for the active environment while Groups is the selected sidebar view. */
+export function BotSidebarGroups() {
+  const gt = useGT();
+  const controller = useBotsStore((state) => state.controller);
+  const machines = useBotsStore((state) => state.machines);
+  const navigate = useNavigate();
+  const { isMobile, setOpenMobile } = useSidebarMobile();
+  const environmentId = controller.environmentId;
+  const environmentLabel =
+    environmentId === null
+      ? null
+      : (machines.find((machine) => machine.environmentId === environmentId)?.label ?? null);
+  const environmentKey = environmentId === null ? null : String(environmentId);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the active environment's rooms while the Groups sidebar view is shown
+  useEffect(() => {
+    if (environmentId !== null) void useBotsStore.getState().loadGroups();
+  }, [environmentId]);
+
+  const closeMobile = () => {
+    if (isMobile) setOpenMobile(false);
+  };
+
+  return (
+    <SidebarGroup className="flex-1" role="presentation">
+      <div className="flex flex-col gap-2 px-2 py-2">
+        <div className="flex items-center justify-between gap-2 px-1">
+          <span className="truncate font-medium text-sidebar-muted-foreground text-xs">
+            {environmentLabel ?? gt`Group chats`}
+          </span>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() => {
+              closeMobile();
+              void navigate({ to: "/bot-group", search: { create: true } });
+            }}
+          >
+            {gt`New group chat`}
+          </Button>
+        </div>
+        {controller.status === "loading" && controller.groups.length === 0 ? (
+          <p className="px-1 py-1 text-sidebar-muted-foreground text-xs">{gt`Loading…`}</p>
+        ) : controller.groups.length === 0 ? (
+          <p className="px-1 py-1 text-sidebar-muted-foreground text-xs">
+            {gt`No group chats in this environment yet.`}
+          </p>
+        ) : (
+          <ul className="flex flex-col gap-0.5">
+            {controller.groups.map((group) => (
+              <li key={group.id}>
+                <button
+                  type="button"
+                  data-testid={`bot-sidebar-group-${group.id}`}
+                  onClick={() => {
+                    if (environmentKey === null) return;
+                    closeMobile();
+                    void navigate({
+                      to: "/bot-group",
+                      search: { environmentId: environmentKey, groupId: group.id },
+                    });
+                  }}
+                  className="flex min-h-9 w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1 text-left text-sidebar-foreground/85 text-xs outline-none transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                >
+                  <span className="min-w-0 flex-1 truncate font-medium" dir="auto">
+                    {group.name}
+                  </span>
+                  <span className="shrink-0 text-2xs text-sidebar-muted-foreground/80">
+                    {group.replyMode.kind === "mentions" ? gt`Mentions only` : gt`Everyone`}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <button
+          type="button"
+          onClick={() => {
+            closeMobile();
+            void navigate({ to: "/bot-group" });
+          }}
+          className="min-h-8 cursor-pointer rounded-md px-1.5 text-left text-sidebar-muted-foreground text-xs underline-offset-2 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          {gt`All group chats`}
+        </button>
+      </div>
     </SidebarGroup>
   );
 }

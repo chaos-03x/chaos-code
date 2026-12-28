@@ -71,7 +71,7 @@ export function botSettingsSectionLabel(
     case "connectors":
       return gt`Connectors`;
     case "groups":
-      return gt`Groups`;
+      return gt`Group chats`;
     case "backup":
       return gt`Backup & Templates`;
   }
@@ -95,7 +95,7 @@ export function botSettingsSectionDescription(
     case "connectors":
       return gt`Manage connected apps`;
     case "groups":
-      return gt`Group rooms and shared threads`;
+      return gt`Group chats and topics`;
     case "backup":
       return gt`Backups, imports, restore and personal templates`;
   }

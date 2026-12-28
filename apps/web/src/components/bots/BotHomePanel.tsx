@@ -60,6 +60,7 @@ import { ChaosBrandMascot } from "./ChaosBrandMascot";
 import { workerDisplayStatus } from "./BotWorkerList";
 import { botChatDisplayTitle } from "./botChatLabel";
 import { confirmDiscardBotDraft, hasNonProfileBotDraft } from "./botDraftGuard";
+import { openBotGroup } from "./groups/botGroupNavigation";
 import {
   BotSettingsContent,
   BotSettingsDirectory,
@@ -775,6 +776,14 @@ export function BotHomePanel({
   const openGroup = (groupId: string) => {
     if (onOpenGroup !== undefined) {
       onOpenGroup(groupId);
+      return;
+    }
+    if (
+      openBotGroup({
+        environmentId: controller.environmentId === null ? null : String(controller.environmentId),
+        groupId,
+      })
+    ) {
       return;
     }
     void useBotsStore.getState().selectGroup(groupId);
@@ -2082,7 +2091,7 @@ export function BotHomePanel({
                         className="flex min-h-11 w-full items-center gap-2 rounded-xl px-2 text-left text-muted-foreground text-xs outline-none hover:bg-accent/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:min-h-8"
                       >
                         <UsersIcon aria-hidden className="size-3.5 shrink-0" />
-                        <span className="min-w-0 flex-1">{gt`Groups`}</span>
+                        <span className="min-w-0 flex-1">{gt`Group chats`}</span>
                         <span className="shrink-0 text-2xs tabular-nums">
                           {groupsForBot.length}
                         </span>
@@ -2112,7 +2121,7 @@ export function BotHomePanel({
                                   {group.name}
                                 </span>
                                 <span className="shrink-0 text-2xs text-muted-foreground">
-                                  {gt`Open room`}
+                                  {gt`Open group chat`}
                                 </span>
                               </button>
                             </li>

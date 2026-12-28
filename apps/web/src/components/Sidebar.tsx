@@ -280,7 +280,7 @@ import {
   useSidebarOutlines,
 } from "./sidebar/SidebarThreadGroup";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
-import { BotSidebarSection, BotSidebarWorkers } from "./bots/BotSidebarSection";
+import { BotSidebarGroups, BotSidebarSection, BotSidebarWorkers } from "./bots/BotSidebarSection";
 import { confirmDiscardBotDraft, hasNonProfileBotDraft } from "./bots/botDraftGuard";
 import { useBotsStore } from "./bots/useBotsController";
 import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
@@ -3961,8 +3961,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         }
       >
         {botsView === "workers" ? <BotSidebarWorkers onOpenThread={navigateToThread} /> : null}
+        {botsView === "groups" ? <BotSidebarGroups /> : null}
         <SidebarGroup
-          className={cn("flex-1", botsView === "workers" && "hidden")}
+          className={cn("flex-1", (botsView === "workers" || botsView === "groups") && "hidden")}
           role="presentation"
         >
           {showRecentSearches ? (
