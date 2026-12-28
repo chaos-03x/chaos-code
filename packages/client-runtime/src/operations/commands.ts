@@ -227,6 +227,11 @@ export interface StartThreadTurnInput extends ThreadCommandInput {
     readonly idleCompaction?: import("@t3tools/contracts/orchestrationV2").OrchestrationV2IdleCompaction;
   };
   readonly modelSelection?: ModelSelection;
+  /**
+   * False for an inherited Bot default: keep the selection local for availability checks but omit
+   * it from the command so the server resolves the conversation's effective model at send time.
+   */
+  readonly modelSelectionExplicit?: boolean;
   readonly titleSeed?: string;
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
@@ -908,14 +913,16 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
   );
   const resend = input.resendAfterSocketLoss ?? true;
   input.onSent?.();
+  const requestedModelSelection =
+    input.modelSelectionExplicit === false ? undefined : input.modelSelection;
   const bootstrap = input.bootstrap?.createThread;
   const existingThread = input.bootstrap?.existingThread;
   const prepareWorktree = input.bootstrap?.prepareWorktree;
   if (bootstrap !== undefined || prepareWorktree !== undefined) {
     const thread =
       bootstrap ??
-      (existingThread !== undefined && input.modelSelection !== undefined
-        ? { ...existingThread, modelSelection: input.modelSelection }
+      (existingThread !== undefined && requestedModelSelection !== undefined
+        ? { ...existingThread, modelSelection: requestedModelSelection }
         : (yield* getProjection(input.threadId, { fields: [] })).thread);
     const workspaceStrategy =
       prepareWorktree !== undefined
@@ -955,7 +962,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       projectId: thread.projectId,
       title: input.titleSeed ?? thread.title,
       generateTitle: input.titleSeed !== undefined,
-      modelSelection: input.modelSelection ?? thread.modelSelection,
+      modelSelection: requestedModelSelection ?? thread.modelSelection,
       runtimeMode: input.runtimeMode,
       interactionMode: input.interactionMode,
       workspaceStrategy,
@@ -995,7 +1002,9 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
           : { idleCompaction: input.message.idleCompaction }),
         attachments,
         ...(input.titleSeed === undefined ? {} : { titleSeed: input.titleSeed }),
-        ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
+        ...(requestedModelSelection === undefined
+          ? {}
+          : { modelSelection: requestedModelSelection }),
         ...(input.sourceProposedPlan === undefined
           ? {}
           : { sourcePlanRef: input.sourceProposedPlan }),
@@ -1025,7 +1034,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         : { idleCompaction: input.message.idleCompaction }),
       attachments,
       ...(input.titleSeed === undefined ? {} : { titleSeed: input.titleSeed }),
-      ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
+      ...(requestedModelSelection === undefined ? {} : { modelSelection: requestedModelSelection }),
       ...(input.sourceProposedPlan === undefined
         ? {}
         : { sourcePlanRef: input.sourceProposedPlan }),

@@ -23,6 +23,7 @@ import {
   localizedBotTimeZoneLabel,
   nextBotChangesCursor,
   observeKnownBotChats,
+  observeKnownBotGroupChats,
   reconcileKnownBotIds,
   rememberKnownBotChat,
   resetKnownBotThreadsForTest,
@@ -255,7 +256,7 @@ describe("known bot threads cache", () => {
     threadId: "thread-side",
   };
 
-  it("hides home and side chats per environment and persists the cache synchronously", () => {
+  it("hides home, side and group chats per environment and persists the cache synchronously", () => {
     const storage = memoryStorage();
     configureKnownBotThreadStorage(storage);
     resetKnownBotThreadsForTest();
@@ -274,11 +275,12 @@ describe("known bot threads cache", () => {
     });
     expect(isKnownBotThread(getKnownBotThreadsSnapshot(), home, "thread-home")).toBe(true);
     expect(isKnownBotThread(getKnownBotThreadsSnapshot(), home, "thread-side")).toBe(true);
-    expect(isKnownBotThread(getKnownBotThreadsSnapshot(), home, "thread-group")).toBe(false);
+    expect(isKnownBotThread(getKnownBotThreadsSnapshot(), home, "thread-group")).toBe(true);
     expect(isKnownBotThread(getKnownBotThreadsSnapshot(), other, "thread-home")).toBe(false);
     const threads = [
       { environmentId: home, id: "thread-home" },
       { environmentId: other, id: "thread-home" },
+      { environmentId: home, id: "thread-group" },
       { environmentId: home, id: "thread-normal" },
     ];
     expect(
@@ -327,6 +329,34 @@ describe("known bot threads cache", () => {
 
     forgetKnownBotThreads(home, "bot-1");
     expect(getKnownBotThreadsSnapshot()).toEqual({});
+    resetKnownBotThreadsForTest();
+  });
+
+  it("refreshes only group chats from a kind-filtered list without dropping home or side entries", () => {
+    configureKnownBotThreadStorage(memoryStorage());
+    resetKnownBotThreadsForTest();
+    observeKnownBotChats({
+      homeEnvironmentId: home,
+      botId: "bot-1",
+      chats: [homeChat, sideChat],
+    });
+    observeKnownBotGroupChats({
+      homeEnvironmentId: home,
+      botId: "bot-1",
+      chats: [{ ...sideChat, chatId: "group-new", kind: "group", threadId: "thread-group-new" }],
+    });
+    expect(isKnownBotThread(getKnownBotThreadsSnapshot(), home, "thread-home")).toBe(true);
+    expect(isKnownBotThread(getKnownBotThreadsSnapshot(), home, "thread-side")).toBe(true);
+    expect(isKnownBotThread(getKnownBotThreadsSnapshot(), home, "thread-group-new")).toBe(true);
+
+    observeKnownBotGroupChats({
+      homeEnvironmentId: home,
+      botId: "bot-1",
+      chats: [],
+    });
+    expect(isKnownBotThread(getKnownBotThreadsSnapshot(), home, "thread-group-new")).toBe(false);
+    expect(isKnownBotThread(getKnownBotThreadsSnapshot(), home, "thread-home")).toBe(true);
+    expect(isKnownBotThread(getKnownBotThreadsSnapshot(), home, "thread-side")).toBe(true);
     resetKnownBotThreadsForTest();
   });
 });

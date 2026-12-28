@@ -18,6 +18,7 @@ export * from "./botWorkspaceLoader.ts";
 export * from "./botChangesSync.ts";
 export * from "./botStatusCopy.ts";
 export * from "./botHomeWriteIntents.ts";
+export * from "./botOffers.ts";
 export * from "./botGroups.ts";
 export * from "./botGroupDrafts.ts";
 export * from "./botSchedulePresets.ts";

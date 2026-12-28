@@ -1,6 +1,6 @@
 /**
- * Per-environment cache of native threads owned by Bot home and side chats. Normal project lists
- * hide these threads while Bot navigation still opens them by their bound thread ref.
+ * Per-environment cache of native threads owned by Bot home, side and group chats. Normal project
+ * lists hide these threads while Bot navigation still opens them by their bound thread ref.
  */
 const KNOWN_BOT_THREADS_STORAGE_KEY = "t3code.known-bot-threads.v1";
 
@@ -23,8 +23,17 @@ export interface KnownBotThreadRecord {
   readonly botId: string;
   readonly homeEnvironmentId: string;
   readonly chatId: string;
-  readonly chatKind: "home" | "side";
+  readonly chatKind: "home" | "side" | "group";
 }
+
+const HIDDEN_BOT_CHAT_KINDS: ReadonlySet<KnownBotThreadRecord["chatKind"]> = new Set([
+  "home",
+  "side",
+  "group",
+]);
+
+const isHiddenBotChatKind = (kind: string): kind is KnownBotThreadRecord["chatKind"] =>
+  HIDDEN_BOT_CHAT_KINDS.has(kind as KnownBotThreadRecord["chatKind"]);
 
 export type KnownBotThreadsSnapshot = Readonly<Record<string, KnownBotThreadRecord>>;
 
@@ -42,7 +51,8 @@ const parseRecord = (key: string, value: unknown): KnownBotThreadRecord | null =
     typeof botId !== "string" ||
     typeof homeEnvironmentId !== "string" ||
     typeof chatId !== "string" ||
-    (chatKind !== "home" && chatKind !== "side") ||
+    typeof chatKind !== "string" ||
+    !isHiddenBotChatKind(chatKind) ||
     environmentId.length === 0 ||
     threadId.length === 0 ||
     botId.length === 0 ||
@@ -168,7 +178,7 @@ const recordFromChat = (
   botId: string,
   chat: KnownBotThreadChat,
 ): KnownBotThreadRecord | null => {
-  if (chat.kind !== "home" && chat.kind !== "side") return null;
+  if (!isHiddenBotChatKind(chat.kind)) return null;
   const environmentId = chat.environmentId?.trim() ?? "";
   const threadId = chat.threadId?.trim() ?? "";
   const chatId = chat.chatId.trim();
@@ -197,6 +207,36 @@ export function observeKnownBotChats(input: {
     next[key] = entry;
   }
   for (const chat of input.chats) {
+    const record = recordFromChat(homeEnvironmentId, botId, chat);
+    if (record !== null) next[keyOf(record.environmentId, record.threadId)] = record;
+  }
+  replaceSnapshot(next);
+}
+
+/**
+ * Replaces one Bot's hidden group-chat threads from an authoritative group chat list while leaving
+ * its home and side entries intact.
+ */
+export function observeKnownBotGroupChats(input: {
+  readonly homeEnvironmentId: string;
+  readonly botId: string;
+  readonly chats: ReadonlyArray<KnownBotThreadChat>;
+}): void {
+  const homeEnvironmentId = String(input.homeEnvironmentId);
+  const botId = String(input.botId);
+  const next: Record<string, KnownBotThreadRecord> = {};
+  for (const [key, entry] of Object.entries(snapshot)) {
+    if (
+      entry.homeEnvironmentId === homeEnvironmentId &&
+      entry.botId === botId &&
+      entry.chatKind === "group"
+    ) {
+      continue;
+    }
+    next[key] = entry;
+  }
+  for (const chat of input.chats) {
+    if (chat.kind !== "group") continue;
     const record = recordFromChat(homeEnvironmentId, botId, chat);
     if (record !== null) next[keyOf(record.environmentId, record.threadId)] = record;
   }
