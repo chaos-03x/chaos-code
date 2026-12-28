@@ -17,6 +17,8 @@ import type * as SqlError from "effect/sql/SqlError";
 import { BotEpochStaleError } from "./BotCoordinatorSwitch.ts";
 import { BotSwitchPeerError, type PreflightChecks } from "./BotCoordinatorSwitch.ts";
 import * as BotCoordinatorSwitch from "./BotCoordinatorSwitch.ts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { BotModelPreferences } from "../store/BotModelPreferences.ts";
 import * as BotMemoryGuard from "../memory/memoryGuard.ts";
 import {
   decodeBotMemoryState,
@@ -201,6 +203,7 @@ export interface BotSwitchTransferBotProfile {
   readonly templateId?: string | null;
   readonly mascot?: string | null;
   readonly projectBindings?: ReadonlyArray<unknown>;
+  readonly modelPreferences?: BotModelPreferences;
   readonly status?: string;
   readonly pausedAt?: string | null;
   /** Pending kickoff travels with the bot so a new bot keeps its first greeting on the target. */
@@ -323,11 +326,26 @@ export interface BotSwitchPeerRenewLocalCoordinatorLeaseResult {
   readonly leaseExpiresAt: number;
 }
 
+export type BotSwitchPeerModelSelectionSource =
+  | "explicit"
+  | "explicit_default"
+  | "bot_preference"
+  | "legacy"
+  | "environment";
+
+export interface BotSwitchPeerResolvedModelSelection {
+  readonly modelSelection?: ModelSelection | undefined;
+  readonly source: BotSwitchPeerModelSelectionSource;
+  readonly inherited: boolean;
+}
+
 export interface BotSwitchPeerConfirmCoordinatorInput {
   readonly machineId: string;
   readonly botId: string;
   readonly switchId: string;
   readonly expectedEpoch: number;
+  /** When present, Home resolves this chat's effective selection with the coordinator check. */
+  readonly chatId?: string | undefined;
 }
 
 export interface BotSwitchPeerConfirmCoordinatorResult {
@@ -336,6 +354,8 @@ export interface BotSwitchPeerConfirmCoordinatorResult {
   readonly activeEpoch: number;
   readonly activeSwitchId: string | null;
   readonly leaseExpiresAt: number;
+  /** Omitted by Home peers that predate live Bot model defaults. */
+  readonly resolvedModelSelection?: BotSwitchPeerResolvedModelSelection | undefined;
 }
 
 export interface BotSwitchPeerSourceSchedulesInput {
@@ -508,6 +528,8 @@ export interface BotSwitchPeerExecuteLocalTurnInput {
    * row (#7).
    */
   readonly sessionMode?: "look_around" | "reply_only" | null | undefined;
+  /** Home's authoritative selection, resolved inside the coordinator check; never wire input. */
+  readonly resolvedModelSelection?: BotSwitchPeerResolvedModelSelection | undefined;
   /** Who started this turn; travels so the executor and H keep the real business source. */
   readonly source?:
     | "owner"
@@ -2353,6 +2375,7 @@ const TransferBotProfilePayloadSchema = Schema.Struct({
   templateId: Schema.optionalKey(Schema.NullOr(Schema.String)),
   mascot: Schema.optionalKey(Schema.NullOr(Schema.String)),
   projectBindings: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+  modelPreferences: Schema.optionalKey(BotModelPreferences),
   status: Schema.optionalKey(Schema.String),
   pausedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
   kickoffStatus: Schema.optionalKey(Schema.NullOr(Schema.String)),
@@ -2408,6 +2431,7 @@ const ConfirmCoordinatorRequestPayloadSchema = Schema.Struct({
   botId: Schema.String,
   switchId: Schema.String,
   expectedEpoch: Schema.Int,
+  chatId: Schema.optionalKey(Schema.String),
 });
 
 const SourceSchedulesRequestPayloadSchema = Schema.Struct({
@@ -3091,6 +3115,9 @@ export const createBotSwitchPeerHttpHandler = (
       ) {
         return peerHttpResponse(400, { error: "invalid_request" });
       }
+      if (payload.chatId !== undefined && !isBotSwitchPeerIdSafe(payload.chatId)) {
+        return peerHttpResponse(400, { error: "invalid_chat_id" });
+      }
       if (options.confirmLocalCoordinator === undefined) {
         return peerHttpResponse(503, { error: "bots_disabled" });
       }
@@ -3103,6 +3130,7 @@ export const createBotSwitchPeerHttpHandler = (
         botId: payload.botId,
         switchId: payload.switchId,
         expectedEpoch: payload.expectedEpoch,
+        ...(payload.chatId === undefined ? {} : { chatId: payload.chatId }),
       });
       return peerHttpResponse(200, result);
     }

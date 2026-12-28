@@ -1135,6 +1135,8 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
     Layer.provide(McpOAuth.layerMcpClientAuthenticator),
     Layer.provide(ProjectionStoreV2.layer),
+    // Bot offers write a typed system notice into the originating chat timeline.
+    Layer.provide(RuntimeLayer.layerEventSink),
     // `McpToolAccess.routed` reads the bot session tool policy once when each toolkit builds.
     Layer.provide(BotRuntimeLayer.layerBotSessionToolPolicy),
   ),

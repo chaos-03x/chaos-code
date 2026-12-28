@@ -1,5 +1,9 @@
 import * as Effect from "effect/Effect";
 import * as BotMcpService from "../../../bots/mcp/BotMcpService.ts";
+import * as BotOfferTemplateCatalog from "../../../bots/offers/BotOfferTemplateCatalog.ts";
+import * as BotPersistence from "../../../bots/persistence/BotDatabase.ts";
+import * as BotService from "../../../bots/runtime/BotService.ts";
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { BotToolkit } from "./tools.ts";
@@ -197,6 +201,33 @@ export const layer = McpToolAccess.toLayer(BotToolkit, {
         return yield* service.postRoom(scope, input);
       }),
     { linkedCallers },
+  ),
+  bot_offer_create: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.proposeBotOffer(scope, input);
+      }),
+    { linkedCallers: { refused: "propose a new bot here" } },
+  ),
+  bot_offer_template_list: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const service = yield* BotMcpService.BotMcpService;
+      const database = yield* BotPersistence.BotDatabase;
+      const bots = yield* BotService.BotService;
+      const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+      const binding = yield* service.resolveCallerBinding(scope);
+      return yield* BotOfferTemplateCatalog.listBotOfferTemplates({
+        scope,
+        request: input,
+        binding,
+        database,
+        bots,
+        threadManagement,
+      });
+    }),
   ),
   bot_suggest: McpToolAccess.writes(
     (input) =>

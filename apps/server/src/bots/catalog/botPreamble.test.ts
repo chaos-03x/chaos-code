@@ -93,6 +93,24 @@ describe("botPreamble tool anti-drift gate", () => {
     }
   });
 
+  it("tells bots to propose a separate Bot without confusing workers or automations", () => {
+    const rules = botRulesBlock();
+    expect(rules).toContain("bot_offer_create");
+    expect(rules).toContain("bot_offer_template_list");
+    expect(rules).toMatch(/separate named Bot/i);
+    expect(rules).toMatch(/Nothing is created until/i);
+    expect(rules).toMatch(/workers or automations/i);
+    expect(rules).toMatch(/confirm/i);
+  });
+
+  it("limits template lookup to explicit template requests or unclear exact choices", () => {
+    const rules = botRulesBlock();
+    expect(rules).toMatch(
+      /bot_offer_template_list.*only when your owner asks for a template or the exact template choice is unclear/i,
+    );
+    expect(rules).toMatch(/never guess template IDs/i);
+  });
+
   it("gives a delegated worker thread a worker preamble, never coordinator rules", () => {
     const worker = buildWorkerPreamble({
       name: "Gate Bot",

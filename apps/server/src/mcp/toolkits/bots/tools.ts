@@ -29,6 +29,10 @@ import {
   BotMemoryUndoResult,
   BotMemoryWriteInput,
   BotMemoryWriteResult,
+  BotOfferCreateInput,
+  BotOfferCreateResult,
+  BotOfferTemplateListInput,
+  BotOfferTemplateListResult,
   BotRoomListInput,
   BotRoomListResult,
   BotRoomPostInput,
@@ -47,9 +51,12 @@ import {
   BotWorkerReportResult,
 } from "@t3tools/contracts/botMcp";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import * as McpSchema from "effect/ai/McpSchema";
 import * as Tool from "effect/ai/Tool";
 import * as Toolkit from "effect/ai/Toolkit";
 import * as BotMcpService from "../../../bots/mcp/BotMcpService.ts";
+import * as BotPersistence from "../../../bots/persistence/BotDatabase.ts";
+import * as BotService from "../../../bots/runtime/BotService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
@@ -271,7 +278,7 @@ const BotAskOwnerTool = Tool.make("bot_ask_owner", {
 const BotWorkerDispatchTool = Tool.make("bot_worker_dispatch", {
   ...shared,
   description:
-    "Dispatch a worker for a bot item on the bound bot: persists the item, dispatch id, target environment, project mapping and stable command id before launching. Retry with the same `clientRequestId` and identical fields to replay the same dispatch without creating a second worker thread. `modelSelection` picks an enabled provider and advertised model (omitted uses the first available provider default; unknown, disabled, errored or unauthenticated choices fail closed with invalid_request). `workspaceStrategy` chooses `root` (default), `worktree` (requires a bound or specified git project; use for parallel or code-editing workers), or `existing_worktree`. Attachments are refused honestly when a linked environment cannot forward them.",
+    "Dispatch a worker for a bot item on the bound bot: persists the item, dispatch id, target environment, project mapping and stable command id before launching. Retry with the same `clientRequestId` and identical fields to replay the same dispatch without creating a second worker thread. `modelSelection` picks an enabled provider and advertised model (omitted inherits the Bot's saved Worker default or the unique active caller run's model for a new worker, failing with an actionable error when neither exists; unknown, disabled, errored or unauthenticated choices fail closed with invalid_request on the execution target; an existing worker keeps its model unless this overrides it). `workspaceStrategy` chooses `root` (default), `worktree` (requires a bound or specified git project; use for parallel or code-editing workers), or `existing_worktree`. Attachments are refused honestly when a linked environment cannot forward them.",
   parameters: BotWorkerDispatchInput,
   success: BotWorkerDispatchResult,
   dependencies: [...shared.dependencies, GitVcsDriver.GitVcsDriver, ProjectService.ProjectService],
@@ -341,6 +348,32 @@ const BotRoomPostTool = Tool.make("bot_room_post", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
 
+const BotOfferCreateTool = Tool.make("bot_offer_create", {
+  ...shared,
+  description:
+    "Propose creating a separate named Bot for your owner's confirmation, showing a card in the current owner-directed private Home or side chat. Nothing is created until the owner confirms the card; this tool never creates a Bot or grants confirmation authority. Use only when the owner asks for a separate named Bot, never for a worker or automation; ask one short question only when the name or purpose is genuinely missing. Name and purpose are bounded; optional templateId must name an existing built-in or custom template. Only runs from an owner-directed private Home or side chat, never workers, automations, first greetings, connectors, group turns or external chats. Retry with the same clientRequestId and identical fields to replay the same offer and card.",
+  parameters: BotOfferCreateInput,
+  success: BotOfferCreateResult,
+})
+  .annotate(Tool.Title, "Propose a new Bot")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const BotOfferTemplateListTool = Tool.make("bot_offer_template_list", {
+  ...shared,
+  description:
+    "List existing templates for proposing a separate new Bot from this Bot's Home: built-in templates plus valid personal templates, with only `templateId`, a compact `name` and one-line `line`. Read-only; never returns template definitions, private memory, credentials, skill or schedule contents, and never enables anything. Use only when your owner asks for a template or the exact template choice is unclear; pass a listed `templateId` verbatim to `bot_offer_create` and never guess ids. Same owner-directed private Home or side chat scope as `bot_offer_create`; never workers, automations, groups, external chats, read-only or proactive runs. The list is bounded; `templatesTruncated` marks omitted entries.",
+  parameters: BotOfferTemplateListInput,
+  success: BotOfferTemplateListResult,
+  dependencies: [...shared.dependencies, BotPersistence.BotDatabase, BotService.BotService],
+})
+  .annotate(Tool.Title, "List Bot offer templates")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 const BotSuggestTool = Tool.make("bot_suggest", {
   ...shared,
   description:
@@ -377,5 +410,7 @@ export const BotToolkit = Toolkit.make(
   BotRoomListTool,
   BotRoomReadTool,
   BotRoomPostTool,
+  BotOfferCreateTool,
+  BotOfferTemplateListTool,
   BotSuggestTool,
 );

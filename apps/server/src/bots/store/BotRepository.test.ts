@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -119,8 +120,8 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
       );
 
       assert.isTrue(first.health.ok);
-      assert.equal(first.health.schemaVersion, 10);
-      assert.equal(first.health.latestMigrationVersion, 10);
+      assert.equal(first.health.schemaVersion, 11);
+      assert.equal(first.health.latestMigrationVersion, 11);
       assert.deepStrictEqual(first.reapplied, []);
       assert.deepStrictEqual(first.migrations, [
         { version: 1, name: "CoreBotTables" },
@@ -133,6 +134,7 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
         { version: 8, name: "BotSingleWriterHistoryOrder" },
         { version: 9, name: "BotRunOutcomeSettlement" },
         { version: 10, name: "BotFirstGreetingAndTidyCursor" },
+        { version: 11, name: "BotModelPreferences" },
       ]);
       const tableNames = first.tables.map((row) => row.name);
       for (const table of [
@@ -256,6 +258,270 @@ it.effect("createBot is idempotent by clientRequestId and rejects a changed payl
       }),
     ),
   ),
+);
+
+it.effect(
+  "persists independent model preferences, merges partial updates and preserves legacy absence",
+  () =>
+    withTempDir((stateDir) =>
+      withBotStore(
+        stateDir,
+        Effect.gen(function* () {
+          const database = yield* BotPersistence.BotDatabase;
+          const repository = yield* BotRepository.BotRepository;
+          const readRaw = (botId: string) =>
+            database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{ readonly model_preferences_json: string | null }>`
+                    SELECT model_preferences_json FROM bots WHERE bot_id = ${botId} LIMIT 1
+                  `,
+              ),
+            );
+
+          const legacy = yield* repository.createBot({
+            clientRequestId: "prefs-legacy",
+            name: "Legacy Bot",
+          });
+          assert.deepStrictEqual(legacy.modelPreferences, {});
+          assert.isNull((yield* readRaw(legacy.botId))[0]?.model_preferences_json ?? null);
+
+          const botSelection = {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5-codex",
+            options: [
+              { id: "reasoningEffort", value: "high" },
+              { id: "fastMode", value: true },
+            ],
+          } as const;
+          const workerSelection = {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-4-6",
+          } as const;
+          const configured = yield* repository.createBot({
+            clientRequestId: "prefs-configured",
+            name: "Configured Bot",
+            modelPreferences: {
+              botDefaultModelSelection: botSelection,
+              workerDefaultModelSelection: workerSelection,
+            },
+          });
+          assert.deepStrictEqual(configured.modelPreferences, {
+            botDefaultModelSelection: botSelection,
+            workerDefaultModelSelection: workerSelection,
+          });
+          const configuredRaw = JSON.parse(
+            (yield* readRaw(configured.botId))[0]?.model_preferences_json ?? "null",
+          ) as Record<string, unknown>;
+          assert.deepStrictEqual(configuredRaw, {
+            botDefaultModelSelection: botSelection,
+            workerDefaultModelSelection: workerSelection,
+          });
+          assert.deepStrictEqual(
+            (yield* repository.getBot(configured.botId)).modelPreferences,
+            configured.modelPreferences,
+          );
+
+          const explicitDefault = yield* repository.createBot({
+            name: "Default Bot",
+            modelPreferences: { botDefaultModelSelection: null },
+          });
+          assert.deepStrictEqual(explicitDefault.modelPreferences, {
+            botDefaultModelSelection: null,
+          });
+          assert.isFalse(
+            Object.hasOwn(explicitDefault.modelPreferences, "workerDefaultModelSelection"),
+          );
+          const defaultRaw = JSON.parse(
+            (yield* readRaw(explicitDefault.botId))[0]?.model_preferences_json ?? "null",
+          ) as Record<string, unknown>;
+          assert.deepStrictEqual(defaultRaw, { botDefaultModelSelection: null });
+          assert.isFalse(Object.hasOwn(defaultRaw, "workerDefaultModelSelection"));
+
+          const emptyPreferences = yield* repository.createBot({
+            name: "Empty Preferences Bot",
+            modelPreferences: {},
+          });
+          assert.deepStrictEqual(emptyPreferences.modelPreferences, {});
+          assert.isNull(
+            (yield* readRaw(emptyPreferences.botId))[0]?.model_preferences_json ?? null,
+          );
+
+          const invalid = yield* Effect.flip(
+            repository.createBot({
+              name: "Invalid Preferences Bot",
+              modelPreferences: {
+                botDefaultModelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "   ",
+                },
+              } as never,
+            }),
+          );
+          assert.equal(invalid._tag, "BotValidationError");
+          if (invalid._tag === "BotValidationError") {
+            assert.equal(invalid.field, "modelPreferences");
+          }
+
+          const workerUpdate = {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5.1-codex",
+            options: [{ id: "reasoningEffort", value: "low" }],
+          } as const;
+          const workerOnly = yield* repository.updateBot({
+            botId: configured.botId,
+            modelPreferences: { workerDefaultModelSelection: workerUpdate },
+          });
+          assert.deepStrictEqual(workerOnly.modelPreferences, {
+            botDefaultModelSelection: botSelection,
+            workerDefaultModelSelection: workerUpdate,
+          });
+
+          const resetBot = yield* repository.updateBot({
+            botId: configured.botId,
+            modelPreferences: { botDefaultModelSelection: null },
+          });
+          assert.deepStrictEqual(resetBot.modelPreferences, {
+            botDefaultModelSelection: null,
+            workerDefaultModelSelection: workerUpdate,
+          });
+          assert.deepStrictEqual(
+            JSON.parse((yield* readRaw(configured.botId))[0]?.model_preferences_json ?? "null"),
+            {
+              botDefaultModelSelection: null,
+              workerDefaultModelSelection: workerUpdate,
+            },
+          );
+
+          const resetWorker = yield* repository.updateBot({
+            botId: configured.botId,
+            modelPreferences: { workerDefaultModelSelection: null },
+          });
+          assert.deepStrictEqual(resetWorker.modelPreferences, {
+            botDefaultModelSelection: null,
+            workerDefaultModelSelection: null,
+          });
+
+          const rawBeforeRename = (yield* readRaw(configured.botId))[0]?.model_preferences_json;
+          yield* repository.updateBot({ botId: configured.botId, name: "Renamed Configured Bot" });
+          assert.equal(
+            (yield* readRaw(configured.botId))[0]?.model_preferences_json,
+            rawBeforeRename,
+          );
+
+          yield* repository.updateBot({
+            botId: legacy.botId,
+            name: "Renamed Legacy Bot",
+          });
+          assert.isNull((yield* readRaw(legacy.botId))[0]?.model_preferences_json ?? null);
+
+          const legacyWorker = yield* repository.updateBot({
+            botId: legacy.botId,
+            modelPreferences: { workerDefaultModelSelection: workerSelection },
+          });
+          assert.deepStrictEqual(legacyWorker.modelPreferences, {
+            workerDefaultModelSelection: workerSelection,
+          });
+          assert.isFalse(Object.hasOwn(legacyWorker.modelPreferences, "botDefaultModelSelection"));
+          const legacyRaw = JSON.parse(
+            (yield* readRaw(legacy.botId))[0]?.model_preferences_json ?? "null",
+          ) as Record<string, unknown>;
+          assert.deepStrictEqual(legacyRaw, { workerDefaultModelSelection: workerSelection });
+          assert.isFalse(Object.hasOwn(legacyRaw, "botDefaultModelSelection"));
+
+          const invalidUpdate = yield* Effect.flip(
+            repository.updateBot({
+              botId: legacy.botId,
+              modelPreferences: {
+                workerDefaultModelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "",
+                },
+              } as never,
+            }),
+          );
+          assert.equal(invalidUpdate._tag, "BotValidationError");
+          assert.deepStrictEqual(
+            (yield* repository.getBot(legacy.botId)).modelPreferences,
+            legacyWorker.modelPreferences,
+          );
+        }),
+      ),
+    ),
+);
+
+it.effect(
+  "keeps model preferences in real config through creation replay and changed-request conflicts",
+  () =>
+    withTempDir((stateDir) =>
+      withBotStore(
+        stateDir,
+        Effect.gen(function* () {
+          const database = yield* BotPersistence.BotDatabase;
+          const repository = yield* BotRepository.BotRepository;
+          const initial = {
+            clientRequestId: "prefs-create-replay",
+            name: "Replay Bot",
+            modelPreferences: {
+              botDefaultModelSelection: {
+                instanceId: ProviderInstanceId.make("codex"),
+                model: "gpt-5-codex",
+              },
+              workerDefaultModelSelection: {
+                instanceId: ProviderInstanceId.make("claudeAgent"),
+                model: "claude-sonnet-4-5",
+              },
+            },
+          } as const;
+          const created = yield* repository.createBot(initial);
+          const replay = yield* repository.createBot(initial);
+          assert.equal(replay.botId, created.botId);
+          assert.deepStrictEqual(replay.modelPreferences, created.modelPreferences);
+          assert.equal((yield* repository.listBots()).length, 1);
+
+          const updatedPreferences = {
+            botDefaultModelSelection: null,
+            workerDefaultModelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-5.1-codex",
+            },
+          } as const;
+          yield* repository.updateBot({
+            botId: created.botId,
+            modelPreferences: updatedPreferences,
+          });
+
+          const replayAfterUpdate = yield* repository.createBot(initial);
+          assert.equal(replayAfterUpdate.botId, created.botId);
+          assert.deepStrictEqual(replayAfterUpdate.modelPreferences, updatedPreferences);
+
+          const storedRequest = yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly create_request_json: string | null }>`
+                  SELECT create_request_json FROM bots WHERE bot_id = ${created.botId}
+                `,
+            ),
+          );
+          assert.include(storedRequest[0]?.create_request_json ?? "", "gpt-5-codex");
+
+          const conflict = yield* Effect.flip(
+            repository.createBot({
+              ...initial,
+              modelPreferences: {
+                botDefaultModelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "different-model",
+                },
+              },
+            }),
+          );
+          assert.equal(conflict._tag, "BotIdempotencyConflictError");
+        }),
+      ),
+    ),
 );
 
 it.effect("resetHomeChat archives the old home chat while preserving bot state", () =>

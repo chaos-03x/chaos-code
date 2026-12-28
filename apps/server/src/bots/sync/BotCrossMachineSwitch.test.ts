@@ -21,11 +21,15 @@ import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
 import * as Coordinator from "./BotCoordinatorSwitch.ts";
 import * as Home from "./BotHomeSnapshot.ts";
+import * as BotSwitchPeerHttp from "./BotSwitchPeerHttp.ts";
 
 const BOT_ID = "bot-cross-machine-switch";
 
@@ -293,6 +297,7 @@ const listen = (
   machineId: string,
   mode: PeerServerMode,
   handler: Home.BotSwitchPeerHttpHandler,
+  peerEnvironmentId = "machine-A",
 ): Promise<PeerServerHandle> =>
   new Promise((resolve, reject) => {
     const server = NodeHttp.createServer((request, response) => {
@@ -354,7 +359,7 @@ const listen = (
               authenticatedPeer: {
                 sessionId: "test-peer-session",
                 label: "test peer",
-                peerEnvironmentId: "machine-A",
+                peerEnvironmentId,
               },
             }),
             NodeServices.layer,
@@ -1715,6 +1720,235 @@ it.effect(
         );
         assert.equal(switchRecord.status, "failed");
         assert.equal(switchRecord.newEpoch, 2);
+      }),
+    ),
+);
+
+it.effect(
+  "peer runner selects Home's live Bot model defaults after a move and fails closed on stale authority",
+  () =>
+    withSwitchEnv((env) =>
+      Effect.gen(function* () {
+        const repository = yield* BotRepository.BotRepository;
+        const database = yield* BotPersistence.BotDatabase;
+        const botId = "bot-peer-live-model";
+        const nowIso = "2026-01-01T00:00:00.000Z";
+        yield* repository.createBot({ botId, name: "Peer Live Model Bot" });
+        const homeChat = yield* repository.getHomeChat(botId);
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              yield* sql`
+                INSERT INTO bot_coordinator_state (
+                  bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                  active_switch_id, home_machine_id
+                ) VALUES (
+                  ${botId}, 'machine-B', 2, 'active', NULL, ${nowIso},
+                  'switch-peer-live-model', 'machine-H'
+                )
+              `;
+              yield* sql`
+                INSERT INTO bot_switch_log (
+                  switch_id, bot_id, from_machine_id, to_machine_id, expected_epoch, new_epoch,
+                  source_offline, status, in_flight_json, created_at, updated_at
+                ) VALUES (
+                  'switch-peer-live-model', ${botId}, 'machine-H', 'machine-B', 1, 2,
+                  0, 'ready', '[]', ${nowIso}, ${nowIso}
+                )
+              `;
+            }),
+          ),
+        );
+        const selection = (model: string): ModelSelection => ({
+          instanceId: ProviderInstanceId.make("codex"),
+          model,
+        });
+        const fallbackSelection = selection("local-snapshot-model");
+        let localResolverCalls = 0;
+        const conversation = {
+          ensureChatReady: () =>
+            Effect.succeed({
+              chat: homeChat,
+              location: Option.none(),
+              environmentId: EnvironmentId.make("machine-B"),
+              threadId: "thread-peer-live-model",
+              generation: 1,
+              locationState: "ready" as const,
+            }),
+          getChatLocation: () => Effect.succeedNone,
+          resolveChatModelSelection: () =>
+            Effect.sync(() => {
+              localResolverCalls += 1;
+              return {
+                modelSelection: fallbackSelection,
+                source: "bot_preference" as const,
+                inherited: true,
+              };
+            }),
+        } as unknown as Parameters<
+          typeof BotSwitchPeerHttp.makeExecuteLocalTurn
+        >[0]["conversation"];
+        const sends: Array<Record<string, unknown>> = [];
+        const threadManagement = {
+          getThreadShell: () => Effect.succeed({ projectId: ProjectId.make("project:peer-model") }),
+          sendToThread: (input: Record<string, unknown>) =>
+            Effect.sync(() => {
+              sends.push(input);
+            }).pipe(Effect.as({ run: { id: "run:peer-live-model" } })),
+          waitForThread: () => Effect.succeed({ timedOut: false, messages: [] }),
+          getThreadProjection: () =>
+            Effect.succeed({
+              runs: [
+                {
+                  id: "run:peer-live-model",
+                  status: "completed",
+                  completedAt: "2026-01-01T00:00:01.000Z",
+                },
+              ],
+              messages: [
+                {
+                  id: "reply-peer-live-model",
+                  role: "assistant",
+                  runId: "run:peer-live-model",
+                  text: "live model reply",
+                  streaming: false,
+                },
+              ],
+            }),
+        } as unknown as Parameters<
+          typeof BotSwitchPeerHttp.makeExecuteLocalTurn
+        >[0]["threadManagement"];
+
+        const capturedConfirms: Array<Record<string, unknown>> = [];
+        let homeSelection: Home.BotSwitchPeerResolvedModelSelection = {
+          modelSelection: selection("home-live-a"),
+          source: "bot_preference",
+          inherited: true,
+        };
+        let omitSelection = false;
+        let rejectConfirmCode: string | null = null;
+        const homeHandler = Home.createBotSwitchPeerHttpHandler({
+          machineId: "machine-H",
+          snapshotTarget: { stateDir: env.dirH },
+          probeLocalCapabilities: () =>
+            Effect.succeed({
+              modelAvailable: true,
+              repoMapped: true,
+              availableTools: [],
+              authValid: true,
+            }),
+          confirmLocalCoordinator: (input) => {
+            capturedConfirms.push(input as unknown as Record<string, unknown>);
+            if (rejectConfirmCode !== null) {
+              return Effect.fail(
+                new Home.BotSwitchPeerError({
+                  machineId: "machine-H",
+                  operation: "confirmHomeCoordinator",
+                  reason: "Home refused this coordinator authority",
+                  code: rejectConfirmCode,
+                }),
+              );
+            }
+            return Effect.succeed({
+              confirmed: true as const,
+              activeMachineId: input.machineId,
+              activeEpoch: input.expectedEpoch,
+              activeSwitchId: input.switchId,
+              leaseExpiresAt: 4_102_444_800_000,
+              ...(omitSelection || input.chatId === undefined
+                ? {}
+                : { resolvedModelSelection: homeSelection }),
+            });
+          },
+        });
+        const homeServer = yield* Effect.acquireRelease(
+          Effect.tryPromise({
+            try: () => listen("machine-H", freshMode(), homeHandler, "machine-B"),
+            catch: (cause) =>
+              new PeerServerError({
+                reason: cause instanceof Error ? cause.message : String(cause),
+              }),
+          }),
+          (handle) => Effect.promise(() => handle.close()),
+        );
+        const peerLinks = {
+          resolve: () =>
+            Effect.succeed({
+              url: homeServer.url,
+              token: "peer-model-token",
+              fetchImpl: fetch,
+            } as unknown as never),
+        } as unknown as NonNullable<
+          Parameters<typeof Coordinator.makeCoordinatorConfirmation>[0]["peerLinks"]
+        >;
+        const confirmCoordinator = Coordinator.makeCoordinatorConfirmation({
+          cache: new Map<string, number>(),
+          localMachineId: "machine-B",
+          peerLinks,
+        });
+        const gate = BotSwitchPeerHttp.makeExecuteLocalTurnGate({
+          database,
+          localMachineId: "machine-B",
+          confirmCoordinator,
+          execute: BotSwitchPeerHttp.makeExecuteLocalTurn({
+            localMachineId: "machine-B",
+            repository,
+            conversation,
+            threadManagement,
+          }),
+        });
+        const turn = (suffix: string) =>
+          gate({
+            targetMachineId: "machine-B",
+            botId,
+            expectedEpoch: 2,
+            switchId: "switch-peer-live-model",
+            issuer: "machine-H",
+            commandId: `peer-live-model-${suffix}`,
+            text: `hello ${suffix}`,
+            target: { chatId: homeChat.chatId, kind: "home" },
+          });
+
+        const first = yield* turn("first");
+        assert.equal(first.threadId, "thread-peer-live-model");
+        assert.deepEqual(sends.at(-1)?.modelSelection, selection("home-live-a"));
+        assert.equal(sends.at(-1)?.mode, "queue");
+        assert.equal(capturedConfirms.at(-1)?.chatId, homeChat.chatId);
+        assert.equal(localResolverCalls, 0);
+
+        // Live edit at Home after the move is read again on the next turn; the chat confirmation
+        // bypasses the lease cache precisely so an edit cannot stay stale.
+        homeSelection = {
+          modelSelection: selection("home-live-b"),
+          source: "bot_preference",
+          inherited: true,
+        };
+        const beforeSecond = capturedConfirms.length;
+        yield* turn("second");
+        assert.deepEqual(sends.at(-1)?.modelSelection, selection("home-live-b"));
+        assert.isAtLeast(capturedConfirms.length, beforeSecond + 1);
+
+        homeSelection = {
+          modelSelection: selection("home-chat-override"),
+          source: "explicit",
+          inherited: false,
+        };
+        yield* turn("override");
+        assert.deepEqual(sends.at(-1)?.modelSelection, selection("home-chat-override"));
+
+        // An older Home that omits the new field keeps working from the executor's transferred
+        // snapshot, while a new Home's live value still wins when present.
+        omitSelection = true;
+        yield* turn("legacy");
+        assert.deepEqual(sends.at(-1)?.modelSelection, fallbackSelection);
+        assert.equal(localResolverCalls, 1);
+        omitSelection = false;
+
+        rejectConfirmCode = "coordinator_not_active";
+        const sendsBeforeRefusal = sends.length;
+        const refused = yield* turn("stale-authority").pipe(Effect.flip);
+        assert.equal(refused.code, "coordinator_not_active");
+        assert.equal(sends.length, sendsBeforeRefusal);
       }),
     ),
 );

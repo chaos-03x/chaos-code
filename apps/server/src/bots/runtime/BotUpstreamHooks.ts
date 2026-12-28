@@ -8,6 +8,7 @@ import type {
   RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -357,6 +358,41 @@ export const makeBotPrWatchEventHookLayer = <E>(
     }),
   );
 
+export interface BotOrchestrationModelSelectionInput {
+  readonly threadId: ThreadId;
+  readonly createdBy: "user" | "agent" | "system";
+}
+
+/**
+ * Resolves the effective Bot conversation selection for an inherited owner composer send.
+ * The target environment supplies its own environment id and checks the bound conversation role.
+ */
+export class BotOrchestrationModelSelectionHook extends Context.Service<
+  BotOrchestrationModelSelectionHook,
+  {
+    readonly resolveDispatchModelSelection: (
+      input: BotOrchestrationModelSelectionInput,
+    ) => Effect.Effect<ModelSelection | undefined>;
+    readonly rememberExplicitConversationModelSelection: (input: {
+      readonly threadId: ThreadId;
+      readonly modelSelection: ModelSelection;
+    }) => Effect.Effect<void>;
+  }
+>()("t3/bots/runtime/BotUpstreamHooks/BotOrchestrationModelSelectionHook") {}
+
+export const layerBotOrchestrationModelSelectionHookNoop: Layer.Layer<BotOrchestrationModelSelectionHook> =
+  Layer.succeed(
+    BotOrchestrationModelSelectionHook,
+    BotOrchestrationModelSelectionHook.of({
+      resolveDispatchModelSelection: Effect.fn(
+        "BotOrchestrationModelSelectionHook.resolveDispatchModelSelection",
+      )(() => Effect.undefined),
+      rememberExplicitConversationModelSelection: Effect.fn(
+        "BotOrchestrationModelSelectionHook.rememberExplicitConversationModelSelection",
+      )(() => Effect.void),
+    }),
+  );
+
 export const layerBotOrchestrationControlHookNoop: Layer.Layer<BotOrchestrationControlHook> =
   Layer.succeed(
     BotOrchestrationControlHook,
@@ -386,9 +422,13 @@ export const layerBotOrchestrationControlHookNoop: Layer.Layer<BotOrchestrationC
   );
 
 export const layerBotUpstreamHooksNoop: Layer.Layer<
-  BotTurnContextHook | BotMcpIdentityHook | BotOrchestrationControlHook
+  | BotTurnContextHook
+  | BotMcpIdentityHook
+  | BotOrchestrationControlHook
+  | BotOrchestrationModelSelectionHook
 > = Layer.mergeAll(
   layerBotTurnContextHookNoop,
   layerBotMcpIdentityHookNoop,
   layerBotOrchestrationControlHookNoop,
+  layerBotOrchestrationModelSelectionHookNoop,
 );

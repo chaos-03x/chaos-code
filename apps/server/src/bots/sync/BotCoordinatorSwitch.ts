@@ -11,6 +11,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
 
 import type {
   BotHomeConflictUnresolvedError,
@@ -25,6 +26,11 @@ import type {
   BotSwitchPeerRunStatusOutput,
 } from "./BotHomeSnapshot.ts";
 import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
+import {
+  decodeBotModelPreferencesJson,
+  hasBotModelPreferences,
+  type BotModelPreferences,
+} from "../store/BotModelPreferences.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
 import * as BotTurnRunner from "../execution/BotTurnRunner.ts";
@@ -375,6 +381,7 @@ export interface BotHomeSnapshotBotProfile {
   readonly templateId?: string | null;
   readonly mascot?: string | null;
   readonly projectBindings?: ReadonlyArray<unknown>;
+  readonly modelPreferences?: BotModelPreferences;
   readonly status?: string;
   readonly pausedAt?: string | null;
   readonly kickoffStatus?: string | null;
@@ -738,12 +745,25 @@ const HomeWriteIntentPayloadSchema = Schema.Struct({
   detail: Schema.optionalKey(Schema.String),
 });
 
+const PeerResolvedModelSelectionPayloadSchema = Schema.Struct({
+  modelSelection: Schema.optionalKey(ModelSelection),
+  source: Schema.Literals([
+    "explicit",
+    "explicit_default",
+    "bot_preference",
+    "legacy",
+    "environment",
+  ]),
+  inherited: Schema.Boolean,
+});
+
 const ConfirmCoordinatorPayloadSchema = Schema.Struct({
   confirmed: Schema.Literal(true),
   activeMachineId: Schema.String,
   activeEpoch: Schema.Int,
   activeSwitchId: Schema.NullOr(Schema.String),
   leaseExpiresAt: Schema.Number,
+  resolvedModelSelection: Schema.optionalKey(PeerResolvedModelSelectionPayloadSchema),
 });
 
 const decodeExecuteTurnResult = Schema.decodeUnknownOption(
@@ -1206,6 +1226,8 @@ export interface CoordinatorConfirmationRequest {
   readonly botId: string;
   readonly expectedEpoch: number;
   readonly switchId: string;
+  /** Asking for a chat makes Home resolve the live effective Bot model selection too. */
+  readonly chatId?: string | undefined;
 }
 
 /**
@@ -1229,8 +1251,11 @@ export const makeCoordinatorConfirmation = (input: {
       request.expectedEpoch,
       request.switchId,
     ].join("\0");
+    const liveModelSelection = request.chatId !== undefined;
     const cached = input.cache.get(cacheKey);
-    if (cached !== undefined && cached > nowMs) return { leaseExpiresAt: cached };
+    if (!liveModelSelection && cached !== undefined && cached > nowMs) {
+      return { leaseExpiresAt: cached };
+    }
     const fail = (reason: string, code = "coordinator_unconfirmed") =>
       new BotSwitchPeerError({
         machineId: request.homeMachineId,
@@ -1259,6 +1284,7 @@ export const makeCoordinatorConfirmation = (input: {
         botId: request.botId,
         switchId: request.switchId,
         expectedEpoch: request.expectedEpoch,
+        ...(request.chatId === undefined ? {} : { chatId: request.chatId }),
       },
       decode: decodeConfirmCoordinator,
       fetchImpl: peer.fetchImpl ?? fetch,
@@ -1291,7 +1317,12 @@ export const makeCoordinatorConfirmation = (input: {
         if (expiresAt <= confirmedAt) input.cache.delete(key);
       }
     }
-    return { leaseExpiresAt: answer.leaseExpiresAt };
+    return {
+      leaseExpiresAt: answer.leaseExpiresAt,
+      ...(answer.resolvedModelSelection === undefined
+        ? {}
+        : { resolvedModelSelection: answer.resolvedModelSelection }),
+    };
   });
   return confirm;
 };
@@ -3566,11 +3597,20 @@ const readBotSwitchTransferHomeContext = Effect.fn(
         const decoded = decodeProjectBindingsJson(bindingsJson);
         if (Option.isSome(decoded)) projectBindings = decoded.value;
       }
+      let modelPreferences: BotModelPreferences | undefined;
+      const modelPreferencesJson = readRecordString(row, "model_preferences_json");
+      if (modelPreferencesJson !== null) {
+        const decoded = decodeBotModelPreferencesJson(modelPreferencesJson);
+        if (Option.isSome(decoded) && hasBotModelPreferences(decoded.value)) {
+          modelPreferences = decoded.value;
+        }
+      }
       botProfile = {
         name: readRecordString(row, "name") ?? botId,
         ...(templateId === null ? {} : { templateId }),
         ...(mascot === null ? {} : { mascot }),
         ...(projectBindings === undefined ? {} : { projectBindings }),
+        ...(modelPreferences === undefined ? {} : { modelPreferences }),
         ...(status === null ? {} : { status }),
         ...(pausedAt === null ? {} : { pausedAt }),
         ...(kickoffStatus === null ? {} : { kickoffStatus }),

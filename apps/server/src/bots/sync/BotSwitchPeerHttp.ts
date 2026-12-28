@@ -45,6 +45,7 @@ import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotTurnRunner from "../execution/BotTurnRunner.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import { BotModelPreferences } from "../store/BotModelPreferences.ts";
 import { classifyLocalHomeWriter } from "../store/BotHomeWriterGuard.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
@@ -118,6 +119,7 @@ import {
   type BotSwitchPeerProvisionWorkerResult,
   type BotSwitchPeerRenewLocalCoordinatorLeaseInput,
   type BotSwitchPeerRenewLocalCoordinatorLeaseResult,
+  type BotSwitchPeerResolvedModelSelection,
   type BotSwitchPeerSourceSchedulesInput,
   createBotSwitchPeerHttpHandler,
 } from "./BotHomeSnapshot.ts";
@@ -973,6 +975,7 @@ const StoredProfileSchema = Schema.Struct({
   templateId: Schema.optionalKey(Schema.NullOr(Schema.String)),
   mascot: Schema.optionalKey(Schema.NullOr(Schema.String)),
   projectBindings: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+  modelPreferences: Schema.optionalKey(BotModelPreferences),
   status: Schema.optionalKey(Schema.String),
   pausedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
@@ -1890,6 +1893,7 @@ export const makeActivateLocalCoordinator =
                 mascot: profile?.mascot ?? null,
                 defaultMachine: input.machineId,
                 projectBindingsJson: encodeJsonValue(profile?.projectBindings ?? []),
+                modelPreferences: profile?.modelPreferences,
                 activeEpoch: input.expectedNewEpoch,
                 status: profile?.status,
                 pausedAt: profile?.pausedAt,
@@ -2611,7 +2615,12 @@ export const makeRenewLocalCoordinatorLease =
       );
 
 export const makeConfirmHomeCoordinator =
-  (database: BotSwitchDatabase, localMachineId: string, leaseTtlMs = 60_000) =>
+  (
+    database: BotSwitchDatabase,
+    localMachineId: string,
+    leaseTtlMs = 60_000,
+    conversation?: BotConversationService.BotConversationService["Service"],
+  ) =>
   (
     input: BotSwitchPeerConfirmCoordinatorInput,
   ): Effect.Effect<BotSwitchPeerConfirmCoordinatorResult, BotSwitchPeerError> =>
@@ -2702,7 +2711,33 @@ export const makeConfirmHomeCoordinator =
             peerSwitchFailure(localMachineId, "confirmHomeCoordinator", cause),
           ),
         );
-      return confirmed;
+      if (input.chatId === undefined || conversation === undefined) return confirmed;
+      const resolved = yield* conversation
+        .resolveChatModelSelection({ botId: input.botId, chatId: input.chatId })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new BotSwitchPeerError({
+                machineId: localMachineId,
+                operation: "confirmHomeCoordinator",
+                reason: cause.message,
+                code:
+                  cause._tag === "BotNotFoundError"
+                    ? "chat_not_found"
+                    : "model_selection_unavailable",
+              }),
+          ),
+        );
+      return {
+        ...confirmed,
+        resolvedModelSelection: {
+          ...(resolved.modelSelection === undefined
+            ? {}
+            : { modelSelection: resolved.modelSelection }),
+          source: resolved.source,
+          inherited: resolved.inherited,
+        },
+      };
     });
 
 /**
@@ -2909,6 +2944,28 @@ export const makeExecuteLocalTurn =
       if (shell === null) {
         return yield* failure(`Thread ${threadId} was not found`, "thread_not_found");
       }
+      const resolveChatModelSelection = (
+        options.conversation as Partial<
+          Pick<
+            BotConversationService.BotConversationService["Service"],
+            "resolveChatModelSelection"
+          >
+        >
+      ).resolveChatModelSelection;
+      const resolvedModelSelection: BotSwitchPeerResolvedModelSelection | undefined =
+        input.resolvedModelSelection ??
+        (resolveChatModelSelection === undefined
+          ? undefined
+          : yield* resolveChatModelSelection({ botId: input.botId, chatId: chat.chatId }).pipe(
+              Effect.map((resolved): BotSwitchPeerResolvedModelSelection => ({
+                ...(resolved.modelSelection === undefined
+                  ? {}
+                  : { modelSelection: resolved.modelSelection }),
+                source: resolved.source,
+                inherited: resolved.inherited,
+              })),
+              Effect.mapError((cause) => failure(errorText(cause), "model_selection_unavailable")),
+            ));
       const userMessageId = `bot-switch-user-message:${input.commandId}`;
       const source: BotSwitchTurnSource =
         input.source !== undefined &&
@@ -2954,6 +3011,9 @@ export const makeExecuteLocalTurn =
               messageId: MessageId.make(userMessageId),
               text: input.text,
               attachments: [],
+              ...(resolvedModelSelection?.modelSelection === undefined
+                ? {}
+                : { modelSelection: resolvedModelSelection.modelSelection }),
               mode: "queue",
               createdBy: source === "owner" ? "user" : "agent",
               creationSource: "server",
@@ -3869,9 +3929,13 @@ export const makeExecuteLocalTurnGate =
   (options: {
     readonly database: BotSwitchDatabase;
     readonly localMachineId: string;
-    readonly confirmCoordinator?: (
-      request: CoordinatorConfirmationRequest,
-    ) => Effect.Effect<{ readonly leaseExpiresAt: number }, BotSwitchPeerError>;
+    readonly confirmCoordinator?: (request: CoordinatorConfirmationRequest) => Effect.Effect<
+      {
+        readonly leaseExpiresAt: number;
+        readonly resolvedModelSelection?: BotSwitchPeerResolvedModelSelection | undefined;
+      },
+      BotSwitchPeerError
+    >;
     readonly execute?: (
       input: BotSwitchPeerExecuteLocalTurnInput,
     ) => Effect.Effect<BotSwitchPeerExecuteLocalTurnOutput, BotSwitchPeerError>;
@@ -3887,7 +3951,9 @@ export const makeExecuteLocalTurnGate =
     }).pipe(
       Effect.flatMap((active) => {
         const homeMachineId = active.homeMachineId;
-        if (homeMachineId === null || homeMachineId === options.localMachineId) return Effect.void;
+        if (homeMachineId === null || homeMachineId === options.localMachineId) {
+          return Effect.succeed<BotSwitchPeerResolvedModelSelection | undefined>(undefined);
+        }
         const switchId = input.switchId ?? active.activeSwitchId;
         if (switchId === null || switchId.trim().length === 0) {
           return Effect.fail(
@@ -3909,15 +3975,17 @@ export const makeExecuteLocalTurnGate =
             }),
           );
         }
-        return options.confirmCoordinator({
-          homeMachineId,
-          botId: input.botId,
-          expectedEpoch: input.expectedEpoch,
-          switchId,
-        });
+        return options
+          .confirmCoordinator({
+            homeMachineId,
+            botId: input.botId,
+            expectedEpoch: input.expectedEpoch,
+            switchId,
+            ...(input.target?.chatId === undefined ? {} : { chatId: input.target.chatId }),
+          })
+          .pipe(Effect.map((confirmed) => confirmed.resolvedModelSelection));
       }),
-      Effect.asVoid,
-      Effect.andThen(
+      Effect.flatMap((resolvedModelSelection) =>
         options.execute === undefined
           ? Effect.fail(
               new BotSwitchPeerError({
@@ -3927,7 +3995,10 @@ export const makeExecuteLocalTurnGate =
                 code: "execute_handler_not_configured",
               }),
             )
-          : options.execute(input),
+          : options.execute({
+              ...input,
+              ...(resolvedModelSelection === undefined ? {} : { resolvedModelSelection }),
+            }),
       ),
     );
 
@@ -4349,7 +4420,12 @@ export const layer = Layer.unwrap(
     const confirmLocalCoordinator =
       usableDatabase === undefined
         ? undefined
-        : makeConfirmHomeCoordinator(usableDatabase, localMachineId);
+        : makeConfirmHomeCoordinator(
+            usableDatabase,
+            localMachineId,
+            undefined,
+            Option.getOrUndefined(conversation),
+          );
     const demoteSourceSchedules =
       usableDatabase === undefined
         ? undefined

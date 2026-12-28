@@ -7,6 +7,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
@@ -2494,5 +2495,392 @@ describe("BotGroupService", () => {
         }),
       ),
     ),
+  );
+
+  it.effect(
+    "resolves legacy UUID handles through authoritative Bot labels, renamed names, custom handles and legacy aliases without changing stored membership",
+    () =>
+      withTempDir((stateDir) =>
+        withFullSchemaBotGroups(
+          stateDir,
+          Effect.gen(function* () {
+            const service = yield* BotGroups.BotGroupService;
+            const database = yield* BotPersistence.BotDatabase;
+            const uuidA = "0b0f5a2e-6a1d-4a6e-9f5f-2f6a8f0c9d11";
+            const uuidB = "1c1f5a2e-6a1d-4a6e-9f5f-2f6a8f0c9d22";
+            yield* runSql(
+              `INSERT INTO bots (bot_id, name, created_at, updated_at) VALUES ('${uuidA}', 'Alpha', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+            );
+            yield* runSql(
+              `INSERT INTO bots (bot_id, name, created_at, updated_at) VALUES ('${uuidB}', 'Beta', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+            );
+            yield* service.createGroup({
+              id: "labels-room",
+              name: "Labels room",
+              members: [{ botId: uuidA }, { botId: uuidB, handle: "Captain" }],
+            });
+            const members = yield* service.listMembers("labels-room");
+            assert.deepEqual(
+              members.map((member) => [member.botId, member.handle, member.mentionKey]),
+              [
+                [uuidA, "Alpha", uuidA],
+                [uuidB, "Captain", uuidB],
+              ],
+            );
+            assert.include(members[0]?.aliases ?? [], uuidA);
+            assert.include(members[0]?.aliases ?? [], "Alpha");
+            assert.include(members[1]?.aliases ?? [], uuidB);
+            assert.include(members[1]?.aliases ?? [], "Captain");
+            assert.include(members[1]?.aliases ?? [], "Beta");
+
+            const rawHandles = yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{ readonly bot_id: string; readonly handle: string }>`
+                  SELECT bot_id, handle FROM bot_group_members
+                  WHERE group_id = 'labels-room'
+                  ORDER BY bot_id ASC
+                `,
+              ),
+            );
+            assert.deepEqual(
+              rawHandles.map((row) => [row.bot_id, row.handle]),
+              [
+                [uuidA, uuidA],
+                [uuidB, "Captain"],
+              ],
+            );
+
+            const readable = yield* service.sendMessage({
+              groupId: "labels-room",
+              senderKind: "user",
+              text: "@Alpha please check",
+              clientRequestId: "labels-1",
+            });
+            assert.deepEqual(readable.targets, [uuidA]);
+            const legacyUuid = yield* service.sendMessage({
+              groupId: "labels-room",
+              senderKind: "user",
+              text: `@${uuidA} legacy mention`,
+              clientRequestId: "labels-2",
+            });
+            assert.deepEqual(legacyUuid.targets, [uuidA]);
+            const custom = yield* service.sendMessage({
+              groupId: "labels-room",
+              senderKind: "user",
+              text: "@Captain review",
+              clientRequestId: "labels-3",
+            });
+            assert.deepEqual(custom.targets, [uuidB]);
+            const catalogAlias = yield* service.sendMessage({
+              groupId: "labels-room",
+              senderKind: "user",
+              text: "@Beta review too",
+              clientRequestId: "labels-4",
+            });
+            assert.deepEqual(catalogAlias.targets, [uuidB]);
+
+            yield* runSql(`UPDATE bots SET name = 'Gamma' WHERE bot_id = '${uuidA}'`);
+            const renamed = yield* service.listMembers("labels-room");
+            assert.equal(renamed.find((member) => member.botId === uuidA)?.handle, "Gamma");
+            const renamedSend = yield* service.sendMessage({
+              groupId: "labels-room",
+              senderKind: "user",
+              text: "@Gamma and @Captain report",
+              clientRequestId: "labels-5",
+            });
+            assert.deepEqual(renamedSend.targets, [uuidA, uuidB]);
+            const legacyAfterRename = yield* service.sendMessage({
+              groupId: "labels-room",
+              senderKind: "user",
+              text: `@${uuidA} still accepted`,
+              clientRequestId: "labels-6",
+            });
+            assert.deepEqual(legacyAfterRename.targets, [uuidA]);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "disambiguates duplicate names deterministically and never silently routes ambiguous shorthand",
+    () =>
+      withTempDir((stateDir) =>
+        withFullSchemaBotGroups(
+          stateDir,
+          Effect.gen(function* () {
+            const service = yield* BotGroups.BotGroupService;
+            yield* runSql(
+              "INSERT INTO bots (bot_id, name, created_at, updated_at) VALUES ('bot-1', 'Alice', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            );
+            yield* runSql(
+              "INSERT INTO bots (bot_id, name, created_at, updated_at) VALUES ('bot-2', 'Alice', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            );
+            yield* service.createGroup({
+              id: "duplicate-names",
+              name: "Duplicate names",
+              members: [
+                { botId: "bot-1", machineId: "machine-a" },
+                { botId: "bot-2", machineId: "machine-b" },
+              ],
+            });
+            const members = yield* service.listMembers("duplicate-names");
+            assert.deepEqual(
+              members.map((member) => member.handle),
+              ["Alice (machine-a)", "Alice (machine-b)"],
+            );
+            const shorthand = yield* service.sendMessage({
+              groupId: "duplicate-names",
+              senderKind: "user",
+              text: "@Alice take this",
+              clientRequestId: "dup-1",
+            });
+            assert.deepEqual(shorthand.targets, []);
+            const single = yield* service.sendMessage({
+              groupId: "duplicate-names",
+              senderKind: "user",
+              text: "@Alice (machine-a) take this",
+              clientRequestId: "dup-2",
+            });
+            assert.deepEqual(single.targets, ["remote:machine-a:bot-1"]);
+            const reply = yield* service.recordBotReply({
+              groupId: "duplicate-names",
+              botId: "bot-1",
+              machineId: "machine-a",
+              turnGeneration: 0,
+              text: "@Alice (machine-b) your turn",
+              clientRequestId: "dup-reply-1",
+            });
+            assert.isTrue(reply.ok);
+            if (reply.ok) assert.deepEqual(reply.targets, ["remote:machine-b:bot-2"]);
+
+            yield* service.createGroup({
+              id: "same-machine-duplicates",
+              name: "Same machine duplicates",
+              members: [{ botId: "bot-1" }, { botId: "bot-2" }],
+            });
+            const sameMachine = yield* service.listMembers("same-machine-duplicates");
+            assert.deepEqual(
+              sameMachine.map((member) => member.handle),
+              ["Alice (local bot1)", "Alice (local bot2)"],
+            );
+            const sameMachineShorthand = yield* service.sendMessage({
+              groupId: "same-machine-duplicates",
+              senderKind: "user",
+              text: "@Alice check",
+              clientRequestId: "same-1",
+            });
+            assert.deepEqual(sameMachineShorthand.targets, []);
+            const sameMachineSingle = yield* service.sendMessage({
+              groupId: "same-machine-duplicates",
+              senderKind: "user",
+              text: "@Alice (local bot2) check",
+              clientRequestId: "same-2",
+            });
+            assert.deepEqual(sameMachineSingle.targets, ["bot-2"]);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "keeps composite identity for a bot id reused across machines while aliases target only one seat",
+    () =>
+      withTempDir((stateDir) =>
+        withFullSchemaBotGroups(
+          stateDir,
+          Effect.gen(function* () {
+            const service = yield* BotGroups.BotGroupService;
+            yield* service.createGroup({
+              id: "composite-room",
+              name: "Composite room",
+              members: [
+                { botId: "bot-shared", machineId: "machine-a", handle: "alpha" },
+                { botId: "bot-shared", machineId: "machine-b", handle: "beta" },
+              ],
+            });
+            const ambiguous = yield* service.sendMessage({
+              groupId: "composite-room",
+              senderKind: "user",
+              text: "@bot-shared ping",
+              clientRequestId: "composite-1",
+            });
+            assert.deepEqual(ambiguous.targets, []);
+            const toBeta = yield* service.sendMessage({
+              groupId: "composite-room",
+              senderKind: "user",
+              text: "@beta start",
+              clientRequestId: "composite-2",
+            });
+            assert.deepEqual(toBeta.targets, ["remote:machine-b:bot-shared"]);
+            const captured: Array<{
+              readonly botId: string;
+              readonly handle: string;
+              readonly machineId: string;
+              readonly memberKeys: ReadonlyArray<string>;
+              readonly handles: ReadonlyArray<string>;
+            }> = [];
+            const driven = yield* service.drivePendingGroupTurns({
+              executor: (turn) => {
+                captured.push({
+                  botId: turn.turn.botId,
+                  handle: turn.turn.handle,
+                  machineId: turn.turn.machineId,
+                  memberKeys: turn.members.map((member) => member.mentionKey),
+                  handles: turn.members.map((member) => member.handle),
+                });
+                return Effect.succeed({
+                  status: "replied" as const,
+                  text: "@alpha take over",
+                });
+              },
+              localMachineIds: ["machine-b"],
+            });
+            assert.equal(driven.replied, 1);
+            assert.deepEqual(captured, [
+              {
+                botId: "bot-shared",
+                handle: "beta",
+                machineId: "machine-b",
+                memberKeys: ["remote:machine-a:bot-shared", "remote:machine-b:bot-shared"],
+                handles: ["alpha", "beta"],
+              },
+            ]);
+            const state = yield* service.getTurnState("composite-room");
+            assert.deepEqual(
+              state.turns.map((turn) => [turn.memberKey, turn.machineId, turn.status]).toSorted(),
+              [
+                ["remote:machine-a:bot-shared", "machine-a", "active"],
+                ["remote:machine-b:bot-shared", "machine-b", "completed"],
+              ],
+            );
+            const messages = yield* service.listMessages("composite-room");
+            const botMessage = messages.find((message) => message.senderKind === "bot");
+            assert.equal(botMessage?.senderBotId, "bot-shared");
+            assert.equal(botMessage?.senderMachineId, "machine-b");
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "creates the initial topic atomically with the room and members, and rolls back an invalid title",
+    () =>
+      withTempDir((stateDir) =>
+        withBotGroups(
+          stateDir,
+          Effect.gen(function* () {
+            const service = yield* BotGroups.BotGroupService;
+            const created = yield* service.createGroup({
+              id: "atomic-room",
+              name: "Atomic room",
+              members: [{ botId: "bot-alice", handle: "Alice" }],
+              initialTopicTitle: "  General  ",
+            });
+            assert.equal(created.id, "atomic-room");
+            assert.equal(created.initialThread?.groupId, "atomic-room");
+            assert.equal(created.initialThread?.title, "General");
+            assert.deepEqual(
+              (yield* service.listThreads("atomic-room")).map((thread) => thread.id),
+              [created.initialThread?.id],
+            );
+            assert.deepEqual(
+              (yield* service.listMembers("atomic-room")).map((member) => member.botId),
+              ["bot-alice"],
+            );
+
+            const invalid = yield* Effect.exit(
+              service.createGroup({
+                id: "rolled-back-room",
+                name: "Rolled back room",
+                members: [{ botId: "bot-bob", handle: "Bob" }],
+                initialTopicTitle: "   ",
+              }),
+            );
+            assert.isTrue(Exit.isFailure(invalid));
+            assert.isNull(yield* service.getGroup("rolled-back-room"));
+            const database = yield* BotPersistence.BotDatabase;
+            const counts = yield* database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                Effect.all({
+                  members: sql<{ readonly count: number }>`
+                    SELECT COUNT(*) AS count FROM bot_group_members
+                    WHERE group_id = 'rolled-back-room'
+                  `,
+                  threads: sql<{ readonly count: number }>`
+                    SELECT COUNT(*) AS count FROM bot_group_threads
+                    WHERE group_id = 'rolled-back-room'
+                  `,
+                }),
+              ),
+            );
+            assert.equal(Number(counts.members[0]?.count ?? -1), 0);
+            assert.equal(Number(counts.threads[0]?.count ?? -1), 0);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "replays a stable create intent with the same room and topic and leaves legacy empty rooms untouched",
+    () =>
+      withTempDir((stateDir) =>
+        withBotGroups(
+          stateDir,
+          Effect.gen(function* () {
+            const service = yield* BotGroups.BotGroupService;
+            const first = yield* service.createGroup({
+              id: "retry-room",
+              name: "Retry room",
+              members: [{ botId: "bot-alice", handle: "Alice" }],
+              initialTopicTitle: "General",
+            });
+            const retry = yield* service.createGroup({
+              id: "retry-room",
+              name: "Retry room",
+              members: [{ botId: "bot-alice", handle: "Alice" }],
+              initialTopicTitle: "General",
+            });
+            assert.equal(retry.id, first.id);
+            assert.equal(retry.initialThread?.id, first.initialThread?.id);
+            assert.equal(retry.initialThread?.title, "General");
+            assert.lengthOf(yield* service.listThreads("retry-room"), 1);
+
+            const legacy = yield* service.createGroup({
+              id: "legacy-room",
+              name: "Legacy room",
+              members: [{ botId: "bot-bob", handle: "Bob" }],
+            });
+            assert.isUndefined(legacy.initialThread);
+            assert.lengthOf(yield* service.listThreads("legacy-room"), 0);
+            const retriedLegacy = yield* service.createGroup({
+              id: "legacy-room",
+              name: "Changed name",
+              members: [
+                { botId: "bot-bob", handle: "Bob" },
+                { botId: "bot-new", handle: "New" },
+              ],
+              initialTopicTitle: "General",
+            });
+            assert.equal(retriedLegacy.name, "Legacy room");
+            assert.isUndefined(retriedLegacy.initialThread);
+            assert.lengthOf(yield* service.listThreads("legacy-room"), 0);
+            assert.deepEqual(
+              (yield* service.listMembers("legacy-room")).map((member) => member.botId),
+              ["bot-bob"],
+            );
+
+            const plain = yield* service.createGroup({
+              id: "plain-room",
+              name: "Plain room",
+              members: [{ botId: "bot-carol", handle: "Carol" }],
+            });
+            assert.equal(plain.id, "plain-room");
+            assert.isUndefined(plain.initialThread);
+            assert.lengthOf(yield* service.listThreads("plain-room"), 0);
+          }),
+        ),
+      ),
   );
 });

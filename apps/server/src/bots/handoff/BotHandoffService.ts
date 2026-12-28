@@ -39,6 +39,7 @@ import * as BotService from "../runtime/BotService.ts";
 import * as BotTurnRouter from "../runtime/BotTurnRouter.ts";
 import * as BotHomeWriterGuard from "../store/BotHomeWriterGuard.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import * as WorkerModelSelection from "../workers/workerModelSelection.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 
 export const BOT_WORKER_DISPATCH_COMMAND_TYPE = "bot.worker.dispatch";
@@ -333,6 +334,10 @@ export interface DispatchWorkerForItemInput {
   readonly projectId?: string | null | undefined;
   readonly workspaceRoot?: string | null | undefined;
   readonly modelSelection?: ModelSelection | undefined;
+  /** Per-Bot Worker default, supplied by Bot-owned settings when configured. */
+  readonly workerDefaultModelSelection?: ModelSelection | null | undefined;
+  /** Actual selection of the bound caller run, inherited by a new tracked worker with no override. */
+  readonly callerModelSelection?: ModelSelection | null | undefined;
   readonly workspaceStrategy?: BotWorkerWorkspaceStrategy | undefined;
   readonly targetEnvironmentId?: EnvironmentId | undefined;
   readonly attachments?: ReadonlyArray<WorkerDispatchAttachment> | undefined;
@@ -887,7 +892,7 @@ const rowToWorkerRecord = (row: WorkerRow): BotWorkerRecord => ({
   projectId: row.project_id,
   workspaceRoot: row.workspace_root,
   attachments: parseAttachmentsJson(row.attachments_json ?? "[]"),
-  payload: parseJson(row.payload_json),
+  payload: WorkerModelSelection.decodeWorkerDispatchPayload(row.payload_json).payload,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
 });
@@ -955,6 +960,7 @@ const normalizedDispatchRequest = (input: DispatchWorkerForItemInput) => {
     workspaceRoot,
     attachments,
     attachmentsDigest,
+    requestedModelSelection: input.modelSelection ?? null,
   };
 };
 
@@ -969,13 +975,18 @@ const workerRequestMatches = (
   commandType: string,
   payloadDigest: string,
 ): boolean => {
+  const decodedStored = WorkerModelSelection.decodeWorkerDispatchPayload(row.payload_json);
   let storedPayloadDigest: string;
   try {
-    storedPayloadDigest = BotActionOutbox.computePayloadDigest(parseJson(row.payload_json));
+    storedPayloadDigest = BotActionOutbox.computePayloadDigest(decodedStored.payload);
   } catch {
     return false;
   }
   const normalized = normalizedDispatchRequest(input);
+  const requestedModelSelectionMatches =
+    decodedStored.metadata === undefined ||
+    BotActionOutbox.computePayloadDigest(decodedStored.metadata.requestedModelSelection) ===
+      BotActionOutbox.computePayloadDigest(normalized.requestedModelSelection);
   const storedDispatchId = row.dispatch_id || row.idempotency_key;
   const storedTargetEnvironment = row.target_environment_id || row.worker_environment_id;
   const storedAttachmentsDigest = BotActionOutbox.computePayloadDigest(
@@ -997,7 +1008,8 @@ const workerRequestMatches = (
     optionalTrimmed(row.project_id) === normalized.projectId &&
     optionalTrimmed(row.workspace_root) === normalized.workspaceRoot &&
     storedAttachmentsDigest === normalized.attachmentsDigest &&
-    storedPayloadDigest === payloadDigest
+    storedPayloadDigest === payloadDigest &&
+    requestedModelSelectionMatches
   );
 };
 
@@ -2007,10 +2019,24 @@ const make = Effect.gen(function* () {
       });
     }
     const commandType = optionalTrimmed(input.commandType) ?? BOT_WORKER_DISPATCH_COMMAND_TYPE;
-    const payloadJson = serializeJson(normalized.payload);
     const payloadDigest = BotActionOutbox.computePayloadDigest(normalized.payload);
     const attachmentsJson = serializeJson(dispatch.attachments);
     const knownThread = dispatch.workerThreadId.length > 0;
+    const resolvedModelSelection = WorkerModelSelection.resolveWorkerDispatchModelSelection({
+      explicitModelSelection: normalized.modelSelection,
+      workerDefaultModelSelection: normalized.workerDefaultModelSelection,
+      callerModelSelection: normalized.callerModelSelection,
+      existingWorkerThread: knownThread,
+    });
+    const freshMetadata: WorkerModelSelection.WorkerDispatchMetadata = {
+      version: 1,
+      requestedModelSelection: normalized.modelSelection ?? null,
+      modelSelection: resolvedModelSelection ?? null,
+    };
+    const payloadJson = WorkerModelSelection.encodeWorkerDispatchPayload(
+      normalized.payload,
+      freshMetadata,
+    );
 
     // Phase 1: persist the dispatch identity before any side effect on the target environment.
     const persisted:
@@ -2024,6 +2050,7 @@ const make = Effect.gen(function* () {
           readonly storedWorkspaceRoot: string | null;
           readonly storedAttachments: ReadonlyArray<WorkerDispatchAttachment>;
           readonly storedPayload: unknown;
+          readonly storedMetadata: WorkerModelSelection.WorkerDispatchMetadata | undefined;
         }
       | {
           readonly kind: "fresh";
@@ -2064,6 +2091,9 @@ const make = Effect.gen(function* () {
             (existing.dispatch_status === "planned" ||
               existing.dispatch_status === "unknown_outcome")
           ) {
+            const decodedExisting = WorkerModelSelection.decodeWorkerDispatchPayload(
+              existing.payload_json,
+            );
             return {
               kind: "retrying" as const,
               result: rowToWorkerDispatchResult(existing, false),
@@ -2075,7 +2105,8 @@ const make = Effect.gen(function* () {
               storedProjectId: optionalTrimmed(existing.project_id),
               storedWorkspaceRoot: optionalTrimmed(existing.workspace_root),
               storedAttachments: parseAttachmentsJson(existing.attachments_json ?? "[]"),
-              storedPayload: parseJson(existing.payload_json),
+              storedPayload: decodedExisting.payload,
+              storedMetadata: decodedExisting.metadata,
             };
           }
           return {
@@ -2226,7 +2257,10 @@ const make = Effect.gen(function* () {
           targetEnvironmentId: dispatch.targetEnvironmentId,
           targetThreadId: dispatch.workerThreadId as ThreadId,
           commandType,
-          payload: normalized.payload,
+          payload: WorkerModelSelection.withWorkerDispatchMetadata(
+            normalized.payload,
+            freshMetadata,
+          ),
           operationId: dispatch.dispatchId,
           stepKey: "dispatch",
           commandId: dispatch.commandId,
@@ -2345,6 +2379,20 @@ const make = Effect.gen(function* () {
       persisted.kind === "retrying" && persisted.result.workerThreadId.length > 0
         ? persisted.result.workerThreadId
         : null;
+    const targetMetadata: WorkerModelSelection.WorkerDispatchMetadata =
+      persisted.kind === "retrying"
+        ? (persisted.storedMetadata ?? {
+            version: 1,
+            requestedModelSelection: normalized.modelSelection ?? null,
+            modelSelection: normalized.modelSelection ?? null,
+          })
+        : freshMetadata;
+    const targetModelSelection =
+      persisted.kind === "retrying"
+        ? persisted.storedMetadata !== undefined
+          ? (persisted.storedMetadata.modelSelection ?? undefined)
+          : normalized.modelSelection
+        : resolvedModelSelection;
     const target: WorkerDispatchTarget = {
       dispatchId: persisted.kind === "retrying" ? persisted.result.dispatchId : dispatch.dispatchId,
       botId: dispatch.botId,
@@ -2359,9 +2407,7 @@ const make = Effect.gen(function* () {
       payload: persisted.kind === "retrying" ? persisted.storedPayload : normalized.payload,
       attachments:
         persisted.kind === "retrying" ? persisted.storedAttachments : dispatch.attachments,
-      ...(normalized.modelSelection === undefined
-        ? {}
-        : { modelSelection: normalized.modelSelection }),
+      ...(targetModelSelection === undefined ? {} : { modelSelection: targetModelSelection }),
       ...(normalized.workspaceStrategy === undefined
         ? {}
         : { workspaceStrategy: normalized.workspaceStrategy }),
@@ -2593,7 +2639,10 @@ const make = Effect.gen(function* () {
               targetEnvironmentId: dispatch.targetEnvironmentId,
               targetThreadId: acceptedThreadId,
               commandType,
-              payload: target.payload,
+              payload: WorkerModelSelection.withWorkerDispatchMetadata(
+                target.payload,
+                targetMetadata,
+              ),
               operationId: target.dispatchId,
               stepKey: "dispatch",
               commandId: acceptedCommandKey,

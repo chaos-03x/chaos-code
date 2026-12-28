@@ -16,6 +16,11 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import {
+  botGroupMemberIdentity,
+  resolveBotGroupMemberLabels,
+} from "@t3tools/shared/botGroupMentions";
+
+import {
   routeAutomationTarget,
   type BotChatTarget,
   type MailRouteFailureCode,
@@ -221,12 +226,18 @@ export interface BotGroupMemberRecord {
   readonly groupId: string;
   readonly botId: string;
   readonly machineId: string;
+  /** Effective readable label from the shared group identity policy (never persisted). */
   readonly handle: string;
   readonly sessionId: string | null;
+  /** Stable legacy audience key: botId locally, remote:machine:botId remotely. */
   readonly mentionKey: string;
   readonly active: boolean;
   readonly joinedAt: string;
   readonly leftAt: string | null;
+  /** Canonical label plus accepted legacy/custom aliases, without the leading @. */
+  readonly aliases?: ReadonlyArray<string> | undefined;
+  /** Authoritative Bot catalog label when one was verified for this member. */
+  readonly botName?: string | null | undefined;
 }
 
 export interface BotGroupThreadRecord {
@@ -237,6 +248,10 @@ export interface BotGroupThreadRecord {
   readonly updatedAt: string;
 }
 
+export interface CreateBotGroupResult extends BotGroupRecord {
+  readonly initialThread?: BotGroupThreadRecord | undefined;
+}
+
 export interface BotGroupMessageRecord {
   readonly id: string;
   readonly groupId: string;
@@ -244,6 +259,8 @@ export interface BotGroupMessageRecord {
   readonly sequence: number;
   readonly senderKind: "user" | "bot";
   readonly senderBotId: string | null;
+  /** Derived for persisted bot replies when their composite turn identifies one machine. */
+  readonly senderMachineId?: string | null | undefined;
   readonly text: string;
   readonly scope: BotGroupMessageScope;
   readonly mentions: ReadonlyArray<string>;
@@ -321,6 +338,8 @@ export interface CreateBotGroupInput {
   readonly name: string;
   readonly replyMode?: BotGroupReplyMode | undefined;
   readonly members?: ReadonlyArray<BotGroupMemberInput> | undefined;
+  /** When present, the initial topic is validated and inserted atomically with the room. */
+  readonly initialTopicTitle?: string | undefined;
 }
 
 export interface UpdateBotGroupPatch {
@@ -916,6 +935,99 @@ const rowToThread = (row: ThreadRow): BotGroupThreadRecord => ({
   updatedAt: row.updated_at,
 });
 
+const loadBotLabelMap = (
+  sql: SqlClient.SqlClient,
+): Effect.Effect<ReadonlyMap<string, string>, SqlError.SqlError> =>
+  sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bots' LIMIT 1
+  `.pipe(
+    Effect.flatMap((exists) => {
+      if (exists.length === 0) return Effect.succeed(new Map<string, string>());
+      return sql<{ readonly bot_id: string; readonly name: string }>`
+        SELECT bot_id, name FROM bots
+      `.pipe(
+        Effect.map((rows) => {
+          const names = new Map<string, string>();
+          for (const row of rows) {
+            const botId = row.bot_id.trim();
+            const name = row.name.trim();
+            if (botId.length > 0 && name.length > 0) names.set(botId, name);
+          }
+          return names;
+        }),
+      );
+    }),
+  );
+
+const decorateMemberRows = <TMember extends BotGroupMemberRecord>(
+  members: ReadonlyArray<TMember>,
+  botNames: ReadonlyMap<string, string>,
+): ReadonlyArray<TMember> => {
+  if (members.length === 0) return members;
+  const labels = resolveBotGroupMemberLabels({
+    members: members.map((member) => ({
+      ...member,
+      // Policy input is the stored handle, never a previously resolved label.
+      handle: member.handle,
+    })),
+    bots: [...botNames].map(([botId, name]) => ({ botId, name })),
+  });
+  const byIdentity = new Map(labels.map((label) => [label.identity, label] as const));
+  return members.map((member) => {
+    const label = byIdentity.get(botGroupMemberIdentity(member));
+    if (label === undefined) return member;
+    return {
+      ...member,
+      handle: label.canonicalHandle,
+      aliases: label.aliases,
+      botName: label.botName,
+    };
+  });
+};
+
+const loadDecoratedMemberRows = Effect.fn("BotGroupService.loadDecoratedMemberRows")(function* (
+  sql: SqlClient.SqlClient,
+  groupId: string,
+  activeOnly: boolean,
+) {
+  const members = yield* loadMemberRows(sql, groupId, activeOnly);
+  const botNames = yield* loadBotLabelMap(sql);
+  return decorateMemberRows(members, botNames);
+});
+
+const enrichMessagesWithTurnSenders = (
+  messages: ReadonlyArray<BotGroupMessageRecord>,
+  turns: ReadonlyArray<BotGroupTurnRecord>,
+): ReadonlyArray<BotGroupMessageRecord> =>
+  messages.map((message) => {
+    if (message.senderKind !== "bot" || message.senderBotId === null) return message;
+    const senderBotId = message.senderBotId.trim();
+    const machines = new Set(
+      turns
+        .filter(
+          (turn) =>
+            turn.botId === senderBotId &&
+            turn.finishedAt !== null &&
+            turn.finishedAt === message.createdAt,
+        )
+        .map((turn) => turn.machineId),
+    );
+    if (machines.size !== 1) return message;
+    return { ...message, senderMachineId: [...machines][0] ?? null };
+  });
+
+const enrichMessageSendersWithSql = (
+  sql: SqlClient.SqlClient,
+  groupId: string,
+  threadKey: string,
+  messages: ReadonlyArray<BotGroupMessageRecord>,
+): Effect.Effect<ReadonlyArray<BotGroupMessageRecord>, SqlError.SqlError> =>
+  messages.some((message) => message.senderKind === "bot" && message.senderBotId !== null)
+    ? readTurnState(sql, groupId, threadKey).pipe(
+        Effect.map((state) => enrichMessagesWithTurnSenders(messages, state.turns)),
+      )
+    : Effect.succeed(messages);
+
 const rowToMessage = (row: MessageRow): BotGroupMessageRecord => ({
   id: row.message_id,
   groupId: row.group_id,
@@ -966,6 +1078,18 @@ const findThread = (
   sql<ThreadRow>`
     SELECT * FROM bot_group_threads
     WHERE group_id = ${groupId} AND thread_id = ${threadId}
+    LIMIT 1
+  `.pipe(Effect.map((rows) => (rows[0] === undefined ? undefined : rowToThread(rows[0]))));
+
+const findThreadByTitle = (
+  sql: SqlClient.SqlClient,
+  groupId: string,
+  title: string,
+): Effect.Effect<BotGroupThreadRecord | undefined, SqlError.SqlError> =>
+  sql<ThreadRow>`
+    SELECT * FROM bot_group_threads
+    WHERE group_id = ${groupId} AND title = ${title}
+    ORDER BY created_at ASC, thread_id ASC
     LIMIT 1
   `.pipe(Effect.map((rows) => (rows[0] === undefined ? undefined : rowToThread(rows[0]))));
 
@@ -1284,12 +1408,33 @@ const conflictDetail = (message: BotGroupMessageRecord): string =>
     `stored text ${JSON.stringify(message.text.slice(0, 80))}`,
   ].join(", ");
 
+const botGroupNamedMembers = (
+  members: ReadonlyArray<BotGroupMemberRecord>,
+): ReadonlyArray<BotGroupNamedMember> => {
+  const named: BotGroupNamedMember[] = [];
+  for (const member of members) {
+    const names = member.aliases?.length
+      ? member.aliases
+      : [member.handle, member.botId, member.mentionKey];
+    const seen = new Set<string>();
+    for (const raw of names) {
+      const name = raw.trim();
+      if (name.length === 0) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      named.push({ id: member.mentionKey, name });
+    }
+  }
+  return named;
+};
+
 const resolveUserMentions = (
   text: string,
   members: ReadonlyArray<BotGroupMemberRecord>,
   replyMode: BotGroupReplyMode,
 ): { readonly mentions: ReadonlyArray<string>; readonly mentionedAll: boolean } => {
-  const named = members.map((member) => ({ id: member.mentionKey, name: member.handle }));
+  const named = botGroupNamedMembers(members);
   const everyone = members.map((member) => member.mentionKey);
   const masked = text.replace(QUOTED_FILE_REFERENCES, blank).replace(UNADDRESSED_TEXT, blank);
   const mentions = botGroupMentions(masked, named, everyone);
@@ -1327,11 +1472,15 @@ const resolveBotMentions = (
   members: ReadonlyArray<BotGroupMemberRecord>,
   sender: BotGroupMemberRecord,
 ): ReadonlyArray<string> => {
-  const named = members.map((member) => ({ id: member.mentionKey, name: member.handle }));
+  const named = botGroupNamedMembers(members);
   const keys: string[] = [];
   for (const mention of botGroupReplyMentions(text, named, sender.mentionKey)) {
     const target = members.find((member) => member.mentionKey === mention.id);
-    if (target !== undefined && target.botId !== sender.botId && !keys.includes(mention.id)) {
+    if (
+      target !== undefined &&
+      target.mentionKey !== sender.mentionKey &&
+      !keys.includes(mention.id)
+    ) {
       keys.push(mention.id);
     }
   }
@@ -1413,7 +1562,7 @@ export interface PostMemberRoomResult {
 export interface BotGroupServiceShape {
   readonly createGroup: (
     input: CreateBotGroupInput,
-  ) => Effect.Effect<BotGroupRecord, BotGroupServiceError>;
+  ) => Effect.Effect<CreateBotGroupResult, BotGroupServiceError>;
   readonly updateGroup: (
     groupId: string,
     patch: UpdateBotGroupPatch,
@@ -1550,6 +1699,59 @@ export const layerWithOptions = (
       // One group-turn driver at a time inside this process.
       const driveLock = yield* Semaphore.make(1);
 
+      const resolveBotGroupThreadTitle = (
+        rawTitle: string,
+      ): Effect.Effect<string, BotGroupInvalidInputError> => {
+        const title = cutBotGroupThreadTitle(rawTitle);
+        return title.length === 0
+          ? Effect.fail(
+              new BotGroupInvalidInputError({
+                field: "title",
+                detail: "Thread title must not be empty.",
+              }),
+            )
+          : Effect.succeed(title);
+      };
+
+      const resolveBotGroupThreadId = (
+        rawId: string | undefined,
+      ): Effect.Effect<string, BotGroupInvalidInputError> => {
+        const threadId = (rawId ?? NodeCrypto.randomUUID()).trim();
+        return threadId.length === 0
+          ? Effect.fail(
+              new BotGroupInvalidInputError({
+                field: "threadId",
+                detail: "Thread id must not be empty.",
+              }),
+            )
+          : Effect.succeed(threadId);
+      };
+
+      const insertThreadWithSql = Effect.fn("BotGroupService.insertThreadWithSql")(function* (
+        sql: SqlClient.SqlClient,
+        input: NewBotGroupThreadInput,
+      ) {
+        const title = yield* resolveBotGroupThreadTitle(input.title);
+        const threadId = yield* resolveBotGroupThreadId(input.id);
+        yield* requireGroup(sql, input.groupId);
+        const existing = yield* findThread(sql, input.groupId, threadId);
+        if (existing !== undefined) return existing;
+        const nowIso = yield* currentIso;
+        const rows = yield* sql<ThreadRow>`
+          INSERT INTO bot_group_threads (
+            group_id, thread_id, title, created_at, updated_at
+          ) VALUES (
+            ${input.groupId}, ${threadId}, ${title}, ${nowIso}, ${nowIso}
+          )
+          RETURNING *
+        `;
+        const row = rows[0];
+        if (row === undefined) {
+          return yield* Effect.die(new Error("Bot group thread insert returned no row."));
+        }
+        return rowToThread(row);
+      });
+
       const createGroup = Effect.fn("BotGroupService.createGroup")(function* (
         input: CreateBotGroupInput,
       ) {
@@ -1577,16 +1779,26 @@ export const layerWithOptions = (
             `;
             const existing = existingRows[0];
             if (existing !== undefined) {
-              for (const member of input.members ?? []) {
-                const upserted = yield* upsertMemberRow(sql, groupId, member, nowIso);
-                yield* setGroupMemberChatsActiveWithSql(sql, {
-                  groupId,
-                  machineId: upserted.machineId,
-                  botId: upserted.botId,
-                  active: true,
-                });
+              if (input.initialTopicTitle === undefined) {
+                for (const member of input.members ?? []) {
+                  const upserted = yield* upsertMemberRow(sql, groupId, member, nowIso);
+                  yield* setGroupMemberChatsActiveWithSql(sql, {
+                    groupId,
+                    machineId: upserted.machineId,
+                    botId: upserted.botId,
+                    active: true,
+                  });
+                }
+                return rowToGroup(existing);
               }
-              return rowToGroup(existing);
+              // A retry replays the initial topic it already created; never backfill or mutate
+              // an existing legacy or empty room that has no matching topic.
+              const title = yield* resolveBotGroupThreadTitle(input.initialTopicTitle);
+              const existingThread = yield* findThreadByTitle(sql, groupId, title);
+              return {
+                ...rowToGroup(existing),
+                ...(existingThread === undefined ? {} : { initialThread: existingThread }),
+              };
             }
             const inserted = yield* sql<GroupRow>`
               INSERT INTO bot_groups (
@@ -1609,6 +1821,13 @@ export const layerWithOptions = (
                 botId: upserted.botId,
                 active: true,
               });
+            }
+            if (input.initialTopicTitle !== undefined) {
+              const initialThread = yield* insertThreadWithSql(sql, {
+                groupId,
+                title: input.initialTopicTitle,
+              });
+              return { ...rowToGroup(row), initialThread };
             }
             return rowToGroup(row);
           }),
@@ -1798,7 +2017,12 @@ export const layerWithOptions = (
               botId: member.botId,
               active: true,
             });
-            return member;
+            const decorated = yield* loadDecoratedMemberRows(sql, input.groupId, false);
+            return (
+              decorated.find(
+                (candidate) => botGroupMemberIdentity(candidate) === botGroupMemberIdentity(member),
+              ) ?? member
+            );
           }),
         );
       });
@@ -1861,7 +2085,16 @@ export const layerWithOptions = (
               botId: input.botId,
               active: false,
             });
-            return { member: rowToMember(row), wasActive };
+            const rawMember = rowToMember(row);
+            const decorated = yield* loadDecoratedMemberRows(sql, input.groupId, false);
+            return {
+              member:
+                decorated.find(
+                  (candidate) =>
+                    botGroupMemberIdentity(candidate) === botGroupMemberIdentity(rawMember),
+                ) ?? rawMember,
+              wasActive,
+            };
           }),
         );
       });
@@ -1877,7 +2110,7 @@ export const layerWithOptions = (
         return yield* tx(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
-            return yield* loadMemberRows(sql, groupId, false);
+            return yield* loadDecoratedMemberRows(sql, groupId, false);
           }),
         );
       });
@@ -1885,40 +2118,10 @@ export const layerWithOptions = (
       const newThread = Effect.fn("BotGroupService.newThread")(function* (
         input: NewBotGroupThreadInput,
       ) {
-        const title = cutBotGroupThreadTitle(input.title);
-        if (title.length === 0) {
-          return yield* new BotGroupInvalidInputError({
-            field: "title",
-            detail: "Thread title must not be empty.",
-          });
-        }
-        const threadId = (input.id ?? NodeCrypto.randomUUID()).trim();
-        if (threadId.length === 0) {
-          return yield* new BotGroupInvalidInputError({
-            field: "threadId",
-            detail: "Thread id must not be empty.",
-          });
-        }
         return yield* tx(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
-            yield* requireGroup(sql, input.groupId);
-            const existing = yield* findThread(sql, input.groupId, threadId);
-            if (existing !== undefined) return existing;
-            const nowIso = yield* currentIso;
-            const rows = yield* sql<ThreadRow>`
-              INSERT INTO bot_group_threads (
-                group_id, thread_id, title, created_at, updated_at
-              ) VALUES (
-                ${input.groupId}, ${threadId}, ${title}, ${nowIso}, ${nowIso}
-              )
-              RETURNING *
-            `;
-            const row = rows[0];
-            if (row === undefined) {
-              return yield* Effect.die(new Error("Bot group thread insert returned no row."));
-            }
-            return rowToThread(row);
+            return yield* insertThreadWithSql(sql, input);
           }),
         );
       });
@@ -2125,7 +2328,14 @@ export const layerWithOptions = (
             LIMIT ${limit + 1}
           `;
           const hasMore = rows.length > limit;
-          return pageResult((hasMore ? rows.slice(0, limit) : rows).map(rowToMessage), hasMore);
+          const mapped = (hasMore ? rows.slice(0, limit) : rows).map(rowToMessage);
+          const enriched = yield* enrichMessageSendersWithSql(
+            sql,
+            input.groupId,
+            threadKey,
+            mapped,
+          );
+          return pageResult(enriched, hasMore);
         }
         const rows =
           input.beforeSequence === undefined
@@ -2145,7 +2355,9 @@ export const layerWithOptions = (
               `;
         const hasMore = rows.length > limit;
         const newest = hasMore ? rows.slice(0, limit) : rows;
-        return pageResult(newest.map(rowToMessage).reverse(), hasMore);
+        const mapped = newest.map(rowToMessage);
+        const enriched = yield* enrichMessageSendersWithSql(sql, input.groupId, threadKey, mapped);
+        return pageResult([...enriched].reverse(), hasMore);
       });
 
       const listMessagesPage = Effect.fn("BotGroupService.listMessagesPage")(function* (
@@ -2178,7 +2390,8 @@ export const layerWithOptions = (
               WHERE group_id = ${groupId} AND thread_id = ${threadKey}
               ORDER BY sequence ASC, message_id ASC
             `;
-            return rows.map(rowToMessage);
+            const messages = rows.map(rowToMessage);
+            return yield* enrichMessageSendersWithSql(sql, groupId, threadKey, messages);
           }),
         );
       });
@@ -2238,7 +2451,7 @@ export const layerWithOptions = (
           }
           return routeResultFromMessage(stored, true);
         }
-        const members = yield* loadMemberRows(sql, input.groupId, true);
+        const members = yield* loadDecoratedMemberRows(sql, input.groupId, true);
         let senderMember: BotGroupMemberRecord | undefined;
         if (input.senderKind === "bot") {
           const senderBotId = (input.senderBotId ?? "").trim();
@@ -2354,7 +2567,9 @@ export const layerWithOptions = (
           readonly maxTopics: number;
         },
       ) {
-        const activeMembers = yield* loadMemberRows(sql, group.id, true);
+        const activeMembers = yield* loadDecoratedMemberRows(sql, group.id, true);
+        const resolvedSelf =
+          activeMembers.find((member) => member.mentionKey === self.mentionKey) ?? self;
         const memberRows = activeMembers.slice(0, limits.maxMembers + 1);
         const membersTruncated = memberRows.length > limits.maxMembers;
         const members = memberRows
@@ -2371,7 +2586,7 @@ export const layerWithOptions = (
         return {
           group,
           hostMachineId: input.hostMachineId,
-          self: toRoomMemberSummary(self, input),
+          self: toRoomMemberSummary(resolvedSelf, input),
           members,
           membersTruncated,
           topics,
@@ -2384,12 +2599,11 @@ export const layerWithOptions = (
         groupId: string,
         input: BotGroupMemberMatchInput,
       ) {
-        const rows = yield* sql<MemberRow>`
-          SELECT * FROM bot_group_members
-          WHERE group_id = ${groupId} AND bot_id = ${input.botId}
-          ORDER BY joined_at ASC, machine_id ASC, bot_id ASC
-        `;
-        const member = pickActiveMemberRow(rows.map(rowToMember), input);
+        const rows = yield* loadDecoratedMemberRows(sql, groupId, true);
+        const member = pickActiveMemberRow(
+          rows.filter((candidate) => candidate.botId === input.botId),
+          input,
+        );
         if (member === undefined) {
           return yield* new BotGroupMemberLeftError({ groupId, botId: input.botId });
         }
@@ -2432,6 +2646,7 @@ export const layerWithOptions = (
         return yield* tx(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
+            const botNames = yield* loadBotLabelMap(sql);
             const memberRows = yield* sql<MemberRow>`
               SELECT * FROM bot_group_members
               WHERE bot_id = ${input.botId} AND active = 1
@@ -2443,6 +2658,9 @@ export const layerWithOptions = (
               const list = rowsByGroup.get(member.groupId) ?? [];
               list.push(member);
               rowsByGroup.set(member.groupId, list);
+            }
+            for (const [groupId, rows] of rowsByGroup) {
+              rowsByGroup.set(groupId, [...decorateMemberRows(rows, botNames)]);
             }
             const matched: Array<{
               readonly groupId: string;
@@ -2714,9 +2932,11 @@ export const layerWithOptions = (
               return { ok: false as const, error: "stale_turn_generation" as const };
             }
             const nowIso = yield* currentIso;
-            const members = yield* loadMemberRows(sql, input.groupId, true);
+            const members = yield* loadDecoratedMemberRows(sql, input.groupId, true);
+            const senderMember =
+              members.find((member) => member.mentionKey === sender.mentionKey) ?? sender;
             const messageDepth = activeTurn.hopDepth;
-            const mentions = resolveBotMentions(input.text, members, sender);
+            const mentions = resolveBotMentions(input.text, members, senderMember);
             let targets: ReadonlyArray<string> = [];
             let loopStopped = false;
             if (messageDepth >= maxBotHopDepth) {
@@ -2934,12 +3154,15 @@ export const layerWithOptions = (
               const sql = yield* SqlClient.SqlClient;
               const group = yield* requireGroup(sql, candidate.groupId);
               const state = yield* readTurnState(sql, candidate.groupId, candidate.threadKey);
-              const members = yield* loadMemberRows(sql, candidate.groupId, true);
-              const messages = yield* readRecentGroupMessages(
-                sql,
-                candidate.groupId,
-                candidate.threadKey,
-                RECENT_GROUP_TURN_MESSAGES,
+              const members = yield* loadDecoratedMemberRows(sql, candidate.groupId, true);
+              const messages = enrichMessagesWithTurnSenders(
+                yield* readRecentGroupMessages(
+                  sql,
+                  candidate.groupId,
+                  candidate.threadKey,
+                  RECENT_GROUP_TURN_MESSAGES,
+                ),
+                state.turns,
               );
               const thread =
                 candidate.threadKey === ""

@@ -12,6 +12,7 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { PeerLinkError } from "@t3tools/contracts/peerLink";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ServerProvider } from "@t3tools/contracts/server";
@@ -48,6 +49,7 @@ import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
+import * as BotSwitchPeerHttp from "../sync/BotSwitchPeerHttp.ts";
 import * as BotChatHistoryMirror from "./BotChatHistoryMirror.ts";
 import * as BotConversationService from "./BotConversationService.ts";
 import * as BotRuntimeLayer from "./BotRuntimeLayer.ts";
@@ -58,6 +60,7 @@ import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistryMock from "../../provider/testUtils/providerRegistryMock.ts";
 import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
@@ -188,11 +191,14 @@ const scriptedConversationLayer = (
     readonly deleted: Array<string>;
     /** `<runtimeMode>/<interactionMode>` per launch, when a test checks them. */
     readonly modes?: Array<string> | undefined;
+    readonly selections?: Array<ModelSelection | undefined> | undefined;
     readonly onLaunch: (commandId: string) => Effect.Effect<ThreadId>;
   },
   options: {
     readonly environmentId?: EnvironmentId | undefined;
     readonly peerLinks?: Pick<PeerLinks.PeerLinks["Service"], "resolve"> | undefined;
+    readonly provider?: typeof provider | undefined;
+    readonly settings?: Parameters<typeof ServerSettings.layerTest>[0] | undefined;
   } = {},
 ) => {
   const database = BotDatabase.layerBotDatabase(stateDir, BotSchema.BOT_FULL_MIGRATIONS).pipe(
@@ -209,6 +215,7 @@ const scriptedConversationLayer = (
         Effect.gen(function* () {
           script.launched.push(String(input.commandId));
           script.modes?.push(`${input.runtimeMode}/${input.interactionMode}`);
+          script.selections?.push(input.modelSelection);
           const threadId = yield* script.onLaunch(String(input.commandId));
           return { threadId, projection: {} as never, resumed: false };
         }),
@@ -269,7 +276,7 @@ const scriptedConversationLayer = (
     Layer.provideMerge(launchLayer),
     Layer.provideMerge(foldersLayer),
     Layer.provideMerge(threadManagementLayer),
-    Layer.provideMerge(ProviderRegistryMock.layer([provider])),
+    Layer.provideMerge(ProviderRegistryMock.layer([options.provider ?? provider])),
     Layer.provideMerge(
       Layer.succeed(
         ServerEnvironment.ServerEnvironment,
@@ -282,6 +289,7 @@ const scriptedConversationLayer = (
     Layer.provideMerge(
       Layer.succeed(PeerLinks.PeerLinks, peerLinks as unknown as PeerLinks.PeerLinks["Service"]),
     ),
+    Layer.provideMerge(ServerSettings.layerTest(options.settings ?? {})),
   );
 };
 
@@ -295,6 +303,10 @@ const cleanupStateDir = (stateDir: string) =>
 const makeScriptedModelLayer = (
   stateDir: string,
   turns: Array<McpToolkitSupport.ScriptedStartedTurn>,
+  options: {
+    readonly provider?: typeof provider | undefined;
+    readonly defaultModelSelection?: ModelSelection | null | undefined;
+  } = {},
 ) => {
   const adapter = McpToolkitSupport.makeScriptedProviderAdapter({
     instanceId: providerInstanceId,
@@ -314,12 +326,15 @@ const makeScriptedModelLayer = (
       serverVersion: "0.0.0",
       capabilities: { repositoryIdentity: false },
     },
-    providerRegistry: ProviderRegistryMock.layer([provider]),
+    providerRegistry: ProviderRegistryMock.layer([options.provider ?? provider]),
     adapterRegistry: ProviderAdapterRegistry.layerSingle(adapter),
     settings: {
       providerInstances: {
         [providerInstanceId]: { driver: "codex", enabled: true, config: {} },
       },
+      ...(options.defaultModelSelection === undefined
+        ? {}
+        : { defaultModelSelection: options.defaultModelSelection }),
     },
   });
   const runtime = BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
@@ -338,12 +353,16 @@ type ScriptedModelServices = Layer.Success<ReturnType<typeof makeScriptedModelLa
 const withScriptedModelRuntime = <A, E>(
   turns: Array<McpToolkitSupport.ScriptedStartedTurn>,
   use: Effect.Effect<A, E, ScriptedModelServices>,
+  options: {
+    readonly provider?: typeof provider | undefined;
+    readonly defaultModelSelection?: ModelSelection | null | undefined;
+  } = {},
 ): Effect.Effect<A, E | PlatformError.PlatformError> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-scripted-model-" });
-    const layer = makeScriptedModelLayer(stateDir, turns);
+    const layer = makeScriptedModelLayer(stateDir, turns, options);
     return yield* use.pipe(
       Effect.provide(layer),
       Effect.ensuring(cleanupStateDir(stateDir)),
@@ -483,12 +502,15 @@ const withScriptedConversation = <A, E>(
     readonly launched: Array<string>;
     readonly deleted: Array<string>;
     readonly modes?: Array<string> | undefined;
+    readonly selections?: Array<ModelSelection | undefined> | undefined;
     readonly onLaunch: (commandId: string) => Effect.Effect<ThreadId>;
   },
   use: (stateDir: string) => Effect.Effect<A, E, ScriptedConversationServices>,
   options: {
     readonly environmentId?: EnvironmentId | undefined;
     readonly peerLinks?: Pick<PeerLinks.PeerLinks["Service"], "resolve"> | undefined;
+    readonly provider?: typeof provider | undefined;
+    readonly settings?: Parameters<typeof ServerSettings.layerTest>[0] | undefined;
   } = {},
 ): Effect.Effect<A, E | PlatformError.PlatformError> =>
   Effect.gen(function* () {
@@ -5165,6 +5187,836 @@ it.live(
         assert.notInclude(secondPrompt, "You are Managed Context Bot");
         assert.notInclude(secondPrompt, "Active provider task");
       }),
+    );
+  },
+);
+
+it.live(
+  "resolves Bot model defaults: explicit choice, Bot preference, legacy Home hint, explicit null, and deliberate chat override",
+  () => {
+    const launched: Array<string> = [];
+    const deleted: Array<string> = [];
+    const selections: Array<ModelSelection | undefined> = [];
+    return withScriptedConversation(
+      {
+        launched,
+        deleted,
+        selections,
+        onLaunch: () => Effect.succeed(ThreadId.make(`thread:model-resolver-${launched.length}`)),
+      },
+      () =>
+        Effect.gen(function* () {
+          const conversation = yield* BotConversationService.BotConversationService;
+          const repository = yield* BotRepository.BotRepository;
+          const database = yield* BotDatabase.BotDatabase;
+          const selection = (model: string): ModelSelection => ({
+            instanceId: providerInstanceId,
+            model,
+          });
+          const explicit = selection("model-explicit");
+
+          const created = yield* conversation.createBot({
+            name: "Model Defaults Bot",
+            modelSelection: explicit,
+          });
+          const botId = created.bot.botId;
+          assert.deepStrictEqual(selections[0], explicit);
+          assert.deepStrictEqual(created.bot.modelPreferences, {
+            botDefaultModelSelection: explicit,
+          });
+
+          const saved = selection("model-saved");
+          yield* repository.updateBot({
+            botId,
+            modelPreferences: { botDefaultModelSelection: saved },
+          });
+          const savedReset = yield* conversation.resetHomeChat({ botId });
+          assert.deepStrictEqual(selections.at(-1), saved);
+          assert.equal("modelSelection" in savedReset.homeChat.chat.metadata, false);
+          assert.equal("modelSelectionExplicit" in savedReset.homeChat.chat.metadata, false);
+
+          const override = selection("model-chat-override");
+          const overrideReset = yield* conversation.resetHomeChat({
+            botId,
+            metadata: { modelSelection: override },
+          });
+          assert.deepStrictEqual(selections.at(-1), override);
+          assert.deepStrictEqual(overrideReset.homeChat.chat.metadata.modelSelection, override);
+          assert.equal(overrideReset.homeChat.chat.metadata.modelSelectionExplicit, true);
+          const later = selection("model-later-default");
+          yield* repository.updateBot({
+            botId,
+            modelPreferences: { botDefaultModelSelection: later },
+          });
+          const resolvedOverride = yield* conversation.resolveChatModelSelection({
+            botId,
+            chatId: overrideReset.homeChat.chat.chatId,
+          });
+          assert.deepStrictEqual(resolvedOverride.modelSelection, override);
+          assert.equal(resolvedOverride.source, "explicit");
+
+          const legacy = yield* repository.createBot({ name: "Legacy Model Bot" });
+          const legacySelection = selection("model-legacy-home");
+          const legacyHome = (yield* repository.listChats(legacy.botId, { kind: "home" }))[0]!;
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+              UPDATE chats
+              SET metadata_json = ${JSON.stringify({ modelSelection: legacySelection })}
+              WHERE chat_id = ${legacyHome.chatId}
+            `,
+            ),
+          );
+          yield* conversation.ensureChatReady(legacy.botId, legacyHome.chatId);
+          assert.deepStrictEqual(selections.at(-1), legacySelection);
+          const legacyView = yield* conversation.describeBotModelDefaults(legacy);
+          assert.deepStrictEqual(legacyView.botDefaultModelSelection, legacySelection);
+
+          const legacyUpdated = selection("model-legacy-updated");
+          yield* repository.updateBot({
+            botId: legacy.botId,
+            modelPreferences: { botDefaultModelSelection: legacyUpdated },
+          });
+          yield* conversation.resetHomeChat({ botId: legacy.botId });
+          assert.deepStrictEqual(selections.at(-1), legacyUpdated);
+
+          yield* repository.updateBot({
+            botId: legacy.botId,
+            modelPreferences: { botDefaultModelSelection: null },
+          });
+          const resetExplicitDefault = yield* conversation.resetHomeChat({ botId: legacy.botId });
+          assert.equal("modelSelection" in resetExplicitDefault.homeChat.chat.metadata, false);
+          assert.deepStrictEqual(selections.at(-1), {
+            instanceId: providerInstanceId,
+            model: providerModel,
+          });
+          assert.deepStrictEqual(
+            (yield* conversation.resolveChatModelSelection({
+              botId: legacy.botId,
+              chatId: resetExplicitDefault.homeChat.chat.chatId,
+            })).modelSelection,
+            { instanceId: providerInstanceId, model: providerModel },
+          );
+          assert.deepStrictEqual(
+            (yield* conversation.describeBotModelDefaults(yield* repository.getBot(legacy.botId)))
+              .botDefaultModelSelection,
+            null,
+          );
+        }),
+    );
+  },
+);
+
+it.live(
+  "Home coordinator confirmation resolves live Bot model defaults per chat and refuses stale authority",
+  () => {
+    const launched: Array<string> = [];
+    const deleted: Array<string> = [];
+    return withScriptedConversation(
+      {
+        launched,
+        deleted,
+        onLaunch: () => Effect.succeed(ThreadId.make(`thread:confirm-model-${launched.length}`)),
+      },
+      () =>
+        Effect.gen(function* () {
+          const conversation = yield* BotConversationService.BotConversationService;
+          const repository = yield* BotRepository.BotRepository;
+          const database = yield* BotDatabase.BotDatabase;
+          const selection = (model: string): ModelSelection => ({
+            instanceId: providerInstanceId,
+            model,
+          });
+          const initial = selection("confirm-model-a");
+          const created = yield* conversation.createBot({
+            name: "Confirm Live Model Bot",
+            modelSelection: initial,
+          });
+          const botId = created.bot.botId;
+          const chatId = created.homeChat.chat.chatId;
+          const nowIso = "2026-01-01T00:00:00.000Z";
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* sql`
+                  INSERT INTO bot_coordinator_state (
+                    bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                    active_switch_id, home_machine_id
+                  ) VALUES (
+                    ${botId}, 'machine-B', 2, 'active', NULL, ${nowIso},
+                    'switch-confirm-model', 'machine-H'
+                  )
+                `;
+                yield* sql`
+                  INSERT INTO bot_switch_log (
+                    switch_id, bot_id, from_machine_id, to_machine_id, expected_epoch, new_epoch,
+                    source_offline, status, in_flight_json, created_at, updated_at
+                  ) VALUES (
+                    'switch-confirm-model', ${botId}, 'machine-H', 'machine-B', 1, 2,
+                    0, 'ready', '[]', ${nowIso}, ${nowIso}
+                  )
+                `;
+              }),
+            ),
+          );
+          const confirm = BotSwitchPeerHttp.makeConfirmHomeCoordinator(
+            database,
+            "machine-H",
+            undefined,
+            conversation,
+          );
+          const request = (overrides: Record<string, unknown> = {}) => ({
+            machineId: "machine-B",
+            botId,
+            switchId: "switch-confirm-model",
+            expectedEpoch: 2,
+            chatId,
+            ...overrides,
+          });
+
+          const first = yield* confirm(request());
+          assert.deepStrictEqual(first.resolvedModelSelection?.modelSelection, initial);
+          assert.equal(first.resolvedModelSelection?.source, "bot_preference");
+          assert.equal(first.resolvedModelSelection?.inherited, true);
+
+          const edited = selection("confirm-model-b");
+          yield* repository.updateBot({
+            botId,
+            modelPreferences: { botDefaultModelSelection: edited },
+          });
+          const live = yield* confirm(request());
+          assert.deepStrictEqual(live.resolvedModelSelection?.modelSelection, edited);
+
+          const override = selection("confirm-model-override");
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                UPDATE chats
+                SET metadata_json = ${JSON.stringify({
+                  modelSelection: override,
+                  modelSelectionExplicit: true,
+                })}
+                WHERE chat_id = ${chatId}
+              `,
+            ),
+          );
+          const explicit = yield* confirm(request());
+          assert.deepStrictEqual(explicit.resolvedModelSelection?.modelSelection, override);
+          assert.equal(explicit.resolvedModelSelection?.source, "explicit");
+          assert.equal(explicit.resolvedModelSelection?.inherited, false);
+
+          const stale = yield* confirm(request({ expectedEpoch: 1 })).pipe(Effect.flip);
+          assert.equal(stale.code, "coordinator_not_active");
+          const wrongSwitch = yield* confirm(request({ switchId: "switch-other" })).pipe(
+            Effect.flip,
+          );
+          assert.equal(wrongSwitch.code, "coordinator_not_active");
+          const wrongMachine = yield* confirm(request({ machineId: "machine-C" })).pipe(
+            Effect.flip,
+          );
+          assert.equal(wrongMachine.code, "coordinator_not_active");
+        }),
+    );
+  },
+);
+
+it.live(
+  "explicit null Bot default resolves the configured server default even after the provider snapshot default changes",
+  () => {
+    const launched: Array<string> = [];
+    const deleted: Array<string> = [];
+    const selections: Array<ModelSelection | undefined> = [];
+    const selection = (model: string): ModelSelection => ({
+      instanceId: providerInstanceId,
+      model,
+    });
+    const configured = selection("configured-server-default");
+    const providerDefaultB = {
+      ...provider.models[0]!,
+      slug: "provider-default-b",
+      name: "Provider Default B",
+      isDefault: true,
+    };
+    const providerDefaultC = {
+      ...provider.models[0]!,
+      slug: "provider-default-c",
+      name: "Provider Default C",
+      isDefault: false,
+    };
+    const providerDefaultCSelection = selection("provider-default-c");
+    const mutableProvider = {
+      ...provider,
+      models: [providerDefaultB, providerDefaultC],
+    } as unknown as typeof provider;
+    const unavailable = selection("explicit-unavailable-model");
+    return withScriptedConversation(
+      {
+        launched,
+        deleted,
+        selections,
+        onLaunch: () => Effect.succeed(ThreadId.make(`thread:server-default-${launched.length}`)),
+      },
+      () =>
+        Effect.gen(function* () {
+          const conversation = yield* BotConversationService.BotConversationService;
+          const repository = yield* BotRepository.BotRepository;
+          const settings = yield* ServerSettings.ServerSettingsService;
+
+          const created = yield* conversation.createBot({ name: "Configured Default Bot" });
+          const botId = created.bot.botId;
+          const chatId = created.homeChat.chat.chatId;
+          assert.deepStrictEqual(selections[0], configured);
+
+          yield* repository.updateBot({
+            botId,
+            modelPreferences: { botDefaultModelSelection: null },
+          });
+          const cleared = yield* conversation.resolveChatModelSelection({ botId, chatId });
+          assert.deepStrictEqual(cleared.modelSelection, configured);
+          assert.equal(cleared.source, "environment");
+
+          // Running C changes the provider snapshot's default, but not the configured server default.
+          yield* repository.updateBot({
+            botId,
+            modelPreferences: { botDefaultModelSelection: providerDefaultCSelection },
+          });
+          const explicitC = yield* conversation.resolveChatModelSelection({ botId, chatId });
+          assert.deepStrictEqual(explicitC.modelSelection, providerDefaultCSelection);
+          assert.equal(explicitC.source, "bot_preference");
+          (providerDefaultB as { isDefault?: boolean }).isDefault = false;
+          (providerDefaultC as { isDefault?: boolean }).isDefault = true;
+
+          yield* repository.updateBot({
+            botId,
+            modelPreferences: { botDefaultModelSelection: null },
+          });
+          const backToServerDefault = yield* conversation.resolveChatModelSelection({
+            botId,
+            chatId,
+          });
+          assert.deepStrictEqual(backToServerDefault.modelSelection, configured);
+
+          // Only a genuinely absent server configuration falls through to the provider default.
+          yield* settings.updateSettings({ defaultModelSelection: null });
+          const providerFallback = yield* conversation.resolveChatModelSelection({ botId, chatId });
+          assert.deepStrictEqual(providerFallback.modelSelection, providerDefaultCSelection);
+
+          // An explicit but unavailable choice is never silently replaced with the default.
+          yield* repository.updateBot({
+            botId,
+            modelPreferences: { botDefaultModelSelection: unavailable },
+          });
+          const explicitUnavailable = yield* conversation.resolveChatModelSelection({
+            botId,
+            chatId,
+          });
+          assert.deepStrictEqual(explicitUnavailable.modelSelection, unavailable);
+          assert.equal(explicitUnavailable.source, "bot_preference");
+        }),
+      { provider: mutableProvider, settings: { defaultModelSelection: configured } },
+    );
+  },
+);
+
+const multiModelProvider = {
+  ...provider,
+  models: ["model-a", "model-b", "model-c", "model-d", "model-e"].map((slug, index) => ({
+    ...provider.models[0]!,
+    slug,
+    name: `Model ${slug}`,
+    ...(index === 0 ? { isDefault: true } : {}),
+  })),
+} as unknown as typeof provider;
+
+it.live(
+  "owner composer sends resolve edited Bot conversation defaults and preserve explicit conversation picks",
+  () => {
+    const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+    return withScriptedModelRuntime(
+      turns,
+      Effect.gen(function* () {
+        const conversation = yield* BotConversationService.BotConversationService;
+        const repository = yield* BotRepository.BotRepository;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const selection = (model: string): ModelSelection => ({
+          instanceId: providerInstanceId,
+          model,
+        });
+        const modelA = selection("model-a");
+        const modelB = selection("model-b");
+        const modelC = selection("model-c");
+        const modelD = selection("model-d");
+        const modelE = selection("model-e");
+
+        const created = yield* conversation.createBot({
+          name: "Composer Model Bot",
+          modelSelection: modelA,
+        });
+        const botId = created.bot.botId;
+        const homeChatId = created.homeChat.chat.chatId;
+        const homeThreadId = created.homeChat.threadId;
+        assert.isNotNull(homeThreadId);
+        if (homeThreadId === null) return;
+
+        const dispatchOwner = (
+          suffix: string,
+          extras: {
+            readonly creationSource?: "web" | "mobile";
+            readonly modelSelection?: ModelSelection;
+          } = {},
+        ) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`composer-model-${suffix}`),
+            threadId: homeThreadId,
+            messageId: MessageId.make(`composer-model-message-${suffix}`),
+            text: `composer turn ${suffix}`,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: extras.creationSource ?? "web",
+            ...(extras.modelSelection === undefined
+              ? {}
+              : { modelSelection: extras.modelSelection }),
+          });
+
+        yield* repository.updateBot({
+          botId,
+          modelPreferences: { botDefaultModelSelection: modelB },
+        });
+        yield* dispatchOwner("web-default");
+        yield* worker.drain();
+        assert.lengthOf(turns, 1);
+        assert.deepStrictEqual(turns[0]!.turn.modelSelection, modelB);
+        yield* finishScriptedTurn(turns[0]!, homeThreadId);
+
+        yield* repository.updateBot({
+          botId,
+          modelPreferences: { botDefaultModelSelection: modelC },
+        });
+        yield* dispatchOwner("mobile-default", { creationSource: "mobile" });
+        yield* worker.drain();
+        assert.lengthOf(turns, 2);
+        assert.deepStrictEqual(turns[1]!.turn.modelSelection, modelC);
+        yield* finishScriptedTurn(turns[1]!, homeThreadId);
+
+        yield* dispatchOwner("explicit-override", { modelSelection: modelE });
+        yield* worker.drain();
+        assert.lengthOf(turns, 3);
+        assert.deepStrictEqual(turns[2]!.turn.modelSelection, modelE);
+        yield* finishScriptedTurn(turns[2]!, homeThreadId);
+        const chatView = yield* conversation.getChatView(homeChatId);
+        assert.deepStrictEqual(chatView.chat.metadata.modelSelection, modelE);
+        assert.equal(chatView.chat.metadata.modelSelectionExplicit, true);
+
+        yield* dispatchOwner("after-explicit");
+        yield* worker.drain();
+        assert.lengthOf(turns, 4);
+        assert.deepStrictEqual(turns[3]!.turn.modelSelection, modelE);
+        yield* finishScriptedTurn(turns[3]!, homeThreadId);
+
+        yield* orchestrator.dispatch({
+          type: "thread.model-selection.set",
+          commandId: CommandId.make("composer-model-picker"),
+          threadId: homeThreadId,
+          modelSelection: modelD,
+        });
+        yield* dispatchOwner("after-picker");
+        yield* worker.drain();
+        assert.lengthOf(turns, 5);
+        assert.deepStrictEqual(turns[4]!.turn.modelSelection, modelD);
+        yield* finishScriptedTurn(turns[4]!, homeThreadId);
+
+        // An ordinary thread keeps its own native selection and never reads Bot defaults.
+        const homeProjection = yield* orchestrator.getThreadProjection(homeThreadId);
+        const ordinaryThreadId = ThreadId.make("thread:ordinary-model-selection");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("ordinary-model-create"),
+          threadId: ordinaryThreadId,
+          projectId: homeProjection.thread.projectId,
+          title: "Ordinary model thread",
+          modelSelection: modelA,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("ordinary-model-send"),
+          threadId: ordinaryThreadId,
+          messageId: MessageId.make("ordinary-model-message"),
+          text: "ordinary owner send",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        assert.lengthOf(turns, 6);
+        assert.deepStrictEqual(turns[5]!.turn.modelSelection, modelA);
+        yield* finishScriptedTurn(turns[5]!, ordinaryThreadId);
+      }),
+      { provider: multiModelProvider },
+    );
+  },
+);
+
+it.live(
+  "an inherited owner send queues behind an active Bot run without changing the active run model",
+  () => {
+    const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+    return withScriptedModelRuntime(
+      turns,
+      Effect.gen(function* () {
+        const conversation = yield* BotConversationService.BotConversationService;
+        const repository = yield* BotRepository.BotRepository;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const selection = (model: string): ModelSelection => ({
+          instanceId: providerInstanceId,
+          model,
+        });
+        const modelA = selection("model-a");
+        const modelB = selection("model-b");
+        const created = yield* conversation.createBot({
+          name: "Active Composer Model Bot",
+          modelSelection: modelA,
+        });
+        const botId = created.bot.botId;
+        const homeThreadId = created.homeChat.threadId;
+        assert.isNotNull(homeThreadId);
+        if (homeThreadId === null) return;
+
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("active-model-first"),
+          threadId: homeThreadId,
+          messageId: MessageId.make("active-model-first-message"),
+          text: "active first turn",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        assert.lengthOf(turns, 1);
+        assert.deepStrictEqual(turns[0]!.turn.modelSelection, modelA);
+        const firstRun = (yield* orchestrator.getThreadProjection(homeThreadId)).runs.find(
+          (run) => run.status === "running",
+        );
+        assert.isDefined(firstRun);
+        if (firstRun === undefined) return;
+
+        yield* repository.updateBot({
+          botId,
+          modelPreferences: { botDefaultModelSelection: modelB },
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("active-model-second"),
+          threadId: homeThreadId,
+          messageId: MessageId.make("active-model-second-message"),
+          text: "queued second turn",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "mobile",
+        });
+        const projection = yield* orchestrator.getThreadProjection(homeThreadId);
+        const active = projection.runs.find((run) => run.id === firstRun.id);
+        assert.deepStrictEqual(active?.modelSelection, modelA);
+        assert.equal(active?.status, "running");
+        const queued = projection.runs.find((run) => run.status === "queued");
+        assert.isDefined(queued);
+        assert.deepStrictEqual(queued!.modelSelection, modelB);
+
+        yield* finishScriptedTurn(turns[0]!, homeThreadId);
+        yield* worker.drain();
+        if (turns.length > 1) {
+          assert.deepStrictEqual(turns[1]!.turn.modelSelection, modelB);
+          yield* finishScriptedTurn(turns[1]!, homeThreadId);
+        }
+      }),
+      { provider: multiModelProvider },
+    );
+  },
+);
+
+it.live("a moved Bot owner composer send resolves the live Home conversation default", () => {
+  const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+  return withScriptedModelRuntime(
+    turns,
+    Effect.gen(function* () {
+      const conversation = yield* BotConversationService.BotConversationService;
+      const database = yield* BotDatabase.BotDatabase;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const selection = (model: string): ModelSelection => ({
+        instanceId: providerInstanceId,
+        model,
+      });
+      const localDefault = selection("model-c");
+      const liveHomeDefault = selection("model-d");
+      const laterHomeDefault = selection("model-e");
+      const created = yield* conversation.createBot({
+        name: "Moved Composer Model Bot",
+        modelSelection: localDefault,
+      });
+      const botId = created.bot.botId;
+      const homeChatId = created.homeChat.chat.chatId;
+      const homeThreadId = created.homeChat.threadId;
+      assert.isNotNull(homeThreadId);
+      if (homeThreadId === null) return;
+
+      const nowIso = "2026-01-01T00:00:00.000Z";
+      yield* database.transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            yield* sql`
+                INSERT INTO bot_coordinator_state (
+                  bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                  active_switch_id, home_machine_id
+                ) VALUES (
+                  ${botId}, ${String(environmentId)}, 2, 'active', NULL, ${nowIso},
+                  'switch-moved-default', 'machine-H'
+                )
+              `;
+            yield* sql`
+                INSERT INTO bot_switch_log (
+                  switch_id, bot_id, from_machine_id, to_machine_id, expected_epoch, new_epoch,
+                  source_offline, status, in_flight_json, created_at, updated_at
+                ) VALUES (
+                  'switch-moved-default', ${botId}, 'machine-H', ${String(environmentId)}, 1, 2,
+                  0, 'ready', '[]', ${nowIso}, ${nowIso}
+                )
+              `;
+          }),
+        ),
+      );
+
+      const confirmedRequests: Array<Record<string, unknown>> = [];
+      let homeSelection = liveHomeDefault;
+      const fetchImpl: typeof fetch = async (_input, init) => {
+        const body =
+          typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        confirmedRequests.push(body);
+        return new Response(
+          JSON.stringify({
+            confirmed: true,
+            activeMachineId: String(environmentId),
+            activeEpoch: 2,
+            activeSwitchId: "switch-moved-default",
+            leaseExpiresAt: 4_102_444_800_000,
+            resolvedModelSelection: {
+              modelSelection: homeSelection,
+              source: "bot_preference",
+              inherited: true,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      };
+      const peerLinks = {
+        resolve: () =>
+          Effect.succeed({
+            url: "http://home.test",
+            token: "moved-home",
+            fetchImpl,
+          } as unknown as never),
+      } as unknown as PeerLinks.PeerLinks["Service"];
+
+      const dispatchOwner = (suffix: string) =>
+        orchestrator
+          .dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`moved-composer-${suffix}`),
+            threadId: homeThreadId,
+            messageId: MessageId.make(`moved-composer-message-${suffix}`),
+            text: `moved composer turn ${suffix}`,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(Effect.provideService(PeerLinks.PeerLinks, peerLinks));
+
+      yield* dispatchOwner("first");
+      yield* worker.drain();
+      assert.lengthOf(turns, 1);
+      assert.deepStrictEqual(turns[0]!.turn.modelSelection, liveHomeDefault);
+      assert.equal(confirmedRequests.at(-1)?.chatId, homeChatId);
+      assert.equal(confirmedRequests.at(-1)?.botId, botId);
+      yield* finishScriptedTurn(turns[0]!, homeThreadId);
+
+      homeSelection = laterHomeDefault;
+      yield* dispatchOwner("second");
+      yield* worker.drain();
+      assert.lengthOf(turns, 2);
+      assert.deepStrictEqual(turns[1]!.turn.modelSelection, laterHomeDefault);
+      assert.isAtLeast(confirmedRequests.length, 2);
+      yield* finishScriptedTurn(turns[1]!, homeThreadId);
+    }),
+    { provider: multiModelProvider },
+  );
+});
+
+it.live(
+  "a moved Bot preserves an executor conversation pick while a different chat keeps Home's live default",
+  () => {
+    const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+    return withScriptedModelRuntime(
+      turns,
+      Effect.gen(function* () {
+        const conversation = yield* BotConversationService.BotConversationService;
+        const database = yield* BotDatabase.BotDatabase;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const selection = (model: string): ModelSelection => ({
+          instanceId: providerInstanceId,
+          model,
+        });
+        const localDefault = selection("model-a");
+        const initialHomeDefault = selection("model-b");
+        const liveHomeDefault = selection("model-c");
+        const laterHomeDefault = selection("model-d");
+        const explicitPick = selection("model-e");
+        const created = yield* conversation.createBot({
+          name: "Moved Explicit Pick Bot",
+          modelSelection: localDefault,
+        });
+        const botId = created.bot.botId;
+        const homeChatId = created.homeChat.chat.chatId;
+        const homeThreadId = created.homeChat.threadId;
+        assert.isNotNull(homeThreadId);
+        if (homeThreadId === null) return;
+        const otherChat = yield* conversation.openSideChat({
+          botId,
+          title: "Other model chat",
+        });
+        const otherChatId = otherChat.chat.chatId;
+        const otherThreadId = otherChat.threadId;
+        assert.isNotNull(otherThreadId);
+        if (otherThreadId === null) return;
+
+        const nowIso = "2026-01-01T00:00:00.000Z";
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              yield* sql`
+                INSERT INTO bot_coordinator_state (
+                  bot_id, active_machine_id, active_epoch, status, pending_switch_id, updated_at,
+                  active_switch_id, home_machine_id
+                ) VALUES (
+                  ${botId}, ${String(environmentId)}, 2, 'active', NULL, ${nowIso},
+                  'switch-moved-pick', 'machine-H'
+                )
+              `;
+              yield* sql`
+                INSERT INTO bot_switch_log (
+                  switch_id, bot_id, from_machine_id, to_machine_id, expected_epoch, new_epoch,
+                  source_offline, status, in_flight_json, created_at, updated_at
+                ) VALUES (
+                  'switch-moved-pick', ${botId}, 'machine-H', ${String(environmentId)}, 1, 2,
+                  0, 'ready', '[]', ${nowIso}, ${nowIso}
+                )
+              `;
+            }),
+          ),
+        );
+
+        const confirmedRequests: Array<Record<string, unknown>> = [];
+        let homeSelection = initialHomeDefault;
+        const fetchImpl: typeof fetch = async (_input, init) => {
+          const body =
+            typeof init?.body === "string"
+              ? (JSON.parse(init.body) as Record<string, unknown>)
+              : {};
+          confirmedRequests.push(body);
+          return new Response(
+            JSON.stringify({
+              confirmed: true,
+              activeMachineId: String(environmentId),
+              activeEpoch: 2,
+              activeSwitchId: "switch-moved-pick",
+              leaseExpiresAt: 4_102_444_800_000,
+              resolvedModelSelection: {
+                modelSelection: homeSelection,
+                source: "bot_preference",
+                inherited: true,
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        };
+        const peerLinks = {
+          resolve: () =>
+            Effect.succeed({
+              url: "http://home.test",
+              token: "moved-pick-home",
+              fetchImpl,
+            } as unknown as never),
+        } as unknown as PeerLinks.PeerLinks["Service"];
+
+        const dispatchOwner = (
+          threadId: ThreadId,
+          suffix: string,
+          modelSelection?: ModelSelection,
+        ) =>
+          orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`moved-pick-${suffix}`),
+              threadId,
+              messageId: MessageId.make(`moved-pick-message-${suffix}`),
+              text: `moved pick turn ${suffix}`,
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+              ...(modelSelection === undefined ? {} : { modelSelection }),
+            })
+            .pipe(Effect.provideService(PeerLinks.PeerLinks, peerLinks));
+
+        yield* dispatchOwner(homeThreadId, "explicit", explicitPick);
+        yield* worker.drain();
+        assert.lengthOf(turns, 1);
+        assert.deepStrictEqual(turns[0]!.turn.modelSelection, explicitPick);
+        const pickedChat = yield* conversation.getChatView(homeChatId);
+        assert.deepStrictEqual(pickedChat.chat.metadata.modelSelection, explicitPick);
+        assert.equal(pickedChat.chat.metadata.modelSelectionExplicit, true);
+        yield* finishScriptedTurn(turns[0]!, homeThreadId);
+
+        homeSelection = liveHomeDefault;
+        yield* dispatchOwner(homeThreadId, "inherited-after-explicit");
+        yield* worker.drain();
+        assert.lengthOf(turns, 2);
+        assert.deepStrictEqual(turns[1]!.turn.modelSelection, explicitPick);
+        assert.equal(confirmedRequests.at(-1)?.chatId, homeChatId);
+        yield* finishScriptedTurn(turns[1]!, homeThreadId);
+
+        yield* dispatchOwner(otherThreadId, "other-chat-default");
+        yield* worker.drain();
+        assert.lengthOf(turns, 3);
+        assert.deepStrictEqual(turns[2]!.turn.modelSelection, liveHomeDefault);
+        assert.equal(confirmedRequests.at(-1)?.chatId, otherChatId);
+        yield* finishScriptedTurn(turns[2]!, otherThreadId);
+
+        homeSelection = laterHomeDefault;
+        yield* dispatchOwner(otherThreadId, "other-chat-live-update");
+        yield* worker.drain();
+        assert.lengthOf(turns, 4);
+        assert.deepStrictEqual(turns[3]!.turn.modelSelection, laterHomeDefault);
+        assert.equal(confirmedRequests.at(-1)?.chatId, otherChatId);
+        yield* finishScriptedTurn(turns[3]!, otherThreadId);
+      }),
+      { provider: multiModelProvider },
     );
   },
 );

@@ -24,6 +24,7 @@ import * as BotImport from "./BotImportService.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
@@ -293,7 +294,7 @@ it.effect(
         const seeded = yield* seedBackup(root);
         const verification = yield* BotBackup.verifyBackup(seeded.backupDir);
         assert.equal(verification.manifest.manifestVersion, 1);
-        assert.equal(verification.manifest.db.schemaVersion, 10);
+        assert.equal(verification.manifest.db.schemaVersion, 11);
         assert.equal(verification.manifest.blobs.length, 1);
         assert.equal(verification.manifest.blobs[0]?.sha256, seeded.blobSha);
 
@@ -1717,7 +1718,7 @@ it.effect(
         }).pipe(Effect.provide(botLayerFor(stateDir)));
 
         assert.equal(outcome.before, 1);
-        assert.equal(outcome.restored.schemaVersion, 10);
+        assert.equal(outcome.restored.schemaVersion, 11);
         assert.deepStrictEqual(outcome.after, []);
         assert.deepStrictEqual(
           outcome.bots.map((bot) => bot.bot_id),
@@ -2226,8 +2227,224 @@ it.effect("refuses a pre-V9 backup into a live V9 store but still migrates it of
           ),
         };
       }).pipe(Effect.provide(botLayerFor(offlineStateDir)));
-      assert.equal(rows.health.schemaVersion, 10);
+      assert.equal(rows.health.schemaVersion, 11);
       assert.deepEqual(rows.outcomes, [{ outcome_id: "outcome-pre-v9", result_state: "success" }]);
     }),
   ),
+);
+
+it.effect(
+  "full backup round-trips model preferences through VACUUM INTO and both restore paths",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const stateDir = path.join(root, "prefs-backup-state");
+        const blobDir = path.join(root, "prefs-backup-blobs");
+        const backupDir = path.join(root, "prefs-backup");
+        const botId = "bot-model-prefs-backup";
+        const modelPreferences = {
+          botDefaultModelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5-codex",
+            options: [{ id: "reasoningEffort", value: "high" }],
+          },
+          workerDefaultModelSelection: null,
+        } as const;
+
+        yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const repo = yield* BotRepository.BotRepository;
+          const bot = yield* repo.createBot({
+            botId,
+            name: "Prefs Backup Bot",
+            modelPreferences,
+          });
+          assert.deepStrictEqual(bot.modelPreferences, modelPreferences);
+          const manifest = yield* BotBackup.createBackup({
+            sourceDbPath: db.dbPath ?? path.join(stateDir, "bots.sqlite"),
+            blobDir,
+            backupDir,
+          });
+          assert.equal(manifest.db.schemaVersion, 11);
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+        const verification = yield* BotBackup.verifyBackup(backupDir);
+        const backedUpRow = yield* attempt(async () => {
+          const db = new NodeSqlite.DatabaseSync(verification.dbPath, { readOnly: true });
+          try {
+            const columns = db.prepare("SELECT name FROM pragma_table_info('bots')").all();
+            const row = db
+              .prepare("SELECT model_preferences_json FROM bots WHERE bot_id = ?")
+              .get(botId);
+            return {
+              columns: columns.map((column) => String((column as { readonly name: unknown }).name)),
+              modelPreferencesJson: (
+                row as { readonly model_preferences_json: unknown } | undefined
+              )?.model_preferences_json,
+            };
+          } finally {
+            db.close();
+          }
+        });
+        assert.include(backedUpRow.columns, "model_preferences_json");
+        assert.equal(typeof backedUpRow.modelPreferencesJson, "string");
+        assert.deepStrictEqual(
+          JSON.parse(backedUpRow.modelPreferencesJson as string),
+          modelPreferences,
+        );
+
+        const offlineStateDir = path.join(root, "prefs-offline");
+        yield* BotBackup.restoreBackup({
+          backupDir,
+          targetDbPath: path.join(offlineStateDir, "bots.sqlite"),
+          targetBlobDir: path.join(offlineStateDir, "home-blobs"),
+        });
+        const offlineBot = yield* Effect.gen(function* () {
+          const repo = yield* BotRepository.BotRepository;
+          return yield* repo.getBot(botId);
+        }).pipe(Effect.provide(botLayerFor(offlineStateDir)));
+        assert.deepStrictEqual(offlineBot.modelPreferences, modelPreferences);
+        assert.equal(offlineBot.name, "Prefs Backup Bot");
+
+        yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const repo = yield* BotRepository.BotRepository;
+          yield* repo.updateBot({
+            botId,
+            modelPreferences: {
+              botDefaultModelSelection: null,
+              workerDefaultModelSelection: {
+                instanceId: ProviderInstanceId.make("claudeAgent"),
+                model: "claude-opus-4-6",
+              },
+            },
+          });
+          yield* BotBackup.restoreBackupIntoLiveDatabase(db, {
+            backupDir,
+            stateDir,
+            blobDir,
+          });
+          assert.deepStrictEqual((yield* repo.getBot(botId)).modelPreferences, modelPreferences);
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+      }),
+    ),
+);
+
+it.effect(
+  "restores a V10 backup offline, migrates it to V11 and keeps legacy model preferences absent",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const stateDir = path.join(root, "v10-backup-state");
+        const blobDir = path.join(root, "v10-backup-blobs");
+        const backupDir = path.join(root, "v10-backup");
+        const botId = "bot-v10-backup";
+
+        yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const repo = yield* BotRepository.BotRepository;
+          yield* repo.createBot({
+            botId,
+            name: "Old V10 Bot",
+            modelPreferences: {
+              botDefaultModelSelection: {
+                instanceId: ProviderInstanceId.make("codex"),
+                model: "gpt-5-codex",
+              },
+            },
+          });
+          yield* BotBackup.createBackup({
+            sourceDbPath: db.dbPath ?? path.join(stateDir, "bots.sqlite"),
+            blobDir,
+            backupDir,
+          });
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+        const verification = yield* BotBackup.verifyBackup(backupDir);
+        const v10Dir = path.join(root, "v10-flat");
+        yield* attempt(() =>
+          NodeFSP.cp(NodePath.dirname(verification.dbPath), v10Dir, { recursive: true }),
+        );
+        yield* execOnDatabase(
+          NodePath.join(v10Dir, "bots.sqlite"),
+          `
+          ALTER TABLE bots DROP COLUMN model_preferences_json;
+          DELETE FROM bot_schema_migrations WHERE version >= 11;
+          `,
+        );
+        yield* rewriteFlatBackupManifestAt(v10Dir, 10);
+        const oldVerification = yield* BotBackup.verifyBackup(v10Dir);
+        assert.equal(oldVerification.manifest.db.schemaVersion, 10);
+
+        const stillLiveRefused = yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          return yield* Effect.flip(
+            BotBackup.restoreBackupIntoLiveDatabase(db, {
+              backupDir: v10Dir,
+              stateDir,
+              blobDir,
+            }),
+          );
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+        assert.equal(stillLiveRefused._tag, "BotBackupError");
+        if (stillLiveRefused._tag === "BotBackupError") {
+          assert.include(stillLiveRefused.detail, "schema version");
+          assert.include(stillLiveRefused.detail, "11");
+        }
+
+        const offlineStateDir = path.join(root, "v10-offline");
+        const restored = yield* BotBackup.restoreBackup({
+          backupDir: v10Dir,
+          targetDbPath: path.join(offlineStateDir, "bots.sqlite"),
+          targetBlobDir: path.join(offlineStateDir, "home-blobs"),
+        });
+        assert.equal(restored.manifest.db.schemaVersion, 10);
+        const outcome = yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const repo = yield* BotRepository.BotRepository;
+          const health = yield* db.health;
+          const row = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{
+                  readonly name: string;
+                  readonly model_preferences_json: string | null;
+                }>`
+                  SELECT name, model_preferences_json FROM bots WHERE bot_id = ${botId}
+                `,
+            ),
+          );
+          const column = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{
+                  readonly name: string;
+                  readonly notnull: number;
+                  readonly dflt_value: string | null;
+                }>`
+                  SELECT name, "notnull", dflt_value FROM pragma_table_info('bots')
+                  WHERE name = 'model_preferences_json'
+                `,
+            ),
+          );
+          return {
+            health,
+            row,
+            column,
+            bot: yield* repo.getBot(botId),
+          };
+        }).pipe(Effect.provide(botLayerFor(offlineStateDir)));
+        assert.equal(outcome.health.schemaVersion, 11);
+        assert.equal(outcome.row[0]?.name, "Old V10 Bot");
+        assert.isNull(outcome.row[0]?.model_preferences_json ?? null);
+        assert.deepStrictEqual(outcome.column, [
+          { name: "model_preferences_json", notnull: 0, dflt_value: null },
+        ]);
+        assert.deepStrictEqual(outcome.bot.modelPreferences, {});
+      }),
+    ),
 );

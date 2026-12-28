@@ -29,6 +29,8 @@ import {
   BotMemorySearchResult,
   BotMemoryUndoInput,
   BotMemoryWriteResult,
+  BotOfferCreateInput,
+  type BotOfferCreateResult,
   BotRoomListInput,
   BotRoomPostInput,
   BotRoomReadInput,
@@ -114,6 +116,10 @@ import * as PullRequestWatchService from "../../pullRequest/PullRequestWatchServ
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import { sourceControlDefinitions } from "../../sourceControl/sourceControlDefinitions.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
+import * as EventSink from "../../orchestration-v2/EventSink.ts";
+import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import * as BotOffers from "../offers/BotOffers.ts";
+import * as BotOfferStore from "../offers/BotOfferStore.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotGroupService from "../groups/BotGroupService.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
@@ -1606,24 +1612,6 @@ const stableWorkerCommandId = (
   return `${prefix}:${digest}`;
 };
 
-const defaultWorkerModelSelection = (
-  providers: ReadonlyArray<ServerProvider>,
-): ModelSelection | undefined => {
-  const provider = providers.find(
-    (candidate) =>
-      candidate.models.length > 0 &&
-      candidate.enabled &&
-      candidate.installed &&
-      candidate.status !== "disabled" &&
-      candidate.status !== "error" &&
-      candidate.auth.status !== "unauthenticated",
-  );
-  const model = provider?.models.find((candidate) => candidate.isDefault) ?? provider?.models[0];
-  return provider === undefined || model === undefined
-    ? undefined
-    : { instanceId: provider.instanceId, model: model.slug };
-};
-
 const validateWorkerModelSelection = Effect.fn("BotMcpService.validateWorkerModelSelection")(
   function* (
     providers: ReadonlyArray<ServerProvider>,
@@ -1813,7 +1801,11 @@ const localWorkerLaunchAdapter =
     const sendCommandId = stableWorkerCommandId("bot-worker-send", target.botId, target.dispatchId);
     const promptText = workerPromptText(target.payload);
     const title = workerTitle(promptText);
-    const sendPrompt = (threadId: ThreadId, projectId: ProjectId, modelSelection: ModelSelection) =>
+    const sendPrompt = (
+      threadId: ThreadId,
+      projectId: ProjectId,
+      modelSelection?: ModelSelection,
+    ) =>
       threadManagement
         .sendToThread({
           projectId,
@@ -1822,7 +1814,7 @@ const localWorkerLaunchAdapter =
           messageId: MessageId.make(sendCommandId),
           text: promptText,
           attachments: [],
-          modelSelection,
+          ...(modelSelection === undefined ? {} : { modelSelection }),
           mode: "queue",
           createdBy: "agent",
           creationSource: "mcp",
@@ -1957,53 +1949,56 @@ const localWorkerLaunchAdapter =
         }
       }
       const providers = yield* providerRegistry.getProviders;
-      let modelSelection: ModelSelection;
+      const cwd =
+        workspaceStrategy.type === "existing_worktree"
+          ? workspaceStrategy.worktreePath
+          : (workspaceRoot ?? undefined);
       if (target.modelSelection !== undefined) {
-        const cwd =
-          workspaceStrategy.type === "existing_worktree"
-            ? workspaceStrategy.worktreePath
-            : (workspaceRoot ?? undefined);
-        modelSelection = yield* validateWorkerModelSelection(
+        const validated = yield* validateWorkerModelSelection(
           OrchestrationMcp.withWorkspaceModels(providers, cwd),
           target.modelSelection,
         );
-      } else {
-        const defaultSelection = defaultWorkerModelSelection(providers);
-        if (defaultSelection === undefined) {
+        if (target.workerThreadId !== null) {
+          const existingThreadId = target.workerThreadId;
           return {
-            ok: false as const,
-            code: "capability_unavailable" as const,
-            message: "No enabled provider is available to launch a worker thread here.",
-            retryable: true,
+            ok: true as const,
+            threadId: existingThreadId,
+            deferredPrompt: () => sendPrompt(existingThreadId, resolvedProjectId, validated),
           };
         }
-        modelSelection = defaultSelection;
+        const launched = yield* threadLaunch
+          .launch({
+            commandId: CommandId.make(launchCommandId),
+            projectId: resolvedProjectId,
+            title,
+            modelSelection: validated,
+            runtimeMode,
+            interactionMode,
+            workspaceStrategy,
+            createdBy: "agent",
+            creationSource: "mcp",
+          })
+          .pipe(Effect.provideService(DispatchModeLimit, { runtimeMode, interactionMode }));
+        return {
+          ok: true as const,
+          threadId: launched.threadId,
+          deferredPrompt: () => sendPrompt(launched.threadId, resolvedProjectId, validated),
+        };
       }
       if (target.workerThreadId !== null) {
         const existingThreadId = target.workerThreadId;
         return {
           ok: true as const,
           threadId: existingThreadId,
-          deferredPrompt: () => sendPrompt(existingThreadId, resolvedProjectId, modelSelection),
+          deferredPrompt: () => sendPrompt(existingThreadId, resolvedProjectId),
         };
       }
-      const launched = yield* threadLaunch
-        .launch({
-          commandId: CommandId.make(launchCommandId),
-          projectId: resolvedProjectId,
-          title,
-          modelSelection,
-          runtimeMode,
-          interactionMode,
-          workspaceStrategy,
-          createdBy: "agent",
-          creationSource: "mcp",
-        })
-        .pipe(Effect.provideService(DispatchModeLimit, { runtimeMode, interactionMode }));
       return {
-        ok: true as const,
-        threadId: launched.threadId,
-        deferredPrompt: () => sendPrompt(launched.threadId, resolvedProjectId, modelSelection),
+        ok: false as const,
+        code: "target_rejected" as const,
+        message:
+          "Cannot launch a new worker without a model selection: the bound caller thread has no unique active run and this Bot has no configured Worker default. Set a Worker default model in Bot settings or pass an explicit modelSelection.",
+        retryable: false,
       };
     }).pipe(
       Effect.catch((error) => Effect.succeed(classifyLocalWorkerError(error))),
@@ -2077,6 +2072,15 @@ const remoteWorkerDispatchAdapter =
       clientRequestId: launchRequestId,
     };
     const knownThreadId = target.workerThreadId;
+    if (knownThreadId === null && target.modelSelection === undefined) {
+      return Effect.succeed({
+        ok: false as const,
+        code: "target_rejected" as const,
+        message:
+          "Cannot launch a new worker on the linked environment without a model selection: the bound caller thread has no unique active run and this Bot has no configured Worker default. Set a Worker default model in Bot settings or pass an explicit modelSelection.",
+        retryable: false,
+      });
+    }
     const promptFor =
       (threadId: ThreadId): BotHandoffService.WorkerDispatchDeferredOutcome["deferredPrompt"] =>
       (context) =>
@@ -2164,6 +2168,48 @@ const remoteWorkerDispatchAdapter =
 
 const isOneOf = <T extends string>(values: readonly T[], value: string): value is T =>
   (values as readonly string[]).includes(value);
+
+const BOT_OFFER_NON_OWNER_MESSAGE_PREFIXES = [
+  "bot-automation-message:",
+  "bot-connector-message:",
+  "bot-group-turn-message:",
+  "bot-look-around-message:",
+  "bot-tidy-up-message:",
+  "outbox-message:",
+] as const;
+
+interface OfferRunMessageLike {
+  readonly id?: unknown;
+  readonly role?: unknown;
+  readonly createdBy?: unknown;
+  readonly creationSource?: unknown;
+  readonly text?: unknown;
+  readonly scheduledTaskId?: unknown;
+  readonly notification?: unknown;
+  readonly delegatedCompletion?: unknown;
+  readonly senderThreadId?: unknown;
+  readonly linkedSender?: unknown;
+}
+
+const isOwnerDirectedOfferMessage = (message: OfferRunMessageLike | undefined): boolean => {
+  if (message === undefined) return false;
+  if (message.role !== "user" || message.createdBy !== "user") return false;
+  if (message.scheduledTaskId !== undefined && message.scheduledTaskId !== null) {
+    return false;
+  }
+  if (message.notification !== undefined && message.notification !== null) return false;
+  if (message.delegatedCompletion !== undefined && message.delegatedCompletion !== null) {
+    return false;
+  }
+  if (message.senderThreadId !== undefined || message.linkedSender !== undefined) return false;
+  if (message.creationSource === "mcp" || message.creationSource === "provider") return false;
+  const id = typeof message.id === "string" ? message.id : String(message.id ?? "");
+  if (BOT_OFFER_NON_OWNER_MESSAGE_PREFIXES.some((prefix) => id.startsWith(prefix))) return false;
+  if (id.startsWith("bot-worker")) return false;
+  const text = typeof message.text === "string" ? message.text : "";
+  if (/^\s*\/[^\s/]+(?:\s|$)/u.test(text)) return false;
+  return true;
+};
 
 const CHAT_KINDS: readonly BotMcpChatKind[] = ["home", "side", "automation", "external", "group"];
 const CHAT_STATUSES: readonly BotMcpChatStatus[] = ["open", "archived", "closed"];
@@ -2549,6 +2595,10 @@ export class BotMcpService extends Context.Service<
       scope: McpInvocationContext.McpInvocationScope,
       input: BotRoomPostInput,
     ) => Effect.Effect<BotRoomPostResult, OrchestratorMcpFailure>;
+    readonly proposeBotOffer: (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: BotOfferCreateInput,
+    ) => Effect.Effect<BotOfferCreateResult, OrchestratorMcpFailure>;
     readonly suggest: (
       scope: McpInvocationContext.McpInvocationScope,
       input: BotSuggestInput,
@@ -4115,13 +4165,16 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       if (needsCustomHome) {
         const repository = yield* resolveRepository();
         if (repository !== undefined) {
+          const customHomeMetadata = BotConversationService.withExplicitChatModelSelectionMetadata(
+            input.metadata,
+          );
           const created = yield* repository
             .createChat({
               botId: binding.botId,
               kind: "home",
               ...(explicitChatId === null ? {} : { chatId: explicitChatId }),
               title: optionalTrimmed(input.title) ?? "Home",
-              ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+              ...(customHomeMetadata === undefined ? {} : { metadata: customHomeMetadata }),
             })
             .pipe(Effect.mapError(mapConversationFailure));
           const view = yield* conversation
@@ -4359,9 +4412,16 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   const handleForRoomSender = (
     members: ReadonlyArray<BotGroupService.BotRoomMemberSummary>,
     senderBotId: string | null,
+    senderMachineId?: string | null | undefined,
   ): string | null => {
     if (senderBotId === null) return null;
-    const matches = members.filter((member) => member.botId === senderBotId);
+    const matches = members.filter(
+      (member) =>
+        member.botId === senderBotId &&
+        (senderMachineId === undefined ||
+          senderMachineId === null ||
+          member.machineId === senderMachineId),
+    );
     return matches.length === 1 ? matches[0]!.handle : null;
   };
 
@@ -4619,7 +4679,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       mapRoomMessageView(
         message,
         input.threadId,
-        handleForRoomSender(read.room.members, message.senderBotId),
+        handleForRoomSender(read.room.members, message.senderBotId, message.senderMachineId),
       ),
     );
     const firstMessage = read.messages[0];
@@ -4742,6 +4802,408 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       },
     );
     return routed.value;
+  });
+
+  const proposeBotOffer = Effect.fn("BotMcpService.proposeBotOffer")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotOfferCreateInput,
+  ) {
+    const name = input.name.trim();
+    const purpose = input.purpose.trim();
+    const templateId = optionalTrimmed(input.templateId ?? null);
+    const clientRequestId = optionalTrimmed(input.clientRequestId);
+    if (clientRequestId === null) {
+      return yield* invalidRequest("bot_offer_create requires a stable clientRequestId.");
+    }
+    if (name.length === 0 || name.length > 64) {
+      return yield* invalidRequest("Bot offer name must be 1 to 64 characters after trimming.");
+    }
+    if (purpose.length === 0 || purpose.length > 1000) {
+      return yield* invalidRequest(
+        "Bot offer purpose must be 1 to 1000 characters after trimming.",
+      );
+    }
+    if (templateId !== null && templateId.length > 256) {
+      return yield* invalidRequest("Bot offer templateId must be 1 to 256 characters.");
+    }
+
+    const notHomeOfferMessage = (error: {
+      readonly botId: string;
+      readonly homeMachineId: string | null;
+      readonly localMachineId: string | null;
+    }): string =>
+      error.homeMachineId === null
+        ? `Bot ${error.botId} has no recorded Home authority column in this bot store, so bot_offer_create cannot prove this machine is its Home writer. Bot offers can only be proposed on the Bot's Home machine.`
+        : `Bot ${error.botId} is homed on ${error.homeMachineId}; bot_offer_create may only rewrite its Home on ${error.homeMachineId}${error.localMachineId === null ? "" : `, not ${error.localMachineId}`}. Bot offers can only be proposed on the Bot's Home machine.`;
+
+    const boundState = yield* database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const binding = yield* resolveBindingWithSql(sql, scope, "write");
+          yield* assertClaims(binding, input);
+          yield* assertSessionModeAllows("write", binding.sessionMode);
+          const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+          const localMachineId = Option.isSome(environment)
+            ? String(yield* environment.value.getEnvironmentId)
+            : String(binding.environmentId);
+          yield* assertLocalHomeWriter(sql, {
+            botId: binding.botId,
+            localMachineId,
+            operation: "mcp:bot-offer-create",
+          });
+          const chat = yield* readBoundChatForRoomWithSql(sql, binding);
+          if (chat === null) {
+            return yield* bindingFailure(
+              "bot_offer_create requires the bound session's current private Home or side chat; no chat row matches this binding.",
+            );
+          }
+          if (chat.kind !== "home" && chat.kind !== "side") {
+            return yield* bindingFailure(
+              "bot_offer_create is only allowed from the Bot's current owner-directed private Home or side chat; automation, external and group chats cannot propose a Bot.",
+            );
+          }
+          if (chat.status !== "open") {
+            return yield* bindingFailure(
+              "bot_offer_create requires an open private Home or side chat; archived and closed chats cannot propose a Bot.",
+            );
+          }
+          const proactive =
+            chat.metadata["proactiveKind"] !== undefined ||
+            chat.metadata["hidden"] === true ||
+            typeof chat.metadata["sessionMode"] === "string";
+          if (proactive) {
+            return yield* bindingFailure(
+              "bot_offer_create is only allowed from an owner-directed private Home or side chat, never a proactive or hidden run chat.",
+            );
+          }
+          const currentHome =
+            chat.kind === "side"
+              ? true
+              : yield* isCurrentOpenHomeChatWithSql(sql, binding, chat.chatId);
+          if (!currentHome) {
+            return yield* bindingFailure(
+              "bot_offer_create requires the Bot's current open private Home chat; older or non-current chats cannot propose a Bot.",
+            );
+          }
+          return { binding, chat, localMachineId };
+        }),
+      )
+      .pipe(
+        Effect.catchTags({
+          BotHomeWriteNotHomeError: (error) =>
+            Effect.fail(
+              new OrchestratorMcpFailure({
+                code: "capability_denied",
+                message: notHomeOfferMessage(error),
+              }),
+            ),
+        }),
+        Effect.mapError(mapStorageFailure),
+      );
+
+    const threadManagement = yield* resolveThreadManagement();
+    if (threadManagement === undefined) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_unavailable",
+        message:
+          "bot_offer_create requires the bound chat's thread projection to verify the active owner-directed run; no offer was created.",
+      });
+    }
+    const projectionRead = yield* threadManagement
+      .getThreadProjection(ThreadId.make(String(boundState.binding.threadId)))
+      .pipe(
+        Effect.map((projection) => ({ ok: true as const, projection })),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Bot offer could not read the bound chat projection", {
+                botId: boundState.binding.botId,
+                threadId: String(boundState.binding.threadId),
+                cause,
+              }).pipe(Effect.as({ ok: false as const })),
+        ),
+      );
+    if (!projectionRead.ok) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_unavailable",
+        message:
+          "bot_offer_create could not read the bound chat's thread projection to verify the active owner-directed run; no offer was created.",
+      });
+    }
+    const activeRuns = projectionRead.projection.runs.filter(
+      (run) => run.status === "running" || run.status === "starting",
+    );
+    if (activeRuns.length === 0) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message:
+          "bot_offer_create requires an active owner-directed run in the Bot's current private Home or side chat; the bound thread has no active run, so no offer was created.",
+      });
+    }
+    for (const run of activeRuns) {
+      const userMessage = projectionRead.projection.messages.find(
+        (message) => String(message.id) === String(run.userMessageId),
+      );
+      if (!isOwnerDirectedOfferMessage(userMessage)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message:
+            "bot_offer_create is only allowed during a run started by an owner message in the Bot's private Home or side chat; workers, automations, first greetings, connectors, group turns, external chats and model-initiated turns cannot propose a Bot.",
+        });
+      }
+    }
+    const ownerRun = activeRuns[0]!;
+
+    const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+    const destinationEnvironmentId = String(boundState.binding.environmentId);
+    let destinationLabel = destinationEnvironmentId;
+    if (Option.isSome(environment)) {
+      const descriptor = yield* environment.value.getDescriptor.pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      const descriptorLabel =
+        descriptor !== null &&
+        typeof descriptor === "object" &&
+        "label" in descriptor &&
+        typeof (descriptor as { readonly label?: unknown }).label === "string"
+          ? (descriptor as { readonly label: string }).label.trim()
+          : "";
+      if (
+        descriptor !== null &&
+        String(descriptor.environmentId) === destinationEnvironmentId &&
+        descriptorLabel.length > 0
+      ) {
+        destinationLabel = descriptorLabel;
+      }
+    }
+
+    const offerId = BotOfferStore.deriveBotOfferId({
+      botId: boundState.binding.botId,
+      chatId: boundState.chat.chatId,
+      clientRequestId,
+    });
+    const payloadDigest = BotOfferStore.botOfferPayloadDigest({
+      botId: boundState.binding.botId,
+      chatId: boundState.chat.chatId,
+      name,
+      purpose,
+      templateId,
+    });
+    const expectedBindingId = boundState.binding.bindingId;
+    const expectedThreadId = boundState.binding.threadId;
+    const expectedEpoch = boundState.binding.epoch;
+    const expectedBotId = boundState.binding.botId;
+    const expectedChatId = boundState.chat.chatId;
+    const expectedTemplateId = templateId;
+    const expectedName = name;
+    const expectedPurpose = purpose;
+    const expectedRunId = String(ownerRun.id);
+
+    const writeResult = yield* database
+      .transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const binding = yield* resolveBindingWithSql(sql, scope, "write");
+          yield* assertClaims(binding, input);
+          yield* assertSessionModeAllows("write", binding.sessionMode);
+          if (
+            binding.bindingId !== expectedBindingId ||
+            binding.threadId !== expectedThreadId ||
+            binding.epoch !== expectedEpoch ||
+            binding.botId !== expectedBotId
+          ) {
+            return yield* new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message:
+                "The bound Home or side session changed before bot_offer_create could commit; no offer was created. Retry from the current owner-directed chat.",
+            });
+          }
+          yield* assertLocalHomeWriter(sql, {
+            botId: binding.botId,
+            localMachineId: boundState.localMachineId,
+            operation: "mcp:bot-offer-create",
+          });
+          const chat = yield* readBoundChatForRoomWithSql(sql, binding);
+          const currentHome =
+            chat !== null && chat.kind === "home"
+              ? yield* isCurrentOpenHomeChatWithSql(sql, binding, chat.chatId)
+              : chat?.kind === "side";
+          if (
+            chat === null ||
+            chat.chatId !== expectedChatId ||
+            (chat.kind !== "home" && chat.kind !== "side") ||
+            chat.status !== "open" ||
+            chat.metadata["proactiveKind"] !== undefined ||
+            chat.metadata["hidden"] === true ||
+            typeof chat.metadata["sessionMode"] === "string" ||
+            !currentHome
+          ) {
+            return yield* new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message:
+                "The bound chat is no longer an open, current, owner-directed private Home or side chat; no offer was created.",
+            });
+          }
+
+          const existingRow = yield* BotOfferStore.readBotOfferRowWithSql(sql, offerId);
+          if (existingRow !== null) {
+            if (existingRow.payload_digest !== payloadDigest) {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: `clientRequestId "${clientRequestId}" was already used for a different Bot offer proposal. Retry with a new clientRequestId.`,
+              });
+            }
+            const record = yield* BotOfferStore.decodeBotOfferRecordJson(existingRow.result_json);
+            return { kind: "replayed" as const, record };
+          }
+
+          const template = yield* BotOffers.inspectOfferTemplateWithSql(sql, templateId);
+          if (template.status === "missing") {
+            return yield* invalidRequest(
+              `Template ${templateId ?? "unknown"} does not exist; no offer was created.`,
+            );
+          }
+          if (template.status === "invalid") {
+            return yield* invalidRequest(
+              `Template ${templateId ?? "unknown"} is invalid: ${template.reason}; no offer was created.`,
+            );
+          }
+          const takenBy = yield* BotOfferStore.nameTakenWithSql(sql, name);
+          if (takenBy !== null) {
+            return {
+              kind: "name_taken" as const,
+              result: {
+                offered: false as const,
+                reason: "name_taken" as const,
+                message: `Your owner already has a Bot named ${name}; no offer was shown. Pick another name.`,
+              } satisfies BotOfferCreateResult,
+            };
+          }
+          const botRows = yield* sql<{ readonly name: string }>`
+            SELECT name FROM bots WHERE bot_id = ${binding.botId} LIMIT 1
+          `;
+          const botName = botRows[0]?.name ?? binding.botId;
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          const record = BotOffers.buildOpenBotOfferRecord({
+            offerId,
+            proposer: {
+              botId: binding.botId,
+              botName,
+              chatId: chat.chatId,
+              threadId: String(binding.threadId),
+              runId: expectedRunId,
+            },
+            proposal: {
+              name: expectedName,
+              purpose: expectedPurpose,
+              templateId: expectedTemplateId,
+            },
+            destination: {
+              environmentId: destinationEnvironmentId,
+              label: destinationLabel,
+            },
+            nowIso,
+          });
+          const inserted = yield* BotOfferStore.insertBotOfferWithSql(sql, {
+            offerId,
+            payloadDigest,
+            record,
+            nowIso,
+          });
+          if (inserted.kind === "existing") {
+            if (inserted.row.payload_digest !== payloadDigest) {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: `clientRequestId "${clientRequestId}" was already used for a different Bot offer proposal. Retry with a new clientRequestId.`,
+              });
+            }
+            return { kind: "replayed" as const, record: inserted.record };
+          }
+          yield* BotOfferStore.appendBotOfferChangeWithSql(sql, {
+            offerId,
+            botId: binding.botId,
+            version: 1,
+            createdAt: nowIso,
+          });
+          return { kind: "created" as const, record };
+        }),
+      )
+      .pipe(
+        Effect.catchTags({
+          BotHomeWriteNotHomeError: (error) =>
+            Effect.fail(
+              new OrchestratorMcpFailure({
+                code: "capability_denied",
+                message: notHomeOfferMessage(error),
+              }),
+            ),
+          BotOfferNotFoundError: (error) =>
+            Effect.fail(
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: error.message,
+              }),
+            ),
+          BotRepositoryStorageError: (error) =>
+            Effect.fail(
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: error.message,
+              }),
+            ),
+        }),
+        Effect.mapError(mapStorageFailure),
+      );
+
+    if (writeResult.kind === "name_taken") {
+      return writeResult.result;
+    }
+    const record = writeResult.record;
+    if (record.state !== "open") {
+      return {
+        offered: true,
+        offerId: record.offerId,
+        state: record.state,
+        message:
+          record.state === "created"
+            ? `This Bot offer was already confirmed; it created Bot ${record.createdBotId ?? record.offerId}.`
+            : `This Bot offer for ${record.proposal.name} was already dismissed by your owner; no card is active.`,
+      } satisfies BotOfferCreateResult;
+    }
+    const eventSink = yield* Effect.serviceOption(EventSink.EventSinkV2);
+    const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+    if (Option.isNone(eventSink) || Option.isNone(projections)) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_unavailable",
+        message: `The Bot offer was saved as ${record.offerId}, but its card could not be shown because timeline notice services are unavailable on this server. Retry bot_offer_create with the same clientRequestId to show the card without creating another offer.`,
+      });
+    }
+    yield* BotOffers.ensureBotOfferNotice({
+      eventSink: eventSink.value,
+      projections: projections.value,
+      record,
+    }).pipe(
+      Effect.tapError((error) =>
+        Effect.logWarning("Bot offer notice failed after saving the offer", {
+          offerId: record.offerId,
+          error,
+        }),
+      ),
+      Effect.mapError(
+        () =>
+          new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: `Bot offer ${record.offerId} was saved, but its card could not be added to the originating chat. Retry bot_offer_create with the same clientRequestId to show the card without creating another offer.`,
+          }),
+      ),
+    );
+    return {
+      offered: true,
+      offerId: record.offerId,
+      state: record.state,
+      message: `Your owner now sees a card proposing ${record.proposal.name}. Nothing is created until they confirm it; confirming creates a separate Bot with this purpose.`,
+    } satisfies BotOfferCreateResult;
   });
 
   const createItemWithSql = Effect.fnUntraced(function* (
@@ -5773,6 +6235,65 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     );
   });
 
+  /**
+   * The actual active run of the server-bound caller thread. Only an unambiguous run whose provider
+   * instance matches the verified binding is eligible; its modelSelection is authoritative. MCP
+   * credentials carry a thread-scoped credential id, not the projection's provider session id.
+   */
+  const resolveCallerRunModelSelection = Effect.fnUntraced(function* (
+    binding: ResolvedBotBinding,
+    scope: McpInvocationContext.McpInvocationScope,
+  ) {
+    const threadManagement = yield* resolveThreadManagement();
+    if (threadManagement === undefined) return undefined;
+    const projection = yield* threadManagement
+      .getThreadProjection(ThreadId.make(String(binding.threadId)))
+      .pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Caller thread projection could not be read for worker inherit", {
+                botId: binding.botId,
+                threadId: String(binding.threadId),
+                cause,
+              }).pipe(Effect.as(null)),
+        ),
+      );
+    if (projection === null) return undefined;
+    const activeRuns = (projection.runs ?? []).filter((run) =>
+      ThreadManagementService.isActiveRun(run),
+    );
+    if (activeRuns.length === 0) return undefined;
+    const callerThread = scope.thread;
+    const providerThreads = projection.providerThreads ?? [];
+    const trustedHomeBinding = binding.providerSessionId.startsWith("home-mcp:");
+    const eligible =
+      callerThread === undefined || trustedHomeBinding
+        ? activeRuns
+        : activeRuns.filter((run) => {
+            if (
+              run.providerInstanceId !== undefined &&
+              run.providerInstanceId !== callerThread.providerInstanceId
+            ) {
+              return false;
+            }
+            if (run.providerThreadId !== null) {
+              const providerThread = providerThreads.find(
+                (candidate) => candidate.id === run.providerThreadId,
+              );
+              if (
+                providerThread !== undefined &&
+                providerThread.providerInstanceId !== callerThread.providerInstanceId
+              ) {
+                return false;
+              }
+            }
+            return true;
+          });
+    if (eligible.length !== 1) return undefined;
+    return eligible[0]!.modelSelection;
+  });
+
   const dispatchWorkerWithBinding = Effect.fnUntraced(function* (
     binding: ResolvedBotBinding,
     scope: McpInvocationContext.McpInvocationScope,
@@ -5791,6 +6312,18 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       optionalTrimmed(input.commandId) ?? `command:bot:worker-dispatch:${dispatchId}`;
     const launchesThread = optionalTrimmed(input.workerThreadId) === null;
     const localTarget = String(targetEnvironmentId) === localMachineId;
+    const repository = yield* resolveRepository();
+    const workerDefaultModelSelection =
+      repository === undefined
+        ? undefined
+        : (yield* repository.getBot(binding.botId).pipe(Effect.mapError(mapConversationFailure)))
+            .modelPreferences.workerDefaultModelSelection;
+    const callerModelSelection =
+      launchesThread &&
+      input.modelSelection === undefined &&
+      (workerDefaultModelSelection === undefined || workerDefaultModelSelection === null)
+        ? yield* resolveCallerRunModelSelection(binding, scope)
+        : undefined;
     const localLaunchAdapter =
       launchesThread && localTarget
         ? yield* Effect.gen(function* () {
@@ -5872,6 +6405,8 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         projectId: input.projectId ?? null,
         workspaceRoot: input.workspaceRoot ?? null,
         ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
+        ...(workerDefaultModelSelection === undefined ? {} : { workerDefaultModelSelection }),
+        ...(callerModelSelection === undefined ? {} : { callerModelSelection }),
         ...(input.workspaceStrategy === undefined
           ? {}
           : { workspaceStrategy: input.workspaceStrategy }),
@@ -6653,6 +7188,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     postRoom: Effect.fn("BotMcpService.postRoom")((scope, input) =>
       withMaintenanceWrite(postRoom(scope, input)),
     ),
+    proposeBotOffer: Effect.fn("BotMcpService.proposeBotOffer")((scope, input) =>
+      withMaintenanceWrite(proposeBotOffer(scope, input)),
+    ),
     suggest: Effect.fn("BotMcpService.suggest")((scope, input) =>
       withMaintenanceWrite(suggest(scope, input)),
     ),
@@ -6692,6 +7230,8 @@ export interface BotWorkerDispatchServices {
     | PullRequestWatchService.PullRequestWatchService["Service"]
     | undefined;
   readonly orchestrator?: Orchestrator.OrchestratorV2["Service"] | undefined;
+  readonly eventSink?: EventSink.EventSinkV2["Service"] | undefined;
+  readonly projectionStore?: ProjectionStore.ProjectionStoreV2["Service"] | undefined;
 }
 
 /**
@@ -6764,6 +7304,14 @@ export const withWorkerDispatchServices = (
         Effect.provideService(Orchestrator.OrchestratorV2, services.orchestrator),
       );
     }
+    if (services.eventSink !== undefined) {
+      provided = provided.pipe(Effect.provideService(EventSink.EventSinkV2, services.eventSink));
+    }
+    if (services.projectionStore !== undefined) {
+      provided = provided.pipe(
+        Effect.provideService(ProjectionStore.ProjectionStoreV2, services.projectionStore),
+      );
+    }
     return provided;
   };
   return BotMcpService.of({
@@ -6776,6 +7324,9 @@ export const withWorkerDispatchServices = (
     ),
     postRoom: Effect.fn("BotMcpService.withWorkerDispatchServices.postRoom")((scope, input) =>
       withServices(service.postRoom(scope, input)),
+    ),
+    proposeBotOffer: Effect.fn("BotMcpService.withWorkerDispatchServices.proposeBotOffer")(
+      (scope, input) => withServices(service.proposeBotOffer(scope, input)),
     ),
     executeTrustedHomeMcp: Effect.fn(
       "BotMcpService.withWorkerDispatchServices.executeTrustedHomeMcp",

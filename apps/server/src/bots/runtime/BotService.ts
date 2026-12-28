@@ -1,5 +1,6 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { canonicalJsonDigest } from "@t3tools/contracts/canonicalDigest";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -85,7 +86,7 @@ export interface BotConversationSeed {
   readonly goal?: string | null | undefined;
   readonly soulContent?: string | null | undefined;
   readonly kickoffSource?: BotKickoffSource | undefined;
-  readonly modelSelection?: unknown;
+  readonly modelSelection?: ModelSelection | null | undefined;
 }
 
 export interface CreateBotBlankInput {
@@ -276,6 +277,11 @@ const createIdentity = (
 });
 
 const skillPath = (name: string): string => `skills/${name}/SKILL.md`;
+
+const creationModelPreferences = (modelSelection: ModelSelection | null | undefined) =>
+  modelSelection === undefined
+    ? {}
+    : { modelPreferences: { botDefaultModelSelection: modelSelection } };
 
 const encodeJsonCodec = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const encodeJson = (value: unknown): string => encodeJsonCodec(value);
@@ -569,6 +575,65 @@ const resolveCustomTemplate = Effect.fn("BotService.resolveCustomTemplate")(func
     setup: definition.setup,
   } satisfies ResolvedCustomTemplate;
 });
+
+export interface BotOfferTemplateInspection {
+  readonly templateId: string;
+  readonly name: string;
+  readonly line: string;
+  readonly firstChat: string | null;
+  readonly needsSetup: string | null;
+  readonly skills: ReadonlyArray<string>;
+  readonly schedules: ReadonlyArray<{ readonly when: string; readonly what: string }>;
+  readonly fingerprint: string;
+}
+
+export const inspectBotOfferTemplate = Effect.fn("BotService.inspectBotOfferTemplate")(
+  function* (input: {
+    readonly templateId: string;
+    readonly customTemplate: BotRepository.CustomTemplateRecord | null;
+  }) {
+    const builtIn = botTemplate(input.templateId);
+    if (builtIn !== null) {
+      return {
+        templateId: builtIn.id,
+        name: builtIn.name,
+        line: builtIn.line,
+        firstChat: builtIn.firstChat,
+        needsSetup: builtIn.needsSetup ?? null,
+        skills: [...builtIn.skills],
+        schedules: builtIn.schedules.map((schedule) => ({
+          when: schedule.when,
+          what: schedule.what,
+        })),
+        fingerprint: canonicalJsonDigest({ kind: "builtin", template: builtIn }),
+      } satisfies BotOfferTemplateInspection;
+    }
+    const record = input.customTemplate;
+    if (record === null) return null;
+    const resolved = yield* resolveCustomTemplate(record);
+    return {
+      templateId: record.templateId,
+      name: record.name,
+      line: record.description ?? "",
+      firstChat: null,
+      needsSetup: null,
+      skills: resolved.skills.map((skill) => skill.name),
+      schedules: resolved.schedules.map((schedule) => ({
+        when: schedule.when,
+        what: schedule.what,
+      })),
+      fingerprint: canonicalJsonDigest({
+        kind: "custom",
+        templateId: record.templateId,
+        name: record.name,
+        description: record.description,
+        category: record.category,
+        mascot: record.mascot,
+        template: record.template,
+      }),
+    } satisfies BotOfferTemplateInspection;
+  },
+);
 
 const make = Effect.gen(function* () {
   const repository = yield* BotRepository.BotRepository;
@@ -977,7 +1042,8 @@ const make = Effect.gen(function* () {
           const metadata = {
             ...existingMetadata,
             ...(goal === null ? {} : { goal }),
-            ...(input.conversation.modelSelection === undefined
+            ...(input.conversation.modelSelection === undefined ||
+            input.conversation.modelSelection === null
               ? {}
               : { modelSelection: input.conversation.modelSelection }),
           };
@@ -1102,6 +1168,7 @@ const make = Effect.gen(function* () {
           defaultMachine: input.defaultMachine,
           mascot: input.mascot,
           activeEpoch: input.activeEpoch,
+          ...creationModelPreferences(input.conversation?.modelSelection),
         });
         const homeChat = yield* openOrGetHomeChat(bot.botId);
         yield* enqueueFirstGreeting({
@@ -1198,6 +1265,7 @@ const make = Effect.gen(function* () {
           projectBindings: input.projectBindings,
           defaultMachine: input.defaultMachine,
           mascot: input.mascot ?? template.mascot,
+          ...creationModelPreferences(input.conversation?.modelSelection),
         });
         const homeChat = yield* openOrGetHomeChat(bot.botId);
         yield* enqueueFirstGreeting({
@@ -1310,6 +1378,7 @@ const make = Effect.gen(function* () {
             projectBindings: input.projectBindings,
             defaultMachine: input.defaultMachine,
             mascot: input.mascot ?? record.mascot ?? undefined,
+            ...creationModelPreferences(input.conversation?.modelSelection),
           });
           const homeChat = yield* openOrGetHomeChat(bot.botId);
           yield* enqueueFirstGreeting({

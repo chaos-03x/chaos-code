@@ -11,6 +11,7 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts/providerPolicy";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -38,6 +39,7 @@ import { botTemplate } from "../catalog/botTemplates.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as BotHomeAuthorityClient from "../sync/BotHomeAuthorityClient.ts";
@@ -61,7 +63,7 @@ export interface BotConversationCreateInput {
   readonly projectBindings?: ReadonlyArray<BotRepository.BotProjectBinding> | undefined;
   readonly defaultMachine?: string | null | undefined;
   readonly preferredEnvironmentId?: string | undefined;
-  readonly modelSelection?: ModelSelection | undefined;
+  readonly modelSelection?: ModelSelection | null | undefined;
   readonly timeZone?: string | undefined;
   readonly goal?: string | undefined;
   readonly soulContent?: string | undefined;
@@ -85,6 +87,27 @@ export interface BotChatLocationView {
   readonly generation: number | null;
   readonly locationState: "preparing" | "ready" | "failed" | "closed" | undefined;
 }
+
+export type BotModelSelectionSource =
+  | "explicit"
+  | "explicit_default"
+  | "bot_preference"
+  | "legacy"
+  | "environment";
+
+export interface ResolvedBotModelSelection {
+  readonly modelSelection: ModelSelection | undefined;
+  readonly source: BotModelSelectionSource;
+  readonly inherited: boolean;
+}
+
+export interface BotModelDefaultsView {
+  readonly botDefaultModelSelection?: ModelSelection | null | undefined;
+  readonly workerDefaultModelSelection?: ModelSelection | null | undefined;
+}
+
+/** Metadata marker for a deliberate chat-level model choice, never a resolved default. */
+export const BOT_CHAT_MODEL_SELECTION_EXPLICIT_KEY = "modelSelectionExplicit";
 
 export interface BotConversationCreateResult {
   readonly bot: BotRepository.BotRecord;
@@ -198,6 +221,25 @@ export class BotConversationService extends Context.Service<
     readonly getChatView: (
       chatId: string,
     ) => Effect.Effect<BotChatLocationView, BotRepository.BotRepositoryError>;
+    /** The one Bot model resolver: explicit call/chat choice, Bot default, legacy hint, environment. */
+    readonly resolveChatModelSelection: (input: {
+      readonly botId: string;
+      readonly chatId: string;
+      readonly explicitModelSelection?: ModelSelection | null | undefined;
+    }) => Effect.Effect<ResolvedBotModelSelection, BotRepository.BotRepositoryError>;
+    /**
+     * Records a deliberate model pick on the exact bound conversation for this environment.
+     * Returns false when no current ready conversation binding matches the thread.
+     */
+    readonly rememberExplicitChatModelSelection: (input: {
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+      readonly modelSelection: ModelSelection;
+    }) => Effect.Effect<boolean, BotRepository.BotRepositoryError>;
+    /** Saved model defaults for Bot RPC views, including the read-only legacy Home hint. */
+    readonly describeBotModelDefaults: (
+      bot: BotRepository.BotRecord,
+    ) => Effect.Effect<BotModelDefaultsView, BotRepository.BotRepositoryError>;
     /** Each (group, thread, bot) gets its own `group` chat and native thread, never Home. */
     readonly ensureGroupChatReady: (
       input: BotGroupChatReadyInput,
@@ -393,6 +435,17 @@ const modelSelectionFromMetadata = (
   return Option.getOrUndefined(decoded);
 };
 
+/** Marks a caller-supplied chat model choice, keeping it distinct from a resolved default. */
+export const withExplicitChatModelSelectionMetadata = (
+  metadata: Readonly<Record<string, unknown>> | undefined,
+): Record<string, unknown> | undefined => {
+  if (metadata === undefined || modelSelectionFromMetadata(metadata) === undefined) return metadata;
+  return { ...metadata, [BOT_CHAT_MODEL_SELECTION_EXPLICIT_KEY]: true };
+};
+
+const isExplicitChatModelSelection = (metadata: Readonly<Record<string, unknown>>): boolean =>
+  metadata[BOT_CHAT_MODEL_SELECTION_EXPLICIT_KEY] === true;
+
 const bindingOperationId = (chatId: string, generation: number): string =>
   BotService.conversationBindingCommandId(chatId, generation);
 
@@ -516,6 +569,16 @@ const make = Effect.gen(function* () {
   const resolveDefaultModelSelection = Effect.fn(
     "BotConversationService.resolveDefaultModelSelection",
   )(function* () {
+    // A configured server default is the user's explicit "Server default" choice. Do not replace
+    // it with a provider snapshot default (or silently fall back when it is unavailable).
+    const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+    if (Option.isSome(settings)) {
+      const configured = yield* settings.value.getSettings.pipe(
+        Effect.map((current) => current.defaultModelSelection),
+        Effect.orElseSucceed(() => null),
+      );
+      if (configured !== null) return configured satisfies ModelSelection;
+    }
     const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
     if (Option.isNone(registry)) return undefined;
     const providers = yield* registry.value.getProviders.pipe(
@@ -641,6 +704,156 @@ const make = Effect.gen(function* () {
         `,
       ),
     );
+
+  const latestLegacyHomeSelection = Effect.fnUntraced(function* (botId: string) {
+    const homes = yield* repository
+      .listChats(botId, { kind: "home" })
+      .pipe(Effect.orElseSucceed((): ReadonlyArray<BotRepository.ChatRecord> => []));
+    const home = homes.filter((chat) => chat.status === "open").at(-1) ?? homes.at(-1);
+    if (home === undefined || isExplicitChatModelSelection(home.metadata)) return undefined;
+    return modelSelectionFromMetadata(home.metadata);
+  });
+
+  const explicitChatModelSelection = (
+    chat: BotRepository.ChatRecord,
+  ): ModelSelection | undefined => {
+    const selection = modelSelectionFromMetadata(chat.metadata);
+    if (selection === undefined) return undefined;
+    if (chat.kind === "home" && !isExplicitChatModelSelection(chat.metadata)) return undefined;
+    return selection;
+  };
+
+  const resolveBotSelection = Effect.fnUntraced(function* (input: {
+    readonly bot: BotRepository.BotRecord;
+    readonly chat: BotRepository.ChatRecord | null;
+    readonly explicitModelSelection: ModelSelection | null | undefined;
+  }): Effect.fn.Return<ResolvedBotModelSelection, BotRepository.BotRepositoryError> {
+    if (input.explicitModelSelection !== undefined) {
+      if (input.explicitModelSelection !== null) {
+        return {
+          modelSelection: input.explicitModelSelection,
+          source: "explicit",
+          inherited: false,
+        };
+      }
+      return {
+        modelSelection: yield* resolveDefaultModelSelection(),
+        source: "explicit_default",
+        inherited: false,
+      };
+    }
+    if (input.chat !== null) {
+      const chatChoice = explicitChatModelSelection(input.chat);
+      if (chatChoice !== undefined) {
+        return { modelSelection: chatChoice, source: "explicit", inherited: false };
+      }
+    }
+    const preference = input.bot.modelPreferences.botDefaultModelSelection;
+    if (preference !== undefined) {
+      if (preference !== null) {
+        return { modelSelection: preference, source: "bot_preference", inherited: true };
+      }
+      return {
+        modelSelection: yield* resolveDefaultModelSelection(),
+        source: "environment",
+        inherited: true,
+      };
+    }
+    let legacy: ModelSelection | undefined;
+    if (input.chat !== null && input.chat.kind === "home") {
+      legacy = isExplicitChatModelSelection(input.chat.metadata)
+        ? undefined
+        : modelSelectionFromMetadata(input.chat.metadata);
+    } else {
+      legacy = yield* latestLegacyHomeSelection(input.bot.botId);
+    }
+    if (legacy !== undefined) {
+      return { modelSelection: legacy, source: "legacy", inherited: true };
+    }
+    return {
+      modelSelection: yield* resolveDefaultModelSelection(),
+      source: "environment",
+      inherited: true,
+    };
+  });
+
+  const resolveChatModelSelection: BotConversationService["Service"]["resolveChatModelSelection"] =
+    Effect.fn("BotConversationService.resolveChatModelSelection")(function* (input) {
+      const bot = yield* repository.getBot(input.botId);
+      const row = yield* readChatRow(input.chatId);
+      if (row === undefined) {
+        return yield* new BotRepository.BotNotFoundError({ entity: "chat", id: input.chatId });
+      }
+      return yield* resolveBotSelection({
+        bot,
+        chat: toChatRecord(row),
+        explicitModelSelection: input.explicitModelSelection,
+      });
+    });
+
+  const rememberExplicitChatModelSelection: BotConversationService["Service"]["rememberExplicitChatModelSelection"] =
+    Effect.fn("BotConversationService.rememberExplicitChatModelSelection")(function* (input) {
+      return yield* run(
+        "rememberChatModelSelection",
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            const rows = yield* sql<{
+              readonly bot_id: string;
+              readonly chat_id: string;
+              readonly generation: number;
+              readonly metadata_json: string;
+            }>`
+              SELECT cb.bot_id, cb.chat_id, cb.generation, c.metadata_json
+              FROM chat_bindings AS cb
+              JOIN chats AS c ON c.chat_id = cb.chat_id AND c.bot_id = cb.bot_id
+              WHERE cb.environment_id = ${input.environmentId}
+                AND cb.thread_id = ${input.threadId}
+                AND cb.is_current = 1
+                AND cb.status = 'ready'
+              LIMIT 1
+            `;
+            const row = rows[0];
+            if (row === undefined) return false;
+            const current = parseMetadata(row.metadata_json);
+            const existing = modelSelectionFromMetadata(current);
+            if (
+              existing !== undefined &&
+              isExplicitChatModelSelection(current) &&
+              modelSelectionsEqual(existing, input.modelSelection)
+            ) {
+              return true;
+            }
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
+            const metadata = {
+              ...current,
+              modelSelection: input.modelSelection,
+              [BOT_CHAT_MODEL_SELECTION_EXPLICIT_KEY]: true,
+            };
+            yield* sql`
+              UPDATE chats
+              SET metadata_json = ${encodeJson(metadata)}, updated_at = ${nowIso}
+              WHERE chat_id = ${row.chat_id}
+            `;
+            yield* appendChatChange(sql, row.bot_id, row.chat_id, Number(row.generation), nowIso);
+            return true;
+          }),
+        ),
+      );
+    });
+
+  const describeBotModelDefaults: BotConversationService["Service"]["describeBotModelDefaults"] =
+    Effect.fn("BotConversationService.describeBotModelDefaults")(function* (bot) {
+      const persistedBotDefault = bot.modelPreferences.botDefaultModelSelection;
+      const botDefault =
+        persistedBotDefault === undefined
+          ? yield* latestLegacyHomeSelection(bot.botId)
+          : persistedBotDefault;
+      const workerDefault = bot.modelPreferences.workerDefaultModelSelection;
+      return {
+        ...(botDefault === undefined ? {} : { botDefaultModelSelection: botDefault }),
+        ...(workerDefault === undefined ? {} : { workerDefaultModelSelection: workerDefault }),
+      } satisfies BotModelDefaultsView;
+    });
 
   const appendChatChange = (
     sql: SqlClient.SqlClient,
@@ -1171,7 +1384,7 @@ const make = Effect.gen(function* () {
       readonly bot: BotRepository.BotRecord;
       readonly chat: BotRepository.ChatRecord;
       readonly generation: number;
-      readonly preferredModelSelection: ModelSelection | undefined;
+      readonly explicitModelSelection?: ModelSelection | null | undefined;
       readonly runtimeMode?: RuntimeMode | undefined;
       readonly interactionMode?: ProviderInteractionMode | undefined;
       readonly allowRecoveringLocalCoordinator?: boolean | undefined;
@@ -1233,8 +1446,13 @@ const make = Effect.gen(function* () {
           generation: input.generation,
           environmentId: remoteEnvironmentId,
         });
-        const preferredModelSelection =
-          input.preferredModelSelection ?? modelSelectionFromMetadata(input.chat.metadata);
+        const resolvedSelection = yield* resolveBotSelection({
+          bot: input.bot,
+          chat: input.chat,
+          explicitModelSelection: input.explicitModelSelection,
+        });
+        const explicitChatSelection =
+          resolvedSelection.source === "explicit" ? resolvedSelection.modelSelection : undefined;
         const ensured = yield* BotHomeAuthorityClient.ensureRemoteChatOnPeer({
           localMachineId: String(localEnvironmentId),
           targetMachineId: effectiveAuthority.machineId,
@@ -1270,7 +1488,7 @@ const make = Effect.gen(function* () {
           generation: input.generation,
           environmentId: EnvironmentId.make(remote.environmentId),
           threadId: ThreadId.make(remote.threadId),
-          modelSelection: preferredModelSelection,
+          modelSelection: explicitChatSelection,
         });
         const row = yield* readBindingRow(input.chat.chatId);
         return viewFor(input.chat, row);
@@ -1291,14 +1509,19 @@ const make = Effect.gen(function* () {
         generation: input.generation,
         environmentId,
       });
-      const preferredModelSelection =
-        input.preferredModelSelection ?? modelSelectionFromMetadata(input.chat.metadata);
+      const resolvedSelection = yield* resolveBotSelection({
+        bot: input.bot,
+        chat: input.chat,
+        explicitModelSelection: input.explicitModelSelection,
+      });
+      const explicitChatSelection =
+        resolvedSelection.source === "explicit" ? resolvedSelection.modelSelection : undefined;
       const outcome = yield* launchChatThread({
         bot: input.bot,
         chatId: input.chat.chatId,
         generation: input.generation,
         environmentId,
-        preferredModelSelection,
+        preferredModelSelection: resolvedSelection.modelSelection,
         runtimeMode: effectiveRuntimeMode,
         interactionMode: effectiveInteractionMode,
       });
@@ -1308,7 +1531,7 @@ const make = Effect.gen(function* () {
           generation: input.generation,
           environmentId: outcome.environmentId,
           threadId: outcome.threadId,
-          modelSelection: preferredModelSelection,
+          modelSelection: explicitChatSelection,
         });
         if (ready.kind === "conflict") {
           yield* compensateOrphanChatThread({
@@ -1403,7 +1626,7 @@ const make = Effect.gen(function* () {
             bot: created.bot,
             chat: homeChatRecord,
             generation: nextGenerationFor(existingBinding),
-            preferredModelSelection: input.modelSelection,
+            explicitModelSelection: input.modelSelection,
           });
     return {
       bot: created.bot,
@@ -1423,7 +1646,6 @@ const make = Effect.gen(function* () {
       bot,
       chat,
       generation: nextGenerationFor(existingBinding),
-      preferredModelSelection: modelSelectionFromMetadata(chat.metadata),
     });
   });
 
@@ -1437,7 +1659,6 @@ const make = Effect.gen(function* () {
       bot,
       chat,
       generation: nextGenerationFor(existingBinding),
-      preferredModelSelection: modelSelectionFromMetadata(chat.metadata),
     });
   });
 
@@ -1465,7 +1686,6 @@ const make = Effect.gen(function* () {
           bot,
           chat,
           generation,
-          preferredModelSelection: modelSelectionFromMetadata(chat.metadata),
           ...(options?.runtimeMode === undefined ? {} : { runtimeMode: options.runtimeMode }),
           ...(options?.interactionMode === undefined
             ? {}
@@ -1498,7 +1718,6 @@ const make = Effect.gen(function* () {
             bot,
             chat,
             generation,
-            preferredModelSelection: modelSelectionFromMetadata(chat.metadata),
             allowRecoveringLocalCoordinator: true,
           });
         }),
@@ -1552,7 +1771,6 @@ const make = Effect.gen(function* () {
             bot,
             chat,
             generation: nextGenerationFor(existing),
-            preferredModelSelection: modelSelectionFromMetadata(chat.metadata),
             runtimeMode: "approval-required",
             interactionMode: "plan",
           });
@@ -1621,18 +1839,41 @@ const make = Effect.gen(function* () {
         reason: `bot ${input.botId} coordinator is inactive (${authority.status} on ${authority.machineId || "unknown"}): ${authority.reason}`,
       });
     }
-    const preferredModelSelection =
-      (currentHome === undefined ? undefined : modelSelectionFromMetadata(currentHome.metadata)) ??
-      (yield* resolveDefaultModelSelection());
+    const requestedMetadataSelection =
+      input.metadata === undefined ? undefined : modelSelectionFromMetadata(input.metadata);
+    const currentHomeExplicit =
+      currentHome === undefined ? undefined : explicitChatModelSelection(currentHome);
+    const explicitSelection = requestedMetadataSelection ?? currentHomeExplicit;
+    const resolvedSelection = yield* resolveBotSelection({
+      bot,
+      chat: currentHome ?? null,
+      explicitModelSelection: explicitSelection,
+    });
+    const overrideMetadata =
+      explicitSelection === undefined
+        ? {}
+        : {
+            modelSelection: explicitSelection,
+            [BOT_CHAT_MODEL_SELECTION_EXPLICIT_KEY]: true,
+          };
+    const currentLegacyHint =
+      currentHome !== undefined && !isExplicitChatModelSelection(currentHome.metadata)
+        ? modelSelectionFromMetadata(currentHome.metadata)
+        : undefined;
+    const carriedLegacyHint =
+      explicitSelection === undefined &&
+      bot.modelPreferences.botDefaultModelSelection === undefined &&
+      currentLegacyHint !== undefined
+        ? { modelSelection: currentLegacyHint }
+        : {};
     const title = trimOrNull(input.title) ?? HOME_CHAT_TITLE;
     if (authority.kind === "remote") {
       const remoteEnvironmentId = EnvironmentId.make(authority.machineId);
       const baseMetadata = {
         ...input.metadata,
+        ...carriedLegacyHint,
+        ...overrideMetadata,
         generation: 1,
-        ...(preferredModelSelection === undefined
-          ? {}
-          : { modelSelection: preferredModelSelection }),
       };
       // Make the new Home chat ready on the remote coordinator BEFORE archiving the old Home
       // here: an offline peer must fail this reset with the old Home untouched, never leave the
@@ -1774,7 +2015,7 @@ const make = Effect.gen(function* () {
       chatId: newChatId,
       generation: 1,
       environmentId,
-      preferredModelSelection,
+      preferredModelSelection: resolvedSelection.modelSelection,
     });
     if (!outcome.ok) {
       return yield* new BotConversationError({
@@ -1810,13 +2051,12 @@ const make = Effect.gen(function* () {
           }
           const metadata = {
             ...input.metadata,
+            ...carriedLegacyHint,
+            ...overrideMetadata,
             environmentId: String(environmentId),
             threadId: String(outcome.threadId),
             generation: 1,
             locationState: "ready" as const,
-            ...(preferredModelSelection === undefined
-              ? {}
-              : { modelSelection: preferredModelSelection }),
           };
           yield* sql`
             INSERT INTO chats (
@@ -2233,6 +2473,9 @@ const make = Effect.gen(function* () {
     resetHomeChat,
     closeSideChat,
     getChatView,
+    resolveChatModelSelection,
+    rememberExplicitChatModelSelection,
+    describeBotModelDefaults,
     getGroupChatView,
     getChatLocation,
     listChatsWithLocations,

@@ -2,6 +2,7 @@ import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { assert, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -2159,6 +2160,283 @@ it.effect(
         assert.equal((unsafeWait.body as { readonly error: string }).error, "invalid_wait_record");
       }),
     ),
+);
+
+it.effect("transfer handler carries typed model preferences and rejects malformed selections", () =>
+  withTestEnv((env) =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const botId = "bot-transfer-prefs";
+      const bundle = buildTransferBundle(botId);
+      const stateDir = path.join(env.root, "peer-prefs-state");
+      const prepares: Array<Home.BotSwitchPeerPrepareLocalCoordinatorInput> = [];
+      const handler = Home.createBotSwitchPeerHttpHandler({
+        machineId: "machine-B",
+        snapshotTarget: { stateDir },
+        probeLocalCapabilities: () =>
+          Effect.succeed({
+            modelAvailable: true,
+            repoMapped: true,
+            availableTools: [],
+            authValid: true,
+          }),
+        prepareLocalCoordinator: (input) =>
+          Effect.sync(() => {
+            prepares.push(input);
+          }).pipe(
+            Effect.as({
+              prepared: true as const,
+              snapshotDigest: input.transfer.snapshotDigest,
+              materializedDir: input.transfer.materializedDir,
+              verifiedFiles: input.transfer.verifiedFiles,
+              leaseExpiresAt: input.leaseExpiresAt,
+            }),
+          ),
+      });
+      const modelPreferences = {
+        botDefaultModelSelection: null,
+        workerDefaultModelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5-codex",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      };
+      const response = yield* handler({
+        method: "POST",
+        path: Home.BOT_SWITCH_TRANSFER_PATH,
+        headers: {},
+        body: JSON.stringify({
+          targetMachineId: "machine-B",
+          botId,
+          switchId: "switch-prefs",
+          expectedNewEpoch: 2,
+          manifest: bundle.manifest,
+          blobs: bundle.blobs,
+          botProfile: { name: "Moved Bot", modelPreferences },
+        }),
+      });
+      assert.equal(response.status, 200);
+      assert.lengthOf(prepares, 1);
+      assert.deepStrictEqual(prepares[0]?.botProfile?.modelPreferences, modelPreferences);
+      assert.isTrue(
+        Object.hasOwn(prepares[0]?.botProfile?.modelPreferences ?? {}, "botDefaultModelSelection"),
+      );
+      assert.isNull(prepares[0]?.botProfile?.modelPreferences?.botDefaultModelSelection);
+
+      const invalid = yield* handler({
+        method: "POST",
+        path: Home.BOT_SWITCH_TRANSFER_PATH,
+        headers: {},
+        body: JSON.stringify({
+          targetMachineId: "machine-B",
+          botId: `${botId}-invalid`,
+          switchId: "switch-prefs-invalid",
+          expectedNewEpoch: 2,
+          manifest: { ...bundle.manifest, botId: `${botId}-invalid` },
+          blobs: bundle.blobs,
+          botProfile: {
+            name: "Moved Bot",
+            modelPreferences: {
+              workerDefaultModelSelection: {
+                instanceId: ProviderInstanceId.make("codex"),
+                model: "   ",
+              },
+            },
+          },
+        }),
+      });
+      assert.equal(invalid.status, 400);
+      assert.equal((invalid.body as { readonly error: string }).error, "invalid_request");
+    }),
+  ),
+);
+
+it.effect(
+  "activation preserves receiver model preferences for old peers and round-trips explicit null resets",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const database = yield* BotPersistence.BotDatabase;
+        const repository = yield* BotRepository.BotRepository;
+        const botId = "bot-model-prefs-transfer";
+        const botSelection = {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5-codex",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        } as const;
+        const workerSelection = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-6",
+        } as const;
+        yield* repository.createBot({
+          botId,
+          name: "Model Prefs Bot",
+          modelPreferences: {
+            botDefaultModelSelection: botSelection,
+            workerDefaultModelSelection: workerSelection,
+          },
+        });
+        const bundle = buildTransferBundle(botId);
+        const transfer = {
+          snapshotDigest: bundle.manifest.manifestDigest,
+          materializedDir: `${env.root}/snapshots/${botId}`,
+          verifiedFiles: bundle.manifest.files.length,
+        };
+        const activate = BotSwitchPeerHttp.makeActivateLocalCoordinator(database);
+        const readRaw = () =>
+          sql<{ readonly model_preferences_json: string | null }>`
+            SELECT model_preferences_json FROM bots WHERE bot_id = ${botId}
+          `.pipe(Effect.map((rows) => JSON.parse(rows[0]?.model_preferences_json ?? "null")));
+
+        yield* activate({
+          machineId: "machine-B",
+          botId,
+          switchId: "switch-prefs-old-peer",
+          expectedNewEpoch: 2,
+          transfer,
+          manifest: bundle.manifest,
+          blobs: bundle.blobs,
+          botProfile: { name: "Moved Bot" },
+        });
+        assert.deepStrictEqual(yield* readRaw(), {
+          botDefaultModelSelection: botSelection,
+          workerDefaultModelSelection: workerSelection,
+        });
+
+        yield* activate({
+          machineId: "machine-B",
+          botId,
+          switchId: "switch-prefs-reset-bot",
+          expectedNewEpoch: 3,
+          transfer,
+          manifest: bundle.manifest,
+          blobs: bundle.blobs,
+          botProfile: {
+            name: "Moved Bot",
+            modelPreferences: { botDefaultModelSelection: null },
+          },
+        });
+        assert.deepStrictEqual(yield* readRaw(), {
+          botDefaultModelSelection: null,
+          workerDefaultModelSelection: workerSelection,
+        });
+
+        yield* activate({
+          machineId: "machine-B",
+          botId,
+          switchId: "switch-prefs-reset-worker",
+          expectedNewEpoch: 4,
+          transfer,
+          manifest: bundle.manifest,
+          blobs: bundle.blobs,
+          botProfile: {
+            name: "Moved Bot",
+            modelPreferences: { workerDefaultModelSelection: null },
+          },
+        });
+        assert.deepStrictEqual(yield* readRaw(), {
+          botDefaultModelSelection: null,
+          workerDefaultModelSelection: null,
+        });
+
+        const nextBotSelection = {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.1-codex",
+          options: [{ id: "reasoningEffort", value: "low" }],
+        } as const;
+        const nextWorkerSelection = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-sonnet-4-5",
+        } as const;
+        yield* activate({
+          machineId: "machine-B",
+          botId,
+          switchId: "switch-prefs-updated",
+          expectedNewEpoch: 5,
+          transfer,
+          manifest: bundle.manifest,
+          blobs: bundle.blobs,
+          botProfile: {
+            name: "Moved Bot",
+            modelPreferences: {
+              botDefaultModelSelection: nextBotSelection,
+              workerDefaultModelSelection: nextWorkerSelection,
+            },
+          },
+        });
+        assert.deepStrictEqual((yield* repository.getBot(botId)).modelPreferences, {
+          botDefaultModelSelection: nextBotSelection,
+          workerDefaultModelSelection: nextWorkerSelection,
+        });
+      }),
+    ),
+);
+
+it.effect("prepare/commit carries model preferences through the stored profile JSON", () =>
+  withTestEnv((env) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const database = yield* BotPersistence.BotDatabase;
+      const repository = yield* BotRepository.BotRepository;
+      const botId = "bot-model-prefs-prepare";
+      yield* repository.createBot({ botId, name: "Prepared Bot" });
+      const bundle = buildTransferBundle(botId);
+      const workerSelection = {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5-codex",
+        options: [{ id: "fastMode", value: true }],
+      } as const;
+      const transfer = {
+        snapshotDigest: bundle.manifest.manifestDigest,
+        materializedDir: `${env.root}/snapshots/${botId}`,
+        verifiedFiles: bundle.manifest.files.length,
+      };
+      const prepare = BotSwitchPeerHttp.makePrepareLocalCoordinator(database);
+      const prepared = yield* prepare({
+        machineId: "machine-B",
+        botId,
+        switchId: "switch-prefs-prepare",
+        expectedNewEpoch: 2,
+        transfer,
+        manifest: bundle.manifest,
+        blobs: bundle.blobs,
+        botProfile: {
+          name: "Prepared Moved Bot",
+          modelPreferences: {
+            botDefaultModelSelection: null,
+            workerDefaultModelSelection: workerSelection,
+          },
+        },
+        leaseExpiresAt: 4_102_444_800_000,
+      });
+      assert.isTrue(prepared.prepared);
+      const storedProfiles = yield* sql<{ readonly bot_profile_json: string | null }>`
+          SELECT bot_profile_json FROM bot_switch_prepares
+          WHERE switch_id = 'switch-prefs-prepare'
+        `;
+      assert.deepStrictEqual(
+        JSON.parse(storedProfiles[0]?.bot_profile_json ?? "null").modelPreferences,
+        {
+          botDefaultModelSelection: null,
+          workerDefaultModelSelection: workerSelection,
+        },
+      );
+
+      const commit = BotSwitchPeerHttp.makeCommitLocalCoordinator(database);
+      yield* commit({
+        machineId: "machine-B",
+        botId,
+        switchId: "switch-prefs-prepare",
+        expectedNewEpoch: 2,
+        snapshotDigest: bundle.manifest.manifestDigest,
+      });
+      assert.deepStrictEqual((yield* repository.getBot(botId)).modelPreferences, {
+        botDefaultModelSelection: null,
+        workerDefaultModelSelection: workerSelection,
+      });
+    }),
+  ),
 );
 
 it.effect(

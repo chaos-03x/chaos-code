@@ -1890,6 +1890,19 @@ export const BOT_V10_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   BOT_SCHEMA_MIGRATIONS_V10,
 ];
 
+export const BOT_SCHEMA_MIGRATIONS_V11: BotPersistence.BotMigration = {
+  version: 11,
+  name: "BotModelPreferences",
+  sql: Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* addColumnIfMissing(sql, "bots", "model_preferences_json", "TEXT");
+  }),
+};
+
+export const BOT_V11_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
+  BOT_SCHEMA_MIGRATIONS_V11,
+];
+
 export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BotPersistence.CORE_BOT_MIGRATIONS,
   ...BOT_V2_MIGRATIONS,
@@ -1901,4 +1914,5 @@ export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BOT_V8_MIGRATIONS,
   ...BOT_V9_MIGRATIONS,
   ...BOT_V10_MIGRATIONS,
+  ...BOT_V11_MIGRATIONS,
 ];

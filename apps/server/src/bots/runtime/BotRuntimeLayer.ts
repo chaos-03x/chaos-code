@@ -12,6 +12,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import { BotId } from "@t3tools/contracts/botMcp";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   BotConflictError,
   BotNotFoundError,
@@ -97,6 +98,7 @@ import * as BotChatHistoryMirror from "./BotChatHistoryMirror.ts";
 import * as BotConversationService from "./BotConversationService.ts";
 import * as BotAnswerService from "./BotAnswerService.ts";
 import * as BotService from "./BotService.ts";
+import * as WorkerModelSelection from "../workers/workerModelSelection.ts";
 import * as BotTurnContextService from "./BotTurnContextService.ts";
 import * as BotTurnRouter from "./BotTurnRouter.ts";
 import * as BotUpstreamHooks from "./BotUpstreamHooks.ts";
@@ -196,6 +198,7 @@ const resourceIdOf = (record: Record<string, unknown>): string | undefined => {
   for (const key of [
     "resourceId",
     "id",
+    "offerId",
     "groupId",
     "threadId",
     "switchId",
@@ -247,6 +250,7 @@ export const toBotRpcError = (error: {
           ? record.activeEpoch
           : undefined;
   switch (error._tag) {
+    case "BotOfferNotFoundError":
     case "BotNotFoundError":
     case "BotHandoffNotFoundError":
       return new BotNotFoundError({
@@ -265,6 +269,17 @@ export const toBotRpcError = (error: {
         message,
         ...(botId === undefined ? {} : { botId }),
         ...(resourceId === undefined ? {} : { resourceId }),
+      });
+    case "BotOfferConflictError":
+      return new BotConflictError({
+        message,
+        ...(botId === undefined ? {} : { botId }),
+        ...(typeof record.code === "string" ? { code: record.code } : {}),
+      });
+    case "BotOfferValidationError":
+      return new BotValidationError({
+        message,
+        ...(typeof record.field === "string" ? { field: record.field } : {}),
       });
     case "BotConflictError":
     case "BotHandoffConflictError":
@@ -4084,27 +4099,6 @@ export const layerBotSessionToolPolicy: Layer.Layer<
   }),
 );
 
-export const layerBotUpstreamHooks: Layer.Layer<
-  | BotUpstreamHooks.BotTurnContextHook
-  | BotUpstreamHooks.BotMcpIdentityHook
-  | BotUpstreamHooks.BotSessionToolPolicy,
-  never,
-  BotRuntimeServices | ServerEnvironment.ServerEnvironment | FileSystem.FileSystem | Path.Path
-> = Layer.unwrap(
-  Effect.gen(function* () {
-    const database = yield* BotPersistence.BotDatabase;
-    if (!database.enabled) {
-      return Layer.merge(
-        BotUpstreamHooks.layerBotUpstreamHooksNoop,
-        BotUpstreamHooks.layerBotSessionToolPolicyNoop,
-      );
-    }
-    return Layer.merge(layerBotTurnContextHook, layerBotMcpIdentityHook).pipe(
-      Layer.provideMerge(layerBotSessionToolPolicy),
-    );
-  }),
-);
-
 export interface BotThreadTurnServices {
   readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
   readonly threadControl: ThreadControlStore.ThreadControlStore["Service"];
@@ -4211,6 +4205,18 @@ export const sendBotThreadTurn = Effect.fn("BotRuntimeLayer.sendBotThreadTurn")(
     if (shell === null) {
       return yield* dispatchError(`Thread ${input.threadId} was not found.`);
     }
+    const resolvedModel = yield* services
+      .conversation!.resolveChatModelSelection({
+        botId: input.botId,
+        chatId: String(conversationRole.chatId),
+      })
+      .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+    const requestedMode = input.mode ?? "auto";
+    // A server-driven turn only advances future idle/queued work: an active run keeps its model.
+    const modelSelection =
+      requestedMode === "queue" || shell.activeRunId === null || shell.activeRunId === undefined
+        ? resolvedModel.modelSelection
+        : undefined;
     return yield* services.threadManagement
       .sendToThread({
         projectId: shell.projectId,
@@ -4219,7 +4225,8 @@ export const sendBotThreadTurn = Effect.fn("BotRuntimeLayer.sendBotThreadTurn")(
         messageId: MessageId.make(input.messageId),
         text: input.text,
         attachments: [],
-        mode: input.mode ?? "auto",
+        ...(modelSelection === undefined ? {} : { modelSelection }),
+        mode: requestedMode,
         createdBy: input.createdBy ?? "agent",
         creationSource: "server",
       })
@@ -4596,6 +4603,214 @@ const confirmLocalCoordinatorLease = Effect.fnUntraced(function* (input: {
   );
 });
 
+const resolveLocalCoordinatorChatModelSelection = Effect.fnUntraced(function* (input: {
+  readonly database: BotPersistence.BotDatabase["Service"];
+  readonly conversation: BotConversationService.BotConversationService["Service"];
+  readonly peerLinks: PeerLinks.PeerLinks["Service"] | undefined;
+  readonly localMachineId: string;
+  readonly botId: string;
+  readonly chatId: string;
+}): Effect.fn.Return<
+  BotConversationService.ResolvedBotModelSelection,
+  BotRepository.BotRepositoryError | BotCoordinatorSwitch.BotSwitchPeerError
+> {
+  const coordinator = yield* readBotCoordinatorTurnState(input.database, input.botId).pipe(
+    Effect.mapError((cause) =>
+      botCoordinatorTurnFailure(
+        input.localMachineId,
+        `coordinator state could not be read: ${errorMessageOf(cause)}`,
+        "coordinator_unavailable",
+      ),
+    ),
+  );
+  const homeMachineId =
+    coordinator !== null &&
+    coordinator.home_machine_id !== null &&
+    coordinator.home_machine_id !== input.localMachineId
+      ? coordinator.home_machine_id
+      : null;
+  if (homeMachineId !== null && coordinator !== null) {
+    const switchId = coordinator.active_switch_id;
+    if (switchId === null || switchId.trim().length === 0) {
+      return yield* botCoordinatorTurnFailure(
+        input.localMachineId,
+        `bot ${input.botId} has no switch authorizing its coordinator lease`,
+        "coordinator_not_active",
+      );
+    }
+    if (input.peerLinks === undefined) {
+      return yield* botCoordinatorTurnFailure(
+        homeMachineId,
+        `bot ${input.botId} cannot resolve its live model selection with ${homeMachineId}`,
+        "coordinator_unconfirmed",
+      );
+    }
+    const confirm = BotCoordinatorSwitch.makeCoordinatorConfirmation({
+      cache: coordinatorLeaseCacheFor(input.database),
+      localMachineId: input.localMachineId,
+      peerLinks: input.peerLinks,
+    });
+    const confirmed = yield* confirm({
+      homeMachineId,
+      botId: input.botId,
+      expectedEpoch: Number(coordinator.active_epoch),
+      switchId,
+      chatId: input.chatId,
+    }).pipe(
+      Effect.mapError((cause) =>
+        botCoordinatorTurnFailure(
+          homeMachineId,
+          cause.reason,
+          cause.code ?? "coordinator_unconfirmed",
+        ),
+      ),
+    );
+    const localSelection = yield* input.conversation.resolveChatModelSelection({
+      botId: input.botId,
+      chatId: input.chatId,
+    });
+    // A deliberate pick on this executor's exact conversation wins over Home's live default for
+    // this active coordinator tenure; inherited local values never override Home.
+    if (localSelection.source === "explicit" && !localSelection.inherited) {
+      return localSelection;
+    }
+    if (confirmed.resolvedModelSelection !== undefined) {
+      return {
+        modelSelection: confirmed.resolvedModelSelection.modelSelection,
+        source: confirmed.resolvedModelSelection.source,
+        inherited: confirmed.resolvedModelSelection.inherited,
+      };
+    }
+    return localSelection;
+  }
+  return yield* input.conversation.resolveChatModelSelection({
+    botId: input.botId,
+    chatId: input.chatId,
+  });
+});
+
+export const layerBotOrchestrationModelSelectionHook: Layer.Layer<
+  BotUpstreamHooks.BotOrchestrationModelSelectionHook,
+  never,
+  BotRuntimeServices | ServerEnvironment.ServerEnvironment
+> = Layer.effect(
+  BotUpstreamHooks.BotOrchestrationModelSelectionHook,
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    const conversation = yield* BotConversationService.BotConversationService;
+    const environment = yield* ServerEnvironment.ServerEnvironment;
+    const environmentId = yield* environment.getEnvironmentId;
+
+    const boundConversationRole = (threadId: ThreadId) =>
+      conversation.resolveThreadRole(environmentId, threadId).pipe(
+        Effect.map((role) => (role.kind === "conversation" ? role : null)),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Bot model selection could not read the thread role", {
+                threadId,
+                cause,
+              }).pipe(Effect.as(null)),
+        ),
+      );
+
+    const resolveDispatchModelSelection = Effect.fn(
+      "BotOrchestrationModelSelectionHook.resolveDispatchModelSelection",
+    )(function* (input: BotUpstreamHooks.BotOrchestrationModelSelectionInput) {
+      if (input.createdBy !== "user") return undefined;
+      const role = yield* boundConversationRole(input.threadId);
+      if (role === null) return undefined;
+      const peerLinks = Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks));
+      return yield* resolveLocalCoordinatorChatModelSelection({
+        database,
+        conversation,
+        peerLinks,
+        localMachineId: String(environmentId),
+        botId: String(role.botId),
+        chatId: String(role.chatId),
+      }).pipe(
+        Effect.map((selection) => selection.modelSelection),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Bot model selection could not resolve the conversation default", {
+                threadId: input.threadId,
+                botId: String(role.botId),
+                chatId: String(role.chatId),
+                cause,
+              }).pipe(Effect.as(undefined)),
+        ),
+      );
+    });
+
+    const rememberExplicitConversationModelSelection = Effect.fn(
+      "BotOrchestrationModelSelectionHook.rememberExplicitConversationModelSelection",
+    )(function* (input: { readonly threadId: ThreadId; readonly modelSelection: ModelSelection }) {
+      const role = yield* boundConversationRole(input.threadId);
+      if (role === null) return;
+      const coordinator = yield* readBotCoordinatorTurnState(database, String(role.botId)).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (coordinator !== null) {
+        const localMachineId = String(environmentId);
+        if (coordinator.status !== "active" || coordinator.active_machine_id !== localMachineId) {
+          // Only this machine's active coordinator tenure owns the conversation record. A moved
+          // Bot still records its deliberate pick locally; a stale/revoked tenure never writes.
+          return;
+        }
+      }
+      yield* conversation
+        .rememberExplicitChatModelSelection({
+          environmentId,
+          threadId: input.threadId,
+          modelSelection: input.modelSelection,
+        })
+        .pipe(
+          Effect.asVoid,
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Bot explicit model selection could not be saved", {
+                  threadId: input.threadId,
+                  botId: String(role.botId),
+                  chatId: String(role.chatId),
+                  cause,
+                }),
+          ),
+        );
+    });
+
+    return BotUpstreamHooks.BotOrchestrationModelSelectionHook.of({
+      resolveDispatchModelSelection,
+      rememberExplicitConversationModelSelection,
+    });
+  }),
+);
+
+export const layerBotUpstreamHooks: Layer.Layer<
+  | BotUpstreamHooks.BotTurnContextHook
+  | BotUpstreamHooks.BotMcpIdentityHook
+  | BotUpstreamHooks.BotOrchestrationModelSelectionHook
+  | BotUpstreamHooks.BotSessionToolPolicy,
+  never,
+  BotRuntimeServices | ServerEnvironment.ServerEnvironment | FileSystem.FileSystem | Path.Path
+> = Layer.unwrap(
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    if (!database.enabled) {
+      return Layer.merge(
+        BotUpstreamHooks.layerBotUpstreamHooksNoop,
+        BotUpstreamHooks.layerBotSessionToolPolicyNoop,
+      );
+    }
+    return Layer.mergeAll(
+      layerBotTurnContextHook,
+      layerBotMcpIdentityHook,
+      layerBotOrchestrationModelSelectionHook,
+    ).pipe(Layer.provideMerge(layerBotSessionToolPolicy));
+  }),
+);
+
 const readMirroredString = (
   record: Readonly<Record<string, unknown>>,
   ...names: ReadonlyArray<string>
@@ -4797,6 +5012,24 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
         "thread_not_found",
       );
     }
+    const resolvedModelSelection = yield* resolveLocalCoordinatorChatModelSelection({
+      database: services.database,
+      conversation,
+      peerLinks: services.peerLinks,
+      localMachineId: machineId,
+      botId: bot.botId,
+      chatId: ready.chat.chatId,
+    }).pipe(
+      Effect.mapError((cause) =>
+        botCoordinatorTurnFailure(
+          machineId,
+          errorMessageOf(cause),
+          cause._tag === "BotSwitchPeerError"
+            ? (cause.code ?? "coordinator_unconfirmed")
+            : "model_selection_unavailable",
+        ),
+      ),
+    );
     const userMessageId = `bot-switch-user-message:${input.commandId}`;
     const source =
       input.source ?? BotCoordinatorSwitch.botSwitchTurnSourceFromCommandId(input.commandId);
@@ -4816,6 +5049,9 @@ const executeLocalCoordinatorTurn = Effect.fn("BotRuntimeLayer.executeLocalCoord
             messageId: MessageId.make(userMessageId),
             text: input.text,
             attachments: [],
+            ...(resolvedModelSelection.modelSelection === undefined
+              ? {}
+              : { modelSelection: resolvedModelSelection.modelSelection }),
             mode: "queue",
             createdBy: source === "owner" ? "user" : "agent",
             creationSource: "server",
@@ -5875,6 +6111,25 @@ const parsePayloadObject = (payloadJson: string): Record<string, unknown> | null
   }
 };
 
+const isWorkerDispatchCommand = (commandType: string): boolean =>
+  commandType === BotHandoffService.BOT_WORKER_DISPATCH_COMMAND_TYPE ||
+  commandType === "worker.dispatch";
+
+const workerDispatchPayload = (action: BotActionOutbox.BotOutboxAction) =>
+  isWorkerDispatchCommand(action.commandType)
+    ? WorkerModelSelection.decodeWorkerDispatchPayload(action.payloadJson)
+    : null;
+
+const outboxPayloadText = (value: unknown): string | null => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  for (const key of ["text", "message", "prompt"] as const) {
+    const text = record[key];
+    if (typeof text === "string" && text.trim().length > 0) return text.trim();
+  }
+  return null;
+};
+
 const handoffNotificationText = (payload: Record<string, unknown>): string | null => {
   const nested = payload.notification;
   const source =
@@ -6005,26 +6260,46 @@ interface BotGroupTurnExecutorServices {
 
 /** The room turn as its bot reads it: who is here, what was said and who may act next. */
 function botGroupTurnPrompt(turn: BotGroupService.BotGroupDispatchTurn): string {
-  const handleOf = (botId: string | null): string => {
-    const handle = turn.members.find((member) => member.botId === botId)?.handle;
-    return handle === undefined || handle.length === 0 ? "bot" : handle;
+  const mentionOf = (handle: string): string => {
+    const trimmed = handle.trim().replace(/^@+/u, "");
+    return trimmed.length === 0 ? "@bot" : `@${trimmed}`;
   };
-  const history = turn.messages.map((message) => {
-    const speaker = message.senderKind === "user" ? "owner" : `@${handleOf(message.senderBotId)}`;
-    return `${speaker}: ${message.text}`;
-  });
-  const scopeLine =
+  const selfMember =
+    turn.members.find(
+      (member) =>
+        member.botId === turn.turn.botId &&
+        (member.machineId === turn.turn.machineId || member.mentionKey === turn.turn.memberKey),
+    ) ?? turn.members.find((member) => member.mentionKey === turn.turn.memberKey);
+  const selfMention = mentionOf(selfMember?.handle ?? turn.turn.handle);
+  const speakerOf = (message: BotGroupService.BotGroupMessageRecord): string => {
+    if (message.senderKind === "user") return "owner";
+    if (message.senderBotId === null) return "@bot";
+    const exact =
+      message.senderMachineId === null || message.senderMachineId === undefined
+        ? undefined
+        : turn.members.find(
+            (member) =>
+              member.botId === message.senderBotId && member.machineId === message.senderMachineId,
+          );
+    if (exact !== undefined) return mentionOf(exact.handle);
+    const matches = turn.members.filter((member) => member.botId === message.senderBotId);
+    if (matches.length === 1) return mentionOf(matches[0]!.handle);
+    const botName = matches.find((member) => (member.botName ?? "").length > 0)?.botName;
+    return mentionOf(botName ?? "bot");
+  };
+  const history = turn.messages.map((message) => `${speakerOf(message)}: ${message.text}`);
+  const topicLine =
     turn.threadId === null
-      ? `Room id: ${turn.group.id}. This is the room's original topic.`
-      : `Room id: ${turn.group.id}. Topic id: ${turn.threadId}. Topic title: ${turn.topicTitle ?? "(untitled)"}.`;
+      ? "This is the room's original topic."
+      : `Topic title: ${turn.topicTitle ?? "(untitled)"}.`;
   return [
     `Bot group room "${turn.group.name}" (scope: ${BotGroupService.BOT_GROUP_MESSAGE_SCOPE}).`,
-    scopeLine,
-    `You are @${turn.turn.handle}. Members in this room: ${turn.members.map((member) => `@${member.handle}`).join(", ")}.`,
+    topicLine,
+    `You are ${selfMention}. Members in this room: ${turn.members.map((member) => mentionOf(member.handle)).join(", ")}.`,
     history.length === 0
       ? "No messages yet."
       : `Room messages in this topic, oldest first:\n${history.join("\n")}`,
-    `Reply once as @${turn.turn.handle} in your final message; it lands in this exact room topic and settles this turn. Never call bot_room_post for this topic and never use t3_thread_send to post into this managed group chat thread. Mention another member by name only when they should act next; mention no one when the work is done.`,
+    `Reply once as ${selfMention} in your final message; it lands in this exact room topic and settles this turn. Never call bot_room_post for this topic and never use t3_thread_send to post into this managed group chat thread. Mention another member by their @name above only when they should act next; mention no one when the work is done.`,
     `Bot hop ${turn.turn.hopDepth} of ${turn.maxBotHopDepth}.`,
   ].join("\n\n");
 }
@@ -7217,7 +7492,10 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
         dispatch: dispatchNativeDecision,
       };
     }
-    const text = BotExecutionService.outboxTextOf(action);
+    const text =
+      workerDispatchPayload(action) === null
+        ? BotExecutionService.outboxTextOf(action)
+        : outboxPayloadText(workerDispatchPayload(action)?.payload);
     if (text === null) {
       return {
         kind: "rejected",
@@ -7938,6 +8216,9 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
                 false,
               );
             }
+            const workerPayload = workerDispatchPayload(input.action);
+            const explicitWorkerModelSelection =
+              workerPayload?.metadata?.requestedModelSelection ?? undefined;
             const sent = yield* threadManagement
               .sendToThread({
                 projectId: shell.projectId,
@@ -7946,6 +8227,9 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
                 messageId: MessageId.make(`outbox-message:${input.action.actionId}`),
                 text: input.text,
                 attachments: [],
+                ...(explicitWorkerModelSelection === undefined
+                  ? {}
+                  : { modelSelection: explicitWorkerModelSelection }),
                 mode:
                   input.action.commandType === BotHandoffService.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE
                     ? "queue"

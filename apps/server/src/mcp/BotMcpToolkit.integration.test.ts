@@ -54,6 +54,7 @@ import * as BotAutomationService from "../bots/automations/BotAutomationService.
 import * as BotMemoryState from "../bots/memory/memoryState.ts";
 import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
 import * as BotMcpService from "../bots/mcp/BotMcpService.ts";
+import * as WorkerModelSelection from "../bots/workers/workerModelSelection.ts";
 import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
 import * as BotPrWatchBridge from "../bots/github/BotPrWatchBridge.ts";
 import * as BotConversationService from "../bots/runtime/BotConversationService.ts";
@@ -65,6 +66,8 @@ import * as BotRepository from "../bots/store/BotRepository.ts";
 import * as BotCoordinatorSwitch from "../bots/sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../bots/sync/BotHomeSnapshot.ts";
 import * as BotSwitchPeerHttp from "../bots/sync/BotSwitchPeerHttp.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
@@ -125,9 +128,13 @@ interface LayerHarnessOptions {
       {
         readonly runs: ReadonlyArray<Record<string, unknown>>;
         readonly messages: ReadonlyArray<Record<string, unknown>>;
+        readonly providerThreads?: ReadonlyArray<Record<string, unknown>> | undefined;
       }
     >
   >;
+  readonly offerEventSink?: EventSink.EventSinkV2["Service"] | undefined;
+  readonly offerProjectionStore?: ProjectionStore.ProjectionStoreV2["Service"] | undefined;
+  readonly providers?: ReadonlyArray<ServerProvider> | undefined;
 }
 
 const layerProjectionThreads = (
@@ -149,6 +156,9 @@ const layerProjectionThreads = (
                 ),
                 runs: projection.runs,
                 messages: projection.messages,
+                ...(projection.providerThreads === undefined
+                  ? {}
+                  : { providerThreads: projection.providerThreads }),
               } as never);
         },
       });
@@ -211,6 +221,47 @@ const mcpTestProviders = [
   mcpErroredProvider,
   mcpUnauthenticatedProvider,
   mcpEmptyCatalogProvider,
+] as const;
+
+const workerOptionDescriptor = {
+  id: "reasoningEffort",
+  label: "Reasoning",
+  type: "select" as const,
+  options: [
+    { id: "low", label: "Low", isDefault: true },
+    { id: "high", label: "High" },
+  ],
+  currentValue: "low",
+};
+
+const workerModelProviders = [
+  Schema.decodeSync(ServerProvider)({
+    ...mcpTestProvider,
+    instanceId: providerInstanceId,
+    models: [
+      {
+        slug: "codex-model",
+        name: "Codex option model",
+        isCustom: false,
+        isDefault: true,
+        capabilities: { optionDescriptors: [workerOptionDescriptor] },
+      },
+    ],
+  }),
+  Schema.decodeSync(ServerProvider)({
+    ...mcpTestProvider,
+    instanceId: ProviderInstanceId.make("claude-options"),
+    driver: ProviderDriverKind.make("claude"),
+    models: [
+      {
+        slug: "claude-model",
+        name: "Claude option model",
+        isCustom: false,
+        isDefault: true,
+        capabilities: { optionDescriptors: [workerOptionDescriptor] },
+      },
+    ],
+  }),
 ] as const;
 
 const projectServiceStub = {
@@ -287,6 +338,7 @@ let launchCount = 0;
 const layerConversationTestSupport = (
   options?: {
     readonly launchControl?: { failNext: boolean } | undefined;
+    readonly providers?: ReadonlyArray<ServerProvider> | undefined;
   },
   runtimeState?: RuntimeHarnessState,
   machineEnvironmentId: EnvironmentId = environmentId,
@@ -379,7 +431,7 @@ const layerConversationTestSupport = (
         getDescriptor: Effect.succeed({ environmentId: machineEnvironmentId } as never),
       }),
     ),
-    ProviderRegistryMock.layer(mcpTestProviders),
+    ProviderRegistryMock.layer(options?.providers ?? mcpTestProviders),
   );
 
 const layerHarness = (
@@ -474,6 +526,13 @@ const layerHarness = (
     options?.threadProjections === undefined
       ? McpToolAccessTestkit.liveThreadsLayer
       : layerProjectionThreads(options.threadProjections);
+  const layerOfferNotice =
+    options?.offerEventSink !== undefined && options.offerProjectionStore !== undefined
+      ? Layer.merge(
+          Layer.succeed(EventSink.EventSinkV2, options.offerEventSink),
+          Layer.succeed(ProjectionStore.ProjectionStoreV2, options.offerProjectionStore),
+        )
+      : Layer.empty;
   const baseWithoutConversation = McpHttpServer.layerBotToolkit.pipe(
     // The PR watch bridge is production wiring: upstream PR transitions reach it through
     // makeBotPrWatchEventHookLayer, exactly as server.ts mounts them.
@@ -483,6 +542,7 @@ const layerHarness = (
     Layer.provideMerge(layerScheduler),
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provideMerge(threadLayer),
+    Layer.provideMerge(layerOfferNotice),
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(PlatformNodeCrypto.layer),
     Layer.provideMerge(layerGitAndProjectSupport),
@@ -533,6 +593,9 @@ const layerRuntimeThreadManagement = (
                 ),
                 runs: projection.runs,
                 messages: projection.messages,
+                ...(projection.providerThreads === undefined
+                  ? {}
+                  : { providerThreads: projection.providerThreads }),
               } as never);
         },
         sendToThread: (input) =>
@@ -727,7 +790,7 @@ const layerRuntimeHarness = (
 ) =>
   McpHttpServer.layerBotToolkit.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-    Layer.provideMerge(layerRuntimeThreadManagement(runtimeState)),
+    Layer.provideMerge(layerRuntimeThreadManagement(runtimeState, options?.threadProjections)),
     Layer.provideMerge(
       CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
     ),
@@ -736,7 +799,10 @@ const layerRuntimeHarness = (
     Layer.provideMerge(layerGitAndProjectSupport),
     Layer.provideMerge(BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false })),
     Layer.provideMerge(
-      layerConversationTestSupport({ launchControl: options?.launchControl }, runtimeState),
+      layerConversationTestSupport(
+        { launchControl: options?.launchControl, providers: options?.providers },
+        runtimeState,
+      ),
     ),
     Layer.provideMerge(layerFakePeerForwarding(runtimeState)),
     Layer.provideMerge(layerFakePeerLinks(runtimeState)),
@@ -829,9 +895,13 @@ const createTestGitRepo = (repoDir: string): void => {
   ]);
 };
 
-const seedWorkerDispatchContext = (botId: string, key = "worker") =>
+const seedWorkerDispatchContext = (
+  botId: string,
+  key = "worker",
+  botOptions?: Parameters<typeof seedBot>[2],
+) =>
   Effect.gen(function* () {
-    yield* seedBot(botId);
+    yield* seedBot(botId, 1, botOptions);
     yield* bindSession({
       botId,
       threadId: boundThreadId,
@@ -968,16 +1038,88 @@ const seedRoomMessage = (input: {
     );
   });
 
-const seedBot = (botId: string, activeEpoch = 1) =>
+const seedBot = (
+  botId: string,
+  activeEpoch = 1,
+  options?: {
+    /** null writes no preference so a bot can test missing-default failures. */
+    readonly workerDefaultModelSelection?:
+      | { readonly instanceId: ProviderInstanceId; readonly model: string }
+      | null
+      | undefined;
+  },
+) =>
   Effect.gen(function* () {
     const db = yield* BotDatabase.BotDatabase;
+    const hasModelPreferencesColumn = yield* db.transaction(
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        Effect.gen(function* () {
+          const columns = yield* sql<{ readonly name: string }>`PRAGMA table_info(bots)`;
+          return columns.some((column) => column.name === "model_preferences_json");
+        }),
+      ),
+    );
+    if (!hasModelPreferencesColumn) {
+      yield* db.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql`
+          INSERT INTO bots (bot_id, name, created_at, updated_at, active_epoch)
+          VALUES (${botId}, ${botId}, ${seededAt}, ${seededAt}, ${activeEpoch})
+        `,
+        ),
+      );
+      return;
+    }
+    const modelPreferencesJson =
+      options !== undefined && "workerDefaultModelSelection" in options
+        ? options.workerDefaultModelSelection === null
+          ? "{}"
+          : JSON.stringify({
+              workerDefaultModelSelection: options.workerDefaultModelSelection,
+            })
+        : JSON.stringify({
+            workerDefaultModelSelection: {
+              instanceId: providerInstanceId,
+              model: "mock-model",
+            },
+          });
     yield* db.transaction(
       Effect.flatMap(
         SqlClient.SqlClient,
         (sql) =>
           sql`
-          INSERT INTO bots (bot_id, name, created_at, updated_at, active_epoch)
-          VALUES (${botId}, ${botId}, ${seededAt}, ${seededAt}, ${activeEpoch})
+          INSERT INTO bots (
+            bot_id, name, created_at, updated_at, active_epoch, model_preferences_json
+          )
+          VALUES (
+            ${botId}, ${botId}, ${seededAt}, ${seededAt}, ${activeEpoch}, ${modelPreferencesJson}
+          )
+        `,
+      ),
+    );
+  });
+
+const setBotWorkerDefault = (
+  botId: string,
+  selection: {
+    readonly instanceId: ProviderInstanceId;
+    readonly model: string;
+    readonly options?: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>;
+  } | null,
+) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    const json =
+      selection === null ? "{}" : JSON.stringify({ workerDefaultModelSelection: selection });
+    yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql`
+          UPDATE bots
+          SET model_preferences_json = ${json}
+          WHERE bot_id = ${botId}
         `,
       ),
     );
@@ -10814,4 +10956,584 @@ it.live("remote executeTrustedHomeMcp wait.upsert arms PullRequestWatchService o
       ).toHaveLength(1);
     }),
   ),
+);
+
+it.effect(
+  "bot_offer_create works through the bot MCP toolkit only after binding the chat and writes one notice",
+  () =>
+    withTempDir((stateDir) => {
+      let writeCalls = 0;
+      const items = new Map<string, unknown>();
+      const events: Array<{ readonly type: string; readonly payload: unknown }> = [];
+      const eventSink = {
+        write: (input: {
+          readonly events: ReadonlyArray<{
+            readonly type: string;
+            readonly threadId: string;
+            readonly payload: unknown;
+          }>;
+        }) =>
+          Effect.sync(() => {
+            writeCalls += 1;
+            for (const event of input.events) {
+              const payload = event.payload as {
+                readonly type?: string;
+                readonly id?: string;
+              };
+              events.push({ type: event.type, payload });
+              if (event.type === "turn-item.updated" && payload.type === "system_notice") {
+                items.set(`${String(event.threadId)}:${String(payload.id)}`, payload);
+              }
+            }
+            return [];
+          }),
+      } as unknown as EventSink.EventSinkV2["Service"];
+      const projectionStore = {
+        getTurnItem: (input: { readonly threadId: string; readonly itemId: string }) =>
+          Effect.succeed(items.get(`${String(input.threadId)}:${String(input.itemId)}`) ?? null),
+      } as unknown as ProjectionStore.ProjectionStoreV2["Service"];
+      const projections = {
+        [String(boundThreadId)]: {
+          runs: [
+            { id: "run-offer-mcp-1", userMessageId: "message-offer-mcp-1", status: "running" },
+          ],
+          messages: [
+            {
+              id: "message-offer-mcp-1",
+              role: "user",
+              createdBy: "user",
+              creationSource: "web",
+              text: "Set up a separate release Bot.",
+            },
+          ],
+        },
+      };
+      return Effect.gen(function* () {
+        yield* seedBot("bot-offer");
+        const database = yield* BotDatabase.BotDatabase;
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              yield* sql`
+              INSERT INTO chats (
+                chat_id, bot_id, kind, title, status, metadata_json, created_epoch,
+                created_at, updated_at
+              ) VALUES (
+                'chat-offer', 'bot-offer', 'home', 'Home', 'open', '{}', 1,
+                ${seededAt}, ${seededAt}
+              )
+            `;
+              yield* sql`
+              INSERT INTO chat_bindings (
+                chat_id, generation, bot_id, environment_id, thread_id, status, operation_id,
+                is_current, failure_json, created_at, updated_at
+              ) VALUES (
+                'chat-offer', 1, 'bot-offer', ${String(environmentId)}, ${String(boundThreadId)},
+                'ready', NULL, 1, NULL, ${seededAt}, ${seededAt}
+              )
+            `;
+              yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+                botId: "bot-offer",
+                environmentId,
+                threadId: boundThreadId,
+                providerInstanceId,
+                providerSessionId: boundProviderSessionId,
+                bindingId: "chat:chat-offer:g1",
+                botEpoch: 1,
+                roleKind: "conversation",
+                controlVersion: 0,
+              });
+            }),
+          ),
+        );
+
+        const args = {
+          clientRequestId: "mcp-offer-1",
+          name: "Release Bot MCP",
+          purpose: "Watch releases from MCP.",
+        };
+        const first = yield* callTool("bot_offer_create", args, boundScope);
+        expect(first.isError).toBe(false);
+        const firstResult = first.structuredContent as {
+          readonly offered: boolean;
+          readonly offerId: string;
+          readonly state: string;
+        };
+        expect(firstResult.offered).toBe(true);
+        expect(firstResult.state).toBe("open");
+        expect(firstResult.offerId).toMatch(/^bot-offer:/);
+        expect(writeCalls).toBe(1);
+        expect(events).toHaveLength(1);
+        const payload = events[0]?.payload as {
+          readonly type?: string;
+          readonly message?: string;
+          readonly botOffer?: { readonly offerId?: string };
+        };
+        expect(payload.type).toBe("system_notice");
+        expect(payload.botOffer?.offerId).toBe(firstResult.offerId);
+        expect(payload.message).toContain("Nothing is created until you confirm it");
+        // Sanity: the tool did not create a Bot.
+        const botCount = yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql<{ readonly count: number }>`SELECT COUNT(*) AS count FROM bots`,
+          ),
+        );
+        expect(botCount[0]?.count).toBe(1);
+
+        const replay = yield* callTool("bot_offer_create", args, boundScope);
+        expect(replay.isError).toBe(false);
+        expect((replay.structuredContent as { readonly offerId: string }).offerId).toBe(
+          firstResult.offerId,
+        );
+        expect(writeCalls).toBe(1);
+
+        const conflict = yield* callTool(
+          "bot_offer_create",
+          { ...args, name: "Different Name" },
+          boundScope,
+        );
+        expect(conflict.isError).toBe(true);
+        expect(declaredFailure(conflict)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+
+        const missingTemplate = yield* callTool(
+          "bot_offer_create",
+          {
+            clientRequestId: "mcp-offer-2",
+            name: "Another Bot",
+            purpose: "Do work.",
+            templateId: "missing-template",
+          },
+          boundScope,
+        );
+        expect(missingTemplate.isError).toBe(true);
+        expect(declaredFailure(missingTemplate)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+      }).pipe(
+        Effect.provide(
+          layerHarness(stateDir, BotSchema.BOT_FULL_MIGRATIONS, {
+            threadProjections: projections,
+            offerEventSink: eventSink,
+            offerProjectionStore: projectionStore,
+          }),
+        ),
+      );
+    }),
+);
+
+const readWorkerModelMetadata = (workerId: string) =>
+  Effect.gen(function* () {
+    const database = yield* BotDatabase.BotDatabase;
+    const rows = yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql<{
+          readonly payload_json: string;
+          readonly outbox_payload_json: string | null;
+        }>`
+          SELECT w.payload_json, o.payload_json AS outbox_payload_json
+          FROM bot_workers w
+          LEFT JOIN bot_outbox_actions o ON o.action_id = w.outbox_action_id
+          WHERE w.worker_id = ${workerId}
+          LIMIT 1
+        `,
+      ),
+    );
+    const row = rows[0];
+    return row === undefined
+      ? null
+      : {
+          worker: WorkerModelSelection.decodeWorkerDispatchPayload(row.payload_json),
+          outbox:
+            row.outbox_payload_json === null
+              ? null
+              : WorkerModelSelection.decodeWorkerDispatchPayload(row.outbox_payload_json),
+        };
+  });
+
+const seedDispatchSetup = (input: {
+  readonly botId: string;
+  readonly key: string;
+  readonly instanceId: ProviderInstanceId;
+  readonly workerDefaultModelSelection?: {
+    readonly instanceId: ProviderInstanceId;
+    readonly model: string;
+  } | null;
+}) =>
+  Effect.gen(function* () {
+    const scope = threadScope(boundThreadId, boundProviderSessionId, input.instanceId);
+    yield* seedBot(input.botId, 1, {
+      workerDefaultModelSelection: input.workerDefaultModelSelection ?? null,
+    });
+    yield* bindSession({
+      botId: input.botId,
+      threadId: boundThreadId,
+      providerSessionId: boundProviderSessionId,
+      instanceId: input.instanceId,
+    });
+    const opened = yield* callTool("bot_chat_open", { kind: "home" }, scope);
+    expect(opened.isError, JSON.stringify(declaredFailure(opened))).toBe(false);
+    const chatId = (opened.structuredContent as { chat: { chatId: string } }).chat.chatId;
+    const createdItem = yield* callTool(
+      "bot_item_create",
+      { clientRequestId: `${input.key}-item`, title: "Model selection item", chatId },
+      scope,
+    );
+    expect(createdItem.isError).toBe(false);
+    const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
+    return { scope, chatId, itemId };
+  });
+
+const workerModelRuns = (selection: {
+  readonly instanceId: ProviderInstanceId;
+  readonly model: string;
+  readonly options?: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>;
+}) => {
+  const providerThreadId = "provider-thread:active-caller";
+  const providerSessionId = "provider-session:active-caller";
+  return {
+    [String(boundThreadId)]: {
+      runs: [
+        {
+          id: "run-active-caller",
+          threadId: boundThreadId,
+          ordinal: 1,
+          providerInstanceId: selection.instanceId,
+          modelSelection: selection,
+          providerThreadId,
+          userMessageId: "message-active-caller",
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "running",
+          requestedAt: "2026-01-01T00:00:00.000Z",
+          startedAt: "2026-01-01T00:00:00.000Z",
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      ],
+      messages: [],
+      providerThreads: [
+        {
+          id: providerThreadId,
+          providerInstanceId: selection.instanceId,
+          providerSessionId,
+        },
+      ],
+    },
+  };
+};
+
+it.effect(
+  "bot_worker_dispatch inherits the unique active caller run's selection with options, then prefers a valid configured Worker default and explicit overrides",
+  () => {
+    const claudeInstance = ProviderInstanceId.make("claude-options");
+    const codexInstance = providerInstanceId;
+    const activeSelection = {
+      instanceId: codexInstance,
+      model: "codex-model",
+      options: [{ id: "reasoningEffort", value: "high" as const }],
+    };
+    const configured = {
+      instanceId: claudeInstance,
+      model: "claude-model",
+      options: [{ id: "reasoningEffort", value: "low" as const }],
+    };
+    const explicit = {
+      instanceId: codexInstance,
+      model: "codex-model",
+      options: [{ id: "reasoningEffort", value: "low" as const }],
+    };
+    return withRuntimeDir(
+      (_stateDir, runtime) =>
+        Effect.gen(function* () {
+          const botId = "bot-worker-inherit-run";
+          const { scope, chatId, itemId } = yield* seedDispatchSetup({
+            botId,
+            key: "inherit-run",
+            instanceId: codexInstance,
+            workerDefaultModelSelection: null,
+          });
+          runtime.threadLaunches.splice(0);
+          runtime.threadMessages.splice(0);
+          const first = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: "inherit-active-run",
+              itemId,
+              chatId,
+              payload: { prompt: "Inherit caller model" },
+            },
+            scope,
+          );
+          expect(first.isError, JSON.stringify(declaredFailure(first))).toBe(false);
+          expect(runtime.threadLaunches[0]?.modelSelection).toEqual(activeSelection);
+          expect(runtime.threadMessages[0]?.modelSelection).toEqual(activeSelection);
+          const firstContent = first.structuredContent as Record<string, unknown>;
+          const metadata = yield* readWorkerModelMetadata(String(firstContent["workerId"]));
+          expect(metadata?.worker.metadata?.requestedModelSelection).toBeNull();
+          expect(metadata?.worker.metadata?.modelSelection).toEqual(activeSelection);
+          expect(metadata?.outbox?.metadata?.modelSelection).toEqual(activeSelection);
+
+          yield* setBotWorkerDefault(botId, configured);
+          const defaulted = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: "prefer-configured-default",
+              itemId,
+              chatId,
+              payload: { prompt: "Use the Worker default" },
+            },
+            scope,
+          );
+          expect(defaulted.isError, JSON.stringify(declaredFailure(defaulted))).toBe(false);
+          expect(runtime.threadLaunches[1]?.modelSelection).toEqual(configured);
+
+          const explicitDispatch = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: "explicit-wins",
+              itemId,
+              chatId,
+              modelSelection: explicit,
+              payload: { prompt: "Explicit model wins" },
+            },
+            scope,
+          );
+          expect(explicitDispatch.isError, JSON.stringify(declaredFailure(explicitDispatch))).toBe(
+            false,
+          );
+          expect(runtime.threadLaunches[2]?.modelSelection).toEqual(explicit);
+        }),
+      { providers: workerModelProviders, threadProjections: workerModelRuns(activeSelection) },
+    );
+  },
+);
+
+it.effect(
+  "bot_worker_dispatch fails a fresh launch with no unique active run and no configured Worker default, then honors explicit default and explicit reset",
+  () =>
+    withRuntimeDir(
+      (_stateDir, runtime) =>
+        Effect.gen(function* () {
+          const instanceId = providerInstanceId;
+          const botId = "bot-worker-missing-selection";
+          const { scope, chatId, itemId } = yield* seedDispatchSetup({
+            botId,
+            key: "missing-selection",
+            instanceId,
+            workerDefaultModelSelection: null,
+          });
+          runtime.threadLaunches.splice(0);
+          runtime.threadMessages.splice(0);
+          const missing = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: "missing-run-and-default",
+              itemId,
+              chatId,
+              payload: { prompt: "Must fail clearly" },
+            },
+            scope,
+          );
+          expect(missing.isError).toBe(true);
+          const failure = declaredFailure(missing);
+          expect(failure).toMatchObject({
+            _tag: "OrchestratorMcpFailure",
+            code: "invalid_request",
+          });
+          expect(String(failure?.["message"])).toContain("no unique active run");
+          expect(String(failure?.["message"])).toContain("no configured Worker default");
+          expect(runtime.threadLaunches).toHaveLength(0);
+
+          const selection = {
+            instanceId,
+            model: "codex-model",
+            options: [{ id: "reasoningEffort", value: "high" as const }],
+          };
+          yield* setBotWorkerDefault(botId, selection);
+          const configured = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: "configured-default",
+              itemId,
+              chatId,
+              payload: { prompt: "Configured default works" },
+            },
+            scope,
+          );
+          expect(configured.isError, JSON.stringify(declaredFailure(configured))).toBe(false);
+          expect(runtime.threadLaunches[0]?.modelSelection).toEqual(selection);
+
+          yield* setBotWorkerDefault(botId, null);
+          const reset = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: "reset-default-fails",
+              itemId,
+              chatId,
+              payload: { prompt: "Reset means no default" },
+            },
+            scope,
+          );
+          expect(reset.isError).toBe(true);
+          expect(declaredFailure(reset)).toMatchObject({
+            _tag: "OrchestratorMcpFailure",
+            code: "invalid_request",
+          });
+        }),
+      { providers: workerModelProviders },
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch freezes the resolved selection across a retry after defaults change and preserves an existing worker's model unless overridden",
+  () =>
+    withRuntimeDir(
+      (_stateDir, runtime) =>
+        Effect.gen(function* () {
+          const instanceId = providerInstanceId;
+          const botId = "bot-worker-freeze-model";
+          const { scope, chatId, itemId } = yield* seedDispatchSetup({
+            botId,
+            key: "freeze-model",
+            instanceId,
+            workerDefaultModelSelection: null,
+          });
+          const initialSelection = {
+            instanceId,
+            model: "codex-model",
+            options: [{ id: "reasoningEffort", value: "high" as const }],
+          };
+          const changedSelection = {
+            instanceId,
+            model: "codex-model",
+            options: [{ id: "reasoningEffort", value: "low" as const }],
+          };
+          yield* setBotWorkerDefault(botId, initialSelection);
+          runtime.threadLaunches.splice(0);
+          runtime.threadMessages.splice(0);
+          runtime.beforeSendToThread = () => Effect.die(new Error("simulated lost prompt reply"));
+
+          const failed = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: "freeze-retry",
+              itemId,
+              chatId,
+              payload: { prompt: "Retry with the original model" },
+            },
+            scope,
+          );
+          expect(failed.isError).toBe(true);
+          expect(declaredFailure(failed)).toMatchObject({
+            _tag: "OrchestratorMcpFailure",
+            code: "orchestration_error",
+          });
+          expect(runtime.threadLaunches).toHaveLength(1);
+          expect(runtime.threadLaunches[0]?.modelSelection).toEqual(initialSelection);
+
+          yield* setBotWorkerDefault(botId, changedSelection);
+          runtime.beforeSendToThread = undefined;
+          const retried = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: "freeze-retry",
+              itemId,
+              chatId,
+              payload: { prompt: "Retry with the original model" },
+            },
+            scope,
+          );
+          expect(retried.isError, JSON.stringify(declaredFailure(retried))).toBe(false);
+          expect(runtime.threadLaunches).toHaveLength(1);
+          expect(runtime.threadMessages).toHaveLength(1);
+          expect(runtime.threadMessages[0]?.modelSelection).toEqual(initialSelection);
+          const retriedContent = retried.structuredContent as Record<string, unknown>;
+          const metadata = yield* readWorkerModelMetadata(String(retriedContent["workerId"]));
+          expect(metadata?.worker.metadata?.modelSelection).toEqual(initialSelection);
+          expect(metadata?.outbox?.metadata?.modelSelection).toEqual(initialSelection);
+
+          const workerThreadId = String(retriedContent["workerThreadId"]);
+          const followUp = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: "existing-worker-preserve",
+              itemId,
+              chatId,
+              workerThreadId,
+              payload: { prompt: "Continue with the worker's own model" },
+            },
+            scope,
+          );
+          expect(followUp.isError, JSON.stringify(declaredFailure(followUp))).toBe(false);
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          expect(runtime.threadLaunches).toHaveLength(1);
+          expect(runtime.threadMessages).toHaveLength(2);
+          expect(runtime.threadMessages[1]?.modelSelection).toBeUndefined();
+
+          const overridden = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: "existing-worker-override",
+              itemId,
+              chatId,
+              workerThreadId,
+              modelSelection: changedSelection,
+              payload: { prompt: "Override the worker model explicitly" },
+            },
+            scope,
+          );
+          expect(overridden.isError, JSON.stringify(declaredFailure(overridden))).toBe(false);
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          expect(runtime.threadMessages).toHaveLength(3);
+          expect(runtime.threadMessages[2]?.modelSelection).toEqual(changedSelection);
+        }),
+      { providers: workerModelProviders },
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch fails a fresh launch when the configured Worker default names no available provider",
+  () =>
+    withRuntimeDir(
+      (_stateDir, runtime) =>
+        Effect.gen(function* () {
+          const instanceId = providerInstanceId;
+          const botId = "bot-worker-no-provider";
+          const selection = {
+            instanceId: ProviderInstanceId.make("disabled-provider"),
+            model: "mock-model",
+          };
+          const { scope, chatId, itemId } = yield* seedDispatchSetup({
+            botId,
+            key: "no-provider",
+            instanceId,
+            workerDefaultModelSelection: selection,
+          });
+          runtime.threadLaunches.splice(0);
+          const failed = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: "no-provider-dispatch",
+              itemId,
+              chatId,
+              payload: { prompt: "Must fail without a provider" },
+            },
+            scope,
+          );
+          expect(failed.isError).toBe(true);
+          expect(declaredFailure(failed)).toMatchObject({
+            _tag: "OrchestratorMcpFailure",
+            code: "invalid_request",
+          });
+          expect(runtime.threadLaunches).toHaveLength(0);
+        }),
+      { providers: mcpTestProviders },
+    ),
 );

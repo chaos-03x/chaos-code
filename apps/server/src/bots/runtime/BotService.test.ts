@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -1703,4 +1704,61 @@ it.effect("handOffThreadToBot restores on notify failure unless the owner moved 
       }),
     ),
   ),
+);
+
+it.effect(
+  "seeds the Bot owned model default from create modelSelection for blank, builtin and custom creates without copying templates",
+  () =>
+    withTempDir((stateDir) =>
+      withBotRuntime(
+        stateDir,
+        Effect.gen(function* () {
+          const bots = yield* BotService.BotService;
+          const selection = {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5",
+          };
+          const blank = yield* bots.createBotBlank({
+            name: "Default Model Blank",
+            conversation: { modelSelection: selection },
+          });
+          assert.deepStrictEqual(blank.bot.modelPreferences, {
+            botDefaultModelSelection: selection,
+          });
+          const empty = yield* bots.createBotBlank({ name: "No Default Model Blank" });
+          assert.deepStrictEqual(empty.bot.modelPreferences, {});
+          const reset = yield* bots.createBotBlank({
+            name: "Explicit Default Blank",
+            conversation: { modelSelection: null },
+          });
+          assert.deepStrictEqual(reset.bot.modelPreferences, {
+            botDefaultModelSelection: null,
+          });
+          const template = yield* bots.createBotFromTemplate({
+            templateId: "dependency-updates",
+            conversation: { modelSelection: selection },
+          });
+          assert.deepStrictEqual(template.bot.modelPreferences, {
+            botDefaultModelSelection: selection,
+          });
+          const saved = yield* bots.saveCustomTemplate({
+            name: "Default Seed Template",
+            template: { skills: [] },
+          });
+          const custom = yield* bots.createBotFromCustomTemplate({
+            templateId: saved.templateId,
+            conversation: { modelSelection: selection },
+          });
+          assert.deepStrictEqual(custom.bot.modelPreferences, {
+            botDefaultModelSelection: selection,
+          });
+          const copied = yield* bots.copyBot({
+            sourceBotId: blank.bot.botId,
+            name: "Default Model Copy",
+            includeMemory: false,
+          });
+          assert.deepStrictEqual(copied.bot.modelPreferences, {});
+        }),
+      ),
+    ),
 );

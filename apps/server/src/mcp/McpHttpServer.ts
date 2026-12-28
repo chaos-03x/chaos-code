@@ -51,6 +51,7 @@ import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
@@ -1741,6 +1742,8 @@ export const layerBotToolkit = Layer.unwrap(
     const pullRequestWatch = yield* Effect.serviceOption(
       PullRequestWatchService.PullRequestWatchService,
     );
+    const eventSink = yield* Effect.serviceOption(EventSink.EventSinkV2);
+    const projectionStore = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
     const workerDispatchServices: BotMcpService.BotWorkerDispatchServices = {
       ...(Option.isSome(threadLaunch) ? { threadLaunch: threadLaunch.value } : {}),
       ...(Option.isSome(managedProjectFolders)
@@ -1753,6 +1756,8 @@ export const layerBotToolkit = Layer.unwrap(
       ...(Option.isSome(projectService) ? { projectService: projectService.value } : {}),
       ...(Option.isSome(gitVcsDriver) ? { gitVcsDriver: gitVcsDriver.value } : {}),
       ...(Option.isSome(pullRequestWatch) ? { pullRequestWatch: pullRequestWatch.value } : {}),
+      ...(Option.isSome(eventSink) ? { eventSink: eventSink.value } : {}),
+      ...(Option.isSome(projectionStore) ? { projectionStore: projectionStore.value } : {}),
     };
     const mcpServiceWithWorkerDispatch = Layer.effect(
       BotMcpService.BotMcpService,

@@ -66,6 +66,8 @@ import * as BotGroupService from "../groups/BotGroupService.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotMcpService from "../mcp/BotMcpService.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
+import * as BotOffers from "../offers/BotOffers.ts";
+import * as BotOfferStore from "../offers/BotOfferStore.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
@@ -1143,7 +1145,7 @@ it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata d
 it.effect("exposes every bot RPC once, under the bots prefix", () =>
   Effect.sync(() => {
     const tags = [...BotWsRpcGroup.requests.keys()];
-    assert.equal(tags.length, 94);
+    assert.equal(tags.length, 98);
     assert.equal(new Set(tags).size, tags.length);
     for (const tag of tags) assert.isTrue(tag.startsWith("bots."), tag);
   }),
@@ -2095,6 +2097,88 @@ it.effect("creates a group, opens a thread, routes a message and stops the run",
       decodeWire(WS_METHODS.botGroupsRunStop, stopped);
     }),
   ),
+);
+
+it.effect(
+  "creates a group with its initial topic atomically and keeps old create callers working",
+  () =>
+    withBotWsClient(stage2Scopes, ({ client }) =>
+      Effect.gen(function* () {
+        const createdBot = yield* client[WS_METHODS.botCreate]({
+          name: "Atomic Room Bot",
+          clientRequestId: "atomic-room-bot",
+        });
+        const botId = createdBot.bot.botId;
+        const first = yield* client[WS_METHODS.botGroupsCreate]({
+          id: "atomic-room",
+          name: "Atomic Room",
+          memberBotIds: [botId],
+          initialTopicTitle: "General",
+        });
+        decodeWire(WS_METHODS.botGroupsCreate, first);
+        assert.equal(first.group.id, "atomic-room");
+        assert.deepEqual(first.group.memberBotIds, [botId]);
+        assert.equal(first.initialThread?.groupId, "atomic-room");
+        assert.equal(first.initialThread?.title, "General");
+
+        const retry = yield* client[WS_METHODS.botGroupsCreate]({
+          id: "atomic-room",
+          name: "Atomic Room",
+          memberBotIds: [botId],
+          initialTopicTitle: "General",
+        });
+        decodeWire(WS_METHODS.botGroupsCreate, retry);
+        assert.equal(retry.group.id, first.group.id);
+        assert.equal(retry.initialThread?.id, first.initialThread?.id);
+        const threads = yield* client[WS_METHODS.botGroupsThreadsList]({
+          groupId: first.group.id,
+        });
+        assert.lengthOf(threads.threads, 1);
+
+        const oldCaller = yield* client[WS_METHODS.botGroupsCreate]({
+          name: "Old Caller Room",
+          memberBotIds: [botId],
+        });
+        decodeWire(WS_METHODS.botGroupsCreate, oldCaller);
+        assert.isUndefined(oldCaller.initialThread);
+        const oldThreads = yield* client[WS_METHODS.botGroupsThreadsList]({
+          groupId: oldCaller.group.id,
+        });
+        assert.lengthOf(oldThreads.threads, 0);
+
+        const existingEmpty = yield* client[WS_METHODS.botGroupsCreate]({
+          id: "existing-empty-room",
+          name: "Existing Empty Room",
+          memberBotIds: [botId],
+        });
+        decodeWire(WS_METHODS.botGroupsCreate, existingEmpty);
+        const backfill = yield* client[WS_METHODS.botGroupsCreate]({
+          id: "existing-empty-room",
+          name: "Changed Name",
+          memberBotIds: [botId],
+          initialTopicTitle: "General",
+        });
+        decodeWire(WS_METHODS.botGroupsCreate, backfill);
+        assert.equal(backfill.group.name, "Existing Empty Room");
+        assert.isUndefined(backfill.initialThread);
+        const emptyThreads = yield* client[WS_METHODS.botGroupsThreadsList]({
+          groupId: "existing-empty-room",
+        });
+        assert.lengthOf(emptyThreads.threads, 0);
+
+        const invalid = yield* Effect.exit(
+          client[WS_METHODS.botGroupsCreate]({
+            id: "invalid-title-room",
+            name: "Invalid Title Room",
+            memberBotIds: [botId],
+            initialTopicTitle: "   ",
+          }),
+        );
+        assert.isTrue(Exit.isFailure(invalid));
+        const listed = yield* client[WS_METHODS.botGroupsList]({});
+        assert.isUndefined(listed.groups.find((group) => group.id === "invalid-title-room"));
+      }),
+    ),
 );
 
 it.effect("paginates group threads and messages with keyset cursors over the bot RPCs", () =>
@@ -7957,7 +8041,7 @@ it.effect(
 );
 
 it.effect(
-  "group room replies settle in the exact original topic and prompt names the room and topic",
+  "group room replies settle in the exact original topic and prompt names readable participants without UUID scope lines",
   () => {
     const projections: Record<
       string,
@@ -8001,11 +8085,19 @@ it.effect(
           const promptSend = sendCalls.find((call) => call["threadId"] === groupThreadId);
           assert.isDefined(promptSend);
           const prompt = String(promptSend?.["text"] ?? "");
-          assert.include(prompt, `Room id: ${group.id}`);
-          assert.include(prompt, `Topic id: ${topicOne.id}`);
+          assert.include(prompt, "Topic Room");
+          assert.include(prompt, "scope: group_room");
           assert.include(prompt, "Topic title: Original topic");
+          assert.include(prompt, "You are @Topic Reply Bot");
+          assert.include(prompt, "Members in this room: @Topic Reply Bot");
+          assert.include(prompt, "Bot hop 1 of 4");
           assert.include(prompt, "final message");
           assert.include(prompt, "never use t3_thread_send");
+          assert.include(prompt, `@${botId} answer here`);
+          assert.notInclude(prompt, `Room id: ${group.id}`);
+          assert.notInclude(prompt, `Topic id: ${topicOne.id}`);
+          assert.notInclude(prompt, `You are @${botId}`);
+          assert.notInclude(prompt, `Members in this room: @${botId}`);
           const groupChat = (yield* repository.listChats(botId)).find(
             (chat) => chat.kind === "group" && chat.metadata.groupThreadId === topicOne.id,
           );
@@ -8051,6 +8143,66 @@ it.effect(
       { wiredAutomation: true, nativeProjections: projections },
     );
   },
+);
+
+it.effect(
+  "group prompt matches the current Bot and its speaker history by composite identity",
+  () =>
+    withBotWsClient(
+      stage2Scopes,
+      ({ client, sendCalls }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({ name: "Shared Bot" });
+          const botId = created.bot.botId;
+          const groups = yield* BotGroupService.BotGroupService;
+          const group = yield* groups.createGroup({
+            name: "Shared identity room",
+            members: [
+              { botId, handle: "Local Seat" },
+              { botId, machineId: "machine-b", handle: "Remote Seat" },
+            ],
+          });
+          const first = yield* groups.sendMessage({
+            groupId: group.id,
+            senderKind: "user",
+            text: "@Remote Seat old task",
+            clientRequestId: "composite-prompt-1",
+          });
+          assert.deepEqual(first.targets, [`remote:machine-b:${botId}`]);
+          const remoteReply = yield* groups.recordBotReply({
+            groupId: group.id,
+            botId,
+            machineId: "machine-b",
+            turnGeneration: 0,
+            text: "old reply from remote",
+            clientRequestId: "composite-prompt-reply",
+          });
+          assert.isTrue(remoteReply.ok);
+          const second = yield* groups.sendMessage({
+            groupId: group.id,
+            senderKind: "user",
+            text: "@Local Seat new task",
+            clientRequestId: "composite-prompt-2",
+          });
+          assert.deepEqual(second.targets, [botId]);
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const promptSend = sendCalls.find(
+            (call) =>
+              String(call["commandId"] ?? "").startsWith("bot-group-turn:") &&
+              String(call["text"] ?? "").includes("Shared identity room"),
+          );
+          assert.isDefined(promptSend);
+          const prompt = String(promptSend?.["text"] ?? "");
+          assert.include(prompt, "You are @Local Seat");
+          assert.include(prompt, "Members in this room: @Local Seat, @Remote Seat");
+          assert.include(prompt, "@Remote Seat: old reply from remote");
+          assert.include(prompt, "owner: @Local Seat new task");
+          assert.notInclude(prompt, "@Local Seat: old reply from remote");
+          assert.notInclude(prompt, `Room id: ${group.id}`);
+          assert.notInclude(prompt, `Topic id:`);
+        }),
+      { wiredAutomation: true },
+    ),
 );
 
 it.effect(
@@ -12453,4 +12605,413 @@ it.effect("A5-1: bots.chats.history bounds omitted and oversized limits in SQL",
       );
     }),
   ),
+);
+
+it.effect("bot offer RPCs enforce read/operate scopes and round-trip terminal state", () =>
+  Effect.gen(function* () {
+    yield* withBotWsClient(
+      [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      ({ client }) =>
+        Effect.gen(function* () {
+          const proposer = yield* client[WS_METHODS.botCreate]({
+            name: "Offer Planner",
+            clientRequestId: "offer-planner-create",
+          });
+          const offerId = "bot-offer:ws-1";
+          const nowIso = "2026-12-01T00:00:00.000Z";
+          const database = yield* BotDatabase.BotDatabase;
+          const record = BotOffers.buildOpenBotOfferRecord({
+            offerId,
+            proposer: {
+              botId: proposer.bot.botId,
+              botName: proposer.bot.name,
+              chatId: proposer.homeChat.chatId,
+              threadId: "thread-offer-ws",
+              runId: "run-offer-ws",
+            },
+            proposal: {
+              name: "Release Bot",
+              purpose: "Watch releases.",
+              templateId: null,
+            },
+            destination: { environmentId: String(environmentId), label: String(environmentId) },
+            nowIso,
+          });
+          const digest = BotOfferStore.botOfferPayloadDigest({
+            botId: proposer.bot.botId,
+            chatId: proposer.homeChat.chatId,
+            name: "Release Bot",
+            purpose: "Watch releases.",
+            templateId: null,
+          });
+          yield* database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* BotOfferStore.insertBotOfferWithSql(sql, {
+                  offerId,
+                  payloadDigest: digest,
+                  record,
+                  nowIso,
+                });
+                yield* BotOfferStore.appendBotOfferChangeWithSql(sql, {
+                  offerId,
+                  botId: proposer.bot.botId,
+                  version: 1,
+                  createdAt: nowIso,
+                });
+              }),
+            ),
+          );
+
+          const fetched = yield* client[WS_METHODS.botOffersGet]({ offerId });
+          decodeWire(WS_METHODS.botOffersGet, fetched);
+          assert.equal(fetched.offer.state, "open");
+          assert.equal(fetched.offer.proposer.botId, proposer.bot.botId);
+
+          const preview = yield* client[WS_METHODS.botOffersPreview]({ offerId });
+          decodeWire(WS_METHODS.botOffersPreview, preview);
+          assert.isTrue(preview.preview.canConfirm);
+          const expectedDigest = preview.preview.previewDigest!;
+
+          const stale = yield* Effect.exit(
+            client[WS_METHODS.botOffersConfirm]({
+              offerId,
+              expectedPreviewDigest: "wrong-digest",
+            }),
+          );
+          expectFailureTag(stale, "BotConflictError");
+
+          const confirmed = yield* client[WS_METHODS.botOffersConfirm]({
+            offerId,
+            expectedPreviewDigest: expectedDigest,
+            name: "Release Bot",
+            purpose: "Watch releases.",
+            clientRequestId: "human-offer-1",
+          });
+          decodeWire(WS_METHODS.botOffersConfirm, confirmed);
+          assert.equal(confirmed.outcome, "created");
+          assert.equal(confirmed.offer.state, "created");
+          assert.equal(confirmed.bot?.name, "Release Bot");
+          const createdBotId = confirmed.bot!.botId;
+
+          const replay = yield* client[WS_METHODS.botOffersConfirm]({
+            offerId,
+            expectedPreviewDigest: "any-digest-is-ignored-for-created-offers",
+            clientRequestId: "human-offer-other-request",
+          });
+          decodeWire(WS_METHODS.botOffersConfirm, replay);
+          assert.equal(replay.outcome, "replayed");
+          assert.equal(replay.bot?.botId, createdBotId);
+
+          const changes = yield* client[WS_METHODS.botChangesList]({
+            sinceSeq: 0,
+            botId: proposer.bot.botId,
+          });
+          decodeWire(WS_METHODS.botChangesList, changes);
+          const offerChanges = changes.changes.filter(
+            (change) => change.resourceKind === "bot_offer" && change.resourceId === offerId,
+          );
+          assert.lengthOf(offerChanges, 2);
+
+          yield* client[WS_METHODS.botDelete]({ botId: createdBotId });
+          const afterDelete = yield* client[WS_METHODS.botOffersGet]({ offerId });
+          decodeWire(WS_METHODS.botOffersGet, afterDelete);
+          assert.equal(afterDelete.offer.state, "created");
+          assert.isFalse(afterDelete.offer.createdBotExists);
+          assert.equal(afterDelete.offer.createdBotId, createdBotId);
+          const replayAfterDelete = yield* client[WS_METHODS.botOffersConfirm]({
+            offerId,
+            expectedPreviewDigest: "any-digest",
+            clientRequestId: "human-offer-after-delete",
+          });
+          assert.equal(replayAfterDelete.outcome, "replayed");
+          assert.isNull(replayAfterDelete.bot);
+          const dismissAfterDelete = yield* client[WS_METHODS.botOffersDismiss]({ offerId });
+          decodeWire(WS_METHODS.botOffersDismiss, dismissAfterDelete);
+          assert.equal(dismissAfterDelete.outcome, "already_created");
+          assert.equal(dismissAfterDelete.offer.state, "created");
+        }),
+      { nativeConversation: true },
+    );
+
+    // Read scope can read and preview but cannot mutate; no scope is refused entirely.
+    yield* withBotWsClient([AuthOrchestrationReadScope], ({ client }) =>
+      Effect.gen(function* () {
+        const getExit = yield* Effect.exit(
+          client[WS_METHODS.botOffersGet]({ offerId: "bot-offer:missing" }),
+        );
+        expectFailureTag(getExit, "BotNotFoundError");
+        const confirmExit = yield* Effect.exit(
+          client[WS_METHODS.botOffersConfirm]({
+            offerId: "bot-offer:missing",
+            expectedPreviewDigest: "digest",
+          }),
+        );
+        expectFailureTag(confirmExit, "EnvironmentAuthorizationError");
+        const dismissExit = yield* Effect.exit(
+          client[WS_METHODS.botOffersDismiss]({ offerId: "bot-offer:missing" }),
+        );
+        expectFailureTag(dismissExit, "EnvironmentAuthorizationError");
+      }),
+    );
+    yield* withBotWsClient([], ({ client }) =>
+      Effect.gen(function* () {
+        const getExit = yield* Effect.exit(
+          client[WS_METHODS.botOffersGet]({ offerId: "bot-offer:missing" }),
+        );
+        expectFailureTag(getExit, "EnvironmentAuthorizationError");
+        const previewExit = yield* Effect.exit(
+          client[WS_METHODS.botOffersPreview]({ offerId: "bot-offer:missing" }),
+        );
+        expectFailureTag(previewExit, "EnvironmentAuthorizationError");
+      }),
+    );
+  }),
+);
+
+it.effect(
+  "bots.update saves independent nullable Bot/Worker model defaults and Bot get/list/workspace return them with a legacy Home hint",
+  () =>
+    withBotWsClient(
+      [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Defaults RPC Bot",
+            clientRequestId: "model-defaults-rpc-create",
+          });
+          decodeWire(WS_METHODS.botCreate, created);
+          const botId = created.bot.botId;
+          const database = yield* BotDatabase.BotDatabase;
+          const legacySelection = {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "legacy-gpt",
+          };
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+              UPDATE chats
+              SET metadata_json = ${JSON.stringify({ modelSelection: legacySelection })}
+              WHERE chat_id = ${created.homeChat.chatId}
+            `,
+            ),
+          );
+
+          const withLegacy = yield* client[WS_METHODS.botGet]({ botId });
+          decodeWire(WS_METHODS.botGet, withLegacy);
+          assert.deepStrictEqual(withLegacy.bot.botDefaultModelSelection, legacySelection);
+          assert.equal("workerDefaultModelSelection" in withLegacy.bot, false);
+
+          const workerSelection = {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "worker-gpt",
+            options: [{ id: "reasoningEffort", value: "high" as const }],
+          };
+          const saved = yield* client[WS_METHODS.botUpdate]({
+            botId,
+            workerDefaultModelSelection: workerSelection,
+          });
+          decodeWire(WS_METHODS.botUpdate, saved);
+          assert.deepStrictEqual(saved.bot.workerDefaultModelSelection, workerSelection);
+          assert.deepStrictEqual(saved.bot.botDefaultModelSelection, legacySelection);
+
+          const listed = yield* client[WS_METHODS.botList]({});
+          decodeWire(WS_METHODS.botList, listed);
+          const listedBot = listed.bots.find((candidate) => candidate.botId === botId);
+          assert.deepStrictEqual(listedBot?.workerDefaultModelSelection, workerSelection);
+          assert.deepStrictEqual(listedBot?.botDefaultModelSelection, legacySelection);
+
+          const workspace = yield* client[WS_METHODS.botWorkspaceGet]({ botId });
+          decodeWire(WS_METHODS.botWorkspaceGet, workspace);
+          assert.deepStrictEqual(workspace.bot.workerDefaultModelSelection, workerSelection);
+          assert.deepStrictEqual(workspace.bot.botDefaultModelSelection, legacySelection);
+
+          const resetBot = yield* client[WS_METHODS.botUpdate]({
+            botId,
+            botDefaultModelSelection: null,
+          });
+          decodeWire(WS_METHODS.botUpdate, resetBot);
+          assert.isNull(resetBot.bot.botDefaultModelSelection);
+          assert.deepStrictEqual(resetBot.bot.workerDefaultModelSelection, workerSelection);
+
+          const explicitSelection = {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "new-gpt",
+          };
+          const explicit = yield* client[WS_METHODS.botUpdate]({
+            botId,
+            botDefaultModelSelection: explicitSelection,
+          });
+          decodeWire(WS_METHODS.botUpdate, explicit);
+          assert.deepStrictEqual(explicit.bot.botDefaultModelSelection, explicitSelection);
+          const kept = yield* client[WS_METHODS.botUpdate]({
+            botId,
+            workerDefaultModelSelection: null,
+          });
+          decodeWire(WS_METHODS.botUpdate, kept);
+          assert.isNull(kept.bot.workerDefaultModelSelection);
+          assert.deepStrictEqual(kept.bot.botDefaultModelSelection, explicitSelection);
+        }),
+      { nativeConversation: true },
+    ),
+);
+
+it.effect(
+  "sendBotThreadTurn conversation branch consumes the effective Bot default for idle and queued turns without overriding an active run",
+  () => {
+    const sendCalls: Array<Record<string, unknown>> = [];
+    const nativeRuns: Record<
+      string,
+      { readonly status: string; readonly latestRunId: string | null }
+    > = {};
+    return withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Turn Model Bot",
+            clientRequestId: "turn-model-create",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "model-a",
+            },
+          });
+          decodeWire(WS_METHODS.botCreate, created);
+          const botId = created.bot.botId;
+          const threadId = created.homeChat.threadId;
+          assert.isNotNull(threadId);
+          if (threadId === null || threadId === undefined) return;
+          const repository = yield* BotRepository.BotRepository;
+          const later = {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "model-b",
+            options: [{ id: "reasoningEffort", value: "high" as const }],
+          };
+          yield* repository.updateBot({
+            botId,
+            modelPreferences: { botDefaultModelSelection: later },
+          });
+          const conversation = yield* BotConversationRuntime.BotConversationService;
+          const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+          const threadControl = yield* ThreadControlStore.ThreadControlStore;
+          const send = (suffix: string, mode: "auto" | "queue") =>
+            BotRuntimeLayer.sendBotThreadTurn(
+              { threadManagement, threadControl, conversation },
+              {
+                environmentId,
+                botId,
+                threadId: String(threadId),
+                text: `turn ${suffix}`,
+                commandId: `turn-model-${suffix}`,
+                messageId: `turn-model-message-${suffix}`,
+                mode,
+                createdBy: "agent",
+                allowInitialBind: false,
+              },
+            );
+
+          yield* send("idle", "auto");
+          assert.deepEqual(sendCalls.at(-1)?.modelSelection, later);
+
+          nativeRuns[String(threadId)] = { status: "running", latestRunId: "run-active" };
+          yield* send("active-auto", "auto");
+          assert.isUndefined(sendCalls.at(-1)?.modelSelection);
+
+          yield* send("active-queue", "queue");
+          assert.deepEqual(sendCalls.at(-1)?.modelSelection, later);
+        }),
+      { nativeConversation: true, sendCalls, nativeRuns },
+    );
+  },
+);
+
+it.effect(
+  "local coordinator turn runner resolves Bot defaults for new and existing chats, honors a deliberate override, and queues an active run",
+  () => {
+    const sendCalls: Array<Record<string, unknown>> = [];
+    const nativeRuns: Record<
+      string,
+      { readonly status: string; readonly latestRunId: string | null }
+    > = {};
+    return withBotWsClient(
+      stage2Scopes,
+      ({ client }) =>
+        Effect.gen(function* () {
+          const selection = (model: string) => ({
+            instanceId: ProviderInstanceId.make("codex"),
+            model,
+          });
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Local Turn Model Bot",
+            clientRequestId: "local-turn-model-create",
+            modelSelection: selection("local-model-a"),
+          });
+          decodeWire(WS_METHODS.botCreate, created);
+          const botId = created.bot.botId;
+          const homeChatId = created.homeChat.chatId;
+          const homeThreadId = created.homeChat.threadId;
+          assert.isNotNull(homeThreadId);
+          if (homeThreadId === null || homeThreadId === undefined) return;
+          const repository = yield* BotRepository.BotRepository;
+          const database = yield* BotDatabase.BotDatabase;
+          const conversation = yield* BotConversationRuntime.BotConversationService;
+          const later = {
+            ...selection("local-model-b"),
+            options: [{ id: "reasoningEffort", value: "high" as const }],
+          };
+          yield* repository.updateBot({
+            botId,
+            modelPreferences: { botDefaultModelSelection: later },
+          });
+          const run = (suffix: string, chatId = homeChatId) =>
+            BotRuntimeLayer.executeBotTurnOnActiveCoordinator({
+              botId,
+              chatId,
+              text: `local turn ${suffix}`,
+              commandId: `local-turn-model-${suffix}`,
+              source: "automation",
+            });
+
+          const homeTurn = yield* run("home");
+          assert.equal(homeTurn.executedOnMachineId, String(environmentId));
+          assert.deepEqual(sendCalls.at(-1)?.modelSelection, later);
+          assert.equal(sendCalls.at(-1)?.mode, "queue");
+
+          const side = yield* conversation.openSideChat({ botId, title: "Model side chat" });
+          yield* run("side", side.chat.chatId);
+          assert.deepEqual(sendCalls.at(-1)?.modelSelection, later);
+
+          const override = selection("local-model-override");
+          yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                UPDATE chats
+                SET metadata_json = ${JSON.stringify({
+                  modelSelection: override,
+                  modelSelectionExplicit: true,
+                })}
+                WHERE chat_id = ${homeChatId}
+              `,
+            ),
+          );
+          yield* run("override");
+          assert.deepEqual(sendCalls.at(-1)?.modelSelection, override);
+
+          nativeRuns[String(homeThreadId)] = {
+            status: "running",
+            latestRunId: "run-local-active",
+          };
+          yield* run("active");
+          assert.equal(sendCalls.at(-1)?.mode, "queue");
+          assert.deepEqual(sendCalls.at(-1)?.modelSelection, override);
+          assert.lengthOf(
+            sendCalls.filter((call) => call["type"] === "run.interrupt"),
+            0,
+          );
+        }),
+      { nativeConversation: true, sendCalls, nativeRuns },
+    );
+  },
 );

@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { CommandId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ServerProvider } from "@t3tools/contracts/server";
 import { assert, describe, it } from "@effect/vitest";
@@ -21,6 +22,7 @@ import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotService from "../runtime/BotService.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotSchema from "../store/BotSchema.ts";
+import * as WorkerModelSelection from "../workers/workerModelSelection.ts";
 import * as BotHandoffService from "./BotHandoffService.ts";
 
 type HarnessServices =
@@ -210,6 +212,42 @@ const outboxRowsForKey = (idempotencyKey: string) =>
         `,
       ),
     );
+  });
+
+const workerPayloadJson = (workerId: string) =>
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    const rows = yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly payload_json: string }>`
+            SELECT payload_json
+            FROM bot_workers
+            WHERE worker_id = ${workerId}
+            LIMIT 1
+          `,
+      ),
+    );
+    return rows[0]?.payload_json;
+  });
+
+const outboxPayloadJson = (actionId: string) =>
+  Effect.gen(function* () {
+    const database = yield* BotPersistence.BotDatabase;
+    const rows = yield* database.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) =>
+          sql<{ readonly payload_json: string }>`
+            SELECT payload_json
+            FROM bot_outbox_actions
+            WHERE action_id = ${actionId}
+            LIMIT 1
+          `,
+      ),
+    );
+    return rows[0]?.payload_json;
   });
 
 const flowError = (error: BotHandoffService.BotHandoffServiceError) => {
@@ -2766,6 +2804,655 @@ describe("BotHandoffService", () => {
               }),
             );
             assert.equal(payloadConflict._tag, "BotHandoffConflictError");
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "resolves explicit, per-bot and caller worker model selections with options and records them",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const created = yield* bots.createBotBlank({ name: "Worker Selection Bot" });
+            const bot = created.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Resolve worker model selections",
+            });
+            const explicitHigh: ModelSelection = {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "mock-model",
+              options: [{ id: "reasoningEffort", value: "high" }],
+            };
+            const explicitLow: ModelSelection = {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "mock-model-alt",
+              options: [{ id: "reasoningEffort", value: "low" }],
+            };
+            const botDefault: ModelSelection = {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "mock-model",
+              options: [{ id: "reasoningEffort", value: "medium" }],
+            };
+            const callerSelection: ModelSelection = {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "mock-model",
+              options: [{ id: "reasoningEffort", value: "minimal" }],
+            };
+            const targets: Array<BotHandoffService.WorkerDispatchTarget> = [];
+            const adapter =
+              (threadId: string): BotHandoffService.WorkerDispatchAdapter =>
+              (target) => {
+                targets.push(target);
+                return {
+                  ok: true,
+                  threadId: ThreadId.make(threadId),
+                  acceptedCommandKey: `accepted-${threadId}`,
+                };
+              };
+            const dispatch = (
+              suffix: string,
+              options: {
+                readonly modelSelection?: ModelSelection | undefined;
+                readonly workerDefaultModelSelection?: ModelSelection | undefined;
+                readonly callerModelSelection?: ModelSelection | undefined;
+              },
+              payload: unknown,
+            ) =>
+              handoff.dispatchWorkerForItem({
+                botId: bot.botId,
+                itemId: item.itemId,
+                chatId: home.chatId,
+                workerEnvironmentId: sourceEnvironment,
+                dispatchId: `dispatch-selection-${suffix}`,
+                commandId: `command-selection-${suffix}`,
+                payload,
+                botEpoch: bot.activeEpoch,
+                idempotencyKey: `dispatch-selection-key-${suffix}`,
+                localLaunchAdapter: adapter(`thread-selection-${suffix}`),
+                ...options,
+              });
+
+            const explicit = yield* dispatch(
+              "explicit",
+              {
+                modelSelection: explicitHigh,
+                workerDefaultModelSelection: botDefault,
+                callerModelSelection: callerSelection,
+              },
+              { prompt: "Explicit selection", effort: "high" },
+            );
+            const secondExplicit = yield* dispatch(
+              "explicit-low",
+              { modelSelection: explicitLow },
+              { prompt: "Second explicit selection", effort: "low" },
+            );
+            const defaulted = yield* dispatch(
+              "default",
+              {
+                workerDefaultModelSelection: botDefault,
+                callerModelSelection: callerSelection,
+              },
+              { prompt: "Bot default selection" },
+            );
+            const inherited = yield* dispatch(
+              "caller",
+              { callerModelSelection: callerSelection },
+              { prompt: "Caller selection" },
+            );
+            const none = yield* dispatch("none", {}, { prompt: "No selection" });
+
+            assert.deepStrictEqual(targets[0]?.modelSelection, explicitHigh);
+            assert.deepStrictEqual(targets[1]?.modelSelection, explicitLow);
+            assert.deepStrictEqual(targets[2]?.modelSelection, botDefault);
+            assert.deepStrictEqual(targets[3]?.modelSelection, callerSelection);
+            assert.isUndefined(targets[4]?.modelSelection);
+
+            const explicitJson = yield* workerPayloadJson(explicit.workerId);
+            assert.isDefined(explicitJson);
+            const explicitDecoded = WorkerModelSelection.decodeWorkerDispatchPayload(
+              explicitJson ?? "null",
+            );
+            assert.deepStrictEqual(explicitDecoded.payload, {
+              prompt: "Explicit selection",
+              effort: "high",
+            });
+            assert.deepStrictEqual(explicitDecoded.metadata?.requestedModelSelection, explicitHigh);
+            assert.deepStrictEqual(explicitDecoded.metadata?.modelSelection, explicitHigh);
+
+            const defaultJson = yield* workerPayloadJson(defaulted.workerId);
+            const defaultDecoded = WorkerModelSelection.decodeWorkerDispatchPayload(
+              defaultJson ?? "null",
+            );
+            assert.isNull(defaultDecoded.metadata?.requestedModelSelection ?? null);
+            assert.deepStrictEqual(defaultDecoded.metadata?.modelSelection, botDefault);
+
+            const callerJson = yield* workerPayloadJson(inherited.workerId);
+            const callerDecoded = WorkerModelSelection.decodeWorkerDispatchPayload(
+              callerJson ?? "null",
+            );
+            assert.deepStrictEqual(callerDecoded.metadata?.modelSelection, callerSelection);
+
+            const secondOutboxJson = yield* outboxPayloadJson(secondExplicit.outboxActionId);
+            const secondOutboxDecoded = WorkerModelSelection.decodeWorkerDispatchPayload(
+              secondOutboxJson ?? "null",
+            );
+            assert.deepStrictEqual(secondOutboxDecoded.metadata?.modelSelection, explicitLow);
+            assert.deepStrictEqual(secondOutboxDecoded.payload, {
+              prompt: "Second explicit selection",
+              effort: "low",
+            });
+
+            const noneJson = yield* workerPayloadJson(none.workerId);
+            const noneDecoded = WorkerModelSelection.decodeWorkerDispatchPayload(
+              noneJson ?? "null",
+            );
+            assert.isNull(noneDecoded.metadata?.modelSelection ?? null);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "reuses the initial resolved worker selection on retries after defaults or caller change",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const created = yield* bots.createBotBlank({ name: "Retry Selection Bot" });
+            const bot = created.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Freeze the resolved selection",
+            });
+            const initialDefault: ModelSelection = {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "mock-model",
+              options: [{ id: "reasoningEffort", value: "high" }],
+            };
+            const changedDefault: ModelSelection = {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "mock-model-alt",
+              options: [{ id: "reasoningEffort", value: "low" }],
+            };
+            const targets: Array<BotHandoffService.WorkerDispatchTarget> = [];
+            let calls = 0;
+            const input: BotHandoffService.DispatchWorkerForItemInput = {
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: sourceEnvironment,
+              dispatchId: "dispatch-retry-selection",
+              commandId: "command-retry-selection",
+              payload: { prompt: "Retry with the original selection" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-retry-selection-key",
+              workerDefaultModelSelection: initialDefault,
+              callerModelSelection: changedDefault,
+              localLaunchAdapter: async (target) => {
+                targets.push(target);
+                calls += 1;
+                if (calls === 1) {
+                  return {
+                    ok: false,
+                    code: "unknown_outcome",
+                    message: "simulated lost launch reply",
+                    retryable: true,
+                  };
+                }
+                return {
+                  ok: true,
+                  threadId: ThreadId.make("thread-retry-selection"),
+                  acceptedCommandKey: "accepted-retry-selection",
+                };
+              },
+            };
+
+            const lost = yield* Effect.flip(handoff.dispatchWorkerForItem(input));
+            assert.equal(lost._tag, "BotHandoffCapabilityError");
+            assert.equal(calls, 1);
+            assert.deepStrictEqual(targets[0]?.modelSelection, initialDefault);
+
+            const retried = yield* handoff.dispatchWorkerForItem({
+              ...input,
+              workerDefaultModelSelection: changedDefault,
+              callerModelSelection: initialDefault,
+            });
+            assert.equal(calls, 2);
+            assert.deepStrictEqual(targets[1]?.modelSelection, initialDefault);
+            assert.equal(retried.dispatchStatus, "launched");
+
+            const stored = yield* workerPayloadJson(retried.workerId);
+            const storedDecoded = WorkerModelSelection.decodeWorkerDispatchPayload(
+              stored ?? "null",
+            );
+            assert.deepStrictEqual(storedDecoded.metadata?.modelSelection, initialDefault);
+            const outbox = yield* outboxPayloadJson(retried.outboxActionId);
+            const outboxDecoded = WorkerModelSelection.decodeWorkerDispatchPayload(
+              outbox ?? "null",
+            );
+            assert.deepStrictEqual(outboxDecoded.metadata?.modelSelection, initialDefault);
+
+            const replay = yield* handoff.dispatchWorkerForItem({
+              ...input,
+              workerDefaultModelSelection: changedDefault,
+              callerModelSelection: changedDefault,
+            });
+            assert.equal(replay.replayed, true);
+            assert.equal(calls, 2);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "freezes caller-inherited worker selection and treats explicit selection as request identity",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const created = yield* bots.createBotBlank({ name: "Caller Freeze Bot" });
+            const bot = created.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Inherit caller selection once",
+            });
+            const firstCaller: ModelSelection = {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "mock-model",
+              options: [{ id: "reasoningEffort", value: "high" }],
+            };
+            const secondCaller: ModelSelection = {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "mock-model",
+              options: [{ id: "reasoningEffort", value: "low" }],
+            };
+            const targets: Array<BotHandoffService.WorkerDispatchTarget> = [];
+            let calls = 0;
+            const input: BotHandoffService.DispatchWorkerForItemInput = {
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: sourceEnvironment,
+              dispatchId: "dispatch-caller-freeze",
+              commandId: "command-caller-freeze",
+              payload: { prompt: "Inherit the caller model" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-caller-freeze-key",
+              callerModelSelection: firstCaller,
+              localLaunchAdapter: async (target) => {
+                targets.push(target);
+                calls += 1;
+                if (calls === 1) {
+                  return {
+                    ok: false,
+                    code: "unknown_outcome",
+                    message: "simulated lost reply",
+                    retryable: true,
+                  };
+                }
+                return {
+                  ok: true,
+                  threadId: ThreadId.make("thread-caller-freeze"),
+                  acceptedCommandKey: "accepted-caller-freeze",
+                };
+              },
+            };
+            yield* Effect.flip(handoff.dispatchWorkerForItem(input));
+            const retried = yield* handoff.dispatchWorkerForItem({
+              ...input,
+              callerModelSelection: secondCaller,
+            });
+            assert.deepStrictEqual(targets[1]?.modelSelection, firstCaller);
+            assert.equal(retried.dispatchStatus, "launched");
+
+            const explicitItem = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Explicit request identity",
+            });
+            let explicitCalls = 0;
+            const explicitInput: BotHandoffService.DispatchWorkerForItemInput = {
+              botId: bot.botId,
+              itemId: explicitItem.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: sourceEnvironment,
+              dispatchId: "dispatch-explicit-identity",
+              commandId: "command-explicit-identity",
+              payload: { prompt: "Keep explicit selection identity" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-explicit-identity-key",
+              modelSelection: firstCaller,
+              localLaunchAdapter: async () => {
+                explicitCalls += 1;
+                return {
+                  ok: true,
+                  threadId: ThreadId.make("thread-explicit-identity"),
+                  acceptedCommandKey: "accepted-explicit-identity",
+                };
+              },
+            };
+            const dispatched = yield* handoff.dispatchWorkerForItem(explicitInput);
+            const replay = yield* handoff.dispatchWorkerForItem({
+              ...explicitInput,
+              modelSelection: firstCaller,
+              callerModelSelection: secondCaller,
+            });
+            assert.equal(replay.replayed, true);
+            assert.equal(replay.workerId, dispatched.workerId);
+            assert.equal(explicitCalls, 1);
+            const changedSelection = yield* Effect.flip(
+              handoff.dispatchWorkerForItem({
+                ...explicitInput,
+                modelSelection: secondCaller,
+              }),
+            );
+            assert.equal(changedSelection._tag, "BotHandoffConflictError");
+            const droppedSelection = yield* Effect.flip(
+              handoff.dispatchWorkerForItem({
+                ...explicitInput,
+                modelSelection: undefined,
+              }),
+            );
+            assert.equal(droppedSelection._tag, "BotHandoffConflictError");
+            assert.equal(explicitCalls, 1);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "preserves an existing worker's model on follow-up unless the request overrides it",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const created = yield* bots.createBotBlank({ name: "Follow-up Model Bot" });
+            const bot = created.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Follow up on the worker",
+            });
+            const workerThreadId = ThreadId.make("thread-followup-model");
+            const botDefault: ModelSelection = {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "mock-model",
+              options: [{ id: "reasoningEffort", value: "medium" }],
+            };
+            const caller: ModelSelection = {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "mock-model",
+              options: [{ id: "reasoningEffort", value: "minimal" }],
+            };
+            const override: ModelSelection = {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "mock-model",
+              options: [{ id: "reasoningEffort", value: "high" }],
+            };
+            const targets: Array<BotHandoffService.WorkerDispatchTarget> = [];
+            const adapter =
+              (commandKey: string): BotHandoffService.WorkerDispatchAdapter =>
+              (target) => {
+                targets.push(target);
+                return {
+                  ok: true,
+                  threadId: workerThreadId,
+                  acceptedCommandKey: commandKey,
+                };
+              };
+            const followUp = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: sourceEnvironment,
+              workerThreadId,
+              dispatchId: "dispatch-followup-default",
+              commandId: "command-followup-default",
+              payload: { prompt: "Continue with the worker's own model" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-followup-default-key",
+              workerDefaultModelSelection: botDefault,
+              callerModelSelection: caller,
+              localLaunchAdapter: adapter("accepted-followup-default"),
+            });
+            assert.isUndefined(targets[0]?.modelSelection);
+            const followUpJson = yield* workerPayloadJson(followUp.workerId);
+            const followUpDecoded = WorkerModelSelection.decodeWorkerDispatchPayload(
+              followUpJson ?? "null",
+            );
+            assert.isNull(followUpDecoded.metadata?.modelSelection ?? null);
+            assert.isNull(followUpDecoded.metadata?.requestedModelSelection ?? null);
+            assert.deepStrictEqual(followUpDecoded.payload, {
+              prompt: "Continue with the worker's own model",
+            });
+            const followUpOutbox = yield* outboxPayloadJson(followUp.outboxActionId);
+            const followUpOutboxDecoded = WorkerModelSelection.decodeWorkerDispatchPayload(
+              followUpOutbox ?? "null",
+            );
+            assert.isNull(followUpOutboxDecoded.metadata?.modelSelection ?? null);
+
+            const explicitFollowUp = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: sourceEnvironment,
+              workerThreadId,
+              dispatchId: "dispatch-followup-override",
+              commandId: "command-followup-override",
+              payload: { prompt: "Switch the worker model explicitly" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-followup-override-key",
+              modelSelection: override,
+              workerDefaultModelSelection: botDefault,
+              callerModelSelection: caller,
+              localLaunchAdapter: adapter("accepted-followup-override"),
+            });
+            assert.deepStrictEqual(targets[1]?.modelSelection, override);
+            const overrideJson = yield* workerPayloadJson(explicitFollowUp.workerId);
+            const overrideDecoded = WorkerModelSelection.decodeWorkerDispatchPayload(
+              overrideJson ?? "null",
+            );
+            assert.deepStrictEqual(overrideDecoded.metadata?.requestedModelSelection, override);
+            assert.deepStrictEqual(overrideDecoded.metadata?.modelSelection, override);
+
+            const replay = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: sourceEnvironment,
+              workerThreadId,
+              dispatchId: "dispatch-followup-default",
+              commandId: "command-followup-default",
+              payload: { prompt: "Continue with the worker's own model" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-followup-default-key",
+              workerDefaultModelSelection: override,
+              callerModelSelection: override,
+              localLaunchAdapter: adapter("should-not-run"),
+            });
+            assert.equal(replay.replayed, true);
+            assert.equal(targets.length, 2);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "recovers a partially launched worker's selection and retries legacy rows without metadata",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const database = yield* BotPersistence.BotDatabase;
+            const created = yield* bots.createBotBlank({ name: "Recovery Selection Bot" });
+            const bot = created.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Recover the initial selection",
+            });
+            const recordedSelection: ModelSelection = {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "mock-model",
+              options: [{ id: "reasoningEffort", value: "high" }],
+            };
+            const newDefault: ModelSelection = {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "mock-model",
+              options: [{ id: "reasoningEffort", value: "low" }],
+            };
+            const recoveredThreadId = ThreadId.make("thread-partial-selection");
+            const storedPayload = { prompt: "Resume the partially launched worker" };
+            const nowIso = "2026-01-01T00:00:00.000Z";
+            yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql`
+                    INSERT INTO bot_workers (
+                      worker_id, idempotency_key, bot_id, item_id, chat_id, origin_chat_id,
+                      worker_environment_id, worker_thread_id, target_environment_id, dispatch_id,
+                      project_id, workspace_root, command_id, command_type, binding_id,
+                      outbox_action_id, bot_epoch, control_version, dispatch_status,
+                      attachments_json, payload_json, created_at, updated_at
+                    ) VALUES (
+                      'worker-partial-selection', 'dispatch-partial-selection-key', ${bot.botId},
+                      ${item.itemId}, ${home.chatId}, ${home.chatId},
+                      ${String(sourceEnvironment)}, ${String(recoveredThreadId)},
+                      ${String(sourceEnvironment)}, 'dispatch-partial-selection', NULL, NULL,
+                      'command-partial-selection', 'bot.worker.dispatch', 'binding-partial',
+                      '', 1, 0, 'planned', '[]',
+                      ${WorkerModelSelection.encodeWorkerDispatchPayload(storedPayload, {
+                        version: 1,
+                        requestedModelSelection: null,
+                        modelSelection: recordedSelection,
+                      })},
+                      ${nowIso}, ${nowIso}
+                    )
+                  `,
+              ),
+            );
+            const targets: Array<BotHandoffService.WorkerDispatchTarget> = [];
+            const recovered = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: sourceEnvironment,
+              dispatchId: "dispatch-partial-selection",
+              commandId: "command-partial-selection",
+              payload: storedPayload,
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-partial-selection-key",
+              workerDefaultModelSelection: newDefault,
+              callerModelSelection: newDefault,
+              localLaunchAdapter: async (target) => {
+                targets.push(target);
+                return {
+                  ok: true,
+                  threadId: recoveredThreadId,
+                  acceptedCommandKey: "accepted-partial-selection",
+                };
+              },
+            });
+            assert.equal(recovered.dispatchStatus, "launched");
+            assert.equal(targets[0]?.workerThreadId, recoveredThreadId);
+            assert.deepStrictEqual(targets[0]?.modelSelection, recordedSelection);
+            assert.deepStrictEqual(targets[0]?.payload, storedPayload);
+            const recoveredOutbox = yield* outboxPayloadJson(recovered.outboxActionId);
+            const recoveredOutboxDecoded = WorkerModelSelection.decodeWorkerDispatchPayload(
+              recoveredOutbox ?? "null",
+            );
+            assert.deepStrictEqual(
+              recoveredOutboxDecoded.metadata?.modelSelection,
+              recordedSelection,
+            );
+
+            const legacyItem = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Retry a legacy worker row",
+            });
+            const legacyPayload = { prompt: "Legacy row recovery" };
+            yield* database.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql`
+                    INSERT INTO bot_workers (
+                      worker_id, idempotency_key, bot_id, item_id, chat_id, origin_chat_id,
+                      worker_environment_id, worker_thread_id, target_environment_id, dispatch_id,
+                      project_id, workspace_root, command_id, command_type, binding_id,
+                      outbox_action_id, bot_epoch, control_version, dispatch_status,
+                      attachments_json, payload_json, created_at, updated_at
+                    ) VALUES (
+                      'worker-legacy-selection', 'dispatch-legacy-selection-key', ${bot.botId},
+                      ${legacyItem.itemId}, ${home.chatId}, ${home.chatId},
+                      ${String(sourceEnvironment)}, '', ${String(sourceEnvironment)},
+                      'dispatch-legacy-selection', NULL, NULL, 'command-legacy-selection',
+                      'bot.worker.dispatch', 'binding-legacy', '', 1, 0, 'planned', '[]',
+                      ${JSON.stringify(legacyPayload)}, ${nowIso}, ${nowIso}
+                    )
+                  `,
+              ),
+            );
+            const legacyTargets: Array<BotHandoffService.WorkerDispatchTarget> = [];
+            const legacyRecovered = yield* handoff.dispatchWorkerForItem({
+              botId: bot.botId,
+              itemId: legacyItem.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: sourceEnvironment,
+              dispatchId: "dispatch-legacy-selection",
+              commandId: "command-legacy-selection",
+              payload: legacyPayload,
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-legacy-selection-key",
+              workerDefaultModelSelection: newDefault,
+              callerModelSelection: newDefault,
+              localLaunchAdapter: async (target) => {
+                legacyTargets.push(target);
+                return {
+                  ok: true,
+                  threadId: ThreadId.make("thread-legacy-selection"),
+                  acceptedCommandKey: "accepted-legacy-selection",
+                };
+              },
+            });
+            assert.equal(legacyRecovered.dispatchStatus, "launched");
+            assert.deepStrictEqual(legacyTargets[0]?.payload, legacyPayload);
+            assert.isUndefined(legacyTargets[0]?.modelSelection);
+            const legacyWorkers = yield* handoff.listWorkers({ itemId: legacyItem.itemId });
+            assert.deepStrictEqual(legacyWorkers[0]?.payload, legacyPayload);
           }),
         ),
       ),

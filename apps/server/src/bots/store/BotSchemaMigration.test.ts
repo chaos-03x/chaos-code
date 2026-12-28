@@ -41,6 +41,13 @@ const BOT_FULL_MIGRATIONS_BEFORE_V9 = [
   ...BotSchema.BOT_V8_MIGRATIONS,
 ];
 
+/** Everything up to V10: the store immediately before model preferences are added. */
+const BOT_FULL_MIGRATIONS_BEFORE_V11 = [
+  ...BOT_FULL_MIGRATIONS_BEFORE_V9,
+  ...BotSchema.BOT_V9_MIGRATIONS,
+  ...BotSchema.BOT_V10_MIGRATIONS,
+];
+
 const withTempDir = <A, E>(
   use: (stateDir: string) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
 ): Effect.Effect<A, E | PlatformError.PlatformError> =>
@@ -144,8 +151,8 @@ it.effect("upgrades a fresh database to v6 and reopens idempotently", () =>
       );
 
       assert.isTrue(first.health.ok);
-      assert.equal(first.health.schemaVersion, 10);
-      assert.equal(first.health.latestMigrationVersion, 10);
+      assert.equal(first.health.schemaVersion, 11);
+      assert.equal(first.health.latestMigrationVersion, 11);
       assert.deepStrictEqual(first.reapplied, []);
       assert.deepStrictEqual(first.migrations, [
         { version: 1, name: "CoreBotTables" },
@@ -158,6 +165,7 @@ it.effect("upgrades a fresh database to v6 and reopens idempotently", () =>
         { version: 8, name: "BotSingleWriterHistoryOrder" },
         { version: 9, name: "BotRunOutcomeSettlement" },
         { version: 10, name: "BotFirstGreetingAndTidyCursor" },
+        { version: 11, name: "BotModelPreferences" },
       ]);
       assert.deepStrictEqual(first.prWatchEventPk, ["bot_id", "pr_key", "head_sha", "event_kind"]);
       for (const column of [
@@ -321,7 +329,7 @@ it.effect("upgrades a v2 database and folds legacy automation_runs into bot_auto
       );
 
       assert.isTrue(upgraded.health.ok);
-      assert.equal(upgraded.health.schemaVersion, 10);
+      assert.equal(upgraded.health.schemaVersion, 11);
       assert.notInclude(upgraded.tables, "automation_runs");
       assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
       assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
@@ -962,7 +970,7 @@ it.effect(
         );
 
         assert.isTrue(upgraded.health.ok);
-        assert.equal(upgraded.health.schemaVersion, 10);
+        assert.equal(upgraded.health.schemaVersion, 11);
         assert.deepStrictEqual(upgraded.reapplied, []);
         assert.include(upgraded.tables, "bot_proactive_settings");
         assert.include(upgraded.tables, "bot_automation_bot_pause_watermarks");
@@ -1070,7 +1078,7 @@ it.effect(
           }),
         );
         assert.isTrue(upgraded.health.ok);
-        assert.equal(upgraded.health.schemaVersion, 10);
+        assert.equal(upgraded.health.schemaVersion, 11);
         assert.deepStrictEqual(upgraded.reapplied, []);
         assert.include(upgraded.tables, "bot_run_outcomes");
         assert.include(upgraded.tables, "bot_group_member_chats");
@@ -1181,7 +1189,7 @@ it.effect(
           }),
         );
         assert.isTrue(upgraded.health.ok);
-        assert.equal(upgraded.health.schemaVersion, 10);
+        assert.equal(upgraded.health.schemaVersion, 11);
         assert.deepStrictEqual(upgraded.columns, [
           "bot_id",
           "chat_id",
@@ -1266,7 +1274,7 @@ it.effect("upgrades a v5 database to v6 with bot_folders and bot placement colum
       );
 
       assert.isTrue(upgraded.health.ok);
-      assert.equal(upgraded.health.schemaVersion, 10);
+      assert.equal(upgraded.health.schemaVersion, 11);
       assert.deepStrictEqual(upgraded.reapplied, []);
       assert.include(upgraded.tables, "bot_folders");
       for (const column of ["folder_id", "position", "pinned"]) {
@@ -1390,7 +1398,7 @@ it.effect("rebuilds a v8 bot_run_outcomes table into the six-state model without
       );
 
       assert.isTrue(upgraded.health.ok);
-      assert.equal(upgraded.health.schemaVersion, 10);
+      assert.equal(upgraded.health.schemaVersion, 11);
       // The old result columns are gone: the six-state column is now the only verdict.
       assert.notInclude(upgraded.columns, "status");
       assert.notInclude(upgraded.columns, "quiet");
@@ -1422,6 +1430,108 @@ it.effect("rebuilds a v8 bot_run_outcomes table into the six-state model without
       assert.include(indexSql.get("bot_run_outcomes_pending_idx") ?? "", "next_check_at");
       assert.include(indexSql.get("bot_run_outcomes_thread_run_idx") ?? "", "answering_run_id");
       assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
+    }),
+  ),
+);
+
+it.effect("adds a nullable bots.model_preferences_json at v11 without backfilling old rows", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      yield* openWith(
+        stateDir,
+        BOT_FULL_MIGRATIONS_BEFORE_V11,
+        Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const health = yield* db.health;
+          assert.equal(health.schemaVersion, 10);
+          yield* db.transaction(seedLegacyBot("bot-v10"));
+          yield* db.transaction(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`
+                  UPDATE bots
+                  SET create_request_json = ${JSON.stringify({
+                    name: "Legacy Bot",
+                    modelSelection: { instanceId: "codex", model: "gpt-5-codex" },
+                  })}
+                  WHERE bot_id = 'bot-v10'
+                `;
+              yield* sql`
+                  UPDATE chats
+                  SET metadata_json = ${JSON.stringify({
+                    modelSelection: { instanceId: "codex", model: "gpt-5-codex" },
+                  })}
+                  WHERE chat_id = 'bot-v10-home'
+                `;
+              const columns = yield* sql<{ readonly name: string }>`
+                  SELECT name FROM pragma_table_info('bots')
+                `;
+              assert.notInclude(
+                columns.map((column) => column.name),
+                "model_preferences_json",
+              );
+            }),
+          );
+        }),
+      );
+
+      const upgraded = yield* openWith(
+        stateDir,
+        BotSchema.BOT_FULL_MIGRATIONS,
+        Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const health = yield* db.health;
+          const columns = yield* db.transaction(
+            sqlRows<{
+              readonly name: string;
+              readonly notnull: number;
+              readonly dflt_value: string | null;
+            }>`
+                SELECT name, "notnull", dflt_value FROM pragma_table_info('bots')
+                WHERE name = 'model_preferences_json'
+              `,
+          );
+          const bots = yield* db.transaction(
+            sqlRows<{
+              readonly bot_id: string;
+              readonly name: string;
+              readonly updated_at: string;
+              readonly model_preferences_json: string | null;
+              readonly create_request_json: string | null;
+            }>`
+                SELECT bot_id, name, updated_at, model_preferences_json, create_request_json
+                FROM bots
+                WHERE bot_id = 'bot-v10'
+              `,
+          );
+          const chats = yield* db.transaction(
+            sqlRows<{ readonly metadata_json: string }>`
+                SELECT metadata_json FROM chats WHERE chat_id = 'bot-v10-home'
+              `,
+          );
+          return {
+            health,
+            columns,
+            bots,
+            chats,
+            checks: yield* db.transaction(integrityCheck),
+          };
+        }),
+      );
+
+      assert.equal(upgraded.health.schemaVersion, 11);
+      assert.deepStrictEqual(upgraded.columns, [
+        { name: "model_preferences_json", notnull: 0, dflt_value: null },
+      ]);
+      assert.equal(upgraded.bots[0]?.bot_id, "bot-v10");
+      assert.equal(upgraded.bots[0]?.name, "Legacy Bot");
+      assert.equal(upgraded.bots[0]?.updated_at, createdAt);
+      assert.isNull(upgraded.bots[0]?.model_preferences_json);
+      assert.include(upgraded.bots[0]?.create_request_json ?? "", "gpt-5-codex");
+      assert.include(upgraded.chats[0]?.metadata_json ?? "", "gpt-5-codex");
+      assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
+      assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
     }),
   ),
 );

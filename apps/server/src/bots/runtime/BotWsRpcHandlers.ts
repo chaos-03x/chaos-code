@@ -54,6 +54,7 @@ import * as LocalConnectorHostService from "../connectors/LocalConnectorHostServ
 import * as BotGroupService from "../groups/BotGroupService.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
+import * as BotOffers from "../offers/BotOffers.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
@@ -216,7 +217,10 @@ const toBotNowView = (now: BotNowLike) => ({
   })),
 });
 
-const toBotRecordView = (bot: BotRepository.BotRecord) => ({
+const toBotRecordView = (
+  bot: BotRepository.BotRecord,
+  defaults: BotConversationService.BotModelDefaultsView = {},
+) => ({
   botId: BotId.make(bot.botId),
   name: bot.name,
   templateId: bot.templateId,
@@ -229,6 +233,12 @@ const toBotRecordView = (bot: BotRepository.BotRecord) => ({
   folderId: bot.folderId === null ? null : BotFolderId.make(bot.folderId),
   position: bot.position,
   pinned: bot.pinned,
+  ...(defaults.botDefaultModelSelection === undefined
+    ? {}
+    : { botDefaultModelSelection: defaults.botDefaultModelSelection }),
+  ...(defaults.workerDefaultModelSelection === undefined
+    ? {}
+    : { workerDefaultModelSelection: defaults.workerDefaultModelSelection }),
   createdAt: bot.createdAt,
   updatedAt: bot.updatedAt,
 });
@@ -797,6 +807,11 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           [AuthOrchestrationOperateScope],
           withBotMaintenanceWrite(BotRuntimeLayer.asBotRpc(effect)),
         );
+      const botRecordView = (bot: BotRepository.BotRecord) =>
+        botConversation.describeBotModelDefaults(bot).pipe(
+          Effect.map((defaults) => toBotRecordView(bot, defaults)),
+          Effect.orElseSucceed(() => toBotRecordView(bot, bot.modelPreferences)),
+        );
       const reconcileConnectorConnections = botConnectors.reconcileConnections().pipe(
         Effect.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause)
@@ -859,6 +874,23 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             message: `${field} must not point into the T3 userdata directory.`,
           });
         }
+      });
+
+      const currentBotOfferEnvironment = Effect.fn("ws.botOfferEnvironment")(function* () {
+        const descriptor = yield* serverEnvironment.getDescriptor.pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        const descriptorLabel =
+          descriptor !== null &&
+          typeof descriptor === "object" &&
+          "label" in descriptor &&
+          typeof (descriptor as { readonly label?: unknown }).label === "string"
+            ? (descriptor as { readonly label: string }).label.trim()
+            : "";
+        return {
+          environmentId: String(currentEnvironmentId),
+          label: descriptorLabel.length > 0 ? descriptorLabel : String(currentEnvironmentId),
+        };
       });
 
       const toBotChatView = (view: BotConversationService.BotChatLocationView) => ({
@@ -1585,7 +1617,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               };
             });
             return {
-              bot: toBotRecordView(bot),
+              bot: yield* botRecordView(bot),
               homeChat: toBotChatView(homeChat),
               chats: chatViews
                 .filter(
@@ -1659,16 +1691,20 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               if (!homeChatIdByBot.has(row.bot_id)) homeChatIdByBot.set(row.bot_id, row.chat_id);
             }
             return {
-              summaries: bots.map((bot) => ({
-                bot: toBotRecordView(bot),
-                now: toBotNowView(
-                  buildReadOnlyBotNow(
-                    itemsByBot.get(bot.botId) ?? [],
-                    waitsByBot.get(bot.botId) ?? [],
-                    homeChatIdByBot.get(bot.botId),
-                  ),
+              summaries: yield* Effect.forEach(bots, (bot) =>
+                botRecordView(bot).pipe(
+                  Effect.map((view) => ({
+                    bot: view,
+                    now: toBotNowView(
+                      buildReadOnlyBotNow(
+                        itemsByBot.get(bot.botId) ?? [],
+                        waitsByBot.get(bot.botId) ?? [],
+                        homeChatIdByBot.get(bot.botId),
+                      ),
+                    ),
+                  })),
                 ),
-              })),
+              ),
             };
           }),
         );
@@ -1736,9 +1772,9 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
 
       const botHandlers = BotOnlyWsRpcGroup.of({
         [WS_METHODS.botList]: () =>
-          botRead(botRepository.listBots()).pipe(
-            Effect.map((bots) => ({ bots: bots.map(toBotRecordView) })),
-          ),
+          botRead(
+            Effect.flatMap(botRepository.listBots(), (bots) => Effect.forEach(bots, botRecordView)),
+          ).pipe(Effect.map((bots) => ({ bots }))),
         [WS_METHODS.botSummariesList]: (input) => botRead(readBotSummaries(input)),
         [WS_METHODS.botGet]: (input) =>
           botRead(
@@ -1752,7 +1788,10 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               const homeChatRecord =
                 openHomes[0] ?? (yield* botRepository.getHomeChat(input.botId));
               const view = yield* botConversation.getChatView(homeChatRecord.chatId);
-              return { bot: toBotRecordView(bot), homeChat: toBotChatView(view) };
+              return {
+                bot: yield* botRecordView(bot),
+                homeChat: toBotChatView(view),
+              };
             }),
           ),
         [WS_METHODS.botCreate]: (input) =>
@@ -1789,7 +1828,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 ...(input.preferredEnvironmentId === undefined
                   ? {}
                   : { preferredEnvironmentId: input.preferredEnvironmentId }),
-                ...(input.modelSelection === undefined || input.modelSelection === null
+                ...(input.modelSelection === undefined
                   ? {}
                   : { modelSelection: input.modelSelection }),
                 ...(moveToRemoteDefault ? { deferHomeThread: true } : {}),
@@ -1915,11 +1954,78 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               return created;
             }),
           ).pipe(
-            Effect.map(({ bot, homeChat, skills }) => ({
-              bot: toBotRecordView(bot),
-              homeChat: toBotChatView(homeChat),
-              skills: [...skills],
-            })),
+            Effect.flatMap(({ bot, homeChat, skills }) =>
+              botRecordView(bot).pipe(
+                Effect.map((view) => ({
+                  bot: view,
+                  homeChat: toBotChatView(homeChat),
+                  skills: [...skills],
+                })),
+              ),
+            ),
+          ),
+        [WS_METHODS.botOffersGet]: (input) =>
+          botRead(
+            Effect.gen(function* () {
+              const result = yield* BotOffers.getBotOffer({
+                database: botDatabase,
+                offerId: input.offerId,
+              });
+              return { offer: BotOffers.toBotOfferView(result.record, result.createdBotExists) };
+            }),
+          ),
+        [WS_METHODS.botOffersPreview]: (input) =>
+          botRead(
+            Effect.gen(function* () {
+              const localEnvironment = yield* currentBotOfferEnvironment();
+              const result = yield* BotOffers.previewBotOffer({
+                database: botDatabase,
+                offerId: input.offerId,
+                name: input.name,
+                purpose: input.purpose,
+                localEnvironment,
+              });
+              return { preview: result.preview };
+            }),
+          ),
+        [WS_METHODS.botOffersConfirm]: (input) =>
+          botWrite(
+            Effect.gen(function* () {
+              const localEnvironment = yield* currentBotOfferEnvironment();
+              const result = yield* BotOffers.confirmBotOffer(
+                {
+                  database: botDatabase,
+                  repository: botRepository,
+                  bots,
+                  conversation: botConversation,
+                },
+                {
+                  offerId: input.offerId,
+                  expectedPreviewDigest: input.expectedPreviewDigest,
+                  name: input.name,
+                  purpose: input.purpose,
+                  clientRequestId: input.clientRequestId,
+                  localEnvironment,
+                },
+              );
+              if (result.bot !== null) {
+                yield* registerLocalCoordinator(result.bot.botId);
+              }
+              return {
+                offer: result.offer,
+                outcome: result.outcome,
+                bot: result.bot === null ? null : yield* botRecordView(result.bot),
+                homeChat: result.homeChat === null ? null : toBotChatView(result.homeChat),
+              };
+            }),
+          ),
+        [WS_METHODS.botOffersDismiss]: (input) =>
+          botWrite(
+            BotOffers.dismissBotOffer({
+              database: botDatabase,
+              offerId: input.offerId,
+              clientRequestId: input.clientRequestId,
+            }),
           ),
         [WS_METHODS.botUpdate]: (input) =>
           botWrite(
@@ -1940,9 +2046,24 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 ...(input.folderId === undefined ? {} : { folderId: input.folderId }),
                 ...(input.position === undefined ? {} : { position: input.position }),
                 ...(input.pinned === undefined ? {} : { pinned: input.pinned ?? false }),
+                ...(input.botDefaultModelSelection === undefined &&
+                input.workerDefaultModelSelection === undefined
+                  ? {}
+                  : {
+                      modelPreferences: {
+                        ...(input.botDefaultModelSelection === undefined
+                          ? {}
+                          : { botDefaultModelSelection: input.botDefaultModelSelection }),
+                        ...(input.workerDefaultModelSelection === undefined
+                          ? {}
+                          : {
+                              workerDefaultModelSelection: input.workerDefaultModelSelection,
+                            }),
+                      },
+                    }),
               });
               yield* reconcileConnectorConnections;
-              return { bot: toBotRecordView(bot) };
+              return { bot: yield* botRecordView(bot) };
             }),
           ),
         [WS_METHODS.botDelete]: (input) =>
@@ -1968,7 +2089,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               const view = yield* botConversation.getChatView(copied.homeChat.chatId);
               yield* registerLocalCoordinator(copied.bot.botId);
               return {
-                bot: toBotRecordView(copied.bot),
+                bot: yield* botRecordView(copied.bot),
                 homeChat: toBotChatView(view),
                 skills: [...copied.skills],
               };
@@ -2968,20 +3089,28 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           botWrite(
             botGroups
               .createGroup({
+                ...(input.id === undefined ? {} : { id: input.id }),
                 name: input.name,
                 members: [
                   ...(input.memberBotIds ?? []).map((botId) => ({ botId })),
                   ...(input.members ?? []),
                 ],
+                ...(input.initialTopicTitle === undefined
+                  ? {}
+                  : { initialTopicTitle: input.initialTopicTitle }),
               })
               .pipe(
-                Effect.flatMap((group) =>
-                  botGroups
-                    .listMembers(group.id)
-                    .pipe(Effect.map((members) => toBotGroupView(group, members))),
-                ),
+                Effect.flatMap((created) => {
+                  const { initialThread, ...group } = created;
+                  return botGroups.listMembers(created.id).pipe(
+                    Effect.map((members) => ({
+                      group: toBotGroupView(group, members),
+                      ...(initialThread === undefined ? {} : { initialThread }),
+                    })),
+                  );
+                }),
               ),
-          ).pipe(Effect.map((group) => ({ group }))),
+          ),
         [WS_METHODS.botGroupsMembersList]: (input) =>
           botRead(
             mapBotGroupValidation(

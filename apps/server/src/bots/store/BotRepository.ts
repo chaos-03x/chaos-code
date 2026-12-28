@@ -17,6 +17,15 @@ import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import { assertLocalHomeWriter, BotHomeWriteNotHomeError } from "./BotHomeWriterGuard.ts";
+import {
+  BotModelPreferences,
+  decodeBotModelPreferencesJson,
+  decodeBotModelPreferencesJsonEffect,
+  encodeBotModelPreferencesJson,
+  encodeBotModelPreferencesJsonSync,
+  hasBotModelPreferences,
+  mergeBotModelPreferences,
+} from "./BotModelPreferences.ts";
 
 export const BOT_STATUSES = ["active", "paused", "archived"] as const;
 export type BotStatus = (typeof BOT_STATUSES)[number];
@@ -106,6 +115,7 @@ export class BotValidationError extends Schema.TaggedError<BotValidationError>()
   {
     field: Schema.String,
     reason: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message(): string {
@@ -195,6 +205,7 @@ export interface BotRecord {
   readonly activeEpoch: number;
   readonly defaultMachine: string | null;
   readonly projectBindings: ReadonlyArray<BotProjectBinding>;
+  readonly modelPreferences: BotModelPreferences;
   readonly mascot: string | null;
   readonly folderId: string | null;
   readonly position: number | null;
@@ -234,6 +245,7 @@ export interface CreateBotInput {
   readonly defaultMachine?: string | null | undefined;
   readonly activeEpoch?: number | undefined;
   readonly mascot?: string | null | undefined;
+  readonly modelPreferences?: BotModelPreferences | undefined;
 }
 
 export interface BotRequestRecord {
@@ -267,6 +279,7 @@ export interface UpdateBotPatch {
   readonly projectBindings?: ReadonlyArray<BotProjectBinding> | undefined;
   readonly defaultMachine?: string | null | undefined;
   readonly mascot?: string | null | undefined;
+  readonly modelPreferences?: BotModelPreferences | undefined;
   readonly activeEpoch?: number | undefined;
   readonly status?: BotStatus | undefined;
   readonly folderId?: string | null | undefined;
@@ -642,6 +655,7 @@ export interface UpsertBotSnapshotInput {
   readonly mascot: string | null;
   readonly defaultMachine: string;
   readonly projectBindingsJson: string;
+  readonly modelPreferences?: BotModelPreferences | undefined;
   readonly activeEpoch: number;
   readonly status?: string | undefined;
   readonly pausedAt?: string | null | undefined;
@@ -1063,6 +1077,7 @@ interface BotRow {
   readonly paused_at: string | null;
   readonly default_machine: string | null;
   readonly project_bindings_json: string;
+  readonly model_preferences_json?: string | null;
   readonly mascot: string | null;
   readonly folder_id?: string | null;
   readonly position?: number | null;
@@ -1197,23 +1212,72 @@ interface CustomTemplateRow {
   readonly updated_at: string;
 }
 
-const toBotRecord = (row: BotRow): BotRecord => ({
-  botId: row.bot_id,
-  name: row.name,
-  templateId: row.template_id,
-  status: toBotStatus(row.status),
-  pausedAt: row.paused_at,
-  activeEpoch: Number(row.active_epoch),
-  defaultMachine: row.default_machine,
-  projectBindings: parseProjectBindings(row.project_bindings_json),
-  mascot: row.mascot,
-  folderId: row.folder_id ?? null,
-  position: row.position === undefined || row.position === null ? null : Number(row.position),
-  pinned: Number(row.pinned ?? 0) === 1,
-  clientRequestId: row.client_request_id,
-  createdAt: row.created_at,
-  updatedAt: row.updated_at,
-});
+const parseStoredBotModelPreferences = (
+  raw: string | null | undefined,
+): Effect.Effect<BotModelPreferences, BotRepositoryStorageError> => {
+  if (raw === null || raw === undefined || raw.length === 0) return Effect.succeed({});
+  return decodeBotModelPreferencesJsonEffect(raw).pipe(
+    Effect.mapError(
+      (cause) =>
+        new BotRepositoryStorageError({
+          operation: "decodeBotModelPreferences",
+          cause,
+        }),
+    ),
+  );
+};
+
+const decodeBotModelPreferences = Schema.decodeUnknownEffect(BotModelPreferences);
+
+const decodeBotModelPreferencesInput = (
+  value: unknown,
+): Effect.Effect<BotModelPreferences, BotValidationError> =>
+  decodeBotModelPreferences(value).pipe(
+    Effect.mapError(
+      (cause) =>
+        new BotValidationError({
+          field: "modelPreferences",
+          reason: "must contain valid model selections",
+          cause,
+        }),
+    ),
+  );
+
+const encodeBotModelPreferencesInput = (
+  value: BotModelPreferences,
+): Effect.Effect<string, BotValidationError> =>
+  encodeBotModelPreferencesJson(value).pipe(
+    Effect.mapError(
+      (cause) =>
+        new BotValidationError({
+          field: "modelPreferences",
+          reason: "must contain valid model selections",
+          cause,
+        }),
+    ),
+  );
+
+const toBotRecord = (row: BotRow): Effect.Effect<BotRecord, BotRepositoryStorageError> =>
+  parseStoredBotModelPreferences(row.model_preferences_json).pipe(
+    Effect.map((modelPreferences): BotRecord => ({
+      botId: row.bot_id,
+      name: row.name,
+      templateId: row.template_id,
+      status: toBotStatus(row.status),
+      pausedAt: row.paused_at,
+      activeEpoch: Number(row.active_epoch),
+      defaultMachine: row.default_machine,
+      projectBindings: parseProjectBindings(row.project_bindings_json),
+      modelPreferences,
+      mascot: row.mascot,
+      folderId: row.folder_id ?? null,
+      position: row.position === undefined || row.position === null ? null : Number(row.position),
+      pinned: Number(row.pinned ?? 0) === 1,
+      clientRequestId: row.client_request_id,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    })),
+  );
 
 const toBotFolderRecord = (row: BotFolderRow): BotFolderRecord => ({
   folderId: row.folder_id,
@@ -1887,6 +1951,23 @@ export const makeBotSnapshotPlane = (sql: SqlClient.SqlClient): BotSnapshotPlane
     if (columns.has("default_machine")) values["default_machine"] = input.defaultMachine;
     if (columns.has("project_bindings_json")) {
       values["project_bindings_json"] = input.projectBindingsJson;
+    }
+    if (
+      columns.has("model_preferences_json") &&
+      input.modelPreferences !== undefined &&
+      hasBotModelPreferences(input.modelPreferences)
+    ) {
+      const existingRows = yield* sql<{ readonly model_preferences_json: string | null }>`
+        SELECT model_preferences_json FROM bots WHERE bot_id = ${input.botId} LIMIT 1
+      `;
+      const raw = existingRows[0]?.model_preferences_json ?? null;
+      const current =
+        raw === null || raw.length === 0
+          ? {}
+          : Option.getOrElse(decodeBotModelPreferencesJson(raw), () => ({}));
+      values["model_preferences_json"] = encodeBotModelPreferencesJsonSync(
+        mergeBotModelPreferences(current, input.modelPreferences),
+      );
     }
     if (columns.has("active_epoch")) values["active_epoch"] = input.activeEpoch;
     // A transferred pause/archive state wins; otherwise the target's existing state is
@@ -3018,6 +3099,15 @@ const make = Effect.gen(function* () {
           });
         }
         const projectBindings = yield* normalizeProjectBindings(input.projectBindings);
+        let modelPreferences: BotModelPreferences | undefined;
+        let modelPreferencesJson: string | null = null;
+        if (input.modelPreferences !== undefined) {
+          const decoded = yield* decodeBotModelPreferencesInput(input.modelPreferences);
+          if (hasBotModelPreferences(decoded)) {
+            modelPreferences = decoded;
+            modelPreferencesJson = yield* encodeBotModelPreferencesInput(decoded);
+          }
+        }
         const requestJson = serializeJson({
           botId: explicitBotId,
           name,
@@ -3026,6 +3116,7 @@ const make = Effect.gen(function* () {
           defaultMachine,
           activeEpoch,
           mascot,
+          ...(modelPreferences === undefined ? {} : { modelPreferences }),
         });
         if (requestJson === null) {
           return yield* new BotValidationError({
@@ -3046,6 +3137,7 @@ const make = Effect.gen(function* () {
             activeEpoch,
             projectBindings,
             botId: explicitBotId,
+            ...(modelPreferences === undefined ? {} : { modelPreferences }),
           });
         const nowIso = DateTime.formatIso(yield* DateTime.now);
 
@@ -3077,7 +3169,7 @@ const make = Effect.gen(function* () {
                   cause: new Error(`Completed bot request ${clientRequestId} has no botId.`),
                 });
               }
-              return toBotRecord(yield* requireBotRow(sql, existingBotId));
+              return yield* toBotRecord(yield* requireBotRow(sql, existingBotId));
             }
             return yield* new BotConflictError({
               entity: "bot",
@@ -3156,6 +3248,7 @@ const make = Effect.gen(function* () {
             paused_at,
             default_machine,
             project_bindings_json,
+            model_preferences_json,
             mascot
           ) VALUES (
             ${botId},
@@ -3170,6 +3263,7 @@ const make = Effect.gen(function* () {
             NULL,
             ${defaultMachine},
             ${projectBindingsJson},
+            ${modelPreferencesJson},
             ${mascot}
           )
         `;
@@ -3237,7 +3331,7 @@ const make = Effect.gen(function* () {
             deleted: false,
           });
         }
-        return toBotRecord(row);
+        return yield* toBotRecord(row);
       }),
     );
 
@@ -3247,7 +3341,7 @@ const make = Effect.gen(function* () {
       "getBot",
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        return toBotRecord(yield* requireBotRow(sql, botId));
+        return yield* toBotRecord(yield* requireBotRow(sql, botId));
       }),
     );
 
@@ -3260,7 +3354,7 @@ const make = Effect.gen(function* () {
         const rows = yield* sql<BotRow>`
           SELECT * FROM bots ORDER BY created_at ASC, bot_id ASC
         `;
-        return rows.map(toBotRecord);
+        return yield* Effect.forEach(rows, toBotRecord);
       }),
     );
 
@@ -3334,6 +3428,18 @@ const make = Effect.gen(function* () {
               : nowIso
             : null;
         const projectBindingsJson = serializeJson(projectBindings) ?? "[]";
+        let modelPreferencesJson = current.model_preferences_json ?? null;
+        if (input.modelPreferences !== undefined) {
+          const patch = yield* decodeBotModelPreferencesInput(input.modelPreferences);
+          if (hasBotModelPreferences(patch)) {
+            const currentPreferences = yield* parseStoredBotModelPreferences(
+              current.model_preferences_json,
+            );
+            modelPreferencesJson = yield* encodeBotModelPreferencesInput(
+              mergeBotModelPreferences(currentPreferences, patch),
+            );
+          }
+        }
         const updated = yield* sql<BotRow>`
           UPDATE bots
           SET
@@ -3342,6 +3448,7 @@ const make = Effect.gen(function* () {
             default_machine = ${defaultMachine},
             mascot = ${mascot},
             project_bindings_json = ${projectBindingsJson},
+            model_preferences_json = ${modelPreferencesJson},
             active_epoch = ${activeEpoch},
             status = ${status},
             paused_at = ${pausedAt},
@@ -3363,7 +3470,7 @@ const make = Effect.gen(function* () {
           version: Number(row.lifecycle_version ?? current.lifecycle_version ?? 1),
           deleted: false,
         });
-        return toBotRecord(row);
+        return yield* toBotRecord(row);
       }),
     );
 
@@ -3374,7 +3481,7 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const current = yield* requireBotRow(sql, botId);
-        if (toBotStatus(current.status) === "paused") return toBotRecord(current);
+        if (toBotStatus(current.status) === "paused") return yield* toBotRecord(current);
         const nowIso = DateTime.formatIso(yield* DateTime.now);
         const updated = yield* sql<BotRow>`
           UPDATE bots
@@ -3393,7 +3500,7 @@ const make = Effect.gen(function* () {
           version: Number(row.lifecycle_version ?? current.lifecycle_version ?? 1),
           deleted: false,
         });
-        return toBotRecord(row);
+        return yield* toBotRecord(row);
       }),
     );
 

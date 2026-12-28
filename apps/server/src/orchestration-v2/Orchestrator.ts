@@ -1119,6 +1119,26 @@ function mayStartSubagentFollowup(
   );
 }
 
+/** A normal owner composer send, never a background, guest, continuation or slash command. */
+function isBotOwnerModelSelectionSend(
+  command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+): boolean {
+  return (
+    command.createdBy === "user" &&
+    (command.creationSource === "web" || command.creationSource === "mobile") &&
+    command.guestMessageId === undefined &&
+    command.scheduledTaskId === undefined &&
+    command.notification === undefined &&
+    command.delegatedCompletion === undefined &&
+    command.senderThreadId === undefined &&
+    command.linkedSender === undefined &&
+    command.steerFollowUpOfRunId === undefined &&
+    command.usageLimitContinuationOfRunId === undefined &&
+    command.restartContinuationOfRunId === undefined &&
+    !isSlashCommandMessage({ role: "user", text: command.text })
+  );
+}
+
 /** Waiting runs only drain post-terminal output; their agent turn is over and still needs a wake. */
 function isLiveRun(run: OrchestrationV2Run): boolean {
   return run.status === "preparing" || run.status === "starting" || run.status === "running";
@@ -9099,9 +9119,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
       return;
     }
-    const destination = command.modelSelection ?? projection.thread.modelSelection;
+    const botModelSelectionHook =
+      command.modelSelection === undefined && isBotOwnerModelSelectionSend(command)
+        ? Option.getOrUndefined(
+            yield* Effect.serviceOption(BotUpstreamHooks.BotOrchestrationModelSelectionHook),
+          )
+        : undefined;
+    const botResolvedModelSelection =
+      botModelSelectionHook === undefined
+        ? undefined
+        : yield* botModelSelectionHook
+            .resolveDispatchModelSelection({
+              threadId: command.threadId,
+              createdBy: command.createdBy,
+            })
+            .pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Effect.logWarning("Bot dispatch model selection hook failed", {
+                      threadId: command.threadId,
+                      commandId: command.commandId,
+                      cause,
+                    }).pipe(Effect.as(undefined)),
+              ),
+            );
+    const commandModelSelection = command.modelSelection ?? botResolvedModelSelection;
+    const destination = commandModelSelection ?? projection.thread.modelSelection;
     const queuedDestination =
-      command.modelSelection === undefined ? queueTailModelSelection(projection) : destination;
+      commandModelSelection === undefined ? queueTailModelSelection(projection) : destination;
     // A provider switch or a steer changing models can create a new native thread.
     // Its handoff reaches back to the last delivery on that thread.
     if (
@@ -9462,7 +9508,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ]);
       projection = applyToProjection(projection, event);
     }
-    let modelSelection = command.modelSelection ?? projection.thread.modelSelection;
+    let modelSelection = commandModelSelection ?? projection.thread.modelSelection;
     // Native goal commands must not steer an existing turn.
     const parsedGoalCommand = parseGoalCommand(command);
     const goalCommand =
@@ -9733,13 +9779,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A steer that switches provider needs a new turn. A provider that cannot restart its
     // turn for new input takes it after the turn, like a provider that cannot steer at all.
     // An explicit steer that Stop reached still fails below.
-    if (dispatchMode.type === "steer_active" && command.modelSelection !== undefined) {
+    if (dispatchMode.type === "steer_active" && commandModelSelection !== undefined) {
       const targetRunId = dispatchMode.targetRunId;
       const target = projection.runs.find((run) => run.id === targetRunId);
       if (
         target !== undefined &&
         isActiveRun(target) &&
-        target.providerInstanceId !== command.modelSelection.instanceId &&
+        target.providerInstanceId !== commandModelSelection.instanceId &&
         (target.id === runWithoutStop ||
           !(yield* stopReachedRun(command, command.threadId, target.id)))
       ) {
@@ -9946,6 +9992,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
+      const steerTargetRun = projection.runs.find((run) => run.id === dispatchMode.targetRunId);
       yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
       yield* dispatchSteerIntoRun({
         command,
@@ -9953,10 +10000,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         effects,
         projection,
         modelSelection:
-          delegatedCompletion === undefined && notification === undefined
-            ? modelSelection
-            : (projection.runs.find((run) => run.id === dispatchMode.targetRunId)?.modelSelection ??
-              modelSelection),
+          delegatedCompletion !== undefined || notification !== undefined
+            ? (steerTargetRun?.modelSelection ?? modelSelection)
+            : botResolvedModelSelection !== undefined && steerTargetRun !== undefined
+              ? steerTargetRun.modelSelection
+              : modelSelection,
         delegatedCompletion,
         askingProviderThreadId,
         ...(notification === undefined ? {} : { notification }),
@@ -10035,7 +10083,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const incomingMessage = { ...command, delegatedCompletion };
     // A message that names no model runs on the thread's pick when it starts, not a copy from now.
     const followsThreadSelection =
-      command.modelSelection === undefined &&
+      commandModelSelection === undefined &&
       (command.scheduledTaskId !== undefined ||
         (shouldQueue &&
           !followsCurrentConversation(incomingMessage) &&
@@ -10045,7 +10093,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // A steer whose run ended keeps the thread's selection, as it did before it queued.
       queueBehindRun !== steerFollowUpSource &&
       steerWhenReadyRunId === undefined &&
-      command.modelSelection === undefined &&
+      commandModelSelection === undefined &&
       queuedRunStop === undefined &&
       !followsCurrentConversation(incomingMessage) &&
       !isBufferedProviderNotification(incomingMessage)
@@ -20341,6 +20389,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     // A bot send refused before its commit never reached the target, so the queued-command guard
     // it registered is dropped again. A guard a takeover already quarantined is left on record.
+    const rememberBotConversationModelSelection = Effect.fnUntraced(function* () {
+      const hook = Option.getOrUndefined(
+        yield* Effect.serviceOption(BotUpstreamHooks.BotOrchestrationModelSelectionHook),
+      );
+      if (hook === undefined) return;
+      const explicitSelection =
+        command.type === "message.dispatch" &&
+        command.modelSelection !== undefined &&
+        isBotOwnerModelSelectionSend(command)
+          ? { threadId: command.threadId, modelSelection: command.modelSelection }
+          : command.type === "thread.model-selection.set" || command.type === "provider.switch"
+            ? { threadId: command.threadId, modelSelection: command.modelSelection }
+            : undefined;
+      if (explicitSelection === undefined) return;
+      yield* hook.rememberExplicitConversationModelSelection(explicitSelection).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Bot conversation model selection could not be remembered", {
+                threadId: explicitSelection.threadId,
+                commandId: command.commandId,
+                cause,
+              }),
+        ),
+      );
+    });
+
     const releaseBotDispatchGuard = Effect.fnUntraced(function* () {
       if (command.type !== "message.dispatch") return;
       const botControl = yield* botOrchestrationControl;
@@ -20562,6 +20637,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         return yield* replayCommandReceipt(command, receipt.value);
       }
+      yield* rememberBotConversationModelSelection();
       return {
         sequence: resultSequence,
         storedEvents: [],
@@ -20623,6 +20699,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandThreadId: commandThreadId(command),
       });
     }
+    yield* rememberBotConversationModelSelection();
     // No run update follows a Stop that reaches a failed restart continuation before its retry
     // or a restart-cancelled run held open by a recovered question.
     if (command.type === "thread.stop" || command.type === "run.interrupt") {
