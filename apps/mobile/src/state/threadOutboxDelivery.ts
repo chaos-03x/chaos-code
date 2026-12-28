@@ -436,7 +436,9 @@ export const recoverEditedCreationAfterDelivery = Effect.fn("ThreadOutbox.recove
         { restore: true },
       );
       updateComposerDraftSettings(draftKey, {
-        ...(kept.modelSelection !== undefined ? { modelSelection: kept.modelSelection } : {}),
+        ...(kept.modelSelection !== undefined && kept.modelSelectionExplicit !== false
+          ? { modelSelection: kept.modelSelection }
+          : {}),
         ...(kept.runtimeMode !== undefined ? { runtimeMode: kept.runtimeMode } : {}),
         ...(kept.interactionMode !== undefined ? { interactionMode: kept.interactionMode } : {}),
       });
@@ -553,7 +555,9 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
       );
       if (editing()) return yield* withdraw(getComposerDraftSnapshot(draftKey));
       updateComposerDraftSettings(draftKey, {
-        ...(queuedMessage.modelSelection ? { modelSelection: queuedMessage.modelSelection } : {}),
+        ...(queuedMessage.modelSelection && queuedMessage.modelSelectionExplicit !== false
+          ? { modelSelection: queuedMessage.modelSelection }
+          : {}),
         ...(queuedMessage.runtimeMode ? { runtimeMode: queuedMessage.runtimeMode } : {}),
         ...(queuedMessage.interactionMode
           ? { interactionMode: queuedMessage.interactionMode }
@@ -908,7 +912,10 @@ export function createThreadOutboxDelivery(): {
     );
     if (!serverConfig) return yield* retryDelivery;
     const settings = resolveQueuedThreadSettings(queuedMessage, thread, serverConfig.providers);
-    if (isModelSelectionUnavailable(serverConfig, settings.modelSelection, thread.projectId)) {
+    if (
+      queuedMessage.modelSelectionExplicit !== false &&
+      isModelSelectionUnavailable(serverConfig, settings.modelSelection, thread.projectId)
+    ) {
       const { title, detail } = describeUnavailableModelSelection(
         serverConfig,
         settings.modelSelection,
@@ -1008,7 +1015,10 @@ export function createThreadOutboxDelivery(): {
       serverEnvironment.configValueAtom(queuedMessage.environmentId),
     );
     if (!currentConfig) return yield* retryDelivery;
-    if (isModelSelectionUnavailable(currentConfig, settings.modelSelection, thread.projectId)) {
+    if (
+      queuedMessage.modelSelectionExplicit !== false &&
+      isModelSelectionUnavailable(currentConfig, settings.modelSelection, thread.projectId)
+    ) {
       const { title, detail } = describeUnavailableModelSelection(
         currentConfig,
         settings.modelSelection,
@@ -1039,6 +1049,9 @@ export function createThreadOutboxDelivery(): {
             idleCompaction: "onReturn",
           },
           modelSelection: sendSettings.modelSelection,
+          ...(queuedMessage.modelSelectionExplicit === false
+            ? { modelSelectionExplicit: false }
+            : {}),
           runtimeMode: sendSettings.runtimeMode,
           interactionMode: sendSettings.interactionMode,
           createdAt: queuedMessage.createdAt,
@@ -1084,6 +1097,9 @@ export function createThreadOutboxDelivery(): {
           attachments: prepared.attachments,
         },
         modelSelection: sendSettings.modelSelection,
+        ...(queuedMessage.modelSelectionExplicit === false
+          ? { modelSelectionExplicit: false }
+          : {}),
         titleSeed: deriveThreadTitleSeed(
           { text: queuedMessage.text, attachments: queuedMessage.attachments },
           m,

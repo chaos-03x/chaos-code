@@ -197,6 +197,7 @@ vi.mock("react-native-safe-area-context", () => ({
 }));
 
 vi.mock("expo-clipboard", () => ({ setStringAsync: async () => true }));
+vi.mock("../../connection/runtime", () => ({ connectionAtomRuntime: {} }));
 vi.mock("expo-secure-store", () => {
   const values = new Map<string, string>();
   return {

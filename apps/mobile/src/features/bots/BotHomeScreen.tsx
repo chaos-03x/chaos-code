@@ -390,7 +390,13 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
       onEnsureReady: home.ensureChatReady,
       rooms: {
         groups: homeRoomGroups,
-        onOpenRoom: (groupId: string) => openSection("groups", groupId),
+        onOpenRoom: (groupId: string) =>
+          navigation.navigate("BotGroupRoom", {
+            environmentId:
+              localEnvironmentId ??
+              (params.environmentId === null ? "" : String(params.environmentId)),
+            groupId,
+          }),
       },
     },
   };

@@ -433,7 +433,7 @@ export function ChatsSection(props: {
   const groups = props.rooms?.groups ?? [];
 
   return (
-    <OrcaSection title={gt`Chats & rooms`}>
+    <OrcaSection title={gt`Chats & group chats`}>
       <View className="gap-1">
         {props.sideChats.map((chat) => (
           <SideChatRow
@@ -464,14 +464,14 @@ export function ChatsSection(props: {
                 tintColorClassName="accent-icon-muted"
                 type="monochrome"
               />
-              <Text className="text-xs font-t3-bold text-foreground-muted">{gt`Rooms`}</Text>
+              <Text className="text-xs font-t3-bold text-foreground-muted">{gt`Group chats`}</Text>
               <Text className="text-xs text-foreground-muted">{String(groups.length)}</Text>
             </View>
             {groups.map((group) => (
               <Pressable
                 key={group.id}
                 accessibilityRole="button"
-                accessibilityLabel={gt`Open room ${{ name: group.name }}`}
+                accessibilityLabel={gt`Open group chat ${{ name: group.name }}`}
                 onPress={() => props.rooms?.onOpenRoom(group.id)}
                 className="min-h-11 flex-row items-center gap-2 rounded-xl px-1 active:opacity-70"
               >
@@ -486,7 +486,7 @@ export function ChatsSection(props: {
                     {group.name}
                   </Text>
                   <Text numberOfLines={1} className="text-xs text-foreground-muted">
-                    {gt`Group room`}
+                    {gt`Group chat`}
                   </Text>
                 </View>
                 <SymbolView

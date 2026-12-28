@@ -59,6 +59,8 @@ import {
   aggregateBotsAcrossEnvironments,
   botChangesSyncRpcError,
   botGroupMessageIntentKey,
+  botGroupMergeMessages,
+  botGroupNamedBotKey,
   botHomeAuthorityRebindFailureMessage,
   botHomeWriteIntentAbandon,
   botHomeWriteIntentRetry,
@@ -78,14 +80,21 @@ import {
   loadBotWorkspaceSnapshot,
   normalizeBotRpcSocketUrl,
   observeKnownBotChats,
+  observeKnownBotGroupChats,
   openBotHomeWriteIntents,
   reconcileKnownBotIds,
   recordedHomeMachineIdFromText,
   rememberKnownBotChat,
+  resolveBotGroupActiveThread,
   resolveBotMascotActivityFromTurnItem,
+  sameBotGroupScope,
+  botGroupEarliestSequence as sharedBotGroupEarliestSequence,
+  botGroupNextAfterSequence as sharedBotGroupNextAfterSequence,
+  botGroupThreadHasActiveReplies,
   type AggregatedBotEntry,
   type BotChangesSync,
   type BotCreateDraftInput,
+  type BotEnvironmentController,
   type BotMascotActivity,
   type BotMascotTurnItemSignal,
   type BotRequestToken,
@@ -274,7 +283,7 @@ const openBotRpcClient = Effect.fn("openBotRpcClient")(function* (
   );
 });
 
-type BotRpcClient = Effect.Success<ReturnType<typeof openBotRpcClient>>["rpcClient"];
+export type BotRpcClient = Effect.Success<ReturnType<typeof openBotRpcClient>>["rpcClient"];
 type BotGetResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.get]>>;
 type BotUpdateResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.update]>>;
 type BotCreateResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.create]>>;
@@ -827,11 +836,39 @@ async function invokeBotChanges(method: string, payload: unknown): Promise<unkno
   return result.value;
 }
 
+type BotOfferChangeListener = (
+  environmentId: EnvironmentId,
+  changes: ReadonlyArray<BotResourceChangeView>,
+) => void;
+const botOfferChangeListeners = new Set<BotOfferChangeListener>();
+
+/** Platform offer adapters subscribe here to receive applied `bot_offer` change rows. */
+export function subscribeBotOfferChanges(listener: BotOfferChangeListener): () => void {
+  botOfferChangeListeners.add(listener);
+  return () => {
+    botOfferChangeListeners.delete(listener);
+  };
+}
+
+const botChangesGuard: BotEnvironmentController = {
+  ...botHomeGuard,
+  applyBotChanges: (changes) => {
+    const result = botHomeGuard.applyBotChanges(changes);
+    const environmentId = botHomeGuard.state().environmentId;
+    if (environmentId !== null && result.applied.length > 0) {
+      for (const listener of Array.from(botOfferChangeListeners)) {
+        listener(environmentId, result.applied);
+      }
+    }
+    return result;
+  },
+};
+
 function getSharedBotChangesSync(): BotChangesSync {
   if (sharedBotChangesSync !== null) return sharedBotChangesSync;
   sharedBotChangesSync = createBotChangesSync({
     invoke: invokeBotChanges,
-    guard: botHomeGuard,
+    guard: botChangesGuard,
     getScope: () => {
       const state = botHomeGuard.state();
       return { environmentId: state.environmentId, selectedBotId: state.selectedBotId };
@@ -864,6 +901,19 @@ function retainBotChangesSync(): () => void {
     activeBotChangesConsumers = Math.max(0, activeBotChangesConsumers - 1);
     if (activeBotChangesConsumers === 0) sync.stop();
   };
+}
+
+/** Retains the shared incremental Bot change poller for a focused timeline environment. */
+export function useBotChangesSync(environmentId: EnvironmentId | null, active: boolean): void {
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retains the shared poller while an offer timeline is focused instead of adding a second loop
+  useEffect(() => {
+    if (environmentId === null || !active) return;
+    if (botHomeGuard.state().environmentId !== environmentId) {
+      botHomeGuard.selectEnvironment(environmentId);
+      getSharedBotChangesSync().resetCursor();
+    }
+    return retainBotChangesSync();
+  }, [environmentId, active]);
 }
 
 /** Starts a bot-list read and returns the token its result must present before applying. */
@@ -968,7 +1018,7 @@ function withBotClient<A>(
   return mobileBotRpcPool.run(environmentId, use);
 }
 
-function runBotAction<A, E>(
+export function runBotAction<A, E>(
   environmentId: EnvironmentId | null,
   use: (client: BotRpcClient) => Effect.Effect<A, E, never>,
 ): Promise<BotCallResult<A>> {
@@ -1320,6 +1370,10 @@ const threadBotProbe = createThreadBotProbeCache((environmentId) =>
         String(environmentId),
         result.value.summaries.map((summary) => String(summary.bot.botId)),
       );
+      void refreshKnownGroupChatsForEnvironment(
+        environmentId,
+        result.value.summaries.map((summary) => summary.bot.botId),
+      );
       return result.value.summaries
         .filter((summary) => summary.bot.status === "active")
         .map((summary) => botSummaryFromRecord(summary.bot, summary.now));
@@ -1329,6 +1383,57 @@ const threadBotProbe = createThreadBotProbeCache((environmentId) =>
 
 function cacheActiveBots(environmentId: EnvironmentId, bots: ReadonlyArray<BotSummary>): void {
   threadBotProbe.cacheActiveBots(environmentId, bots);
+}
+
+async function refreshKnownGroupChatsForEnvironment(
+  environmentId: EnvironmentId,
+  botIds: ReadonlyArray<BotId | string>,
+): Promise<void> {
+  const uniqueBotIds = [...new Set(botIds.map(String).filter((id) => id.length > 0))];
+  if (uniqueBotIds.length === 0) return;
+  await Promise.allSettled(
+    uniqueBotIds.map(async (botId) => {
+      const result = await runBotAction(environmentId, (client) =>
+        client[BOT_WS_METHODS.chatsList]({ botId: botId as BotId, kind: "group" }),
+      );
+      if (!result.ok) return;
+      observeKnownBotGroupChats({
+        homeEnvironmentId: String(environmentId),
+        botId,
+        chats: result.value.chats.map((chat) => ({
+          chatId: chat.chatId,
+          kind: chat.kind,
+          environmentId: chat.environmentId ?? null,
+          threadId: chat.threadId ?? null,
+        })),
+      });
+    }),
+  );
+}
+
+async function refreshKnownGroupChatsForRoomMembers(
+  hostEnvironmentId: EnvironmentId,
+  members: ReadonlyArray<{
+    readonly botId: string;
+    readonly machineId: string;
+    readonly active?: boolean | undefined;
+  }>,
+): Promise<void> {
+  const host = String(hostEnvironmentId);
+  const byEnvironment = new Map<string, Array<string>>();
+  for (const member of members) {
+    if (member.active === false) continue;
+    const environmentId = member.machineId === "local" ? host : member.machineId;
+    if (environmentId.length === 0) continue;
+    const rows = byEnvironment.get(environmentId) ?? [];
+    rows.push(member.botId);
+    byEnvironment.set(environmentId, rows);
+  }
+  await Promise.allSettled(
+    [...byEnvironment].map(([environmentId, botIds]) =>
+      refreshKnownGroupChatsForEnvironment(EnvironmentId.make(environmentId), botIds),
+    ),
+  );
 }
 
 /**
@@ -1455,6 +1560,10 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
       reconcileKnownBotIds(
         String(environmentId),
         sortedBots.map((bot) => String(bot.id)),
+      );
+      void refreshKnownGroupChatsForEnvironment(
+        environmentId,
+        sortedBots.map((bot) => bot.id),
       );
       setBots(sortedBots);
       // An older server may not know folders; the strip still works without them.
@@ -1698,6 +1807,10 @@ export function useMobileAggregatedBots(
             String(environment.environmentId),
             sortedBots.map((bot) => String(bot.id)),
           );
+          void refreshKnownGroupChatsForEnvironment(
+            environment.environmentId,
+            sortedBots.map((bot) => bot.id),
+          );
           for (const bot of sortedBots) {
             freshEntries.push({
               environmentId: environment.environmentId,
@@ -1740,6 +1853,24 @@ export function useMobileAggregatedBots(
       cancelled = true;
     };
   }, [targetKey, refreshKey]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refreshes group-backed member chat threads while the app is active so plain thread lists hide newly created group executions
+  useEffect(() => {
+    if (!active || storedEntries.length === 0) return;
+    const timer = setInterval(() => {
+      const byEnvironment = new Map<string, Array<string>>();
+      for (const entry of storedEntries) {
+        const environmentId = String(entry.environmentId);
+        const botIds = byEnvironment.get(environmentId) ?? [];
+        botIds.push(String(entry.bot.id));
+        byEnvironment.set(environmentId, botIds);
+      }
+      for (const [environmentId, botIds] of byEnvironment) {
+        void refreshKnownGroupChatsForEnvironment(EnvironmentId.make(environmentId), botIds);
+      }
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, [active, storedEntries]);
 
   const refresh = () => setRefreshKey((key) => key + 1);
   const targetById = new Map(
@@ -4216,6 +4347,864 @@ export function useBotHome(
     disconnectConnector,
     workerBindingId: (environmentIdInput: string, threadIdInput: string) =>
       botWorkerBindingId(workerBindings, environmentIdInput, threadIdInput),
+  };
+}
+
+interface MobileGroupRoomSnapshot {
+  readonly key: string;
+  readonly room: BotGroupView | null;
+  readonly loaded: boolean;
+  readonly error: string | null;
+}
+
+interface MobileGroupThreadsSnapshot {
+  readonly key: string;
+  readonly threads: ReadonlyArray<BotGroupThreadView>;
+  readonly nextCursor: string | null;
+  readonly loaded: boolean;
+  readonly error: string | null;
+}
+
+interface MobileGroupMembersSnapshot {
+  readonly key: string;
+  readonly members: ReadonlyArray<BotGroupMemberView>;
+  readonly loaded: boolean;
+  readonly error: string | null;
+}
+
+interface MobileGroupMessagesSnapshot {
+  readonly key: string;
+  readonly messages: ReadonlyArray<BotGroupMessageView>;
+  readonly hasMoreOlder: boolean;
+  readonly loaded: boolean;
+  readonly error: string | null;
+}
+
+/**
+ * A group room/topic workspace addressed by explicit environment, room and topic ids. It never
+ * requires a selected Bot, and mutations are bound to the scope they were started for.
+ */
+export function useBotGroupWorkspace(input: {
+  readonly environmentId: EnvironmentId | null;
+  readonly groupId: string | null;
+  readonly threadId?: string | null | undefined;
+  readonly active?: boolean | undefined;
+}) {
+  const environmentId = input.environmentId;
+  const groupId = input.groupId?.trim() || null;
+  const requestedThreadId = input.threadId?.trim() || null;
+  const active = input.active ?? true;
+  const supported = useEnvironmentSupportsBots(environmentId);
+  const enabled = environmentId !== null && groupId !== null && supported;
+  const environmentKey = environmentId === null ? "" : String(environmentId);
+  const roomKey = `${environmentKey}\u0000${groupId ?? ""}`;
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [roomSnapshot, setRoomSnapshot] = useState<MobileGroupRoomSnapshot | null>(null);
+  const [threadsSnapshot, setThreadsSnapshot] = useState<MobileGroupThreadsSnapshot | null>(null);
+  const [membersSnapshot, setMembersSnapshot] = useState<MobileGroupMembersSnapshot | null>(null);
+  const [messagesSnapshot, setMessagesSnapshot] = useState<MobileGroupMessagesSnapshot | null>(
+    null,
+  );
+  const [runStop, setRunStop] = useState<BotGroupRunStopView | null>(null);
+  const activeScopeRef = useRef<BotGroupActiveScope>({
+    environmentId: null,
+    groupId: null,
+    threadId: null,
+  });
+  const afterSequenceRef = useRef<{ readonly key: string; readonly value: number }>({
+    key: "",
+    value: 0,
+  });
+  const refreshMembersRef = useRef<
+    ReadonlyArray<{ readonly botId: string; readonly machineId: string; readonly active?: boolean }>
+  >([]);
+
+  const currentRoom = roomSnapshot?.key === roomKey ? roomSnapshot : null;
+  const room = currentRoom?.room ?? null;
+  const roomLoaded = currentRoom?.loaded === true;
+  const roomError = currentRoom?.error ?? null;
+  const currentThreads = threadsSnapshot?.key === roomKey ? threadsSnapshot : null;
+  const threads = currentThreads?.threads ?? [];
+  const threadsLoaded = currentThreads?.loaded === true;
+  const threadsError = currentThreads?.error ?? null;
+  const threadsNextCursor = currentThreads?.nextCursor ?? null;
+  const currentMembers = membersSnapshot?.key === roomKey ? membersSnapshot : null;
+  const members = currentMembers?.members ?? [];
+  const membersLoaded = currentMembers?.loaded === true;
+  const membersError = currentMembers?.error ?? null;
+  const resolution = resolveBotGroupActiveThread(threads, requestedThreadId);
+  const activeThread = threadsLoaded ? resolution.thread : null;
+  const activeThreadId = activeThread?.id ?? null;
+  const topicMissing = threadsLoaded && resolution.missingRequested;
+  const messagesKey = activeThreadId === null ? null : `${roomKey}\u0000${activeThreadId}`;
+  const currentMessages =
+    messagesKey !== null && messagesSnapshot?.key === messagesKey ? messagesSnapshot : null;
+  const messages = currentMessages?.messages ?? [];
+  const messagesLoaded = currentMessages?.loaded === true;
+  const messagesError = currentMessages?.error ?? null;
+  const messagesHasMoreOlderValue = currentMessages?.hasMoreOlder === true;
+  const scopedRunStop =
+    runStop !== null &&
+    groupId !== null &&
+    activeThreadId !== null &&
+    runStop.groupId === groupId &&
+    runStop.threadId === activeThreadId
+      ? runStop
+      : null;
+  const repliesActive = botGroupThreadHasActiveReplies({
+    messages,
+    members,
+    runStop: scopedRunStop,
+    groupId,
+    threadId: activeThreadId,
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps async scope checks and member-cache refresh aligned with the routed room
+  useEffect(() => {
+    activeScopeRef.current = {
+      environmentId: enabled ? environmentKey : null,
+      groupId: enabled ? groupId : null,
+      threadId: enabled ? activeThreadId : null,
+    };
+    refreshMembersRef.current = members.length > 0 ? members : (room?.members ?? []);
+  }, [enabled, environmentKey, groupId, activeThreadId, members, room]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the routed room's metadata, topics and members from its environment RPCs
+  useEffect(() => {
+    if (environmentId === null || groupId === null || !supported) {
+      // oxlint-disable-next-line react/set-state-in-effect -- leaving a room clears its loaded snapshot
+      setRoomSnapshot(null);
+      setThreadsSnapshot(null);
+      setMembersSnapshot(null);
+      setMessagesSnapshot(null);
+      return;
+    }
+    let cancelled = false;
+    const targetEnvironmentId = environmentId;
+    const targetGroupId = groupId;
+    const key = `${String(targetEnvironmentId)}\u0000${targetGroupId}`;
+    setRoomSnapshot({ key, room: null, loaded: false, error: null });
+    setThreadsSnapshot({ key, threads: [], nextCursor: null, loaded: false, error: null });
+    setMembersSnapshot({ key, members: [], loaded: false, error: null });
+    void Promise.all([
+      runBotAction(targetEnvironmentId, (client) => client[BOT_WS_METHODS.groupsList]({})),
+      runBotAction(targetEnvironmentId, (client) =>
+        client[BOT_WS_METHODS.groupsThreadsList]({ groupId: targetGroupId, limit: 30 }),
+      ),
+      runBotAction(targetEnvironmentId, (client) =>
+        client[BOT_WS_METHODS.groupsMembersList]({ groupId: targetGroupId }),
+      ),
+    ]).then(([groupsResult, threadsResult, membersResult]) => {
+      if (cancelled) return;
+      setRoomSnapshot((current) => {
+        if (current?.key !== key) return current;
+        if (!groupsResult.ok) {
+          return { key, room: null, loaded: true, error: groupsResult.error.message };
+        }
+        const nextRoom =
+          groupsResult.value.groups.find((entry) => entry.id === targetGroupId) ?? null;
+        return { key, room: nextRoom, loaded: true, error: null };
+      });
+      setThreadsSnapshot((current) => {
+        if (current?.key !== key) return current;
+        if (!threadsResult.ok) {
+          return {
+            key,
+            threads: [],
+            nextCursor: null,
+            loaded: true,
+            error: threadsResult.error.message,
+          };
+        }
+        return {
+          key,
+          threads: threadsResult.value.threads,
+          nextCursor: threadsResult.value.nextCursor,
+          loaded: true,
+          error: null,
+        };
+      });
+      setMembersSnapshot((current) => {
+        if (current?.key !== key) return current;
+        if (!membersResult.ok) {
+          return { key, members: [], loaded: true, error: membersResult.error.message };
+        }
+        return { key, members: membersResult.value.members, loaded: true, error: null };
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- refreshKey forces a fresh read
+  }, [environmentId, groupId, refreshKey, supported]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the active topic's messages from the room's environment RPC
+  useEffect(() => {
+    if (environmentId === null || groupId === null || activeThreadId === null || !supported) {
+      // oxlint-disable-next-line react/set-state-in-effect -- no active topic has no message page
+      setMessagesSnapshot(null);
+      return;
+    }
+    let cancelled = false;
+    const targetEnvironmentId = environmentId;
+    const targetGroupId = groupId;
+    const targetThreadId = activeThreadId;
+    const key = `${String(targetEnvironmentId)}\u0000${targetGroupId}\u0000${targetThreadId}`;
+    setMessagesSnapshot({ key, messages: [], hasMoreOlder: false, loaded: false, error: null });
+    afterSequenceRef.current = { key, value: 0 };
+    void runBotAction(targetEnvironmentId, (client) =>
+      client[BOT_WS_METHODS.groupsMessagesList]({
+        groupId: targetGroupId,
+        threadId: targetThreadId,
+      }),
+    ).then((result) => {
+      if (cancelled) return;
+      setMessagesSnapshot((current) => {
+        if (current?.key !== key) return current;
+        if (!result.ok) {
+          return {
+            key,
+            messages: [],
+            hasMoreOlder: false,
+            loaded: true,
+            error: result.error.message,
+          };
+        }
+        afterSequenceRef.current = {
+          key,
+          value: sharedBotGroupNextAfterSequence(result.value),
+        };
+        return {
+          key,
+          messages: result.value.messages,
+          hasMoreOlder: result.value.hasMoreOlder,
+          loaded: true,
+          error: null,
+        };
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- refreshKey forces a fresh read
+  }, [environmentId, groupId, activeThreadId, refreshKey, supported]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls new messages for the active topic while the room screen is active
+  useEffect(() => {
+    if (
+      environmentId === null ||
+      groupId === null ||
+      activeThreadId === null ||
+      !messagesLoaded ||
+      !active ||
+      !supported
+    ) {
+      return;
+    }
+    let cancelled = false;
+    let polling = false;
+    const targetEnvironmentId = environmentId;
+    const key = `${String(targetEnvironmentId)}\u0000${groupId}\u0000${activeThreadId}`;
+    const scope: BotGroupScopeToken = {
+      environmentId: String(targetEnvironmentId),
+      groupId,
+      threadId: activeThreadId,
+    };
+    const poll = async () => {
+      if (polling || cancelled) return;
+      polling = true;
+      let received = false;
+      let cursor = afterSequenceRef.current.key === key ? afterSequenceRef.current.value : 0;
+      for (let page = 0; page < 50; page += 1) {
+        const result = await runBotAction(targetEnvironmentId, (client) =>
+          client[BOT_WS_METHODS.groupsMessagesList]({
+            groupId: scope.groupId,
+            threadId: scope.threadId ?? "",
+            afterSequence: cursor,
+          }),
+        );
+        if (cancelled || !botGroupScopeMatches(activeScopeRef.current, scope)) {
+          polling = false;
+          return;
+        }
+        if (!result.ok) break;
+        const pageValue = result.value;
+        if (pageValue.messages.length > 0) {
+          received = true;
+          setMessagesSnapshot((current) =>
+            current?.key === key
+              ? {
+                  ...current,
+                  messages: botGroupMergeMessages(current.messages, pageValue.messages),
+                }
+              : current,
+          );
+        }
+        const next = sharedBotGroupNextAfterSequence(pageValue);
+        const advanced = next > cursor;
+        cursor = next;
+        afterSequenceRef.current = { key, value: next };
+        if (!pageValue.hasMoreNewer || !advanced) break;
+      }
+      polling = false;
+      if (received && !cancelled) {
+        void refreshKnownGroupChatsForRoomMembers(targetEnvironmentId, refreshMembersRef.current);
+      }
+    };
+    const timer = setInterval(() => {
+      void poll();
+    }, 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [environmentId, groupId, activeThreadId, messagesLoaded, active, supported]);
+
+  const refresh = () => setRefreshKey((current) => current + 1);
+
+  const loadMoreThreads = async (): Promise<BotCallResult<BotGroupThreadsListResult> | null> => {
+    if (environmentId === null || groupId === null || threadsNextCursor === null) return null;
+    const targetKey = roomKey;
+    const cursor = threadsNextCursor;
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.groupsThreadsList]({ groupId, cursor }),
+    );
+    if (result.ok) {
+      setThreadsSnapshot((current) =>
+        current?.key === targetKey
+          ? {
+              ...current,
+              threads: result.value.threads.reduce(
+                (rows, thread) => upsertBotGroupThreadView(rows, thread),
+                current.threads,
+              ),
+              nextCursor: result.value.nextCursor,
+            }
+          : current,
+      );
+    }
+    return result;
+  };
+
+  const createGroupThread = async (
+    titleInput?: string | null,
+  ): Promise<BotCallResult<BotGroupsThreadNewResult> | null> => {
+    if (environmentId === null || groupId === null) return null;
+    const payload = buildBotGroupThreadPayload({ groupId, title: titleInput });
+    if (!payload.ok) return validationFailure(payload.message);
+    const targetEnvironmentId = environmentId;
+    const targetGroupId = groupId;
+    const targetKey = roomKey;
+    const result = await runBotAction(targetEnvironmentId, (client) =>
+      client[BOT_WS_METHODS.groupsThreadNew](payload.value),
+    );
+    if (
+      result.ok &&
+      sameBotGroupScope(
+        activeScopeRef.current,
+        {
+          environmentId: environmentKey,
+          groupId: targetGroupId,
+        },
+        { includeThread: false },
+      )
+    ) {
+      setThreadsSnapshot((current) =>
+        current?.key === targetKey
+          ? {
+              ...current,
+              threads: upsertBotGroupThreadView(current.threads, result.value.thread),
+            }
+          : current,
+      );
+    }
+    return result;
+  };
+
+  const addGroupMember = async (input: {
+    readonly botId: string;
+    readonly machineId?: string | null | undefined;
+    readonly handle?: string | null | undefined;
+  }): Promise<BotCallResult<BotGroupMemberAddResultView> | null> => {
+    if (environmentId === null || groupId === null) return null;
+    const payload = buildBotGroupMemberAddPayload({
+      groupId,
+      botId: input.botId,
+      machineId: input.machineId,
+      handle: input.handle,
+    });
+    if (!payload.ok) return validationFailure(payload.message);
+    const targetKey = roomKey;
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.groupsMembersAdd](payload.value),
+    );
+    if (
+      result.ok &&
+      sameBotGroupScope(
+        activeScopeRef.current,
+        { environmentId: environmentKey, groupId },
+        { includeThread: false },
+      )
+    ) {
+      const member = result.value.member;
+      const sameMember = (candidate: { readonly botId: string; readonly machineId: string }) =>
+        candidate.botId === member.botId && candidate.machineId === member.machineId;
+      setMembersSnapshot((current) => {
+        if (current?.key !== targetKey) return current;
+        const existing = current.members.find(sameMember);
+        return {
+          ...current,
+          members:
+            existing === undefined
+              ? [...current.members, member]
+              : current.members.map((candidate) => (sameMember(candidate) ? member : candidate)),
+        };
+      });
+      setRoomSnapshot((current) => {
+        if (current?.key !== targetKey || current.room === null) return current;
+        const existing = (current.room.members ?? []).find(sameMember);
+        const nextMembers =
+          existing === undefined
+            ? [...(current.room.members ?? []), member]
+            : (current.room.members ?? []).map((candidate) =>
+                sameMember(candidate) ? member : candidate,
+              );
+        return {
+          ...current,
+          room: {
+            ...current.room,
+            members: nextMembers,
+            memberBotIds: Array.from(
+              new Set(nextMembers.filter((row) => row.active).map((row) => row.botId)),
+            ),
+          },
+        };
+      });
+    }
+    return result;
+  };
+
+  const removeGroupMember = async (input: {
+    readonly botId: string;
+    readonly machineId?: string | null | undefined;
+  }): Promise<BotCallResult<BotGroupMemberRemoveResultView> | null> => {
+    if (environmentId === null || groupId === null) return null;
+    const payload = buildBotGroupMemberRemovePayload({
+      groupId,
+      botId: input.botId,
+      machineId: input.machineId,
+    });
+    if (!payload.ok) return validationFailure(payload.message);
+    const targetKey = roomKey;
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.groupsMembersRemove](payload.value),
+    );
+    if (
+      result.ok &&
+      sameBotGroupScope(
+        activeScopeRef.current,
+        { environmentId: environmentKey, groupId },
+        { includeThread: false },
+      )
+    ) {
+      const removedBotId = result.value.botId;
+      const removedMachineId = result.value.member?.machineId ?? payload.value.machineId;
+      const matchesRemoved = (member: { readonly botId: string; readonly machineId: string }) =>
+        member.botId === removedBotId &&
+        (removedMachineId === undefined || member.machineId === removedMachineId);
+      setMembersSnapshot((current) => {
+        if (current?.key !== targetKey) return current;
+        const returned = result.value.member;
+        return {
+          ...current,
+          members: current.members.map((member) => {
+            if (!matchesRemoved(member)) return member;
+            return returned === null
+              ? { ...member, active: false }
+              : { ...returned, active: false };
+          }),
+        };
+      });
+      setRoomSnapshot((current) => {
+        if (current?.key !== targetKey || current.room === null) return current;
+        const members = (current.room.members ?? []).filter((member) => !matchesRemoved(member));
+        return {
+          ...current,
+          room: {
+            ...current.room,
+            members,
+            memberBotIds: Array.from(
+              new Set(members.filter((row) => row.active).map((row) => row.botId)),
+            ),
+          },
+        };
+      });
+    }
+    return result;
+  };
+
+  const sendGroupMessage = async (input: {
+    readonly groupId: string;
+    readonly threadId: string;
+    readonly text: string;
+  }): Promise<BotCallResult<BotGroupsMessageSendResult> | null> => {
+    if (environmentId === null) return null;
+    const targetEnvironmentId = environmentId;
+    const targetKey = roomKey;
+    const messagesKeyForScope = `${roomKey}\u0000${input.threadId.trim()}`;
+    const trimmedText = input.text.trim();
+    const intentKey = botGroupMessageIntentKey({
+      groupId: input.groupId.trim(),
+      threadId: input.threadId.trim(),
+      text: trimmedText,
+    });
+    const clientRequestId = botGroupMessages.clientRequestIdFor(
+      BOT_GROUP_MESSAGE_OPERATION,
+      intentKey,
+    );
+    const payload = buildBotGroupMessagePayload({
+      groupId: input.groupId,
+      threadId: input.threadId,
+      text: input.text,
+      clientRequestId,
+    });
+    if (!payload.ok) return validationFailure(payload.message);
+    const inFlightKey = `${String(targetEnvironmentId)}:${intentKey}`;
+    const inFlight = botGroupMessageSends.get(inFlightKey);
+    if (inFlight !== undefined) return inFlight;
+    const pending = runBotAction(targetEnvironmentId, (client) =>
+      client[BOT_WS_METHODS.groupsMessageSend](payload.value),
+    ).then((result) => {
+      if (!result.ok) return result;
+      botGroupMessages.acknowledge(BOT_GROUP_MESSAGE_OPERATION, intentKey);
+      if (
+        sameBotGroupScope(activeScopeRef.current, {
+          environmentId: environmentKey,
+          groupId: input.groupId.trim(),
+          threadId: input.threadId.trim(),
+        })
+      ) {
+        setMessagesSnapshot((current) =>
+          current?.key === messagesKeyForScope
+            ? {
+                ...current,
+                messages: botGroupMergeMessages(current.messages, [result.value.message]),
+              }
+            : current,
+        );
+        setRunStop(null);
+        void refreshKnownGroupChatsForRoomMembers(
+          targetEnvironmentId,
+          targetKey === roomKey ? refreshMembersRef.current : [],
+        );
+      }
+      return result;
+    });
+    botGroupMessageSends.set(inFlightKey, pending);
+    void pending.then(
+      () => {
+        if (botGroupMessageSends.get(inFlightKey) === pending) {
+          botGroupMessageSends.delete(inFlightKey);
+        }
+      },
+      () => {
+        if (botGroupMessageSends.get(inFlightKey) === pending) {
+          botGroupMessageSends.delete(inFlightKey);
+        }
+      },
+    );
+    return pending;
+  };
+
+  const stopGroupRun = async (input: {
+    readonly groupId: string;
+    readonly threadId: string;
+  }): Promise<BotCallResult<BotGroupsRunStopResult> | null> => {
+    if (environmentId === null) return null;
+    const payload = buildBotGroupRunStopPayload(input);
+    if (!payload.ok) return validationFailure(payload.message);
+    const target = {
+      environmentId: environmentKey,
+      groupId: input.groupId.trim(),
+      threadId: input.threadId.trim(),
+    };
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.groupsRunStop](payload.value),
+    );
+    if (result.ok && sameBotGroupScope(activeScopeRef.current, target)) {
+      setRunStop(result.value);
+    }
+    return result;
+  };
+
+  const loadEarlierGroupMessages =
+    async (): Promise<BotCallResult<BotGroupMessagesListResult> | null> => {
+      if (
+        environmentId === null ||
+        groupId === null ||
+        activeThreadId === null ||
+        !messagesLoaded ||
+        !messagesHasMoreOlderValue
+      ) {
+        return null;
+      }
+      const beforeSequence = sharedBotGroupEarliestSequence(messages);
+      if (beforeSequence === null) return null;
+      const targetScope = {
+        environmentId: environmentKey,
+        groupId,
+        threadId: activeThreadId,
+      };
+      const targetKey = messagesKey;
+      const result = await runBotAction(environmentId, (client) =>
+        client[BOT_WS_METHODS.groupsMessagesList]({
+          groupId: targetScope.groupId,
+          threadId: activeThreadId,
+          beforeSequence,
+        }),
+      );
+      if (
+        result.ok &&
+        targetKey !== null &&
+        sameBotGroupScope(activeScopeRef.current, targetScope)
+      ) {
+        setMessagesSnapshot((current) =>
+          current?.key === targetKey
+            ? {
+                ...current,
+                messages: botGroupMergeMessages(current.messages, result.value.messages),
+                hasMoreOlder: result.value.hasMoreOlder,
+              }
+            : current,
+        );
+      }
+      return result;
+    };
+
+  return {
+    enabled,
+    supported,
+    environmentKey,
+    groupId,
+    requestedThreadId,
+    room,
+    roomLoaded,
+    roomLoading: enabled && !roomLoaded,
+    roomError,
+    threads,
+    threadsLoaded,
+    threadsLoading: enabled && !threadsLoaded,
+    threadsError,
+    threadsNextCursor,
+    members,
+    membersLoaded,
+    membersLoading: enabled && !membersLoaded,
+    membersError,
+    activeThread,
+    activeThreadId,
+    topicMissing,
+    messages,
+    messagesLoaded,
+    messagesLoading: activeThreadId !== null && enabled && !messagesLoaded,
+    messagesError,
+    messagesHasMoreOlder: messagesHasMoreOlderValue,
+    runStop: scopedRunStop,
+    repliesActive,
+    refresh,
+    loadMoreThreads,
+    createGroupThread,
+    addGroupMember,
+    removeGroupMember,
+    sendGroupMessage,
+    stopGroupRun,
+    loadEarlierGroupMessages,
+  };
+}
+
+export function useBotGroupAccessibleBots(active = true) {
+  const environments = useWorkspaceEnvironments();
+  const aggregated = useMobileAggregatedBots(null, active);
+  const targetIds = [...aggregated.targetEnvironmentIds];
+  const environmentById = new Map(
+    environments.map((environment) => [String(environment.environmentId), environment] as const),
+  );
+  const machines = targetIds.map((environmentId) => {
+    const environment = environmentById.get(String(environmentId));
+    return {
+      environmentId,
+      label: environment?.environmentLabel ?? String(environmentId),
+      connected: environment?.connectionState === "connected",
+    };
+  });
+  const accessibleBots = aggregated.entries
+    .map((entry) => ({
+      key: botGroupNamedBotKey({
+        environmentId: String(entry.environmentId),
+        botId: String(entry.bot.id),
+      }),
+      environmentId: String(entry.environmentId),
+      machineLabel: entry.machineLabel,
+      connected: entry.connected,
+      botId: String(entry.bot.id),
+      name: entry.bot.name,
+      status: entry.bot.status,
+      mascot: entry.bot.mascot ?? null,
+    }))
+    .sort(
+      (left, right) =>
+        left.name.localeCompare(right.name) ||
+        left.machineLabel.localeCompare(right.machineLabel) ||
+        left.environmentId.localeCompare(right.environmentId) ||
+        left.botId.localeCompare(right.botId),
+    );
+  return {
+    supported: aggregated.supported,
+    loading: aggregated.loading,
+    error: aggregated.error,
+    disabled: aggregated.disabled,
+    targetEnvironmentIds: targetIds,
+    machines,
+    accessibleBots,
+    refresh: aggregated.refresh,
+  };
+}
+
+export function useBotGroupDirectory(input?: { readonly active?: boolean | undefined }) {
+  const active = input?.active ?? true;
+  const accessible = useBotGroupAccessibleBots(active);
+  const targetKey = accessible.targetEnvironmentIds.map(String).join("\n");
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [groupsByEnvironment, setGroupsByEnvironment] = useState<
+    Readonly<Record<string, ReadonlyArray<BotGroupView>>>
+  >({});
+  const [loadingByEnvironment, setLoadingByEnvironment] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
+  const [errorsByEnvironment, setErrorsByEnvironment] = useState<
+    Readonly<Record<string, string | null>>
+  >({});
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads group rooms from every accessible Bot-capable environment
+  useEffect(() => {
+    const targets =
+      targetKey.length === 0
+        ? []
+        : targetKey.split("\n").map((environmentId) => EnvironmentId.make(environmentId));
+    if (!active || targets.length === 0) {
+      // oxlint-disable-next-line react/set-state-in-effect -- losing every target drops stale rooms
+      setGroupsByEnvironment({});
+      setLoadingByEnvironment({});
+      setErrorsByEnvironment({});
+      return;
+    }
+    let cancelled = false;
+    const loading: Record<string, boolean> = {};
+    for (const environmentId of targets) loading[String(environmentId)] = true;
+    setLoadingByEnvironment(loading);
+    for (const environmentId of targets) {
+      const key = String(environmentId);
+      void runBotAction(environmentId, (client) => client[BOT_WS_METHODS.groupsList]({})).then(
+        (result) => {
+          if (cancelled) return;
+          setLoadingByEnvironment((current) => ({ ...current, [key]: false }));
+          if (!result.ok) {
+            setErrorsByEnvironment((current) => ({ ...current, [key]: result.error.message }));
+            return;
+          }
+          setErrorsByEnvironment((current) => ({ ...current, [key]: null }));
+          setGroupsByEnvironment((current) => ({
+            ...current,
+            [key]: result.value.groups,
+          }));
+        },
+      );
+    }
+    return () => {
+      cancelled = true;
+    };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- refreshKey forces a fresh read
+  }, [targetKey, refreshKey, active]);
+
+  const refresh = () => {
+    setRefreshKey((current) => current + 1);
+    accessible.refresh();
+  };
+
+  const createGroup = async (
+    environmentId: EnvironmentId,
+    input: {
+      readonly id?: string | undefined;
+      readonly name: string;
+      readonly members?: ReadonlyArray<{
+        readonly botId: string;
+        readonly machineId?: string | undefined;
+        readonly handle?: string | undefined;
+      }>;
+      readonly initialTopicTitle?: string | undefined;
+    },
+  ): Promise<BotCallResult<BotGroupsCreateResult> | null> => {
+    const payload = buildBotGroupCreatePayload({
+      name: input.name,
+      members: input.members,
+    });
+    if (!payload.ok) return validationFailure(payload.message);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.groupsCreate]({
+        ...payload.value,
+        ...(input.id === undefined ? {} : { id: input.id }),
+        ...(input.initialTopicTitle === undefined
+          ? {}
+          : { initialTopicTitle: input.initialTopicTitle }),
+      }),
+    );
+    if (result.ok) {
+      const key = String(environmentId);
+      setGroupsByEnvironment((current) => ({
+        ...current,
+        [key]: upsertBotGroupView(current[key] ?? [], result.value.group),
+      }));
+    }
+    return result;
+  };
+
+  const createGroupThread = async (
+    environmentId: EnvironmentId,
+    groupId: string,
+    title?: string | null,
+  ): Promise<BotCallResult<BotGroupsThreadNewResult> | null> => {
+    const payload = buildBotGroupThreadPayload({ groupId, title });
+    if (!payload.ok) return validationFailure(payload.message);
+    return runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.groupsThreadNew](payload.value),
+    );
+  };
+
+  const rooms = accessible.machines.flatMap((machine) => {
+    const key = String(machine.environmentId);
+    const groups = groupsByEnvironment[key] ?? [];
+    return groups.map((group) => ({
+      environmentId: machine.environmentId,
+      machineLabel: machine.label,
+      connected: machine.connected,
+      group,
+    }));
+  });
+
+  return {
+    supported: accessible.supported,
+    loading:
+      accessible.loading || Object.values(loadingByEnvironment).some((value) => value === true),
+    error: accessible.error,
+    disabled: accessible.disabled,
+    machines: accessible.machines,
+    accessibleBots: accessible.accessibleBots,
+    groupsByEnvironment,
+    loadingByEnvironment,
+    errorsByEnvironment,
+    rooms,
+    refresh,
+    createGroup,
+    createGroupThread,
   };
 }
 

@@ -10,6 +10,7 @@ import {
 } from "./work-log-layout";
 import { QuestionAnswerHistory } from "./QuestionAnswerHistory";
 import { McpSignInSheet, type McpSignInTarget } from "./McpSignInSheet";
+import { BotOfferCard } from "./BotOfferCard";
 import {
   CommandOutputNotice,
   ThreadCommandOutput,
@@ -64,7 +65,9 @@ import { useAtomValue } from "@effect/atom-react";
 import * as Atom from "effect/reactivity/Atom";
 import * as DateTime from "effect/DateTime";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { botOfferIdFromNotice } from "@t3tools/client-runtime/bots";
 import { workspacePreparationRetryRunIds } from "@t3tools/client-runtime/state/turn-item-presentation";
+import { splitBotOfferActivities } from "./BotOfferCard.logic";
 import { serverEnvironment } from "../../state/server";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -592,74 +595,82 @@ export function ThreadWorkLog(props: ThreadWorkLogProps) {
     />
   );
 
-  if (props.activities.length === 0) {
-    return null;
-  }
-
-  const plan = props.activities[0]?.projectedItem.item;
-  if (plan?.type === "proposed_plan") {
-    return (
-      <ProposedPlanCard
-        environmentId={props.environmentId}
-        workspaceRoot={props.workspaceRoot}
-        markdown={plan.markdown}
-        renderMarkdown={(text) =>
-          props.renderReasoning(text, { sourceId: MessageId.make(plan.id) })
-        }
-      />
-    );
-  }
-
-  if (
-    props.activities[0]?.groupedToolDetail &&
-    props.activities.every((row) => row.projectedItem.item.type === "reasoning")
-  ) {
+  const renderActivities = (activities: ReadonlyArray<ThreadFeedActivity>) => {
+    if (activities.length === 0) return null;
+    const plan = activities[0]?.projectedItem.item;
+    if (plan?.type === "proposed_plan") {
+      return (
+        <ProposedPlanCard
+          environmentId={props.environmentId}
+          workspaceRoot={props.workspaceRoot}
+          markdown={plan.markdown}
+          renderMarkdown={(text) =>
+            props.renderReasoning(text, { sourceId: MessageId.make(plan.id) })
+          }
+        />
+      );
+    }
+    if (
+      activities[0]?.groupedToolDetail &&
+      activities.every((row) => row.projectedItem.item.type === "reasoning")
+    ) {
+      return (
+        <WorkLogBlock continues={props.continuesWorkLog}>
+          <ThreadReasoningGroup
+            activities={activities}
+            detailRef={props.detailRef}
+            environmentId={props.environmentId}
+            edgeFadeColor={props.edgeFadeColor}
+            renderReasoning={props.renderReasoning}
+          />
+        </WorkLogBlock>
+      );
+    }
     return (
       <WorkLogBlock continues={props.continuesWorkLog}>
-        <ThreadReasoningGroup
-          activities={props.activities}
-          detailRef={props.detailRef}
-          environmentId={props.environmentId}
-          edgeFadeColor={props.edgeFadeColor}
-          renderReasoning={props.renderReasoning}
-        />
+        {activities[0]?.groupedToolDetail ? (
+          <ThreadWorkGroupList
+            onResize={(height) =>
+              props.onGroupResize(
+                props.anchorKey,
+                height + (props.continuesWorkLog ? 0 : WORK_LOG_BOTTOM_MARGIN),
+              )
+            }
+            activities={activities}
+            edgeFadeColor={props.edgeFadeColor}
+            expandedRows={props.expandedRows}
+            groupId={props.anchorKey}
+            rowSizing={props.rowSizing}
+            scrollPositions={props.scrollPositions}
+            expandedRowHeights={props.expandedRowHeights}
+            renderRow={renderRow}
+          />
+        ) : (
+          <WorkLogRows
+            onLayout={({ nativeEvent: { layout } }) => {
+              const [row] = activities;
+              if (row?.groupStandIn && props.expandedRows[row.id]) {
+                props.expandedRowHeights.set(row.id, layout.height);
+              }
+            }}
+          >
+            {activities.map(renderRow)}
+          </WorkLogRows>
+        )}
       </WorkLogBlock>
     );
-  }
+  };
 
-  return (
-    <WorkLogBlock continues={props.continuesWorkLog}>
-      {props.activities[0]?.groupedToolDetail ? (
-        <ThreadWorkGroupList
-          onResize={(height) =>
-            props.onGroupResize(
-              props.anchorKey,
-              height + (props.continuesWorkLog ? 0 : WORK_LOG_BOTTOM_MARGIN),
-            )
-          }
-          activities={props.activities}
-          edgeFadeColor={props.edgeFadeColor}
-          expandedRows={props.expandedRows}
-          groupId={props.anchorKey}
-          rowSizing={props.rowSizing}
-          scrollPositions={props.scrollPositions}
-          expandedRowHeights={props.expandedRowHeights}
-          renderRow={renderRow}
-        />
-      ) : (
-        <WorkLogRows
-          onLayout={({ nativeEvent: { layout } }) => {
-            const [row] = props.activities;
-            if (row?.groupStandIn && props.expandedRows[row.id]) {
-              props.expandedRowHeights.set(row.id, layout.height);
-            }
-          }}
-        >
-          {props.activities.map(renderRow)}
-        </WorkLogRows>
-      )}
-    </WorkLogBlock>
-  );
+  const { botOffers, regular } = splitBotOfferActivities(props.activities);
+  if (botOffers.length > 0) {
+    return (
+      <View>
+        {renderActivities(regular)}
+        {botOffers.map(renderRow)}
+      </View>
+    );
+  }
+  return renderActivities(regular);
 }
 
 function ThreadReasoningGroupEntry(props: {
@@ -1471,7 +1482,8 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
 
   // The nested list repositions its siblings as soon as the row changes size.
   const layout = row.groupedToolDetail ? undefined : WORK_LOG_LAYOUT_TRANSITION;
-  return (
+  const botOfferId = notice.type === "system_notice" ? botOfferIdFromNotice(notice) : null;
+  const normalRow = (
     <Animated.View
       layout={layout}
       className="overflow-hidden"
@@ -1852,6 +1864,10 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
         </Animated.View>
       ) : null}
     </Animated.View>
+  );
+  if (botOfferId === null) return normalRow;
+  return (
+    <BotOfferCard environmentId={props.environmentId} offerId={botOfferId} fallback={normalRow} />
   );
 };
 

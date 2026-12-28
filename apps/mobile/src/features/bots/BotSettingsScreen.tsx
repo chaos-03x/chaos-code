@@ -151,8 +151,8 @@ export function BotSettingsScreen({
                 {
                   key: "organization",
                   icon: "folder",
-                  label: gt`Groups & pinning`,
-                  description: gt`Folders and pinning`,
+                  label: gt`Folders & pinning`,
+                  description: gt`Bot folders and pinning`,
                   onPress: () => openSection("organization"),
                 },
                 {
@@ -191,9 +191,17 @@ export function BotSettingsScreen({
                 {
                   key: "groups",
                   icon: "person.2",
-                  label: gt`Groups`,
-                  description: gt`Group rooms and shared threads`,
-                  onPress: () => openSection("groups"),
+                  label: gt`Group chats`,
+                  description: gt`Group chats and topics`,
+                  onPress: () => {
+                    if (params.environmentId === null) {
+                      navigation.navigate("BotGroups", {});
+                    } else {
+                      navigation.navigate("BotGroups", {
+                        environmentId: String(params.environmentId),
+                      });
+                    }
+                  },
                 },
               ]}
             />
@@ -280,6 +288,7 @@ export function BotSectionScreen({ route }: StaticScreenProps<BotSectionScreenPa
           initialGroupId={params.groupId}
         />
       );
+    // Legacy deep links open the same directory/room destinations above.
     case "backup":
       return (
         <BotBackupSection environmentId={environmentId} botId={params.botId} active={active} />

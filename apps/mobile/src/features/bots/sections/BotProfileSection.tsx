@@ -1,3 +1,4 @@
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { BotId } from "@t3tools/contracts/botMcp";
 import {
@@ -13,6 +14,8 @@ import {
   type BotMascotMaterial,
   type BotMascotShapeId,
 } from "@t3tools/client-runtime/bots";
+import { atomCommandFailureMessage } from "@t3tools/client-runtime/state/runtime";
+import { useAtomValue } from "@effect/atom-react";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
@@ -22,7 +25,25 @@ import { SymbolView } from "../../../components/ui/AppSymbol";
 import { Button } from "../../../components/ui/Button";
 import { Notice } from "../../../components/ui/Notice";
 import { cn } from "../../../lib/cn";
-import { botSoulGoal, withBotSoulGoal, type BotRpcFailure } from "../botLogic";
+import { buildModelOptions } from "../../../lib/modelOptions";
+import {
+  botModelDefaultsEnvironment,
+  botModelDefaultsFromRecord,
+  botModelDefaultsFromUpdateValue,
+  botModelDefaultsProjectId,
+  canEditBotModelDefaults,
+  sameBotModelSelection,
+} from "../../../state/botModelDefaults";
+import { useEnvironmentServerConfig } from "../../../state/entities";
+import { useEnvironmentScope } from "../../../state/session";
+import { useAtomCommand } from "../../../state/use-atom-command";
+import { useWorkspaceEnvironments } from "../../../state/workspace";
+import {
+  botSoulGoal,
+  resolveBotReconfirmTargetEnvironmentId,
+  withBotSoulGoal,
+  type BotRpcFailure,
+} from "../botLogic";
 import { useBotDraftGuard } from "../botDraftGuard";
 import { BotMascot } from "../BotMascot";
 import { ChaosBrandMascot } from "../ChaosBrandMascot";
@@ -36,6 +57,7 @@ import {
 } from "../useMobileBots";
 import { BotCard, type BotProfileUpdateInput } from "./botSectionPrimitives";
 import { BotSectionFrame, BotSectionState } from "./BotSectionFrame";
+import { BotModelDefaultsEditor, type BotModelDefaultsSaveInput } from "./BotModelDefaultsEditor";
 
 type BotProfileSettingsUpdateInput = BotProfileUpdateInput & {
   readonly mascot?: string | null | undefined;
@@ -92,11 +114,14 @@ function mascotMaterialLabel(material: BotMascotMaterial, gt: ReturnType<typeof 
 
 function ProfileForm(props: {
   readonly bot: BotRecordView;
+  readonly environmentId: EnvironmentId;
+  readonly coordinatorActiveMachineId: string | null;
   readonly soul: MobileBotMemoryReturn;
   readonly onUpdateProfile: (
     input: BotProfileSettingsUpdateInput,
   ) => Promise<BotCallResult<unknown> | null>;
   readonly onProfileSaved: () => void;
+  readonly onModelDefaultsSaved: () => void;
   readonly onRefresh: () => void;
   readonly refreshing: boolean;
 }) {
@@ -121,16 +146,89 @@ function ProfileForm(props: {
   const [conflict, setConflict] = useState<string | null>(null);
   const [partialNotice, setPartialNotice] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const sourceModelDefaults = botModelDefaultsFromRecord(props.bot);
+  const [savedModelDefaultsState, setSavedModelDefaultsState] = useState(() => ({
+    botId: props.bot.botId,
+    source: sourceModelDefaults,
+    values: sourceModelDefaults,
+  }));
+  const savedModelDefaultsMatchSource =
+    savedModelDefaultsState.botId === props.bot.botId &&
+    sameBotModelSelection(
+      savedModelDefaultsState.source.botDefaultModelSelection,
+      sourceModelDefaults.botDefaultModelSelection,
+    ) &&
+    sameBotModelSelection(
+      savedModelDefaultsState.source.workerDefaultModelSelection,
+      sourceModelDefaults.workerDefaultModelSelection,
+    );
+  if (!savedModelDefaultsMatchSource) {
+    setSavedModelDefaultsState({
+      botId: props.bot.botId,
+      source: sourceModelDefaults,
+      values: sourceModelDefaults,
+    });
+  }
+  const savedModelDefaults = savedModelDefaultsMatchSource
+    ? savedModelDefaultsState.values
+    : sourceModelDefaults;
+  const [modelDefaultsSaving, setModelDefaultsSaving] = useState(false);
+  const [modelDefaultsError, setModelDefaultsError] = useState<string | null>(null);
+  const [modelDefaultsDirty, setModelDefaultsDirty] = useState(false);
+  const environments = useWorkspaceEnvironments();
+  const executionMachineId = resolveBotReconfirmTargetEnvironmentId({
+    activeMachineId: props.coordinatorActiveMachineId ?? props.bot.defaultMachine,
+    localEnvironmentId: props.environmentId,
+  });
+  const executionEnvironment =
+    executionMachineId === null
+      ? null
+      : (environments.find(
+          (environment) => String(environment.environmentId) === executionMachineId,
+        ) ?? null);
+  const executionEnvironmentId = executionEnvironment?.environmentId ?? props.environmentId;
+  const saveConfig = useEnvironmentServerConfig(props.environmentId);
+  const executionConfig = useEnvironmentServerConfig(executionEnvironmentId);
+  const modelDefaultsPermission = useAtomValue(
+    botModelDefaultsEnvironment.update.permissionAtom(props.environmentId),
+  );
+  const canOperateModelDefaults =
+    useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope) &&
+    Boolean(modelDefaultsPermission);
+  const updateBotModelDefaults = useAtomCommand(botModelDefaultsEnvironment.update, {
+    reportFailure: false,
+  });
+  const saveEnvironment = environments.find(
+    (environment) => String(environment.environmentId) === String(props.environmentId),
+  );
+  const saveConnected = saveEnvironment?.connectionState === "connected";
+  const executionConnected =
+    executionEnvironmentId === props.environmentId
+      ? saveConnected
+      : executionEnvironment?.connectionState === "connected";
+  const modelOptions = buildModelOptions(
+    executionConfig,
+    null,
+    undefined,
+    botModelDefaultsProjectId(props.bot),
+  );
+  const modelDefaultsEditable = canEditBotModelDefaults({
+    canOperate: canOperateModelDefaults,
+    saveConnected,
+    executionConnected,
+    saveCapabilities: saveConfig?.environment.capabilities,
+    executionCapabilities: executionConfig?.environment.capabilities,
+  });
   const isBrandStarC = isBrandStarCMascot(appearance);
   const shapePickerKind = appearance.kind === "brand" ? "ceramic" : appearance.kind;
   const soulRevision = props.soul.file?.revision ?? null;
-  const dirty =
+  const profileDirty =
     name.trim() !== savedName ||
     (mascotValue ?? "") !== (savedMascot ?? "") ||
     purpose !== savedPurpose;
   const guarded = useBotDraftGuard({
-    dirty,
-    busy: busy !== null,
+    dirty: profileDirty || modelDefaultsDirty,
+    busy: busy !== null || modelDefaultsSaving,
     busyTitle: gt`Saving changes`,
     busyMessage: gt`Wait for the save to finish before leaving.`,
   });
@@ -184,7 +282,7 @@ function ProfileForm(props: {
   };
 
   const saveAll = async () => {
-    if (busy !== null || !dirty) return;
+    if (busy !== null || !profileDirty) return;
     const nextName = name.trim();
     if (nextName.length === 0) {
       setError(gt`Name is required.`);
@@ -255,6 +353,32 @@ function ProfileForm(props: {
       return;
     }
     if (profileSaved || purposeSaved) setSavedNotice(gt`Changes saved.`);
+  };
+
+  const saveModelDefaults = async (changes: BotModelDefaultsSaveInput) => {
+    if (modelDefaultsSaving || busy !== null || !modelDefaultsEditable) return;
+    setModelDefaultsSaving(true);
+    setModelDefaultsError(null);
+    const result = await updateBotModelDefaults({
+      environmentId: props.environmentId,
+      input: { botId: props.bot.botId, ...changes },
+    });
+    setModelDefaultsSaving(false);
+    if (result._tag !== "Success") {
+      setModelDefaultsError(atomCommandFailureMessage(result));
+      return;
+    }
+    const receiptDefaults = botModelDefaultsFromUpdateValue(result.value);
+    if (receiptDefaults === null) {
+      setModelDefaultsError(gt`The environment did not return the saved model defaults.`);
+      return;
+    }
+    setSavedModelDefaultsState({
+      botId: props.bot.botId,
+      source: sourceModelDefaults,
+      values: receiptDefaults,
+    });
+    props.onModelDefaultsSaved();
   };
 
   const conflictMessage = conflict ?? props.soul.conflict?.message ?? null;
@@ -473,12 +597,22 @@ function ProfileForm(props: {
           label={busy === "save" ? gt`Saving…` : gt`Save changes`}
           tone="primary"
           loading={busy === "save"}
-          disabled={busy !== null || !dirty || name.trim().length === 0}
+          disabled={busy !== null || !profileDirty || name.trim().length === 0}
           onPress={() => {
             void saveAll();
           }}
         />
       </BotCard>
+      {modelDefaultsError !== null ? <Notice tone="danger" message={modelDefaultsError} /> : null}
+      <BotModelDefaultsEditor
+        botDefaultModelSelection={savedModelDefaults.botDefaultModelSelection}
+        workerDefaultModelSelection={savedModelDefaults.workerDefaultModelSelection}
+        modelOptions={modelOptions}
+        editable={modelDefaultsEditable && busy === null}
+        saving={modelDefaultsSaving}
+        onSave={saveModelDefaults}
+        onDirtyChange={setModelDefaultsDirty}
+      />
     </BotSectionFrame>
   );
 }
@@ -494,7 +628,7 @@ export function BotProfileSection(props: {
   const botList = useMobileBots(props.environmentId, props.active);
   const bot = home.bot;
 
-  if (props.botId === null || home.disabled || bot === null) {
+  if (props.botId === null || props.environmentId === null || home.disabled || bot === null) {
     return (
       <BotSectionFrame
         title={gt`General`}
@@ -515,6 +649,8 @@ export function BotProfileSection(props: {
     <ProfileForm
       key={String(bot.botId)}
       bot={bot}
+      environmentId={props.environmentId}
+      coordinatorActiveMachineId={home.coordinatorStatus?.activeMachineId ?? null}
       soul={soul}
       onUpdateProfile={async (input) => {
         const result = await home.updateBotProfile(input);
@@ -522,6 +658,10 @@ export function BotProfileSection(props: {
         return result;
       }}
       onProfileSaved={botList.refresh}
+      onModelDefaultsSaved={() => {
+        home.refresh();
+        botList.refresh();
+      }}
       onRefresh={() => {
         home.refresh();
         soul.refresh();

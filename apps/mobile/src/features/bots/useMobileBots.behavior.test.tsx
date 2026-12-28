@@ -1,6 +1,6 @@
 /* oxlint-disable t3code/no-mock-soup-in-tests -- behavior tests reuse the lightweight React Native render harness from BotHomeScreen.render.test.tsx, whose allowlist entry is outside this task's file scope */
 import { BotFolderId, type BotSummary, type BotTemplateSummary } from "@t3tools/contracts/bots";
-import { BotId } from "@t3tools/contracts/botMcp";
+import { BotId, BotOfferId } from "@t3tools/contracts/botMcp";
 import { BotRuntimeError, type BotHomeWriteIntentView } from "@t3tools/contracts/rpc";
 import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
@@ -8,8 +8,12 @@ import {
   botConnectorStatusLabel,
   botGroupDrafts,
   botWaitKindLabel,
+  filterKnownBotThreads,
   friendlyTimeZoneLabel,
+  getKnownBotThreadsSnapshot,
   humanizeBotSchedule,
+  isKnownBotThread,
+  resetKnownBotThreadsForTest,
 } from "@t3tools/client-runtime/bots";
 import { act, createElement, useEffect, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
@@ -543,17 +547,20 @@ vi.mock("../../components/ui/EmptyState", async () => {
       detail,
       actionLabel,
       onAction,
+      action,
     }: {
       readonly title: string;
       readonly detail?: string;
       readonly actionLabel?: string;
       readonly onAction?: () => void;
+      readonly action?: ReactNode;
     }) =>
       React.createElement(
         "div",
         null,
         title,
         detail ?? null,
+        action ?? null,
         actionLabel === undefined
           ? null
           : React.createElement(
@@ -661,6 +668,8 @@ vi.mock("../../components/ui/AppBar", async () => {
   const React = await import("react");
   return {
     AppBar: (props: {
+      readonly title?: string;
+      readonly subtitle?: string;
       readonly actions?: ReadonlyArray<{
         readonly accessibilityLabel: string;
         readonly disabled?: boolean;
@@ -670,6 +679,12 @@ vi.mock("../../components/ui/AppBar", async () => {
       React.createElement(
         "div",
         { "data-testid": "app-bar" },
+        props.title === undefined
+          ? null
+          : React.createElement("span", { "data-testid": "app-bar-title" }, props.title),
+        props.subtitle === undefined
+          ? null
+          : React.createElement("span", { "data-testid": "app-bar-subtitle" }, props.subtitle),
         (props.actions ?? []).map((action) =>
           React.createElement(
             "button",
@@ -900,9 +915,16 @@ import { BotCreateScreen } from "./BotCreateScreen";
 import { BotHomeScreen } from "./BotHomeScreen";
 import { BotSectionScreen, BotSettingsScreen } from "./BotSettingsScreen";
 import { BotStrip } from "./BotStrip";
+import { BotGroupDirectoryContent } from "./groups/BotGroupDirectoryContent";
+import { BotGroupRoomView } from "./groups/BotGroupRoomView";
+import { BotHomeChatModeControl } from "./groups/BotHomeChatModeControl";
 import { botCreateFailureKind, defaultAutomationTimeZone, deviceTimeZone } from "./botLogic";
 import { makeThreadShellFixture } from "../../test-fixtures";
+import { getBotOfferStore as getThreadBotOfferStore } from "../threads/BotOfferCardRpc";
+import { useBotFocusAndForeground } from "./useBotFocusAndForeground";
 import {
+  useBotChangesSync,
+  useBotGroupWorkspace,
   useBotHome,
   useBotTemplates,
   useMobileBots,
@@ -1373,11 +1395,17 @@ afterEach(async () => {
   };
   mocks.preparedConnection = { _tag: "None" };
   (globalThis as { __openedUrls?: string[] }).__openedUrls = [];
+  getThreadBotOfferStore().reset();
   resetRpc();
   for (const scope of [
     { environmentId: String(ENVIRONMENT_ID), groupId: "group-room-a", threadId: "thread-a1" },
     { environmentId: String(ENVIRONMENT_ID), groupId: "group-room-a", threadId: "thread-a2" },
     { environmentId: String(ENVIRONMENT_ID), groupId: "group-room-b", threadId: "thread-b1" },
+    {
+      environmentId: String(OTHER_ENVIRONMENT_ID),
+      groupId: "group-room-a",
+      threadId: "thread-a1",
+    },
   ]) {
     botGroupDrafts.clear(scope);
   }
@@ -1427,6 +1455,22 @@ function ListProbe(props: { readonly environmentId: EnvironmentId }) {
   useEffect(() => {
     latestList = wrapHookValue(list);
   });
+  return null;
+}
+
+function GroupWorkspaceProbe(props: { readonly environmentId: EnvironmentId }) {
+  useBotGroupWorkspace({
+    environmentId: props.environmentId,
+    groupId: "group-1",
+    threadId: "thread-1",
+    active: true,
+  });
+  return null;
+}
+
+function BotChangesSyncProbe(props: { readonly environmentId: EnvironmentId }) {
+  const focused = useBotFocusAndForeground();
+  useBotChangesSync(props.environmentId, focused);
   return null;
 }
 
@@ -2829,6 +2873,218 @@ describe("useBotHome RPC behavior", () => {
     expect(latestHome?.importApplyResult).toBeNull();
     expect(latestHome?.homeAuthorityRebind).toBeNull();
     expect(latestHome?.switchGate).toEqual({ preflight: null, switch: null });
+  });
+});
+
+describe("known Bot group chat thread cache", () => {
+  it("eagerly hides group-backed execution threads from plain mobile thread lists", async () => {
+    resetKnownBotThreadsForTest();
+    try {
+      mocks.useRealHooks = true;
+      const environmentId = nextEnvironmentId();
+      const groupThreadId = ThreadId.make("thread-group-eager");
+      setHandler("bots.summaries.list", () => ({
+        summaries: [
+          {
+            bot: {
+              botId: String(BOT_ID),
+              name: "Alpha",
+              status: "active",
+              templateId: null,
+              mascot: null,
+              createdAt: SNAPSHOT_TIMESTAMP,
+              updatedAt: SNAPSHOT_TIMESTAMP,
+            },
+            now: { needsYou: 0, working: 0, needs: [], passiveWaits: [] },
+          },
+        ],
+      }));
+      setHandler("bots.folders.list", () => ({ folders: [] }));
+      setHandler("bots.changes.list", () => ({
+        latestSeq: 0,
+        changes: [],
+        resetRequired: false,
+      }));
+      setHandler("bots.chats.list", (payload) => {
+        if ((payload as { readonly kind?: string }).kind !== "group") return { chats: [] };
+        return {
+          chats: [
+            {
+              chatId: "chat-group",
+              botId: String(BOT_ID),
+              kind: "group",
+              title: "Group",
+              status: "open",
+              parentChatId: null,
+              createdEpoch: 1,
+              environmentId,
+              threadId: groupThreadId,
+              locationState: "ready",
+              createdAt: SNAPSHOT_TIMESTAMP,
+              updatedAt: SNAPSHOT_TIMESTAMP,
+              archivedAt: null,
+              closedAt: null,
+            },
+          ],
+        };
+      });
+      const mounted = await mount(createElement(ListProbe, { environmentId }));
+      await flushMicrotasks();
+      await flushMicrotasks();
+      expect(
+        callsFor("bots.chats.list").some(
+          (call) => (call.payload as { readonly kind?: string }).kind === "group",
+        ),
+      ).toBe(true);
+      expect(
+        isKnownBotThread(
+          getKnownBotThreadsSnapshot(),
+          String(environmentId),
+          String(groupThreadId),
+        ),
+      ).toBe(true);
+      expect(
+        filterKnownBotThreads([
+          { environmentId: String(environmentId), id: String(groupThreadId) },
+          { environmentId: String(environmentId), id: "thread-normal" },
+        ]).map((thread) => thread.id),
+      ).toEqual(["thread-normal"]);
+      await mounted.unmount();
+    } finally {
+      resetKnownBotThreadsForTest();
+    }
+  });
+
+  it("refreshes the hidden group-thread cache when a room poll receives a reply", async () => {
+    resetKnownBotThreadsForTest();
+    vi.useFakeTimers();
+    try {
+      const environmentId = nextEnvironmentId();
+      const replyThreadId = ThreadId.make("thread-group-reply");
+      let polled = false;
+      setHandler("bots.groups.list", () => ({
+        groups: [
+          groupView({
+            id: "group-1",
+            members: [
+              {
+                groupId: "group-1",
+                botId: String(BOT_ID),
+                machineId: "local",
+                handle: "Alpha",
+                sessionId: null,
+                mentionKey: "@alpha",
+                active: true,
+                joinedAt: SNAPSHOT_TIMESTAMP,
+                leftAt: null,
+              },
+            ],
+            memberBotIds: [BOT_ID],
+          }),
+        ],
+      }));
+      setHandler("bots.groups.threads.list", () => ({
+        threads: [groupThreadView({ id: "thread-1", groupId: "group-1" })],
+        nextCursor: null,
+      }));
+      setHandler("bots.groups.members.list", () => ({
+        members: [
+          {
+            groupId: "group-1",
+            botId: String(BOT_ID),
+            machineId: "local",
+            handle: "Alpha",
+            sessionId: null,
+            mentionKey: "@alpha",
+            active: true,
+            joinedAt: SNAPSHOT_TIMESTAMP,
+            leftAt: null,
+          },
+        ],
+      }));
+      setHandler("bots.groups.messages.list", (payload) => {
+        const input = payload as { readonly afterSequence?: number };
+        if (input.afterSequence === undefined) {
+          return {
+            messages: [],
+            hasMore: false,
+            hasMoreOlder: false,
+            hasMoreNewer: false,
+            nextAfterSequence: 0,
+            latestSequence: 0,
+          };
+        }
+        polled = true;
+        return {
+          messages: [
+            groupMessageView(1, {
+              groupId: "group-1",
+              threadId: "thread-1",
+              text: "Reply from Alpha",
+              senderKind: "bot",
+              senderBotId: String(BOT_ID),
+              targets: [],
+            }),
+          ],
+          hasMore: false,
+          hasMoreOlder: false,
+          hasMoreNewer: false,
+          nextAfterSequence: 1,
+          latestSequence: 1,
+        };
+      });
+      setHandler("bots.chats.list", (payload) => {
+        if ((payload as { readonly kind?: string }).kind !== "group") return { chats: [] };
+        return {
+          chats: [
+            {
+              chatId: "chat-group-reply",
+              botId: String(BOT_ID),
+              kind: "group",
+              title: "Group reply",
+              status: "open",
+              parentChatId: null,
+              createdEpoch: 1,
+              environmentId,
+              threadId: replyThreadId,
+              locationState: "ready",
+              createdAt: SNAPSHOT_TIMESTAMP,
+              updatedAt: SNAPSHOT_TIMESTAMP,
+              archivedAt: null,
+              closedAt: null,
+            },
+          ],
+        };
+      });
+      const mounted = await mount(createElement(GroupWorkspaceProbe, { environmentId }));
+      await flushMicrotasks();
+      await flushMicrotasks();
+      expect(polled).toBe(false);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await flushMicrotasks();
+      await flushMicrotasks();
+      expect(polled).toBe(true);
+      expect(
+        callsFor("bots.chats.list").some(
+          (call) =>
+            (call.payload as { readonly kind?: string }).kind === "group" &&
+            (call.payload as { readonly botId?: string }).botId === String(BOT_ID),
+        ),
+      ).toBe(true);
+      expect(
+        isKnownBotThread(
+          getKnownBotThreadsSnapshot(),
+          String(environmentId),
+          String(replyThreadId),
+        ),
+      ).toBe(true);
+      await mounted.unmount();
+    } finally {
+      vi.useRealTimers();
+      resetKnownBotThreadsForTest();
+    }
   });
 });
 
@@ -4931,7 +5187,7 @@ describe("BotHomeScreen render behavior", () => {
     });
     const mounted = await mountBotHome();
     expect(mounted.host.textContent).toContain("Needs you");
-    expect(mounted.host.textContent).toContain("Chats & rooms");
+    expect(mounted.host.textContent).toContain("Chats & group chats");
     expect(byLabel(mounted.host, "Bot settings")).toBeDefined();
     expect(byLabel(mounted.host, "Run on: Studio Mac")).toBeDefined();
 
@@ -5688,131 +5944,440 @@ describe("BotHomeScreen render behavior", () => {
     expect(inputByLabel(readOnlyAuthority, "Recorded Home machine id")).toBeNull();
   });
 
-  it("renders group composer, pagination, thread and group creation without a send-as-bot control", async () => {
-    const sendGroupMessage = vi.fn(async () => ({
-      ok: true as const,
-      value: {
-        message: groupMessageView(6),
-        replayed: false,
-        targets: [],
-        hopDepth: 0,
-        nextHopDepth: 0,
-        turnGeneration: 0,
-      },
-    }));
-    const loadMoreGroupThreads = vi.fn(async () => {});
-    const loadEarlierGroupMessages = vi.fn(async () => {});
-    const stopGroupRun = vi.fn(async () => null);
-    const createGroup = vi.fn(async () => ({
-      ok: true as const,
-      value: { group: groupView() },
-    }));
-    const createGroupThread = vi.fn(async () => ({
-      ok: true as const,
-      value: { thread: groupThreadView({ id: "thread-2", title: "Next" }) },
-    }));
+  it("creates a group chat from named Bots on their hosts and retries only the General topic", async () => {
+    const alpha = makeBotSummary();
+    const beta = makeBotSummary({ id: BotId.make("bot-2"), name: "Beta" });
     configureComponentMocks({
-      home: {
-        sendGroupMessage,
-        loadMoreGroupThreads,
-        loadEarlierGroupMessages,
-        stopGroupRun,
-        createGroup,
-        createGroupThread,
-        groups: [groupView()],
-        selectedGroupId: "group-1",
-        groupThreads: [groupThreadView()],
-        groupThreadsCursor: "cursor-1",
-        selectedGroupThreadId: "thread-1",
-        groupMessages: [groupMessageView(5)],
-        groupMessagesHasMoreOlder: true,
+      environments: defaultEnvironments(),
+      aggregatedBotList: {
+        supported: true,
+        entries: [
+          {
+            environmentId: ENVIRONMENT_ID,
+            machineLabel: "Studio Mac",
+            connected: true,
+            bot: alpha,
+          },
+          {
+            environmentId: OTHER_ENVIRONMENT_ID,
+            machineLabel: "Laptop",
+            connected: true,
+            bot: beta,
+          },
+        ],
+        targetEnvironmentIds: [ENVIRONMENT_ID, OTHER_ENVIRONMENT_ID],
       },
-      botList: { bots: [makeBotSummary()] },
     });
-    const mounted = await mountBotSection("groups");
-    const groupCard = cardForText(mounted.host, "Group chats");
-    expect(groupCard.textContent).toContain("Release room");
-    expect(groupCard.textContent).toContain("Ship it");
-    expect(groupCard.textContent).toContain("Message 5");
-    expect(groupCard.textContent).toContain("Group messages always come from you.");
-    expect(buttonsByText(groupCard, "As bot")).toHaveLength(0);
-    expect(byText(groupCard, "Stop replies").getAttribute("data-tone")).toBe("secondary");
+    setHandler("bots.summaries.list", (_payload, environmentId) => ({
+      summaries:
+        environmentId === String(ENVIRONMENT_ID)
+          ? [makeSummaryView(alpha)]
+          : environmentId === String(OTHER_ENVIRONMENT_ID)
+            ? [makeSummaryView(beta)]
+            : [],
+    }));
+    setHandler("bots.folders.list", () => ({ folders: [] }));
+    setHandler("bots.changes.list", () => ({
+      latestSeq: 0,
+      changes: [],
+      resetRequired: false,
+    }));
+    setHandler("bots.groups.list", (_payload, environmentId) => ({
+      groups: environmentId === String(ENVIRONMENT_ID) ? [groupView()] : [],
+    }));
+    const createInputs: unknown[] = [];
+    const topicInputs: unknown[] = [];
+    let topicAttempt = 0;
+    setHandler("bots.groups.create", (payload) => {
+      createInputs.push(payload);
+      return { group: groupView({ id: "group-new", name: "Ops room" }) };
+    });
+    setHandler("bots.groups.thread.new", (payload) => {
+      topicAttempt += 1;
+      topicInputs.push(payload);
+      if (topicAttempt === 1) throw new Error("offline");
+      return {
+        thread: groupThreadView({ id: "thread-general", groupId: "group-new", title: "General" }),
+      };
+    });
+    const onOpenRoom = vi.fn();
+    const mounted = await mount(
+      createElement(BotGroupDirectoryContent, {
+        environmentId: ENVIRONMENT_ID,
+        active: true,
+        onOpenRoom,
+      }),
+    );
+    expect(mounted.host.textContent).toContain("Release room");
+    expect(mounted.host.textContent).not.toContain("As bot");
+    await click(byText(mounted.host, "New group chat"));
+    expect(inputByLabel(mounted.host, "Group chat name")).not.toBeNull();
+    expect(byLabel(mounted.host, "Alpha, Studio Mac")).toBeDefined();
+    expect(byLabel(mounted.host, "Beta, Laptop")).toBeDefined();
+    expect(mounted.host.textContent).toContain("Studio Mac");
+    expect(mounted.host.textContent).toContain("Laptop");
+    await changeInput(inputByLabel(mounted.host, "Group chat name"), "Ops room");
+    await click(byLabel(mounted.host, "Alpha, Studio Mac"));
+    await click(byLabel(mounted.host, "Beta, Laptop"));
+    await click(byText(mounted.host, "Create group chat"));
+    expect(createInputs).toHaveLength(1);
+    const firstCreate = createInputs[0] as {
+      readonly id?: string;
+      readonly initialTopicTitle?: string;
+    };
+    expect(typeof firstCreate.id).toBe("string");
+    expect(firstCreate.id?.length).toBeGreaterThan(0);
+    expect(createInputs[0]).toMatchObject({
+      name: "Ops room",
+      initialTopicTitle: "General",
+      members: [
+        { botId: String(BOT_ID), machineId: "local", handle: "Alpha" },
+        { botId: "bot-2", machineId: String(OTHER_ENVIRONMENT_ID), handle: "Beta" },
+      ],
+    });
+    expect(topicInputs).toEqual([{ groupId: "group-new", title: "General" }]);
+    expect(mounted.host.textContent).toContain(
+      "Ops room was created, but the General topic could not start",
+    );
+    expect(mounted.host.textContent).toContain(
+      "The group chat already exists. Retrying starts only its General topic.",
+    );
+    await click(byText(mounted.host, "Start topic"));
+    expect(createInputs).toHaveLength(1);
+    expect(topicInputs).toEqual([
+      { groupId: "group-new", title: "General" },
+      { groupId: "group-new", title: "General" },
+    ]);
+    expect(onOpenRoom).toHaveBeenCalledWith({
+      environmentId: String(ENVIRONMENT_ID),
+      groupId: "group-new",
+      topicId: "thread-general",
+    });
+  });
 
-    await click(byText(groupCard, "More threads"));
-    expect(loadMoreGroupThreads).toHaveBeenCalled();
-    await click(byText(groupCard, "Load earlier"));
-    expect(loadEarlierGroupMessages).toHaveBeenCalled();
+  it("opens a room at its atomic initial topic and reuses the same create intent id after failure", async () => {
+    const alpha = makeBotSummary();
+    configureComponentMocks({
+      environments: defaultEnvironments(),
+      aggregatedBotList: {
+        supported: true,
+        entries: [
+          {
+            environmentId: ENVIRONMENT_ID,
+            machineLabel: "Studio Mac",
+            connected: true,
+            bot: alpha,
+          },
+        ],
+        targetEnvironmentIds: [ENVIRONMENT_ID],
+      },
+    });
+    setHandler("bots.summaries.list", () => ({
+      summaries: [makeSummaryView(alpha)],
+    }));
+    setHandler("bots.folders.list", () => ({ folders: [] }));
+    setHandler("bots.changes.list", () => ({
+      latestSeq: 0,
+      changes: [],
+      resetRequired: false,
+    }));
+    setHandler("bots.groups.list", () => ({ groups: [] }));
+    const createInputs: unknown[] = [];
+    setHandler("bots.groups.create", (payload) => {
+      createInputs.push(payload);
+      if (createInputs.length === 1) throw new Error("offline");
+      return {
+        group: groupView({ id: "group-atomic", name: "Ops room" }),
+        initialThread: groupThreadView({
+          id: "thread-general",
+          groupId: "group-atomic",
+          title: "General",
+        }),
+      };
+    });
+    const topicInputs: unknown[] = [];
+    setHandler("bots.groups.thread.new", (payload) => {
+      topicInputs.push(payload);
+      return { thread: groupThreadView({ id: "thread-legacy" }) };
+    });
+    const onOpenRoom = vi.fn();
+    const mounted = await mount(
+      createElement(BotGroupDirectoryContent, {
+        environmentId: ENVIRONMENT_ID,
+        active: true,
+        onOpenRoom,
+      }),
+    );
+    await click(byText(mounted.host, "New group chat"));
+    await changeInput(inputByLabel(mounted.host, "Group chat name"), "Ops room");
+    await click(byLabel(mounted.host, "Alpha, Studio Mac"));
+    await click(byText(mounted.host, "Create group chat"));
+    expect(createInputs).toHaveLength(1);
+    const firstIntent = createInputs[0] as {
+      readonly id?: string;
+      readonly initialTopicTitle?: string;
+    };
+    expect(typeof firstIntent.id).toBe("string");
+    expect(firstIntent.id?.length).toBeGreaterThan(0);
+    expect(firstIntent.initialTopicTitle).toBe("General");
+    expect(inputByLabel(mounted.host, "Group chat name")?.value).toBe("Ops room");
+    await click(byText(mounted.host, "Create group chat"));
+    expect(createInputs).toHaveLength(2);
+    expect((createInputs[1] as { readonly id?: string }).id).toBe(firstIntent.id);
+    expect((createInputs[1] as { readonly initialTopicTitle?: string }).initialTopicTitle).toBe(
+      "General",
+    );
+    expect(topicInputs).toEqual([]);
+    expect(onOpenRoom).toHaveBeenCalledWith({
+      environmentId: String(ENVIRONMENT_ID),
+      groupId: "group-atomic",
+      topicId: "thread-general",
+    });
+  });
 
-    const messageInput = inputByLabel(groupCard, "Group message");
-    await changeInput(messageInput, "Hi all");
-    await click(byText(groupCard, "Send"));
-    expect(sendGroupMessage).toHaveBeenCalledWith({
+  it("renders the room header, mentions-only composer, paging, stop and management behind the header", async () => {
+    const member = {
+      groupId: "group-1",
+      botId: String(BOT_ID),
+      machineId: "local",
+      handle: "Alpha",
+      sessionId: null,
+      mentionKey: "@ops-alpha",
+      active: true,
+      joinedAt: SNAPSHOT_TIMESTAMP,
+      leftAt: null,
+    };
+    setHandler("bots.groups.list", () => ({ groups: [groupView()] }));
+    setHandler("bots.groups.threads.list", (payload) => {
+      const input = payload as { readonly groupId: string; readonly cursor?: string };
+      if (input.cursor === "cursor-1") {
+        return {
+          threads: [groupThreadView({ id: "thread-next", title: "Next topic" })],
+          nextCursor: null,
+        };
+      }
+      return { threads: [groupThreadView()], nextCursor: "cursor-1" };
+    });
+    setHandler("bots.groups.members.list", () => ({ members: [member] }));
+    setHandler("bots.groups.messages.list", (payload) => {
+      const input = payload as { readonly beforeSequence?: number };
+      if (input.beforeSequence !== undefined) {
+        return {
+          messages: [groupMessageView(3, { text: "Older message" })],
+          hasMore: true,
+          hasMoreOlder: false,
+          hasMoreNewer: false,
+          nextAfterSequence: 5,
+          latestSequence: 5,
+        };
+      }
+      return {
+        messages: [groupMessageView(5, { text: "Message 5", targets: [] })],
+        hasMore: true,
+        hasMoreOlder: true,
+        hasMoreNewer: false,
+        nextAfterSequence: 5,
+        latestSequence: 5,
+      };
+    });
+    const sendInputs: unknown[] = [];
+    setHandler("bots.groups.message.send", (payload) => {
+      sendInputs.push(payload);
+      return {
+        message: groupMessageView(6, { text: "Hi all", targets: ["@ops-alpha"] }),
+        replayed: false,
+        targets: ["@ops-alpha"],
+        hopDepth: 0,
+        nextHopDepth: 1,
+        loopStopped: false,
+        turnGeneration: 1,
+      };
+    });
+    const stopInputs: unknown[] = [];
+    setHandler("bots.groups.run.stop", (payload) => {
+      stopInputs.push(payload);
+      const input = payload as { readonly groupId: string; readonly threadId: string };
+      return {
+        groupId: input.groupId,
+        threadId: input.threadId,
+        turnGeneration: 2,
+        cancelledTurns: 1,
+      };
+    });
+    const topicInputs: unknown[] = [];
+    setHandler("bots.groups.thread.new", (payload) => {
+      topicInputs.push(payload);
+      return {
+        thread: groupThreadView({
+          id: "thread-next",
+          groupId: "group-1",
+          title: (payload as { readonly title?: string }).title ?? "General",
+        }),
+      };
+    });
+    const addedMembers: unknown[] = [];
+    setHandler("bots.groups.members.add", (payload) => {
+      addedMembers.push(payload);
+      return {
+        member: {
+          ...member,
+          botId: "bot-2",
+          handle: "Beta",
+          mentionKey: "@ops-beta",
+        },
+      };
+    });
+    setHandler("bots.chats.list", () => ({ chats: [] }));
+    configureComponentMocks({
+      botList: {
+        bots: [makeBotSummary(), makeBotSummary({ id: BotId.make("bot-2"), name: "Beta" })],
+      },
+    });
+    setHandler("bots.summaries.list", (_payload, environmentId) => ({
+      summaries:
+        environmentId === String(ENVIRONMENT_ID)
+          ? [
+              makeSummaryView(makeBotSummary()),
+              makeSummaryView(makeBotSummary({ id: BotId.make("bot-2"), name: "Beta" })),
+            ]
+          : [],
+    }));
+    setHandler("bots.folders.list", () => ({ folders: [] }));
+    setHandler("bots.changes.list", () => ({
+      latestSeq: 0,
+      changes: [],
+      resetRequired: false,
+    }));
+    const onSelectTopic = vi.fn();
+    const mounted = await mount(
+      createElement(BotGroupRoomView, {
+        environmentId: ENVIRONMENT_ID,
+        groupId: "group-1",
+        requestedThreadId: null,
+        active: true,
+        onBack: () => {},
+        onSelectTopic,
+      }),
+    );
+    await mounted.flush();
+    expect(mounted.host.textContent).toContain("Release room");
+    expect(mounted.host.textContent).toContain("Studio Mac · Ship it");
+    expect(mounted.host.textContent).toContain("Message 5");
+    expect(mounted.host.textContent).not.toContain("Group messages always come from you.");
+    expect(mounted.host.textContent).not.toContain("As bot");
+    expect(buttonsByText(mounted.host, "Stop replies")).toHaveLength(0);
+    expect(inputByLabel(mounted.host, "Group message")?.placeholder).toBe(
+      "Message the group chat. Use @ to choose who answers",
+    );
+    expect(mounted.host.textContent).toContain("@ selects who answers in this group chat.");
+    await click(byLabel(mounted.host, "Mention Alpha"));
+    expect(inputByLabel(mounted.host, "Group message")?.value).toBe("@ops-alpha ");
+
+    await click(byText(mounted.host, "More topics"));
+    expect(callsFor("bots.groups.threads.list").at(-1)?.payload).toEqual({
+      groupId: "group-1",
+      cursor: "cursor-1",
+    });
+    expect(mounted.host.textContent).toContain("Next topic");
+    await click(byText(mounted.host, "Load earlier"));
+    expect(callsFor("bots.groups.messages.list").at(-1)?.payload).toEqual({
       groupId: "group-1",
       threadId: "thread-1",
-      text: "Hi all",
+      beforeSequence: 5,
     });
-    await click(byText(groupCard, "Stop replies"));
-    expect(stopGroupRun).toHaveBeenCalledWith({ groupId: "group-1", threadId: "thread-1" });
+    expect(mounted.host.textContent).toContain("Older message");
 
-    await changeInput(inputByLabel(groupCard, "New group thread title"), "Next");
-    await click(byText(groupCard, "New thread"));
-    expect(createGroupThread).toHaveBeenCalledWith({ groupId: "group-1", title: "Next" });
+    expect(mounted.host.textContent).not.toContain("Members (");
+    await click(byLabel(mounted.host, "Manage room"));
+    expect(mounted.host.textContent).toContain("Members (1)");
+    expect(mounted.host.textContent).toContain("Add a Bot from your environments");
+    expect(mounted.host.textContent).toContain("Topics");
+    await click(byLabel(mounted.host, "Beta, Studio Mac"));
+    await click(byText(mounted.host, "Add member"));
+    expect(addedMembers).toEqual([
+      { groupId: "group-1", botId: "bot-2", machineId: "local", handle: "Beta" },
+    ]);
+    await changeInput(inputByLabel(mounted.host, "New topic title"), "Next");
+    await click(byText(mounted.host, "Create topic"));
+    expect(topicInputs).toEqual([{ groupId: "group-1", title: "Next" }]);
+    expect(onSelectTopic).toHaveBeenLastCalledWith("thread-next");
 
-    await click(byText(groupCard, "New group"));
-    await changeInput(inputByLabel(groupCard, "Group room name"), "Ops room");
-    await click(byText(groupCard, "Alpha"));
-    await click(byText(groupCard, "Create group"));
-    expect(createGroup).toHaveBeenCalledWith({
-      name: "Ops room",
-      memberBotIds: [String(BOT_ID)],
-    });
-  });
-
-  it("opens and cancels the Create topic entry from an empty room", async () => {
-    const createGroupThread = vi.fn(async () => ({
-      ok: true as const,
-      value: { thread: groupThreadView({ id: "thread-new", title: "Launch topic" }) },
-    }));
-    configureComponentMocks({
-      home: {
-        createGroupThread,
-        groups: [groupView()],
-        selectedGroupId: "group-1",
-        groupThreads: [],
-        groupThreadsCursor: null,
-        selectedGroupThreadId: null,
-        groupMessages: [],
+    await click(byLabel(mounted.host, "Mention Alpha"));
+    await changeInput(inputByLabel(mounted.host, "Group message"), "Hi all");
+    await click(byText(mounted.host, "Send"));
+    expect(sendInputs).toEqual([
+      {
+        groupId: "group-1",
+        threadId: "thread-1",
+        senderKind: "user",
+        senderId: "user",
+        text: "Hi all",
+        clientRequestId: expect.any(String),
       },
-    });
-    const mounted = await mountBotSection("groups");
-    const groupCard = () => cardForText(mounted.host, "Group chats");
-    expect(groupCard().textContent).toContain("No threads yet. Start one below.");
-    expect(inputByLabel(groupCard(), "New group thread title")).toBeNull();
-    expect(buttonsByText(groupCard(), "Create topic")).toHaveLength(1);
-
-    await click(byText(groupCard(), "Create topic"));
-    expect(inputByLabel(groupCard(), "New group thread title")).not.toBeNull();
-    expect(buttonsByText(groupCard(), "Create topic")).toHaveLength(1);
-    expect(buttonsByText(groupCard(), "Cancel")).toHaveLength(1);
-    await changeInput(inputByLabel(groupCard(), "New group thread title"), "Discard me");
-    await click(byText(groupCard(), "Cancel"));
-    expect(inputByLabel(groupCard(), "New group thread title")).toBeNull();
-    expect(buttonsByText(groupCard(), "Create topic")).toHaveLength(1);
-    expect(createGroupThread).not.toHaveBeenCalled();
-
-    await click(byText(groupCard(), "Create topic"));
-    await changeInput(inputByLabel(groupCard(), "New group thread title"), "Launch topic");
-    await click(byText(groupCard(), "Create topic"));
-    expect(createGroupThread).toHaveBeenCalledWith({ groupId: "group-1", title: "Launch topic" });
-    expect(inputByLabel(groupCard(), "New group thread title")).toBeNull();
-    expect(buttonsByText(groupCard(), "Create topic")).toHaveLength(1);
+    ]);
+    expect(sendInputs[0]).not.toHaveProperty("senderBotId");
+    expect(inputByLabel(mounted.host, "Group message")?.value).toBe("");
+    expect(byText(mounted.host, "Stop replies")).toBeDefined();
+    await click(byText(mounted.host, "Stop replies"));
+    expect(stopInputs).toEqual([{ groupId: "group-1", threadId: "thread-1" }]);
+    expect(buttonsByText(mounted.host, "Stop replies")).toHaveLength(0);
   });
 
-  it("inserts authoritative mention keys only into the selected room and topic draft", async () => {
-    const member = (groupId: string, mentionKey: string) => ({
+  it("leaves an existing empty room unchanged until Start topic is pressed", async () => {
+    setHandler("bots.groups.list", () => ({ groups: [groupView()] }));
+    setHandler("bots.groups.threads.list", () => ({ threads: [], nextCursor: null }));
+    setHandler("bots.groups.members.list", () => ({ members: [] }));
+    setHandler("bots.groups.messages.list", () => ({
+      messages: [],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: 0,
+      latestSequence: 0,
+    }));
+    const topicInputs: unknown[] = [];
+    let topicAttempt = 0;
+    setHandler("bots.groups.thread.new", (payload) => {
+      topicAttempt += 1;
+      topicInputs.push(payload);
+      if (topicAttempt === 1) throw new Error("offline");
+      return { thread: groupThreadView({ id: "thread-general", title: "General" }) };
+    });
+    configureComponentMocks({ botList: { bots: [makeBotSummary()] } });
+    const onSelectTopic = vi.fn();
+    const mounted = await mount(
+      createElement(BotGroupRoomView, {
+        environmentId: ENVIRONMENT_ID,
+        groupId: "group-1",
+        requestedThreadId: null,
+        active: true,
+        onBack: () => {},
+        onSelectTopic,
+      }),
+    );
+    expect(callsFor("bots.groups.thread.new")).toHaveLength(0);
+    expect(mounted.host.textContent).toContain("No topics yet");
+    expect(mounted.host.textContent).toContain(
+      "Existing rooms stay unchanged until you start one.",
+    );
+    expect(inputByLabel(mounted.host, "Group message")).toBeNull();
+    await click(byText(mounted.host, "Start topic"));
+    expect(topicInputs).toEqual([{ groupId: "group-1", title: "General" }]);
+    expect(mounted.host.textContent).toContain("offline");
+    await click(byText(mounted.host, "Start topic"));
+    expect(topicInputs).toEqual([
+      { groupId: "group-1", title: "General" },
+      { groupId: "group-1", title: "General" },
+    ]);
+    expect(onSelectTopic).toHaveBeenCalledWith("thread-general");
+    expect(inputByLabel(mounted.host, "Group message")).not.toBeNull();
+  });
+
+  it("inserts authoritative mention keys only into the selected environment, room and topic draft", async () => {
+    const memberFor = (groupId: string, mentionKey: string) => ({
       groupId,
       botId: String(BOT_ID),
-      machineId: String(ENVIRONMENT_ID),
+      machineId: "local",
       handle: "Alpha",
       sessionId: null,
       mentionKey,
@@ -5823,81 +6388,204 @@ describe("BotHomeScreen render behavior", () => {
     const roomAGroup = groupView({
       id: "group-room-a",
       name: "Room A",
-      members: [member("group-room-a", "@ops-alpha")],
+      members: [memberFor("group-room-a", "@ops-alpha")],
       memberBotIds: [BOT_ID],
     });
     const roomBGroup = groupView({
       id: "group-room-b",
       name: "Room B",
-      members: [member("group-room-b", "@ops-beta")],
+      members: [memberFor("group-room-b", "@ops-beta")],
       memberBotIds: [BOT_ID],
     });
+    const threadFor = (groupId: string, threadId: string) =>
+      groupThreadView({ id: threadId, groupId, title: threadId });
+    setHandler("bots.groups.list", (_payload, environmentId) => ({
+      groups: environmentId === String(ENVIRONMENT_ID) ? [roomAGroup, roomBGroup] : [roomAGroup],
+    }));
+    setHandler("bots.groups.threads.list", (payload) => {
+      const groupId = (payload as { readonly groupId: string }).groupId;
+      if (groupId === "group-room-a") {
+        return {
+          threads: [threadFor(groupId, "thread-a1"), threadFor(groupId, "thread-a2")],
+          nextCursor: null,
+        };
+      }
+      return { threads: [threadFor(groupId, "thread-b1")], nextCursor: null };
+    });
+    setHandler("bots.groups.members.list", (payload) => {
+      const groupId = (payload as { readonly groupId: string }).groupId;
+      return {
+        members: [memberFor(groupId, groupId === "group-room-a" ? "@ops-alpha" : "@ops-beta")],
+      };
+    });
+    setHandler("bots.groups.messages.list", () => ({
+      messages: [],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: 0,
+      latestSequence: 0,
+    }));
     const mountRoom = async (input: {
-      readonly group: ReturnType<typeof groupView>;
-      readonly members: ReadonlyArray<Record<string, unknown>>;
+      readonly environmentId: EnvironmentId;
+      readonly groupId: string;
       readonly threadId: string;
     }) => {
       configureComponentMocks({
-        home: {
-          groups: [roomAGroup, roomBGroup],
-          selectedGroupId: input.group.id,
-          groupThreads: [
-            groupThreadView({
-              id: input.threadId,
-              groupId: input.group.id,
-              title: input.threadId,
-            }),
-          ],
-          selectedGroupThreadId: input.threadId,
-          groupMembers: input.members,
-        },
         botList: { bots: [makeBotSummary({ name: "Alpha" })] },
       });
-      return mountBotSection("groups");
+      const mounted = await mount(
+        createElement(BotGroupRoomView, {
+          environmentId: input.environmentId,
+          groupId: input.groupId,
+          requestedThreadId: input.threadId,
+          active: true,
+          onBack: () => {},
+          onSelectTopic: () => {},
+        }),
+      );
+      await mounted.flush();
+      return mounted;
     };
 
     const roomATopicOne = await mountRoom({
-      group: roomAGroup,
-      members: [member("group-room-a", "@ops-alpha")],
+      environmentId: ENVIRONMENT_ID,
+      groupId: "group-room-a",
       threadId: "thread-a1",
     });
-    const firstCard = cardForText(roomATopicOne.host, "Group chats");
-    expect(inputByLabel(firstCard, "Group message")?.value).toBe("");
-    await click(byText(firstCard, "@Alpha"));
-    expect(inputByLabel(firstCard, "Group message")?.value).toBe("@ops-alpha ");
-    await click(byText(firstCard, "@Alpha"));
-    expect(inputByLabel(firstCard, "Group message")?.value).toBe("@ops-alpha ");
+    expect(inputByLabel(roomATopicOne.host, "Group message")?.value).toBe("");
+    await click(byLabel(roomATopicOne.host, "Mention Alpha"));
+    expect(inputByLabel(roomATopicOne.host, "Group message")?.value).toBe("@ops-alpha ");
+    await click(byLabel(roomATopicOne.host, "Mention Alpha"));
+    expect(inputByLabel(roomATopicOne.host, "Group message")?.value).toBe("@ops-alpha ");
     await roomATopicOne.unmount();
 
     const roomATopicTwo = await mountRoom({
-      group: roomAGroup,
-      members: [member("group-room-a", "@ops-alpha")],
+      environmentId: ENVIRONMENT_ID,
+      groupId: "group-room-a",
       threadId: "thread-a2",
     });
-    const secondTopicCard = cardForText(roomATopicTwo.host, "Group chats");
-    expect(inputByLabel(secondTopicCard, "Group message")?.value).toBe("");
-    await click(byText(secondTopicCard, "@Alpha"));
-    expect(inputByLabel(secondTopicCard, "Group message")?.value).toBe("@ops-alpha ");
+    expect(inputByLabel(roomATopicTwo.host, "Group message")?.value).toBe("");
+    await click(byLabel(roomATopicTwo.host, "Mention Alpha"));
+    expect(inputByLabel(roomATopicTwo.host, "Group message")?.value).toBe("@ops-alpha ");
     await roomATopicTwo.unmount();
 
     const roomB = await mountRoom({
-      group: roomBGroup,
-      members: [member("group-room-b", "@ops-beta")],
+      environmentId: ENVIRONMENT_ID,
+      groupId: "group-room-b",
       threadId: "thread-b1",
     });
-    const roomBCard = cardForText(roomB.host, "Group chats");
-    expect(inputByLabel(roomBCard, "Group message")?.value).toBe("");
-    await click(byText(roomBCard, "@Alpha"));
-    expect(inputByLabel(roomBCard, "Group message")?.value).toBe("@ops-beta ");
+    expect(inputByLabel(roomB.host, "Group message")?.value).toBe("");
+    await click(byLabel(roomB.host, "Mention Alpha"));
+    expect(inputByLabel(roomB.host, "Group message")?.value).toBe("@ops-beta ");
     await roomB.unmount();
 
-    const roomATopicOneAgain = await mountRoom({
-      group: roomAGroup,
-      members: [member("group-room-a", "@ops-alpha")],
+    const otherEnvironment = await mountRoom({
+      environmentId: OTHER_ENVIRONMENT_ID,
+      groupId: "group-room-a",
       threadId: "thread-a1",
     });
-    const restoredCard = cardForText(roomATopicOneAgain.host, "Group chats");
-    expect(inputByLabel(restoredCard, "Group message")?.value).toBe("@ops-alpha ");
+    expect(inputByLabel(otherEnvironment.host, "Group message")?.value).toBe("");
+    await click(byLabel(otherEnvironment.host, "Mention Alpha"));
+    expect(inputByLabel(otherEnvironment.host, "Group message")?.value).toBe("@ops-alpha ");
+    await otherEnvironment.unmount();
+
+    const restored = await mountRoom({
+      environmentId: ENVIRONMENT_ID,
+      groupId: "group-room-a",
+      threadId: "thread-a1",
+    });
+    expect(inputByLabel(restored.host, "Group message")?.value).toBe("@ops-alpha ");
+  });
+
+  it("hides Stop without pending replies and preserves a failed draft for idempotent retry", async () => {
+    let attempts = 0;
+    setHandler("bots.groups.list", () => ({ groups: [groupView()] }));
+    setHandler("bots.groups.threads.list", () => ({
+      threads: [groupThreadView()],
+      nextCursor: null,
+    }));
+    setHandler("bots.groups.members.list", () => ({
+      members: [
+        {
+          groupId: "group-1",
+          botId: String(BOT_ID),
+          machineId: "local",
+          handle: "Alpha",
+          sessionId: null,
+          mentionKey: "@alpha",
+          active: true,
+          joinedAt: SNAPSHOT_TIMESTAMP,
+          leftAt: null,
+        },
+      ],
+    }));
+    setHandler("bots.groups.messages.list", () => ({
+      messages: [groupMessageView(5, { text: "Message 5", targets: [] })],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: 5,
+      latestSequence: 5,
+    }));
+    setHandler("bots.groups.message.send", () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("offline");
+      return {
+        message: groupMessageView(6, { text: "Retry me", targets: [] }),
+        replayed: false,
+        targets: [],
+        hopDepth: 0,
+        nextHopDepth: 0,
+        loopStopped: false,
+        turnGeneration: 0,
+      };
+    });
+    setHandler("bots.chats.list", () => ({ chats: [] }));
+    configureComponentMocks({ botList: { bots: [makeBotSummary()] } });
+    const mounted = await mount(
+      createElement(BotGroupRoomView, {
+        environmentId: ENVIRONMENT_ID,
+        groupId: "group-1",
+        requestedThreadId: "thread-1",
+        active: true,
+        onBack: () => {},
+        onSelectTopic: () => {},
+      }),
+    );
+    await mounted.flush();
+    expect(buttonsByText(mounted.host, "Stop replies")).toHaveLength(0);
+    await changeInput(inputByLabel(mounted.host, "Group message"), "Retry me");
+    await click(byText(mounted.host, "Send"));
+    await mounted.flush();
+    expect(attempts).toBe(1);
+    expect(inputByLabel(mounted.host, "Group message")?.value).toBe("Retry me");
+    expect(mounted.host.textContent).toContain("offline");
+    await click(byText(mounted.host, "Retry sending"));
+    await mounted.flush();
+    expect(attempts).toBe(2);
+    const sent = callsFor("bots.groups.message.send").map(
+      (call) => call.payload as { readonly clientRequestId: string; readonly text: string },
+    );
+    expect(sent).toHaveLength(2);
+    expect(sent[0]?.clientRequestId).toBe(sent[1]?.clientRequestId);
+    expect(inputByLabel(mounted.host, "Group message")?.value).toBe("");
+  });
+
+  it("offers a compact Threads and Group chats control without project or worker tabs", async () => {
+    const onChange = vi.fn();
+    const mounted = await mount(
+      createElement(BotHomeChatModeControl, {
+        mode: "threads",
+        onChange,
+      }),
+    );
+    expect(byLabel(mounted.host, "Threads").getAttribute("aria-selected")).toBe("true");
+    expect(byLabel(mounted.host, "Group chats").getAttribute("aria-selected")).toBe("false");
+    expect(mounted.host.textContent).not.toContain("Projects");
+    expect(mounted.host.textContent).not.toContain("Workers");
+    await click(byLabel(mounted.host, "Group chats"));
+    expect(onChange).toHaveBeenCalledWith("groups");
   });
 
   it("renders automation rows with zone labels, once schedules and curated time zones", async () => {
@@ -6130,7 +6818,7 @@ describe("BotHomeScreen render behavior", () => {
     expect(mounted.host.textContent).toContain("No active work.");
     expect(mounted.host.textContent).toContain("Add work item");
     expect(mounted.host.textContent).not.toContain("Project");
-    expect(mounted.host.textContent).toContain("Chats & rooms");
+    expect(mounted.host.textContent).toContain("Chats & group chats");
     expect(mounted.host.textContent).toContain("Manage");
     expect(mounted.host.textContent).toContain("Connect chat apps and services");
     expect(
@@ -6310,17 +6998,15 @@ describe("BotHomeScreen render behavior", () => {
       environmentId: String(ENVIRONMENT_ID),
       threadId: String(THREAD_ID),
     });
-    expect(mounted.host.textContent).toContain("Chats & rooms");
+    expect(mounted.host.textContent).toContain("Chats & group chats");
     expect(mounted.host.textContent).toContain("Release notes");
     expect(mounted.host.textContent).toContain("Release room");
-    expect(mounted.host.textContent).not.toContain("Group chats");
-    await click(byLabel(mounted.host, "Open room Release room"));
+    expect(mounted.host.textContent).toContain("Group chats");
+    await click(byLabel(mounted.host, "Open group chat Release room"));
     expect(mocks.navigations.at(-1)).toEqual({
-      name: "BotSection",
+      name: "BotGroupRoom",
       params: {
-        botId: String(BOT_ID),
         environmentId: String(ENVIRONMENT_ID),
-        section: "groups",
         groupId: "group-1",
       },
     });
@@ -6362,50 +7048,47 @@ describe("BotHomeScreen render behavior", () => {
       leftAt: null,
       ...overrides,
     });
-    configureComponentMocks({
-      home: {
-        groups: [
-          groupView({
-            id: "group-legacy-member",
-            name: "Legacy member room",
-            memberBotIds: [BOT_ID],
-          }),
-          groupView({
-            id: "group-non-member",
-            name: "Other bots room",
-            memberBotIds: [BotId.make("bot-2")],
-          }),
-          groupView({
-            id: "group-active-local",
-            name: "Local active room",
-            members: [member("group-active-local")],
-            memberBotIds: [BOT_ID],
-          }),
-          groupView({
-            id: "group-remote-member",
-            name: "Remote machine room",
-            members: [member("group-remote-member", { machineId: String(OTHER_ENVIRONMENT_ID) })],
-            memberBotIds: [BOT_ID],
-          }),
-          groupView({
-            id: "group-former-member",
-            name: "Former member room",
-            members: [member("group-former-member", { active: false })],
-            memberBotIds: [],
-          }),
-          groupView({
-            id: "group-local-alias",
-            name: "Local alias room",
-            members: [member("group-local-alias", { machineId: "local" })],
-            memberBotIds: [BOT_ID],
-          }),
-          groupView({
-            id: "group-unknown-membership",
-            name: "Membership not listed room",
-          }),
-        ],
-      },
-    });
+    const allGroups = [
+      groupView({
+        id: "group-legacy-member",
+        name: "Legacy member room",
+        memberBotIds: [BOT_ID],
+      }),
+      groupView({
+        id: "group-non-member",
+        name: "Other bots room",
+        memberBotIds: [BotId.make("bot-2")],
+      }),
+      groupView({
+        id: "group-active-local",
+        name: "Local active room",
+        members: [member("group-active-local")],
+        memberBotIds: [BOT_ID],
+      }),
+      groupView({
+        id: "group-remote-member",
+        name: "Remote machine room",
+        members: [member("group-remote-member", { machineId: String(OTHER_ENVIRONMENT_ID) })],
+        memberBotIds: [BOT_ID],
+      }),
+      groupView({
+        id: "group-former-member",
+        name: "Former member room",
+        members: [member("group-former-member", { active: false })],
+        memberBotIds: [],
+      }),
+      groupView({
+        id: "group-local-alias",
+        name: "Local alias room",
+        members: [member("group-local-alias", { machineId: "local" })],
+        memberBotIds: [BOT_ID],
+      }),
+      groupView({
+        id: "group-unknown-membership",
+        name: "Membership not listed room",
+      }),
+    ];
+    configureComponentMocks({ home: { groups: allGroups } });
     const home = await mountBotHome();
     expect(home.host.textContent).toContain("Legacy member room");
     expect(home.host.textContent).toContain("Local active room");
@@ -6416,13 +7099,17 @@ describe("BotHomeScreen render behavior", () => {
     expect(home.host.textContent).not.toContain("Former member room");
     await home.unmount();
 
+    setHandler("bots.groups.list", (_payload, environmentId) => ({
+      groups: environmentId === String(ENVIRONMENT_ID) ? allGroups : [],
+    }));
     const management = await mountBotSection("groups");
-    const groupCard = cardForText(management.host, "Group chats");
-    expect(groupCard.textContent).toContain("Legacy member room");
-    expect(groupCard.textContent).toContain("Other bots room");
-    expect(groupCard.textContent).toContain("Local active room");
-    expect(groupCard.textContent).toContain("Remote machine room");
-    expect(groupCard.textContent).toContain("Former member room");
+    await management.flush();
+    expect(management.host.textContent).toContain("Group chats");
+    expect(management.host.textContent).toContain("Legacy member room");
+    expect(management.host.textContent).toContain("Other bots room");
+    expect(management.host.textContent).toContain("Local active room");
+    expect(management.host.textContent).toContain("Remote machine room");
+    expect(management.host.textContent).toContain("Former member room");
   });
 
   it("keeps the work item flow available from the calm idle cue", async () => {
@@ -6549,7 +7236,7 @@ describe("batch 2 native mobile bot UX", () => {
     const home = await mountBotHome();
     expect(home.host.textContent).toContain("Alpha");
     expect(home.host.textContent).toContain("Studio Mac");
-    expect(home.host.textContent).toContain("Chats & rooms");
+    expect(home.host.textContent).toContain("Chats & group chats");
     expect(home.host.textContent).toContain("Release room");
     expect(home.host.textContent).toContain("Manage");
     expect(home.host.textContent).toContain("1 connected");
@@ -6573,18 +7260,18 @@ describe("batch 2 native mobile bot UX", () => {
     const directory = await mountBotSettings();
     for (const label of [
       "General",
-      "Groups & pinning",
+      "Folders & pinning",
       "Machine",
       "Memory & SOUL",
       "Automations",
       "Connectors",
-      "Groups",
+      "Group chats",
       "Backup & Templates",
       "Advanced",
     ]) {
       expect(byLabel(directory.host, label)).toBeDefined();
     }
-    expect(directory.host.textContent).toContain("Folders and pinning");
+    expect(directory.host.textContent).toContain("Bot folders and pinning");
     expect(directory.host.textContent).toContain("Work");
     await click(byLabel(directory.host, "Advanced"));
     expect(mocks.navigations.at(-1)).toEqual({
@@ -6898,10 +7585,11 @@ describe("batch 2 native mobile bot UX", () => {
     await changeInput(inputByLabel(connectors.host, "Connector account ID"), "draft-account");
     expect(mocks.preventRemove?.prevented).toBe(true);
 
+    setHandler("bots.groups.list", () => ({ groups: [] }));
     const groups = await mountBotSection("groups");
     expect(mocks.preventRemove?.prevented).toBe(false);
-    await click(byText(groups.host, "New group"));
-    await changeInput(inputByLabel(groups.host, "Group room name"), "Draft room");
+    await click(byText(groups.host, "New group chat"));
+    await changeInput(inputByLabel(groups.host, "Group chat name"), "Draft room");
     expect(mocks.preventRemove?.prevented).toBe(true);
 
     const backup = await mountBotSection("backup");
@@ -7867,5 +8555,171 @@ describe("batch 3 mobile connector status rendering", () => {
     const card = cardForText(mounted.host, "Connectors");
     expect(card.textContent).toContain("Slack Socket Mode · Reconnecting");
     expect(card.textContent).toContain("Last error: socket closed");
+  });
+});
+
+describe("mobile Bot offer shared runner and change sync behavior", () => {
+  it("routes offer RPCs through the shared mobile runner and refreshes only focused matching bot_offer changes", async () => {
+    const environmentId = nextEnvironmentId();
+    const otherEnvironmentId = nextEnvironmentId();
+    const offerId = BotOfferId.make("bot-offer:mobile-1");
+    const otherOfferId = BotOfferId.make("bot-offer:mobile-2");
+    const offerOf = (
+      offerIdValue: string,
+      state: "open" | "dismissed",
+      environmentIdValue: string,
+    ) => ({
+      offerId: offerIdValue,
+      proposer: {
+        botId: String(BOT_ID),
+        botName: "Triage Bot",
+        chatId: "chat-1",
+        threadId: String(THREAD_ID),
+      },
+      state,
+      proposal: {
+        name: "Inbox Helper",
+        purpose: "Triage incoming issues every morning.",
+        templateId: "inbox",
+      },
+      destination: { environmentId: environmentIdValue, label: "Mac Studio" },
+      createdAt: SNAPSHOT_TIMESTAMP,
+      updatedAt: SNAPSHOT_TIMESTAMP,
+      createdBotId: null,
+      createdBotExists: false,
+      resolvedAt: state === "dismissed" ? SNAPSHOT_TIMESTAMP : null,
+    });
+    let matchingState: "open" | "dismissed" = "open";
+    const gets: Array<{ readonly environmentId: string; readonly offerId: string }> = [];
+    const previewNames: string[] = [];
+    setHandler("bots.offers.get", (payload, env) => {
+      const input = payload as { readonly offerId: string };
+      gets.push({ environmentId: env, offerId: input.offerId });
+      const state =
+        env === String(environmentId) && input.offerId === String(offerId) ? matchingState : "open";
+      return { offer: offerOf(input.offerId, state, env) };
+    });
+    setHandler("bots.offers.preview", (payload) => {
+      const input = payload as {
+        readonly offerId: string;
+        readonly name?: string;
+        readonly purpose?: string;
+      };
+      previewNames.push(input.name ?? "Inbox Helper");
+      return {
+        preview: {
+          offerId: input.offerId,
+          state: "open",
+          proposal: {
+            name: input.name ?? "Inbox Helper",
+            purpose: input.purpose ?? "Triage incoming issues every morning.",
+            templateId: "inbox",
+          },
+          template: null,
+          destination: { environmentId: String(environmentId), label: "Mac Studio" },
+          issues: [],
+          previewDigest: "digest-1",
+          canConfirm: true,
+        },
+      };
+    });
+    const store = getThreadBotOfferStore();
+    const matching = store.controller(environmentId, offerId);
+    const otherOffer = store.controller(environmentId, otherOfferId);
+    const otherEnvironment = store.controller(otherEnvironmentId, offerId);
+    for (const controller of [matching, otherOffer, otherEnvironment]) {
+      controller.setAccess({ canRead: true, canOperate: true });
+      await actCall(() => controller.refresh());
+    }
+    expect(callsFor("bots.offers.get")).toHaveLength(3);
+    expect(callsFor("bots.offers.get").map((call) => call.environmentId)).toEqual([
+      String(environmentId),
+      String(environmentId),
+      String(otherEnvironmentId),
+    ]);
+    expect(matching.getSnapshot().phase).toBe("open");
+    expect(previewNames).toEqual(["Inbox Helper", "Inbox Helper", "Inbox Helper"]);
+
+    const getsBeforeChanges = callsFor("bots.offers.get").length;
+    matching.startEdit();
+    matching.setDraftName("Local edit");
+    setHandler("bots.changes.list", (payload) => {
+      const input = payload as { readonly sinceSeq: number };
+      if (input.sinceSeq === 0) {
+        return {
+          latestSeq: 1,
+          changes: [
+            {
+              seq: 1,
+              resourceKind: "bot_offer",
+              resourceId: String(offerId),
+              botId: String(BOT_ID),
+              version: 1,
+              deleted: false,
+              createdAt: SNAPSHOT_TIMESTAMP,
+            },
+          ],
+          resetRequired: false,
+        };
+      }
+      if (input.sinceSeq === 1) {
+        return {
+          latestSeq: 2,
+          changes: [
+            {
+              seq: 2,
+              resourceKind: "bot_offer",
+              resourceId: String(offerId),
+              botId: String(BOT_ID),
+              version: 2,
+              deleted: false,
+              createdAt: SNAPSHOT_TIMESTAMP,
+            },
+          ],
+          resetRequired: false,
+        };
+      }
+      return { latestSeq: 2, changes: [], resetRequired: false };
+    });
+    mocks.navigationFocused = false;
+    const blurred = await mount(createElement(BotChangesSyncProbe, { environmentId }));
+    expect(callsFor("bots.changes.list")).toHaveLength(0);
+    await blurred.unmount();
+
+    mocks.navigationFocused = true;
+    previewNames.length = 0;
+    const first = await mount(createElement(BotChangesSyncProbe, { environmentId }));
+    await first.flush();
+    expect(callsFor("bots.changes.list")[0]?.payload).toMatchObject({ sinceSeq: 0 });
+    expect(callsFor("bots.offers.get")).toHaveLength(getsBeforeChanges + 1);
+    expect(callsFor("bots.offers.get").at(-1)).toMatchObject({
+      environmentId: String(environmentId),
+      payload: { offerId },
+    });
+    expect(matching.getSnapshot().phase).toBe("open");
+    expect(matching.getSnapshot().editing).toBe(true);
+    expect(matching.getSnapshot().draft.name).toBe("Local edit");
+    expect(previewNames).toEqual(["Local edit"]);
+    expect(callsFor("bots.summaries.list")).toHaveLength(0);
+    expect(callsFor("bots.workspace.get")).toHaveLength(0);
+    await first.unmount();
+
+    matchingState = "dismissed";
+    const second = await mount(createElement(BotChangesSyncProbe, { environmentId }));
+    await second.flush();
+    expect(callsFor("bots.changes.list")[1]?.payload).toMatchObject({ sinceSeq: 1 });
+    expect(callsFor("bots.offers.get")).toHaveLength(getsBeforeChanges + 2);
+    expect(callsFor("bots.offers.get").at(-1)).toMatchObject({
+      environmentId: String(environmentId),
+      payload: { offerId },
+    });
+    expect(matching.getSnapshot().phase).toBe("dismissed");
+    expect(otherOffer.getSnapshot().phase).toBe("open");
+    expect(otherEnvironment.getSnapshot().phase).toBe("open");
+    expect(gets.filter((entry) => entry.offerId === String(otherOfferId))).toHaveLength(1);
+    expect(gets.filter((entry) => entry.environmentId === String(otherEnvironmentId))).toHaveLength(
+      1,
+    );
+    await second.unmount();
   });
 });

@@ -151,7 +151,13 @@ import {
   useThreadListSelection,
   type BulkThreadListHandlers,
 } from "../threads/ThreadListSelectionBar";
+import { useNavigation } from "@react-navigation/native";
 import { BotStrip } from "../bots/BotStrip";
+import {
+  BotHomeChatModeControl,
+  type BotHomeChatMode,
+} from "../bots/groups/BotHomeChatModeControl";
+import { BotGroupDirectoryContent } from "../bots/groups/BotGroupDirectoryContent";
 
 interface HomeScreenProps {
   /** Whether this list is the one on screen; see `useHomeRouteVisible`. */
@@ -274,6 +280,8 @@ function renderHomeScrollView(props: ScrollViewProps) {
 
 export function HomeScreen(props: HomeScreenProps) {
   const gt = useGT();
+  const navigation = useNavigation();
+  const [chatMode, setChatMode] = useState<BotHomeChatMode>("threads");
   const rowLayout = useThreadRowLayout();
   const threadSwipes = useThreadSwipes();
   const m = useMessages();
@@ -1015,11 +1023,56 @@ export function HomeScreen(props: HomeScreenProps) {
     />
   );
 
+  if (chatMode === "groups") {
+    const groupsBottomPadding = Math.max(
+      insets.bottom,
+      Platform.OS === "ios" ? iosBottomClearance : 24,
+    );
+    return (
+      <View className={containerClassName}>
+        <ScreenContent surface={sidebarSurface ? "drawer" : "screen"}>
+          <View className="gap-2 pb-1 pt-1">
+            <BotStrip environmentId={props.selectedEnvironmentId} />
+            <View className="px-5">
+              <BotHomeChatModeControl mode={chatMode} onChange={setChatMode} />
+            </View>
+          </View>
+          <ScrollView
+            className="flex-1"
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{
+              paddingHorizontal: 20,
+              paddingTop: 4,
+              paddingBottom: groupsBottomPadding,
+            }}
+          >
+            <BotGroupDirectoryContent
+              environmentId={props.selectedEnvironmentId}
+              active={props.visible}
+              onOpenRoom={(target) =>
+                navigation.navigate("BotGroupRoom", {
+                  environmentId: target.environmentId,
+                  groupId: target.groupId,
+                  ...(target.topicId === undefined ? {} : { threadId: target.topicId }),
+                })
+              }
+            />
+          </ScrollView>
+        </ScreenContent>
+        {bottomNotice}
+      </View>
+    );
+  }
+
   if (!hasAnyThreads) {
     return (
       <View className={containerClassName}>
         <ScreenContent surface={sidebarSurface ? "drawer" : "screen"}>
           <BotStrip environmentId={props.selectedEnvironmentId} />
+          <View className="px-5 pb-2">
+            <BotHomeChatModeControl mode={chatMode} onChange={setChatMode} />
+          </View>
           <View className="flex-1">
             <View
               className={cn(
@@ -1073,6 +1126,9 @@ export function HomeScreen(props: HomeScreenProps) {
   const listHeader = (
     <>
       <BotStrip environmentId={props.selectedEnvironmentId} />
+      <View className="px-5 pb-2">
+        <BotHomeChatModeControl mode={chatMode} onChange={setChatMode} />
+      </View>
       {topSpacer}
       {Platform.OS === "ios" && workspace ? (
         <ThreadListFilters
@@ -1148,6 +1204,9 @@ export function HomeScreen(props: HomeScreenProps) {
       <View className={containerClassName}>
         <ScreenContent surface="screen">
           <BotStrip environmentId={props.selectedEnvironmentId} />
+          <View className="px-5 pb-2">
+            <BotHomeChatModeControl mode={chatMode} onChange={setChatMode} />
+          </View>
           <View className="flex-1">
             <View
               className="flex-1 items-center justify-center px-4"

@@ -1,5 +1,6 @@
 import { useComposerAttachmentActions } from "./use-composer-attachment-actions";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { getKnownBotThreadsSnapshot, isKnownBotThread } from "@t3tools/client-runtime/bots";
 import * as Effect from "effect/Effect";
 import * as Dialog from "../components/ui/Dialog";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
@@ -989,6 +990,11 @@ export function useThreadComposerState(input: {
       !keptFullHistory &&
       resumeCompactionTokens(modelSelection, text, metadata.createdAt) !== null;
     const messageId = MessageId.make(metadata.messageId);
+    const botConversationThread = isKnownBotThread(
+      getKnownBotThreadsSnapshot(),
+      String(selectedThreadShell.environmentId),
+      String(selectedThreadShell.id),
+    );
     onWillEnqueue?.();
     clearThreadComposerError(threadKey);
     const enqueuePromise = enqueueThreadOutboxMessage({
@@ -1000,6 +1006,9 @@ export function useThreadComposerState(input: {
       attachments,
       context: draft.context,
       modelSelection,
+      ...(botConversationThread
+        ? { modelSelectionExplicit: draft.modelSelection !== undefined }
+        : {}),
       runtimeMode: draft.runtimeMode ?? thread.runtimeMode,
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       ...(compactBeforeSend
@@ -1085,7 +1094,13 @@ export function useThreadComposerState(input: {
     // Goal commands belong to the thread itself, not the model or modes picked in the draft.
     const serverConfig = selectedEnvironmentRuntime?.serverConfig;
     const modelSelection = resolveThreadModelSelection(serverConfig, thread);
+    const botConversationThread = isKnownBotThread(
+      getKnownBotThreadsSnapshot(),
+      String(thread.environmentId),
+      String(thread.id),
+    );
     if (
+      !botConversationThread &&
       selectedEnvironmentRuntime?.connectionState === "connected" &&
       isModelSelectionUnavailable(serverConfig, modelSelection, thread.projectId)
     ) {
@@ -1109,6 +1124,7 @@ export function useThreadComposerState(input: {
       restoreToDraft: false,
       attachments: [],
       modelSelection,
+      ...(botConversationThread ? { modelSelectionExplicit: false } : {}),
       runtimeMode: thread.runtimeMode,
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       createdAt: metadata.createdAt,
