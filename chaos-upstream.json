@@ -1,6 +1,6 @@
 {
-  "chaosVersion": "0.2.0-rc.7",
-  "mobileBuildNumber": 6,
+  "chaosVersion": "0.2.0-rc.8",
+  "mobileBuildNumber": 7,
   "upstreamTag": "v0.1.19-nightly.20261226.6846",
   "upstreamCommit": "8ff118a4fd562d6cf56dbee217ed4ff0f3609ca5",
   "migrationHead": 188,
