@@ -1719,7 +1719,9 @@ const runExportSnapshotBundle = Effect.fn("BotHomeSnapshot.runExportSnapshotBund
   return yield* sql.withTransaction(
     Effect.gen(function* () {
       const manifest = yield* runExportSnapshotManifest(sql, fs, path, blobDir, botId);
-      const memoryState = yield* readBotMemoryState(sql, botId);
+      const memoryState = (yield* tableExists(sql, "bot_home_files"))
+        ? yield* readBotMemoryState(sql, botId)
+        : emptyBotMemoryState();
       const declaredBytes = new Map<string, number>();
       for (const file of manifest.files) {
         const existing = declaredBytes.get(file.sha256);

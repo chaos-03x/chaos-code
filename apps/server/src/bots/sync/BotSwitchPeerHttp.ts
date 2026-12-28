@@ -1997,12 +1997,18 @@ export const makeActivateLocalCoordinator =
                 }
               }
               if (transferredMemoryState.state !== null) {
-                yield* BotMemoryState.writeBotMemoryState(
-                  sql,
-                  input.botId,
-                  effectiveMemoryState,
-                  nowIso,
-                );
+                // A new sender with no protection state clears any stale local guard without
+                // leaving an empty internal row behind; an old sender above keeps it untouched.
+                if (BotMemoryState.hasBotMemoryProtection(effectiveMemoryState)) {
+                  yield* BotMemoryState.writeBotMemoryState(
+                    sql,
+                    input.botId,
+                    effectiveMemoryState,
+                    nowIso,
+                  );
+                } else {
+                  yield* BotMemoryState.deleteBotMemoryState(sql, input.botId);
+                }
               }
             }
             if (

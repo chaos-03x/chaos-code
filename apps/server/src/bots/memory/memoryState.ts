@@ -51,6 +51,9 @@ const encodeState = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 export const isBotMemoryStatePath = (path: string): boolean => path === BOT_MEMORY_STATE_PATH;
 
+export const hasBotMemoryProtection = (state: BotMemoryState): boolean =>
+  state.forgotten.length > 0 || state.tidyUpRemoved.length > 0;
+
 export const emptyBotMemoryState = (): BotMemoryState => ({
   version: BOT_MEMORY_STATE_VERSION,
   forgotten: [],
@@ -157,6 +160,16 @@ export const writeBotMemoryState = Effect.fn("BotMemoryState.writeBotMemoryState
     ON CONFLICT(bot_id, path) DO UPDATE SET
       content = excluded.content,
       updated_at = excluded.updated_at
+  `;
+});
+
+export const deleteBotMemoryState = Effect.fn("BotMemoryState.deleteBotMemoryState")(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+): Effect.fn.Return<void, SqlError.SqlError> {
+  yield* sql`
+    DELETE FROM bot_home_files
+    WHERE bot_id = ${botId} AND path = ${BOT_MEMORY_STATE_PATH}
   `;
 });
 

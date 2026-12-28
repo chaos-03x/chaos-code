@@ -515,6 +515,163 @@ it.effect(
     ),
 );
 
+it.effect(
+  "activation omits empty memory-state rows, keeps meaningful transfers, clears stale guards and preserves old-peer state",
+  () =>
+    withTestEnv((env) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const database = yield* BotPersistence.BotDatabase;
+        const repo = yield* BotRepository.BotRepository;
+        const prepare = BotSwitchPeerHttp.makePrepareLocalCoordinator(database);
+        const activate = BotSwitchPeerHttp.makeActivateLocalCoordinator(database);
+        const makeBundle = (botId: string, state: BotMemoryState.BotMemoryState | null) => {
+          const contents = [
+            { path: "MEMORY.md", content: "# Memory\n- forgotten fact\n- keep\n", revision: 1 },
+            { path: "SOUL.md", content: "# Soul\n", revision: 2 },
+          ];
+          const files = contents.map((file) => {
+            const bytes = new TextEncoder().encode(file.content);
+            return {
+              path: file.path,
+              sha256: Home.sha256Hex(bytes),
+              bytes: bytes.byteLength,
+              revision: file.revision,
+            };
+          });
+          const blobs: Record<string, string> = {};
+          for (const file of contents) {
+            const bytes = new TextEncoder().encode(file.content);
+            blobs[Home.sha256Hex(bytes)] = Home.encodeSnapshotBlobPayload(bytes);
+          }
+          if (state !== null) {
+            const stateBlob = memoryStateBlob(state);
+            blobs[stateBlob.key] = stateBlob.payload;
+          }
+          const manifest: Home.BotHomeSnapshotManifest = {
+            botId,
+            version: 2,
+            files,
+            manifestDigest: Home.computeManifestDigest({ botId, version: 2, files }),
+          };
+          return { manifest, blobs };
+        };
+        const runActivation = (
+          botId: string,
+          switchId: string,
+          bundle: ReturnType<typeof makeBundle>,
+        ) =>
+          Effect.gen(function* () {
+            const input = {
+              machineId: "machine-B",
+              botId,
+              switchId,
+              expectedNewEpoch: 2,
+              transfer: {
+                snapshotDigest: bundle.manifest.manifestDigest,
+                materializedDir: `${env.root}/snapshots/${botId}`,
+                verifiedFiles: bundle.manifest.files.length,
+              },
+              manifest: bundle.manifest,
+              blobs: bundle.blobs,
+              homeChatId: `home:${botId}`,
+              homeMachineId: "machine-H",
+              leaseExpiresAt: 4_102_444_800_000,
+            };
+            assert.isTrue((yield* prepare(input)).prepared);
+            assert.isTrue((yield* activate(input)).activated);
+          });
+        const memoryStateRow = (botId: string) =>
+          Effect.gen(function* () {
+            const rows = yield* sql<{ readonly content: string }>`
+              SELECT content FROM bot_home_files
+              WHERE bot_id = ${botId} AND path = ${BotMemoryState.BOT_MEMORY_STATE_PATH}
+            `;
+            return rows[0]?.content ?? null;
+          });
+
+        const emptyBotId = "bot-empty-state";
+        yield* runActivation(
+          emptyBotId,
+          "switch-empty-state",
+          makeBundle(emptyBotId, BotMemoryState.emptyBotMemoryState()),
+        );
+        assert.isNull(
+          yield* memoryStateRow(emptyBotId),
+          "an empty transfer does not create an internal memory-state row",
+        );
+        const emptyFiles = yield* sql<{ readonly path: string }>`
+          SELECT path FROM bot_home_files WHERE bot_id = ${emptyBotId} ORDER BY path
+        `;
+        assert.deepStrictEqual(
+          emptyFiles.map((row) => row.path),
+          ["MEMORY.md", "SOUL.md"],
+        );
+
+        const meaningfulBotId = "bot-meaningful-state";
+        const meaningfulState = BotMemoryState.addMemoryTombstone(
+          BotMemoryState.emptyBotMemoryState(),
+          "forgotten fact",
+          4_102_444_800_000,
+          "forget-transfer",
+        ).state;
+        yield* runActivation(
+          meaningfulBotId,
+          "switch-meaningful-state",
+          makeBundle(meaningfulBotId, meaningfulState),
+        );
+        const meaningfulRow = yield* memoryStateRow(meaningfulBotId);
+        assert.isNotNull(meaningfulRow);
+        assert.deepStrictEqual(
+          BotMemoryState.decodeBotMemoryState(meaningfulRow ?? ""),
+          meaningfulState,
+        );
+        const scrubbedMemory = yield* sql<{ readonly content: string }>`
+          SELECT content FROM bot_home_files
+          WHERE bot_id = ${meaningfulBotId} AND path = 'MEMORY.md'
+        `;
+        assert.equal(scrubbedMemory[0]?.content, "# Memory\n- keep\n");
+
+        const staleBotId = "bot-stale-state";
+        yield* repo.createBot({ botId: staleBotId, name: "Stale Guard" });
+        const staleState = BotMemoryState.addMemoryTombstone(
+          BotMemoryState.emptyBotMemoryState(),
+          "stale fact",
+          4_102_444_800_000,
+          "forget-stale",
+        ).state;
+        yield* BotMemoryState.writeBotMemoryState(
+          sql,
+          staleBotId,
+          staleState,
+          "2027-01-01T00:00:00.000Z",
+        );
+        yield* runActivation(
+          staleBotId,
+          "switch-clear-stale",
+          makeBundle(staleBotId, BotMemoryState.emptyBotMemoryState()),
+        );
+        assert.isNull(
+          yield* memoryStateRow(staleBotId),
+          "an authoritative empty new-sender guard clears stale local state without an empty row",
+        );
+
+        const oldPeerBotId = "bot-old-peer-state";
+        yield* repo.createBot({ botId: oldPeerBotId, name: "Old Peer Guard" });
+        yield* BotMemoryState.writeBotMemoryState(
+          sql,
+          oldPeerBotId,
+          staleState,
+          "2027-01-01T00:00:00.000Z",
+        );
+        yield* runActivation(oldPeerBotId, "switch-old-peer", makeBundle(oldPeerBotId, null));
+        const oldPeerRow = yield* memoryStateRow(oldPeerBotId);
+        assert.isNotNull(oldPeerRow);
+        assert.deepStrictEqual(BotMemoryState.decodeBotMemoryState(oldPeerRow ?? ""), staleState);
+      }),
+    ),
+);
+
 it.effect("detects tampered cached snapshot content and rebuilds it cleanly", () =>
   withTestEnv((env) =>
     Effect.gen(function* () {
