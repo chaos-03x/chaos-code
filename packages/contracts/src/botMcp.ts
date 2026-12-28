@@ -22,6 +22,28 @@ export type BotId = typeof BotId.Type;
 export const BotMemoryPath = TrimmedNonEmptyString.check(Schema.isMaxLength(1024));
 export type BotMemoryPath = typeof BotMemoryPath.Type;
 
+export const BotOfferId = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+export type BotOfferId = typeof BotOfferId.Type;
+
+export const BotOfferName = TrimmedNonEmptyString.check(Schema.isMaxLength(64));
+export type BotOfferName = typeof BotOfferName.Type;
+
+export const BOT_OFFER_PURPOSE_MAX_LENGTH = 1000;
+export const BotOfferPurpose = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(BOT_OFFER_PURPOSE_MAX_LENGTH),
+);
+export type BotOfferPurpose = typeof BotOfferPurpose.Type;
+
+export const BotOfferTemplateId = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+export type BotOfferTemplateId = typeof BotOfferTemplateId.Type;
+
+export const BOT_OFFER_TEMPLATE_LIST_MAX = 50;
+export const BOT_OFFER_TEMPLATE_NAME_MAX_LENGTH = 120;
+export const BOT_OFFER_TEMPLATE_SUMMARY_MAX_LENGTH = 240;
+
+export const BotOfferState = Schema.Literals(["open", "created", "dismissed"]);
+export type BotOfferState = typeof BotOfferState.Type;
+
 /** A thread-bound bot session resolved by the server from the MCP invocation scope. */
 export const BotSessionBinding = Schema.Struct({
   botId: BotId,
@@ -876,7 +898,7 @@ export const BotWorkerDispatchInput = Schema.Struct({
   modelSelection: Schema.optionalKey(
     OrchestratorMcpModelSelection.annotate({
       description:
-        "Provider instance and model for the worker. Must name an enabled, available provider and an advertised model; unknown, disabled, errored, or unauthenticated choices fail closed with invalid_request. Omit to use the first enabled provider default.",
+        "Provider instance and model for the worker. Must name an enabled, available provider and an advertised model; unknown, disabled, errored, or unauthenticated choices fail closed with invalid_request on the execution target. Omit for a new worker to inherit the Bot's saved Worker default or the unique active caller run's model; a fresh launch with neither fails with an actionable error. An existing worker keeps its model unless this overrides it.",
     }),
   ),
   workspaceStrategy: Schema.optionalKey(
@@ -1006,3 +1028,65 @@ export const BotWorkerReportResult = Schema.Struct({
   }),
 });
 export type BotWorkerReportResult = typeof BotWorkerReportResult.Type;
+
+export const BotOfferCreateReason = Schema.Literals(["name_taken"]);
+export type BotOfferCreateReason = typeof BotOfferCreateReason.Type;
+
+export const BotOfferCreateInput = Schema.Struct({
+  clientRequestId: OrchestratorMcpClientRequestId.annotate({
+    description:
+      "Stable idempotency key; retry with the same key and identical name, purpose and templateId to replay the same offer and card without creating another.",
+  }),
+  name: BotOfferName.annotate({
+    description:
+      "Proposed name for the separate new Bot. Must differ from every existing Bot name; ask your owner if the name is genuinely missing.",
+  }),
+  purpose: BotOfferPurpose.annotate({
+    description:
+      "One-sentence purpose for the separate new Bot, bounded to 1000 characters. Ask one short question only if the purpose is genuinely missing.",
+  }),
+  templateId: Schema.optionalKey(Schema.NullOr(BotOfferTemplateId)).annotate({
+    description:
+      "Optional existing built-in or personal template id listed by `bot_offer_template_list`; omit or null to propose a blank Bot. Never guess an id.",
+  }),
+  ...botClaimFields,
+});
+export type BotOfferCreateInput = typeof BotOfferCreateInput.Type;
+
+export const BotOfferCreateResult = Schema.Struct({
+  offered: Schema.Boolean,
+  offerId: Schema.optionalKey(BotOfferId),
+  state: Schema.optionalKey(BotOfferState),
+  reason: Schema.optionalKey(BotOfferCreateReason),
+  message: Schema.String,
+});
+export type BotOfferCreateResult = typeof BotOfferCreateResult.Type;
+
+export const BotOfferTemplateListInput = Schema.Struct({
+  ...botClaimFields,
+});
+export type BotOfferTemplateListInput = typeof BotOfferTemplateListInput.Type;
+
+export const BotOfferTemplateSummary = Schema.Struct({
+  templateId: BotOfferTemplateId.annotate({
+    description: "Exact template id from this list; pass it verbatim to `bot_offer_create`.",
+  }),
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(BOT_OFFER_TEMPLATE_NAME_MAX_LENGTH)),
+  line: Schema.String.check(Schema.isMaxLength(BOT_OFFER_TEMPLATE_SUMMARY_MAX_LENGTH)).annotate({
+    description:
+      "One-line summary of what a Bot made from this template does. Never contains the full definition, private memory, credentials or activation state.",
+  }),
+});
+export type BotOfferTemplateSummary = typeof BotOfferTemplateSummary.Type;
+
+export const BotOfferTemplateListResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  templates: Schema.Array(BotOfferTemplateSummary).annotate({
+    description: `Bounded list of built-in templates and eligible personal templates on this Bot's Home (at most ${BOT_OFFER_TEMPLATE_LIST_MAX}).`,
+  }),
+  templatesTruncated: Schema.Boolean.annotate({
+    description: "True when more eligible templates exist than the bounded list returned.",
+  }),
+});
+export type BotOfferTemplateListResult = typeof BotOfferTemplateListResult.Type;

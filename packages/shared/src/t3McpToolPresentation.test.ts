@@ -59,5 +59,10 @@ describe("resolveT3McpSummaryAction", () => {
     expect(resolveT3McpToolPresentation("bot_room_post")?.displayName).toBe(
       "Post to a bot room topic",
     );
+    expect(resolveT3McpToolPresentation("bot_offer_create")?.displayName).toBe("Propose a new bot");
+    expect(resolveT3McpSummaryAction("bot_offer_template_list", {})).toBe("environment-read");
+    expect(resolveT3McpToolPresentation("bot_offer_template_list")?.displayName).toBe(
+      "List bot offer templates",
+    );
   });
 });

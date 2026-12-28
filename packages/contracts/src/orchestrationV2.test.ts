@@ -482,6 +482,65 @@ describe("orchestration V2 contracts", () => {
   });
 });
 
+const LegacySystemNotice = Schema.Struct({
+  id: Schema.String,
+  type: Schema.Literal("system_notice"),
+  threadId: Schema.String,
+  runId: Schema.NullOr(Schema.String),
+  message: Schema.String,
+  level: Schema.optional(Schema.String),
+});
+const decodeLegacySystemNotice = Schema.decodeUnknownSync(Schema.toCodecJson(LegacySystemNotice));
+
+describe("Bot offer notice compatibility", () => {
+  const notice = (extra: Record<string, unknown> = {}) => ({
+    id: "turn-item:bot-offer:offer-1",
+    threadId: "thread-1",
+    runId: "run-1",
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 1,
+    status: "completed",
+    title: "New Bot suggestion",
+    startedAt: DateTime.formatIso(now),
+    completedAt: DateTime.formatIso(now),
+    updatedAt: DateTime.formatIso(now),
+    type: "system_notice",
+    message: "Planner suggests a new Bot, Release Bot: Watch releases.",
+    level: "info",
+    ...extra,
+  });
+
+  it("round-trips a typed Bot offer pointer and keeps plain text for old clients", () => {
+    const stored = notice({ botOffer: { offerId: "bot-offer:offer-1" } });
+    const encoded = encodeOrchestrationV2TurnItemJson(decodeOrchestrationV2TurnItemJson(stored));
+    expect(encoded).toMatchObject({
+      type: "system_notice",
+      message: stored.message,
+      botOffer: { offerId: "bot-offer:offer-1" },
+    });
+    const decoded = decodeOrchestrationV2TurnItemJson(encoded);
+    expect(decoded).toMatchObject({
+      type: "system_notice",
+      botOffer: { offerId: "bot-offer:offer-1" },
+      message: stored.message,
+    });
+
+    // A client built before botOffer ignores the extra field and still draws the plain notice.
+    const legacy = decodeLegacySystemNotice(encoded);
+    expect(legacy.message).toBe(stored.message);
+    expect(legacy).not.toHaveProperty("botOffer");
+
+    // A notice stored before botOffer decodes for new clients without inventing a pointer.
+    const old = decodeOrchestrationV2TurnItemJson(notice());
+    expect(old).toMatchObject({ type: "system_notice", message: stored.message });
+    expect(old).not.toHaveProperty("botOffer");
+  });
+});
+
 describe("background work kinds from older or newer servers", () => {
   const storedNotification = (source: unknown) => ({
     id: "notification",

@@ -85,6 +85,13 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.vcsSwitchRef]: AuthSourceControlWriteScope,
   [WS_METHODS.vcsInit]: AuthSourceControlWriteScope,
 
+  // Bot reads/writes use the same orchestration read/operate authority as their RPC handlers.
+  [WS_METHODS.botOffersGet]: AuthOrchestrationReadScope,
+  [WS_METHODS.botOffersPreview]: AuthOrchestrationReadScope,
+  [WS_METHODS.botOffersConfirm]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botOffersDismiss]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botUpdate]: AuthOrchestrationOperateScope,
+
   // Starts an agent session on this environment that can read its logs and database.
   [WS_METHODS.serverPrepareTriage]: AuthOrchestrationOperateScope,
   [WS_METHODS.scheduledTasksUpsert]: AuthOrchestrationOperateScope,

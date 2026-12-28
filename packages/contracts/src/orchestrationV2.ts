@@ -2097,6 +2097,12 @@ const OrchestrationV2McpSignIn = Schema.Struct({
   requested: Schema.optionalKey(Schema.Literal(true)),
 });
 
+/** Points at a Bot creation offer; clients fetch its authoritative state from `bots.offers.get`. */
+export const OrchestrationV2BotOfferNotice = Schema.Struct({
+  offerId: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+});
+export type OrchestrationV2BotOfferNotice = typeof OrchestrationV2BotOfferNotice.Type;
+
 /** A same-harness model or effort change that took effect with this message. */
 export const OrchestrationV2ModelSwitch = Schema.Struct({
   from: ModelSelection,
@@ -2433,6 +2439,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       message: Schema.String,
       level: Schema.optional(OrchestrationV2SystemNoticeLevel),
       mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
+      botOffer: Schema.optional(OrchestrationV2BotOfferNotice),
     }),
     Schema.Struct({
       ...base,

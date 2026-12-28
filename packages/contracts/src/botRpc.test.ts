@@ -11,6 +11,9 @@ import {
   BotConnectorsLarkStartQrResult,
   BotConnectorsTelegramSetupInput,
   BotConnectorsTelegramSetupResult,
+  BotOffersConfirmResult,
+  BotOffersGetResult,
+  BotOffersPreviewResult,
   BotWsRpcGroup,
 } from "./botRpc.ts";
 import {
@@ -32,20 +35,23 @@ const decodeCredentials = Schema.decodeSync(BotConnectorCredentials);
 const decodePlatform = Schema.decodeSync(BotConnectorPlatform);
 const decodeTelegramSetupInput = Schema.decodeSync(BotConnectorsTelegramSetupInput);
 const decodeTelegramSetupResult = Schema.decodeSync(BotConnectorsTelegramSetupResult);
+const decodeOffersGetResult = Schema.decodeSync(BotOffersGetResult);
+const decodeOffersPreviewResult = Schema.decodeSync(BotOffersPreviewResult);
+const decodeOffersConfirmResult = Schema.decodeSync(BotOffersConfirmResult);
 
 describe("Bot WebSocket RPC contracts", () => {
-  it("registers every BOT_WS_METHODS key in WS_METHODS and exposes all 94 methods on the group", () => {
+  it("registers every BOT_WS_METHODS key in WS_METHODS and exposes all 98 methods on the group", () => {
     const keys = Object.keys(BOT_WS_METHODS) as Array<keyof typeof BOT_WS_METHODS>;
     const wsMethods: Readonly<Record<string, string>> = WS_METHODS;
 
-    expect(keys).toHaveLength(94);
+    expect(keys).toHaveLength(98);
     for (const key of keys) {
       expect(wsMethods[key]).toBe(BOT_WS_METHODS[key]);
     }
 
     const requestTags = [...BotWsRpcGroup.requests.keys()];
-    expect(requestTags).toHaveLength(94);
-    expect(new Set(requestTags).size).toBe(94);
+    expect(requestTags).toHaveLength(98);
+    expect(new Set(requestTags).size).toBe(98);
     expect(requestTags.toSorted()).toEqual(Object.values(BOT_WS_METHODS).toSorted());
   });
 
@@ -188,6 +194,104 @@ describe("Bot WebSocket RPC contracts", () => {
     expect(decodeTelegramSetupResult({ status: "auth_error", error: "unauthorized" }).status).toBe(
       "auth_error",
     );
+  });
+
+  it("decodes the Bot offer wire views and input bounds", () => {
+    expect(BOT_WS_METHODS.botOffersGet).toBe("bots.offers.get");
+    expect(BOT_WS_METHODS.botOffersPreview).toBe("bots.offers.preview");
+    expect(BOT_WS_METHODS.botOffersConfirm).toBe("bots.offers.confirm");
+    expect(BOT_WS_METHODS.botOffersDismiss).toBe("bots.offers.dismiss");
+
+    const offer = decodeOffersGetResult({
+      offer: {
+        offerId: "bot-offer:1",
+        proposer: {
+          botId: "bot-1",
+          botName: "Planner",
+          chatId: "chat-1",
+          threadId: "thread-1",
+        },
+        state: "open",
+        proposal: { name: "Release Bot", purpose: "Watch releases.", templateId: null },
+        destination: { environmentId: "env-1", label: "Mac" },
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        createdBotId: null,
+        createdBotExists: false,
+        resolvedAt: null,
+      },
+    });
+    expect(offer.offer.state).toBe("open");
+
+    const preview = decodeOffersPreviewResult({
+      preview: {
+        offerId: "bot-offer:1",
+        state: "open",
+        proposal: { name: "Release Bot", purpose: "Watch releases.", templateId: "release" },
+        template: {
+          templateId: "release",
+          name: "Release readiness",
+          line: "Checks releases.",
+          firstChat: null,
+          needsSetup: null,
+          skills: [],
+          schedules: [{ when: "Fridays", what: "Release check" }],
+        },
+        destination: { environmentId: "env-1", label: "Mac" },
+        issues: [],
+        previewDigest: "digest-1",
+        canConfirm: true,
+      },
+    });
+    expect(preview.preview.canConfirm).toBe(true);
+
+    const confirmed = decodeOffersConfirmResult({
+      offer: offer.offer,
+      outcome: "replayed",
+      bot: null,
+      homeChat: null,
+    });
+    expect(confirmed.outcome).toBe("replayed");
+  });
+
+  it("decodes group create stable intent, optional initial topic and optional initial thread", () => {
+    const decodeInput = Schema.decodeSync(botRpc.BotGroupsCreateInput);
+    const decodeResult = Schema.decodeSync(botRpc.BotGroupsCreateResult);
+    const input = decodeInput({
+      id: " room-1 ",
+      name: " Release Room ",
+      memberBotIds: [" bot-1 "],
+      initialTopicTitle: " General ",
+    });
+    expect(input).toEqual({
+      id: "room-1",
+      name: "Release Room",
+      memberBotIds: ["bot-1"],
+      initialTopicTitle: "General",
+    });
+    const legacyInput = decodeInput({ name: "Legacy Room" });
+    expect(legacyInput.id).toBeUndefined();
+    expect(legacyInput.initialTopicTitle).toBeUndefined();
+    expect(() => decodeInput({ name: "Room", initialTopicTitle: "   " })).toThrow();
+
+    const T0 = "2026-01-01T00:00:00.000Z";
+    const group = {
+      id: "room-1",
+      name: "Release Room",
+      replyMode: { kind: "mentions" as const },
+      scope: "group_room" as const,
+      createdAt: T0,
+      updatedAt: T0,
+    };
+    const thread = {
+      groupId: "room-1",
+      id: "topic-1",
+      title: "General",
+      createdAt: T0,
+      updatedAt: T0,
+    };
+    expect(decodeResult({ group, initialThread: thread }).initialThread).toEqual(thread);
+    expect(decodeResult({ group }).initialThread).toBeUndefined();
   });
 
   it("decodes the bots capability and stays compatible with official servers that omit it", () => {

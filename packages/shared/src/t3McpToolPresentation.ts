@@ -474,6 +474,11 @@ const T3_MCP_TOOL_DEFINITIONS = {
   bot_chat_list: tool(["List", "Listing", "Listed", "bot chats"], "environment-read"),
   bot_chat_open: tool(["Open", "Opening", "Opened", "a bot chat"], "environment-update"),
   bot_chat_reset: tool(["Reset", "Resetting", "Reset", "a bot home chat"], "environment-update"),
+  bot_offer_create: tool(["Propose", "Proposing", "Proposed", "a new bot"], "environment-update"),
+  bot_offer_template_list: tool(
+    ["List", "Listing", "Listed", "bot offer templates"],
+    "environment-read",
+  ),
   bot_item_create: tool(["Create", "Creating", "Created", "a bot item"], "environment-update"),
   bot_item_list: tool(["List", "Listing", "Listed", "bot items"], "environment-read"),
   bot_item_update: tool(["Update", "Updating", "Updated", "a bot item"], "environment-update"),

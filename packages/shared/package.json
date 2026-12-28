@@ -223,6 +223,7 @@
     "./hostRequest": "./src/hostRequest.ts",
     "./turnFoldReplies": "./src/turnFoldReplies.ts",
     "./botQuietResult": "./src/botQuietResult.ts",
+    "./botGroupMentions": "./src/botGroupMentions.ts",
     "./chaosEnv": "./src/chaosEnv.ts",
     "./chaosIdentity": "./src/chaosIdentity.ts",
     "./chaosRelease": "./src/chaosRelease.ts"

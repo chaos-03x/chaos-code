@@ -9,7 +9,16 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
-import { BotId, BotMemoryPath, BotWorkerControlState } from "./botMcp.ts";
+import {
+  BotId,
+  BotMemoryPath,
+  BotOfferId,
+  BotOfferName,
+  BotOfferPurpose,
+  BotOfferState,
+  BotOfferTemplateId,
+  BotWorkerControlState,
+} from "./botMcp.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { OrchestratorMcpClientRequestId } from "./orchestratorMcp.ts";
 
@@ -106,6 +115,10 @@ export const BotUpdateInput = Schema.Struct({
   position: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
   pinned: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
   folderId: Schema.optionalKey(Schema.NullOr(BotFolderId)),
+  /** Omit to keep the saved Bot default; null clears it back to the environment default. */
+  botDefaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  /** Omit to keep the saved Worker default; null clears it back to caller inheritance. */
+  workerDefaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   clientRequestId: Schema.optionalKey(BotClientRequestId),
 });
 export type BotUpdateInput = typeof BotUpdateInput.Type;
@@ -331,6 +344,90 @@ export type BotTemplateSummary = typeof BotTemplateSummary.Type;
 
 export const BotConnectorPlatform = Schema.Literals(["telegram", "lark", "slack", "discord"]);
 export type BotConnectorPlatform = typeof BotConnectorPlatform.Type;
+
+export const BotOfferIssueCode = Schema.Literals([
+  "invalid_name",
+  "invalid_purpose",
+  "template_missing",
+  "template_invalid",
+  "name_taken",
+  "destination_unavailable",
+]);
+export type BotOfferIssueCode = typeof BotOfferIssueCode.Type;
+
+export const BotOfferIssue = Schema.Struct({
+  code: BotOfferIssueCode,
+  field: Schema.NullOr(TrimmedNonEmptyString),
+  message: Schema.String,
+});
+export type BotOfferIssue = typeof BotOfferIssue.Type;
+
+export const BotOfferProposalView = Schema.Struct({
+  name: BotOfferName,
+  purpose: BotOfferPurpose,
+  templateId: Schema.NullOr(BotOfferTemplateId),
+});
+export type BotOfferProposalView = typeof BotOfferProposalView.Type;
+
+export const BotOfferTemplateView = Schema.Struct({
+  templateId: BotOfferTemplateId,
+  name: TrimmedNonEmptyString,
+  line: Schema.String,
+  firstChat: Schema.NullOr(Schema.String),
+  needsSetup: Schema.NullOr(Schema.String),
+  skills: Schema.Array(TrimmedNonEmptyString),
+  schedules: Schema.Array(
+    Schema.Struct({
+      when: Schema.String,
+      what: Schema.String,
+    }),
+  ),
+});
+export type BotOfferTemplateView = typeof BotOfferTemplateView.Type;
+
+export const BotOfferDestinationView = Schema.Struct({
+  environmentId: EnvironmentId,
+  label: TrimmedNonEmptyString,
+});
+export type BotOfferDestinationView = typeof BotOfferDestinationView.Type;
+
+export const BotOfferView = Schema.Struct({
+  offerId: BotOfferId,
+  proposer: Schema.Struct({
+    botId: BotId,
+    botName: BotOfferName,
+    chatId: TrimmedNonEmptyString,
+    threadId: ThreadId,
+  }),
+  state: BotOfferState,
+  proposal: BotOfferProposalView,
+  destination: BotOfferDestinationView,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+  createdBotId: Schema.NullOr(BotId),
+  createdBotExists: Schema.Boolean,
+  resolvedAt: Schema.NullOr(IsoDateTime),
+});
+export type BotOfferView = typeof BotOfferView.Type;
+
+export const BotOfferPreviewProposalView = Schema.Struct({
+  name: Schema.String,
+  purpose: Schema.String,
+  templateId: Schema.NullOr(BotOfferTemplateId),
+});
+export type BotOfferPreviewProposalView = typeof BotOfferPreviewProposalView.Type;
+
+export const BotOfferPreviewView = Schema.Struct({
+  offerId: BotOfferId,
+  state: BotOfferState,
+  proposal: BotOfferPreviewProposalView,
+  template: Schema.NullOr(BotOfferTemplateView),
+  destination: BotOfferDestinationView,
+  issues: Schema.Array(BotOfferIssue),
+  previewDigest: Schema.NullOr(TrimmedNonEmptyString),
+  canConfirm: Schema.Boolean,
+});
+export type BotOfferPreviewView = typeof BotOfferPreviewView.Type;
 
 export const LarkRegion = Schema.Literals(["feishu", "lark"]);
 export type LarkRegion = typeof LarkRegion.Type;

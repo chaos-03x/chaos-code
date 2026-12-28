@@ -22,19 +22,26 @@ import {
   BotCreateInput,
   BotFolderId,
   BotFolderView,
+  BotOfferPreviewView,
+  BotOfferView,
   BotRpcError,
   BotTemplateSummary,
   BotUpdateInput,
   LarkConnectionMode,
   LarkRegion,
 } from "./bots.ts";
-import { BotId, BotMemoryPath } from "./botMcp.ts";
+import { BotId, BotMemoryPath, BotOfferId } from "./botMcp.ts";
+import { ModelSelection } from "./modelSelection.ts";
 
 /** Wire method names of `BotWsRpcGroup`, in the same `domain.action` shape as `WS_METHODS`. */
 export const BOT_WS_METHODS = {
   botList: "bots.list",
   botGet: "bots.get",
   botCreate: "bots.create",
+  botOffersGet: "bots.offers.get",
+  botOffersPreview: "bots.offers.preview",
+  botOffersConfirm: "bots.offers.confirm",
+  botOffersDismiss: "bots.offers.dismiss",
   botUpdate: "bots.update",
   botDelete: "bots.delete",
   botCopy: "bots.copy",
@@ -161,6 +168,10 @@ const BotRecordView = Schema.Struct({
   position: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
   pinned: Schema.optionalKey(Schema.Boolean),
   folderId: Schema.optionalKey(Schema.NullOr(BotFolderId)),
+  /** Saved Bot default; explicit null selects the environment default. */
+  botDefaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  /** Saved Worker default; explicit null inherits the caller selection. */
+  workerDefaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });
@@ -383,6 +394,54 @@ const BotCreateResult = Schema.Struct({
   skills: Schema.Array(Schema.String),
 });
 
+export const BotOffersGetInput = Schema.Struct({ offerId: BotOfferId });
+export type BotOffersGetInput = typeof BotOffersGetInput.Type;
+
+export const BotOffersGetResult = Schema.Struct({ offer: BotOfferView });
+export type BotOffersGetResult = typeof BotOffersGetResult.Type;
+
+const BotOfferDraftName = Schema.String.check(Schema.isMaxLength(128));
+const BotOfferDraftPurpose = Schema.String.check(Schema.isMaxLength(2000));
+
+export const BotOffersPreviewInput = Schema.Struct({
+  offerId: BotOfferId,
+  name: Schema.optionalKey(BotOfferDraftName),
+  purpose: Schema.optionalKey(BotOfferDraftPurpose),
+});
+export type BotOffersPreviewInput = typeof BotOffersPreviewInput.Type;
+
+export const BotOffersPreviewResult = Schema.Struct({ preview: BotOfferPreviewView });
+export type BotOffersPreviewResult = typeof BotOffersPreviewResult.Type;
+
+export const BotOffersConfirmInput = Schema.Struct({
+  offerId: BotOfferId,
+  expectedPreviewDigest: TrimmedNonEmptyString,
+  name: Schema.optionalKey(BotOfferDraftName),
+  purpose: Schema.optionalKey(BotOfferDraftPurpose),
+  clientRequestId: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type BotOffersConfirmInput = typeof BotOffersConfirmInput.Type;
+
+export const BotOffersConfirmResult = Schema.Struct({
+  offer: BotOfferView,
+  outcome: Schema.Literals(["created", "replayed"]),
+  bot: Schema.NullOr(BotRecordView),
+  homeChat: Schema.NullOr(BotChatView),
+});
+export type BotOffersConfirmResult = typeof BotOffersConfirmResult.Type;
+
+export const BotOffersDismissInput = Schema.Struct({
+  offerId: BotOfferId,
+  clientRequestId: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type BotOffersDismissInput = typeof BotOffersDismissInput.Type;
+
+export const BotOffersDismissResult = Schema.Struct({
+  offer: BotOfferView,
+  outcome: Schema.Literals(["dismissed", "already_dismissed", "already_created"]),
+});
+export type BotOffersDismissResult = typeof BotOffersDismissResult.Type;
+
 const BotCopyInput = Schema.Struct({
   sourceBotId: BotId,
   name: TrimmedNonEmptyString,
@@ -530,7 +589,31 @@ const WsBotCreateRpc = Rpc.make(BOT_WS_METHODS.botCreate, {
   error: BotRpcFailure,
 });
 
-const WsBotUpdateRpc = Rpc.make(BOT_WS_METHODS.botUpdate, {
+const WsBotOffersGetRpc = Rpc.make(BOT_WS_METHODS.botOffersGet, {
+  payload: BotOffersGetInput,
+  success: BotOffersGetResult,
+  error: BotRpcFailure,
+});
+
+const WsBotOffersPreviewRpc = Rpc.make(BOT_WS_METHODS.botOffersPreview, {
+  payload: BotOffersPreviewInput,
+  success: BotOffersPreviewResult,
+  error: BotRpcFailure,
+});
+
+const WsBotOffersConfirmRpc = Rpc.make(BOT_WS_METHODS.botOffersConfirm, {
+  payload: BotOffersConfirmInput,
+  success: BotOffersConfirmResult,
+  error: BotRpcFailure,
+});
+
+const WsBotOffersDismissRpc = Rpc.make(BOT_WS_METHODS.botOffersDismiss, {
+  payload: BotOffersDismissInput,
+  success: BotOffersDismissResult,
+  error: BotRpcFailure,
+});
+
+export const WsBotUpdateRpc = Rpc.make(BOT_WS_METHODS.botUpdate, {
   payload: BotUpdateInput,
   success: Schema.Struct({ bot: BotRecordView }),
   error: BotRpcFailure,
@@ -1781,13 +1864,25 @@ export const BotGroupMemberInput = Schema.Struct({
 });
 export type BotGroupMemberInput = typeof BotGroupMemberInput.Type;
 
-const BotGroupsCreateInput = Schema.Struct({
+export const BotGroupsCreateInput = Schema.Struct({
+  /** Stable creation intent id; a retry with the same id returns the first room and topic. */
+  id: Schema.optionalKey(TrimmedNonEmptyString),
   name: TrimmedNonEmptyString,
   memberBotIds: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
   members: Schema.optionalKey(Schema.Array(BotGroupMemberInput)),
   description: Schema.optionalKey(Schema.NullOr(Schema.String)),
   maxBotHopDepth: Schema.optionalKey(NonNegativeInt),
+  /** Optional initial topic inserted atomically with the room. */
+  initialTopicTitle: Schema.optionalKey(TrimmedNonEmptyString),
 });
+export type BotGroupsCreateInput = typeof BotGroupsCreateInput.Type;
+
+export const BotGroupsCreateResult = Schema.Struct({
+  group: BotGroupView,
+  /** Present only when the create request asked for an initial topic. */
+  initialThread: Schema.optionalKey(BotGroupThreadView),
+});
+export type BotGroupsCreateResult = typeof BotGroupsCreateResult.Type;
 
 export const BotGroupsMembersListInput = Schema.Struct({
   groupId: TrimmedNonEmptyString,
@@ -2224,7 +2319,7 @@ const WsBotGroupsListRpc = Rpc.make(BOT_WS_METHODS.botGroupsList, {
 
 const WsBotGroupsCreateRpc = Rpc.make(BOT_WS_METHODS.botGroupsCreate, {
   payload: BotGroupsCreateInput,
-  success: Schema.Struct({ group: BotGroupView }),
+  success: BotGroupsCreateResult,
   error: BotRpcFailure,
 });
 
@@ -2358,6 +2453,10 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotListRpc,
   WsBotGetRpc,
   WsBotCreateRpc,
+  WsBotOffersGetRpc,
+  WsBotOffersPreviewRpc,
+  WsBotOffersConfirmRpc,
+  WsBotOffersDismissRpc,
   WsBotUpdateRpc,
   WsBotDeleteRpc,
   WsBotCopyRpc,
