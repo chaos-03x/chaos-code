@@ -1,4 +1,10 @@
-import { botGroupDrafts } from "@t3tools/client-runtime/bots";
+import {
+  botGroupDrafts,
+  botGroupMemberDisplay,
+  botGroupMemberMentionKey,
+  botGroupMemberMentionLabel,
+  resolveBotGroupMachineLabel,
+} from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react";
 import {
   ChevronDownIcon,
@@ -24,7 +30,6 @@ import { BotMascot } from "../BotMascot";
 import { useBotsSelector, useBotsStore, type BotsControllerState } from "../useBotsController";
 
 type GroupMember = BotsControllerState["groupMembers"][number];
-type GroupSummary = BotsControllerState["shell"]["bots"][number];
 
 function groupReplyModeLabel(
   gt: ReturnType<typeof useGT>,
@@ -113,17 +118,27 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
     selectedGroupId !== null && controller.groupMembersGroupId === selectedGroupId
       ? controller.groupMembers
       : (selectedGroup?.members ?? []);
-  const mentionKeyFor = (member: GroupMember) =>
-    member.mentionKey.startsWith("@") ? member.mentionKey : `@${member.handle}`;
-  const machineLabel = (machineId: string | null | undefined) => {
-    if (machineId === null || machineId === undefined || machineId.length === 0)
-      return gt`Unknown machine`;
-    return machines.find((entry) => String(entry.environmentId) === machineId)?.label ?? machineId;
-  };
-  const botForMember = (member: GroupMember): GroupSummary | null => {
-    const bot = controller.shell.bots.find((entry) => String(entry.id) === String(member.botId));
-    return bot ?? null;
-  };
+  const currentEnvironmentId =
+    controller.environmentId === null ? null : String(controller.environmentId);
+  const mentionKeyFor = (member: GroupMember) => botGroupMemberMentionKey(member);
+  const machineLabel = (machineId: string | null | undefined) =>
+    resolveBotGroupMachineLabel({
+      machineId,
+      machines,
+      currentEnvironmentId,
+      fallbackLabel: gt`Unknown machine`,
+      localLabel: gt`This machine`,
+    });
+  const displayForMember = (member: GroupMember) =>
+    botGroupMemberDisplay({
+      member,
+      bots: controller.shell.bots,
+      machines,
+      currentEnvironmentId,
+      fallbackBotLabel: gt`Bot`,
+      fallbackMachineLabel: gt`Unknown machine`,
+      localMachineLabel: gt`This machine`,
+    });
   const memberForBotId = (botId: string | null | undefined) =>
     botId === null || botId === undefined
       ? undefined
@@ -401,11 +416,12 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
             </span>
             <div className="flex items-center">
               {members.map((member, index) => {
-                const bot = botForMember(member);
+                const display = displayForMember(member);
+                const bot = display.bot;
                 return (
                   <span
                     key={`${member.botId}:${member.machineId}`}
-                    aria-label={`${member.handle} · ${machineLabel(member.machineId)}`}
+                    aria-label={`${display.displayName} · ${display.machineLabel}`}
                     className={cn(
                       "relative flex size-8 items-center justify-center rounded-full border-2 border-card bg-muted",
                       index > 0 && "-ml-2",
@@ -413,7 +429,7 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
                   >
                     <BotMascot
                       botId={String(member.botId)}
-                      name={bot?.name ?? member.handle}
+                      name={display.displayName}
                       mascot={bot?.mascot ?? null}
                       status={bot?.status ?? "active"}
                       size={28}
@@ -446,7 +462,8 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
               ) : (
                 <ul className="flex flex-col gap-1.5">
                   {members.map((member) => {
-                    const bot = botForMember(member);
+                    const display = displayForMember(member);
+                    const bot = display.bot;
                     const removing = busy === `member-remove:${member.botId}:${member.machineId}`;
                     return (
                       <li
@@ -456,13 +473,15 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
                       >
                         <BotMascot
                           botId={String(member.botId)}
-                          name={bot?.name ?? member.handle}
+                          name={display.displayName}
                           mascot={bot?.mascot ?? null}
                           size={24}
                         />
-                        <span className="min-w-0 flex-1 truncate font-medium">{member.handle}</span>
+                        <span className="min-w-0 flex-1 truncate font-medium">
+                          {display.displayName}
+                        </span>
                         <Badge size="sm" variant="outline">
-                          {machineLabel(member.machineId)}
+                          {display.machineLabel}
                         </Badge>
                         <span className="text-muted-foreground font-mono text-2xs">
                           {mentionKeyFor(member)}
@@ -471,7 +490,7 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
                           size="icon-micro"
                           variant="ghost-destructive"
                           disabled={busy !== null}
-                          aria-label={gt`Remove ${{ name: member.handle }}`}
+                          aria-label={gt`Remove ${{ name: display.displayName }}`}
                           data-testid={`bot-group-member-remove-${member.botId}`}
                           onClick={() => void removeMember(member)}
                         >
@@ -622,12 +641,15 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
                       message.senderBotId === null
                         ? undefined
                         : memberForBotId(message.senderBotId);
+                    const memberDisplay = member === undefined ? null : displayForMember(member);
                     const bot =
-                      message.senderBotId === null
+                      memberDisplay?.bot ??
+                      (member !== undefined || message.senderBotId === null
                         ? null
                         : (controller.shell.bots.find(
                             (entry) => String(entry.id) === String(message.senderBotId),
-                          ) ?? null);
+                          ) ?? null));
+                    const senderLabel = memberDisplay?.displayName ?? bot?.name ?? gt`Bot`;
                     return (
                       <li
                         key={message.id}
@@ -641,7 +663,7 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
                         ) : (
                           <BotMascot
                             botId={message.senderBotId ?? member?.botId ?? "bot"}
-                            name={bot?.name ?? member?.handle ?? gt`Bot`}
+                            name={senderLabel}
                             mascot={bot?.mascot ?? null}
                             status={bot?.status ?? "active"}
                             size={28}
@@ -649,12 +671,10 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
                         )}
                         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                           <span className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
-                            {message.senderKind === "user"
-                              ? gt`You`
-                              : (member?.handle ?? bot?.name ?? gt`Bot`)}
-                            {message.senderKind === "bot" && member !== undefined ? (
+                            {message.senderKind === "user" ? gt`You` : senderLabel}
+                            {message.senderKind === "bot" && memberDisplay !== null ? (
                               <Badge size="sm" variant="outline">
-                                {machineLabel(member.machineId)}
+                                {memberDisplay.machineLabel}
                               </Badge>
                             ) : null}
                           </span>
@@ -669,16 +689,20 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
               </ul>
               {members.length === 0 ? null : (
                 <div className="flex flex-wrap gap-1">
-                  {members.map((member) => (
-                    <Button
-                      key={`${member.botId}:${member.machineId}:mention`}
-                      size="micro"
-                      variant="outline"
-                      onClick={() => appendMention(member)}
-                    >
-                      {mentionKeyFor(member)}
-                    </Button>
-                  ))}
+                  {members.map((member) => {
+                    const display = displayForMember(member);
+                    return (
+                      <Button
+                        key={`${member.botId}:${member.machineId}:mention`}
+                        size="micro"
+                        variant="outline"
+                        title={mentionKeyFor(member)}
+                        onClick={() => appendMention(member)}
+                      >
+                        {botGroupMemberMentionLabel(display, member)}
+                      </Button>
+                    );
+                  })}
                 </div>
               )}
               <Textarea

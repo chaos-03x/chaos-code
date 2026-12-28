@@ -53,5 +53,11 @@ describe("resolveT3McpSummaryAction", () => {
       "schedule-update",
     );
     expect(resolveT3McpSummaryAction("delegate_task", { task: "x" })).toBe("delegate");
+    expect(resolveT3McpSummaryAction("mcp__t3-code__bot_room_list", {})).toBe("environment-read");
+    expect(resolveT3McpSummaryAction("bot_room_read", {})).toBe("environment-read");
+    expect(resolveT3McpSummaryAction("bot_room_post", {})).toBe("environment-update");
+    expect(resolveT3McpToolPresentation("bot_room_post")?.displayName).toBe(
+      "Post to a bot room topic",
+    );
   });
 });

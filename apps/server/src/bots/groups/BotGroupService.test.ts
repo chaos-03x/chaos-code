@@ -2076,4 +2076,423 @@ describe("BotGroupService", () => {
       ),
     ),
   );
+
+  it.effect(
+    "lists only active member rooms for the exact bot and machine, including empty rooms",
+    () =>
+      withTempDir((stateDir) =>
+        withBotGroups(
+          stateDir,
+          Effect.gen(function* () {
+            const service = yield* BotGroups.BotGroupService;
+            yield* service.createGroup({
+              id: "empty-room",
+              name: "Empty room",
+              members: [
+                { botId: "bot-a", handle: "Alice" },
+                { botId: "bot-b", machineId: "mac-mini", handle: "Bob" },
+              ],
+            });
+            yield* service.createGroup({
+              id: "topic-room",
+              name: "Topic room",
+              members: [{ botId: "bot-a", handle: "Alice" }],
+            });
+            for (let index = 1; index <= 4; index += 1) {
+              yield* service.addMember({
+                groupId: "topic-room",
+                botId: `bot-extra-${index}`,
+                handle: `Extra ${index}`,
+              });
+            }
+            for (let index = 1; index <= 3; index += 1) {
+              yield* service.newThread({
+                groupId: "topic-room",
+                id: `topic-${index}`,
+                title: `Topic ${index}`,
+              });
+            }
+            yield* service.createGroup({
+              id: "other-room",
+              name: "Other room",
+              members: [{ botId: "bot-other", handle: "Other" }],
+            });
+            yield* service.createGroup({
+              id: "removed-room",
+              name: "Removed room",
+              members: [{ botId: "bot-a", handle: "Alice" }],
+            });
+            yield* service.removeMember({
+              groupId: "removed-room",
+              botId: "bot-a",
+              machineId: "local",
+            });
+            yield* service.createGroup({
+              id: "collision",
+              name: "Collision room",
+              members: [
+                { botId: "bot-shared", machineId: "machine-a", handle: "alpha" },
+                { botId: "bot-shared", machineId: "machine-b", handle: "beta" },
+              ],
+            });
+
+            const listed = yield* service.listMemberRooms({
+              botId: "bot-a",
+              environmentId: "local",
+              hostMachineId: "host-1",
+            });
+            assert.deepEqual(listed.rooms.map((room) => room.group.id).toSorted(), [
+              "empty-room",
+              "topic-room",
+            ]);
+            const empty = listed.rooms.find((room) => room.group.id === "empty-room");
+            assert.deepEqual(empty?.topics, []);
+            assert.isFalse(empty?.topicsTruncated);
+            assert.equal(empty?.self.handle, "Alice");
+            assert.isTrue(empty?.self.available);
+            const bob = empty?.members.find((member) => member.botId === "bot-b");
+            assert.isFalse(bob?.available);
+
+            const bounded = yield* service.listMemberRooms({
+              botId: "bot-a",
+              environmentId: "local",
+              hostMachineId: "host-1",
+              maxTopics: 2,
+              maxMembers: 2,
+            });
+            const topicRoom = bounded.rooms.find((room) => room.group.id === "topic-room");
+            assert.lengthOf(topicRoom?.topics ?? [], 2);
+            assert.isTrue(topicRoom?.topicsTruncated);
+            assert.lengthOf(topicRoom?.members ?? [], 2);
+            assert.isTrue(topicRoom?.membersTruncated);
+
+            const beta = yield* service.listMemberRooms({
+              botId: "bot-shared",
+              environmentId: "machine-b",
+              hostMachineId: "host-1",
+            });
+            assert.lengthOf(beta.rooms, 1);
+            assert.equal(beta.rooms[0]?.self.handle, "beta");
+            assert.equal(beta.rooms[0]?.self.machineId, "machine-b");
+
+            // A moved bot executing away from the room host still resolves its Home seat.
+            const moved = yield* service.listMemberRooms({
+              botId: "bot-a",
+              environmentId: "remote-exec",
+              hostMachineId: "host-1",
+            });
+            assert.deepEqual(moved.rooms.map((room) => room.group.id).toSorted(), [
+              "empty-room",
+              "topic-room",
+            ]);
+            assert.equal(moved.rooms[0]?.self.machineId, "local");
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "reads only an explicit existing member topic and rejects non-members and unknown topics",
+    () =>
+      withTempDir((stateDir) =>
+        withBotGroups(
+          stateDir,
+          Effect.gen(function* () {
+            const service = yield* BotGroups.BotGroupService;
+            yield* service.createGroup({
+              id: "read-room",
+              name: "Read room",
+              members: [
+                { botId: "bot-a", handle: "Alice" },
+                { botId: "bot-b", handle: "Bob" },
+              ],
+            });
+            yield* service.createGroup({
+              id: "private-room",
+              name: "Private room",
+              members: [{ botId: "bot-other", handle: "Other" }],
+            });
+            yield* service.newThread({ groupId: "read-room", id: "t1", title: "Topic one" });
+            yield* service.newThread({ groupId: "read-room", id: "t2", title: "Topic two" });
+            yield* service.newThread({ groupId: "private-room", id: "secret", title: "Secret" });
+            for (const [index, text] of ["one", "two", "three"].entries()) {
+              yield* service.sendMessage({
+                groupId: "read-room",
+                threadId: "t1",
+                senderKind: "user",
+                text,
+                clientRequestId: `t1-${index}`,
+              });
+            }
+            yield* service.sendMessage({
+              groupId: "read-room",
+              threadId: "t2",
+              senderKind: "user",
+              text: "other topic private words",
+              clientRequestId: "t2-0",
+            });
+            yield* service.sendMessage({
+              groupId: "private-room",
+              threadId: "secret",
+              senderKind: "user",
+              text: "unrelated tenant secret",
+              clientRequestId: "secret-0",
+            });
+
+            const newest = yield* service.readMemberRoom({
+              botId: "bot-a",
+              environmentId: "local",
+              hostMachineId: "host-1",
+              groupId: "read-room",
+              threadId: "t1",
+              limit: 2,
+            });
+            assert.deepEqual(
+              newest.messages.map((message) => message.text),
+              ["two", "three"],
+            );
+            assert.isTrue(newest.hasMoreOlder);
+            assert.equal(newest.topic.title, "Topic one");
+            const older = yield* service.readMemberRoom({
+              botId: "bot-a",
+              environmentId: "local",
+              hostMachineId: "host-1",
+              groupId: "read-room",
+              threadId: "t1",
+              limit: 2,
+              beforeSequence: newest.messages[0]?.sequence ?? 0,
+            });
+            assert.deepEqual(
+              older.messages.map((message) => message.text),
+              ["one"],
+            );
+
+            const notMember = yield* service
+              .readMemberRoom({
+                botId: "bot-a",
+                environmentId: "local",
+                hostMachineId: "host-1",
+                groupId: "private-room",
+                threadId: "secret",
+              })
+              .pipe(Effect.flip);
+            assert.equal(notMember._tag, "BotGroupMemberLeftError");
+            const missingTopic = yield* service
+              .readMemberRoom({
+                botId: "bot-a",
+                environmentId: "local",
+                hostMachineId: "host-1",
+                groupId: "read-room",
+                threadId: "missing",
+              })
+              .pipe(Effect.flip);
+            assert.equal(missingTopic._tag, "BotGroupThreadNotFoundError");
+            const missingRoom = yield* service
+              .readMemberRoom({
+                botId: "bot-a",
+                environmentId: "local",
+                hostMachineId: "host-1",
+                groupId: "missing-room",
+                threadId: "t1",
+              })
+              .pipe(Effect.flip);
+            assert.equal(missingRoom._tag, "BotGroupNotFoundError");
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "posts genuine bot messages idempotently with explicit targets, hop budget and no broadcast",
+    () =>
+      withTempDir((stateDir) =>
+        withBotGroups(
+          stateDir,
+          Effect.gen(function* () {
+            const service = yield* BotGroups.BotGroupService;
+            yield* service.createGroup({
+              id: "post-room",
+              name: "Post room",
+              members: [
+                { botId: "bot-a", handle: "Alice" },
+                { botId: "bot-b", handle: "Bob" },
+                { botId: "bot-c", handle: "Carol" },
+              ],
+            });
+            yield* service.newThread({ groupId: "post-room", id: "topic-1", title: "Topic" });
+            yield* service.createGroup({
+              id: "outsider-room",
+              name: "Outsider room",
+              members: [{ botId: "bot-other", handle: "Other" }],
+            });
+            yield* service.newThread({ groupId: "outsider-room", id: "topic-x", title: "X" });
+
+            const posted = yield* service.postMemberRoom({
+              botId: "bot-a",
+              environmentId: "local",
+              hostMachineId: "host-1",
+              groupId: "post-room",
+              threadId: "topic-1",
+              clientRequestId: "post-1",
+              text: "@Bob please check",
+            });
+            assert.isFalse(posted.route.replayed);
+            assert.equal(posted.route.message.senderKind, "bot");
+            assert.equal(posted.route.message.senderBotId, "bot-a");
+            assert.equal(posted.route.message.text, "@Bob please check");
+            assert.deepEqual(posted.route.targets, ["bot-b"]);
+            assert.equal(posted.route.hopDepth, 0);
+            assert.equal(posted.route.nextHopDepth, 1);
+            assert.equal(posted.sender.handle, "Alice");
+            const state = yield* service.getTurnState("post-room", "topic-1");
+            assert.deepEqual(
+              state.turns.map((turn) => [turn.botId, turn.hopDepth, turn.status]),
+              [["bot-b", 1, "active"]],
+            );
+
+            const replay = yield* service.postMemberRoom({
+              botId: "bot-a",
+              environmentId: "local",
+              hostMachineId: "host-1",
+              groupId: "post-room",
+              threadId: "topic-1",
+              clientRequestId: "post-1",
+              text: "@Bob please check",
+            });
+            assert.isTrue(replay.route.replayed);
+            assert.equal(replay.route.message.id, posted.route.message.id);
+            assert.lengthOf(yield* service.listMessages("post-room", "topic-1"), 1);
+            assert.lengthOf((yield* service.getTurnState("post-room", "topic-1")).turns, 1);
+
+            const conflict = yield* service
+              .postMemberRoom({
+                botId: "bot-a",
+                environmentId: "local",
+                hostMachineId: "host-1",
+                groupId: "post-room",
+                threadId: "topic-1",
+                clientRequestId: "post-1",
+                text: "different text",
+              })
+              .pipe(Effect.flip);
+            assert.equal(conflict._tag, "BotGroupClientRequestConflictError");
+
+            const broadcast = yield* service.postMemberRoom({
+              botId: "bot-a",
+              environmentId: "local",
+              hostMachineId: "host-1",
+              groupId: "post-room",
+              threadId: "topic-1",
+              clientRequestId: "post-2",
+              text: "@everyone hello",
+            });
+            assert.deepEqual(broadcast.route.targets, []);
+            assert.isFalse(broadcast.route.message.mentionedAll);
+            assert.isFalse(broadcast.route.loopStopped);
+            assert.lengthOf((yield* service.getTurnState("post-room", "topic-1")).turns, 1);
+
+            const capped = yield* service.postMemberRoom({
+              botId: "bot-a",
+              environmentId: "local",
+              hostMachineId: "host-1",
+              groupId: "post-room",
+              threadId: "topic-1",
+              clientRequestId: "post-3",
+              text: "@Carol at the cap",
+              hopDepth: BotGroups.DEFAULT_MAX_BOT_HOP_DEPTH,
+            });
+            assert.deepEqual(capped.route.targets, []);
+            assert.isTrue(capped.route.loopStopped);
+            assert.lengthOf((yield* service.getTurnState("post-room", "topic-1")).turns, 1);
+
+            const outsider = yield* service
+              .postMemberRoom({
+                botId: "bot-a",
+                environmentId: "local",
+                hostMachineId: "host-1",
+                groupId: "outsider-room",
+                threadId: "topic-x",
+                clientRequestId: "post-outsider",
+                text: "not allowed",
+              })
+              .pipe(Effect.flip);
+            assert.equal(outsider._tag, "BotGroupMemberLeftError");
+
+            const missingTopic = yield* service
+              .postMemberRoom({
+                botId: "bot-a",
+                environmentId: "local",
+                hostMachineId: "host-1",
+                groupId: "post-room",
+                threadId: "missing-topic",
+                clientRequestId: "post-missing-topic",
+                text: "no implicit topic",
+              })
+              .pipe(Effect.flip);
+            assert.equal(missingTopic._tag, "BotGroupThreadNotFoundError");
+            assert.isFalse(
+              (yield* service.listThreads("post-room")).some(
+                (thread) => thread.id === "missing-topic",
+              ),
+            );
+            assert.lengthOf(yield* service.listMessages("post-room", "topic-1"), 3);
+          }),
+        ),
+      ),
+  );
+
+  it.effect("removeMember marks mapped member chats inactive and re-add marks them active", () =>
+    withTempDir((stateDir) =>
+      withFullSchemaBotGroups(
+        stateDir,
+        Effect.gen(function* () {
+          const service = yield* BotGroups.BotGroupService;
+          const database = yield* BotPersistence.BotDatabase;
+          yield* service.createGroup({
+            id: "member-chat-room",
+            name: "Member chat room",
+            members: [{ botId: "bot-a", handle: "Alice" }],
+          });
+          yield* runSql(
+            "INSERT INTO bots (bot_id, name, created_at, updated_at) VALUES ('bot-a', 'Alice', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+          );
+          yield* runSql(
+            "INSERT INTO chats (chat_id, bot_id, kind, title, status, metadata_json, created_epoch, created_at, updated_at) VALUES ('chat-member-a', 'bot-a', 'group', 'Room', 'open', '{\"kind\":\"group\",\"memberActive\":true}', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+          );
+          yield* runSql(
+            "INSERT INTO bot_group_member_chats (group_id, group_thread_id, machine_id, bot_id, chat_id, created_at, updated_at) VALUES ('member-chat-room', 'topic', 'local', 'bot-a', 'chat-member-a', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+          );
+          yield* service.removeMember({
+            groupId: "member-chat-room",
+            botId: "bot-a",
+            machineId: "local",
+          });
+          const inactive = yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql<{ readonly metadata_json: string }>`
+                SELECT metadata_json FROM chats WHERE chat_id = 'chat-member-a'
+              `,
+            ),
+          );
+          assert.isFalse(JSON.parse(inactive[0]?.metadata_json ?? "{}").memberActive);
+          yield* service.addMember({
+            groupId: "member-chat-room",
+            botId: "bot-a",
+            machineId: "local",
+            handle: "Alice",
+          });
+          const active = yield* database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql<{ readonly metadata_json: string }>`
+                SELECT metadata_json FROM chats WHERE chat_id = 'chat-member-a'
+              `,
+            ),
+          );
+          assert.isTrue(JSON.parse(active[0]?.metadata_json ?? "{}").memberActive);
+        }),
+      ),
+    ),
+  );
 });

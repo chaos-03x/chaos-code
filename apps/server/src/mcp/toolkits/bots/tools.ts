@@ -29,6 +29,12 @@ import {
   BotMemoryUndoResult,
   BotMemoryWriteInput,
   BotMemoryWriteResult,
+  BotRoomListInput,
+  BotRoomListResult,
+  BotRoomPostInput,
+  BotRoomPostResult,
+  BotRoomReadInput,
+  BotRoomReadResult,
   BotWaitResolveInput,
   BotWaitResolveResult,
   BotWaitUpsertInput,
@@ -299,6 +305,42 @@ const BotWorkerReportTool = Tool.make("bot_worker_report", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
 
+const BotRoomListTool = Tool.make("bot_room_list", {
+  ...shared,
+  description:
+    "List bot rooms from the bot's Home room store where the exact bound bot and machine have an active membership. Includes rooms with zero topics, returns bounded active topics and member names, and marks remote member hosts it cannot resolve unavailable. Membership is never inferred from chat lists or Chaos threads.",
+  parameters: BotRoomListInput,
+  success: BotRoomListResult,
+})
+  .annotate(Tool.Title, "List bot rooms")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const BotRoomReadTool = Tool.make("bot_room_read", {
+  ...shared,
+  description:
+    "Read bounded recent history of one explicit existing room topic for the bound bot and machine. Requires active room membership; returns only messages in that room topic, never unrelated private chats or transcripts, and never creates a topic.",
+  parameters: BotRoomReadInput,
+  success: BotRoomReadResult,
+})
+  .annotate(Tool.Title, "Read a bot room topic")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const BotRoomPostTool = Tool.make("bot_room_post", {
+  ...shared,
+  description:
+    "Post an explicit message as the bound bot into an explicit existing room topic. Allowed only during an owner-directed private Home run, never from group room turns, workers, automations or proactive runs. Uses the bound bot identity, stable `clientRequestId` replay, explicit @Handle targets (never @everyone broadcast) and the current hop budget; never creates topics. When woken in a room topic, reply normally in the final message instead of calling this tool for that topic.",
+  parameters: BotRoomPostInput,
+  success: BotRoomPostResult,
+})
+  .annotate(Tool.Title, "Post to a bot room topic")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
 const BotSuggestTool = Tool.make("bot_suggest", {
   ...shared,
   description:
@@ -332,5 +374,8 @@ export const BotToolkit = Toolkit.make(
   BotWorkerDispatchTool,
   BotWorkerListTool,
   BotWorkerReportTool,
+  BotRoomListTool,
+  BotRoomReadTool,
+  BotRoomPostTool,
   BotSuggestTool,
 );

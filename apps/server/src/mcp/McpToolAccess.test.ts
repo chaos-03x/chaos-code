@@ -758,9 +758,11 @@ it.effect("refuses to build a thread-bound tool that outside clients would be of
 it.effect("a bot session policy refuses a tool before its handler runs", () =>
   Effect.gen(function* () {
     const calls: Array<{
+      readonly environmentId: string | undefined;
       readonly threadId: string | undefined;
       readonly providerSessionId: string | undefined;
       readonly toolName: string;
+      readonly toolInput: unknown;
     }> = [];
     let runs = 0;
     const session = { allowed: false };
@@ -784,12 +786,15 @@ it.effect("a bot session policy refuses a tool before its handler runs", () =>
                 checkMcpToolCall: (input) =>
                   Effect.sync(() => {
                     calls.push({
+                      environmentId:
+                        input.environmentId === undefined ? undefined : String(input.environmentId),
                       threadId: input.threadId === undefined ? undefined : String(input.threadId),
                       providerSessionId:
                         input.providerSessionId === undefined
                           ? undefined
                           : String(input.providerSessionId),
                       toolName: input.toolName,
+                      toolInput: input.toolInput,
                     });
                     return session.allowed
                       ? { allowed: true }
@@ -823,14 +828,18 @@ it.effect("a bot session policy refuses a tool before its handler runs", () =>
     expect(runs).toBe(1);
     expect(calls).toEqual([
       {
+        environmentId: String(fullAccess.environmentId),
         threadId: String(fullAccessThreadId),
         providerSessionId: `provider:${fullAccessThreadId}`,
         toolName: "writes",
+        toolInput: {},
       },
       {
+        environmentId: String(fullAccess.environmentId),
         threadId: String(fullAccessThreadId),
         providerSessionId: `provider:${fullAccessThreadId}`,
         toolName: "writes",
+        toolInput: {},
       },
     ]);
   }).pipe(Effect.provide(layerThreadShells)),

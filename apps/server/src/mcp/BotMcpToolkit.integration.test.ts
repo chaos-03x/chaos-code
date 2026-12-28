@@ -119,7 +119,41 @@ interface LayerHarnessOptions {
   readonly launchControl?: { failNext: boolean } | undefined;
   readonly includeNativePrWatch?: boolean | undefined;
   readonly nativePrWatchRejects?: string | undefined;
+  readonly threadProjections?: Readonly<
+    Record<
+      string,
+      {
+        readonly runs: ReadonlyArray<Record<string, unknown>>;
+        readonly messages: ReadonlyArray<Record<string, unknown>>;
+      }
+    >
+  >;
 }
+
+const layerProjectionThreads = (
+  projections: NonNullable<LayerHarnessOptions["threadProjections"]>,
+) =>
+  Layer.effect(
+    ThreadManagementService.ThreadManagementService,
+    Effect.gen(function* () {
+      const base = yield* ThreadManagementService.ThreadManagementService;
+      return ThreadManagementService.ThreadManagementService.of({
+        ...base,
+        getThreadProjection: (threadId) => {
+          const projection = projections[String(threadId)];
+          return projection === undefined
+            ? base.getThreadProjection(threadId)
+            : Effect.succeed({
+                ...McpToolAccessTestkit.idleThreadProjection(
+                  McpToolAccessTestkit.liveThreadShell(threadId),
+                ),
+                runs: projection.runs,
+                messages: projection.messages,
+              } as never);
+        },
+      });
+    }),
+  ).pipe(Layer.provide(McpToolAccessTestkit.liveThreadsLayer));
 
 const mcpTestProvider = Schema.decodeSync(ServerProvider)({
   instanceId: providerInstanceId,
@@ -436,6 +470,10 @@ const layerHarness = (
                   ),
           }),
         );
+  const threadLayer =
+    options?.threadProjections === undefined
+      ? McpToolAccessTestkit.liveThreadsLayer
+      : layerProjectionThreads(options.threadProjections);
   const baseWithoutConversation = McpHttpServer.layerBotToolkit.pipe(
     // The PR watch bridge is production wiring: upstream PR transitions reach it through
     // makeBotPrWatchEventHookLayer, exactly as server.ts mounts them.
@@ -444,7 +482,7 @@ const layerHarness = (
     Layer.provideMerge(layerHandoff),
     Layer.provideMerge(layerScheduler),
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-    Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+    Layer.provideMerge(threadLayer),
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(PlatformNodeCrypto.layer),
     Layer.provideMerge(layerGitAndProjectSupport),
@@ -460,7 +498,10 @@ const layerHarness = (
  * The production wiring: the bot toolkit sits on the bot runtime, so MCP memory writes and the
  * snapshot store that remote hosts receive share one database.
  */
-const layerRuntimeThreadManagement = (runtimeState: RuntimeHarnessState) =>
+const layerRuntimeThreadManagement = (
+  runtimeState: RuntimeHarnessState,
+  threadProjections?: LayerHarnessOptions["threadProjections"],
+) =>
   Layer.effect(
     ThreadManagementService.ThreadManagementService,
     Effect.gen(function* () {
@@ -482,6 +523,18 @@ const layerRuntimeThreadManagement = (runtimeState: RuntimeHarnessState) =>
                   },
             ),
           ),
+        getThreadProjection: (threadId) => {
+          const projection = threadProjections?.[String(threadId)];
+          return projection === undefined
+            ? base.getThreadProjection(threadId)
+            : Effect.succeed({
+                ...McpToolAccessTestkit.idleThreadProjection(
+                  McpToolAccessTestkit.liveThreadShell(threadId),
+                ),
+                runs: projection.runs,
+                messages: projection.messages,
+              } as never);
+        },
         sendToThread: (input) =>
           Effect.gen(function* () {
             const before = runtimeState.beforeSendToThread;
@@ -798,6 +851,122 @@ const seedWorkerDispatchContext = (botId: string, key = "worker") =>
   });
 
 const seededAt = "2026-01-01T00:00:00.000Z";
+
+const seedChatRow = (input: {
+  readonly botId: string;
+  readonly chatId: string;
+  readonly kind: string;
+  readonly status?: string;
+  readonly title?: string;
+  readonly metadataJson?: string;
+}) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql`
+          INSERT INTO chats (
+            chat_id, bot_id, kind, title, status, metadata_json, created_epoch,
+            created_at, updated_at
+          ) VALUES (
+            ${input.chatId},
+            ${input.botId},
+            ${input.kind},
+            ${input.title ?? input.kind},
+            ${input.status ?? "open"},
+            ${input.metadataJson ?? "{}"},
+            1,
+            ${seededAt},
+            ${seededAt}
+          )
+        `,
+      ),
+    );
+  });
+
+const seedRoomRows = (input: {
+  readonly groupId: string;
+  readonly name: string;
+  readonly replyModeJson?: string;
+  readonly members: ReadonlyArray<{
+    readonly botId: string;
+    readonly machineId?: string;
+    readonly handle?: string;
+  }>;
+  readonly topics?: ReadonlyArray<{ readonly id: string; readonly title: string }>;
+}) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    yield* db.transaction(
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        Effect.gen(function* () {
+          yield* sql`
+              INSERT INTO bot_groups (
+                group_id, name, reply_mode_json, scope, created_at, updated_at
+              ) VALUES (
+                ${input.groupId},
+                ${input.name},
+                ${input.replyModeJson ?? '{"kind":"mentions"}'},
+                'group_room',
+                ${seededAt},
+                ${seededAt}
+              )
+            `;
+          for (const member of input.members) {
+            const machineId = member.machineId ?? "local";
+            const handle = member.handle ?? member.botId;
+            yield* sql`
+                INSERT INTO bot_group_members (
+                  group_id, machine_id, bot_id, handle, session_id, active, joined_at, left_at
+                ) VALUES (
+                  ${input.groupId}, ${machineId}, ${member.botId}, ${handle},
+                  NULL, 1, ${seededAt}, NULL
+                )
+              `;
+          }
+          for (const topic of input.topics ?? []) {
+            yield* sql`
+                INSERT INTO bot_group_threads (
+                  group_id, thread_id, title, created_at, updated_at
+                ) VALUES (
+                  ${input.groupId}, ${topic.id}, ${topic.title}, ${seededAt}, ${seededAt}
+                )
+              `;
+          }
+        }),
+      ),
+    );
+  });
+
+const seedRoomMessage = (input: {
+  readonly messageId: string;
+  readonly groupId: string;
+  readonly threadId: string;
+  readonly sequence: number;
+  readonly senderKind: "user" | "bot";
+  readonly senderBotId?: string | null;
+  readonly text: string;
+  readonly clientRequestId: string;
+}) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql`
+          INSERT INTO bot_group_messages (
+            message_id, group_id, thread_id, sequence, sender_kind, sender_bot_id,
+            text, client_request_id, created_at
+          ) VALUES (
+            ${input.messageId}, ${input.groupId}, ${input.threadId}, ${input.sequence},
+            ${input.senderKind}, ${input.senderBotId ?? null}, ${input.text},
+            ${input.clientRequestId}, ${seededAt}
+          )
+        `,
+      ),
+    );
+  });
 
 const seedBot = (botId: string, activeEpoch = 1) =>
   Effect.gen(function* () {
@@ -1287,10 +1456,11 @@ const remoteBaseLayer = (
   runtimeState: RuntimeHarnessState,
   peerLinks: PeerLinks.PeerLinks["Service"],
   allowedPeerEnvironments: ReadonlySet<string>,
+  threadProjections?: LayerHarnessOptions["threadProjections"],
 ) =>
   BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false }).pipe(
     Layer.provideMerge(layerConversationTestSupport({}, runtimeState, machineId)),
-    Layer.provideMerge(layerRuntimeThreadManagement(runtimeState)),
+    Layer.provideMerge(layerRuntimeThreadManagement(runtimeState, threadProjections)),
     Layer.provideMerge(
       CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
     ),
@@ -1334,10 +1504,18 @@ const buildRemoteMachine = (
   runtimeState: RuntimeHarnessState,
   peerLinks: PeerLinks.PeerLinks["Service"],
   allowedPeerEnvironments: ReadonlySet<string>,
+  threadProjections?: LayerHarnessOptions["threadProjections"],
 ) =>
   Effect.gen(function* () {
     const baseContext = yield* Layer.build(
-      remoteBaseLayer(stateDir, machineId, runtimeState, peerLinks, allowedPeerEnvironments),
+      remoteBaseLayer(
+        stateDir,
+        machineId,
+        runtimeState,
+        peerLinks,
+        allowedPeerEnvironments,
+        threadProjections,
+      ),
     );
     const toolkitContext = yield* Layer.build(
       McpHttpServer.layerBotToolkit.pipe(
@@ -1385,7 +1563,10 @@ const withRemoteBotMachines = <A, E>(
       Parameters<PullRequestWatchService.PullRequestWatchService["Service"]["setWatching"]>[0]
     >;
   }) => Effect.Effect<A, E>,
-  options?: { readonly bPeerLinks?: PeerLinks.PeerLinks["Service"] | undefined },
+  options?: {
+    readonly bPeerLinks?: PeerLinks.PeerLinks["Service"] | undefined;
+    readonly threadProjections?: LayerHarnessOptions["threadProjections"] | undefined;
+  },
 ): Effect.Effect<A, E | PlatformError.PlatformError> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -1482,6 +1663,7 @@ const withRemoteBotMachines = <A, E>(
       bState,
       options?.bPeerLinks ?? defaultBPeerLinks,
       new Set([String(REMOTE_PEER_ENVIRONMENT_ID), String(REMOTE_MACHINE_H)]),
+      options?.threadProjections,
     );
     const bWeb = HttpRouter.toWebHandler(
       BotSwitchPeerHttp.layer.pipe(Layer.provideMerge(Layer.succeedContext(b.baseContext))),
@@ -2778,6 +2960,12 @@ it.effect(
               payload: { prompt: "Nope" },
             },
           ],
+          ["bot_room_list", {}],
+          ["bot_room_read", { groupId: "room", threadId: "topic" }],
+          [
+            "bot_room_post",
+            { clientRequestId: "work-room", groupId: "room", threadId: "topic", text: "Nope" },
+          ],
         ] as const;
         for (const [name, args] of coordinatorOnlyCalls) {
           const denied = yield* callTool(name, args, scope);
@@ -3769,6 +3957,588 @@ it.effect("bot_chat_reset rejects another bot's chat id without launching a thre
       });
     }).pipe(Effect.provide(layerHarness(stateDir))),
   ),
+);
+
+it.effect(
+  "bot_room_list and bot_room_read expose only exact active membership and bound topic history",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        yield* seedBot("bot-1");
+        yield* seedBot("bot-2");
+        yield* seedChatRow({ botId: "bot-1", chatId: "chat-room-home", kind: "home" });
+        yield* bindSession({
+          botId: "bot-1",
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+          bindingId: "chat:chat-room-home:g1",
+        });
+        yield* seedRoomRows({
+          groupId: "empty-room",
+          name: "Empty room",
+          members: [
+            { botId: "bot-1", machineId: "local", handle: "Alice" },
+            { botId: "bot-2", machineId: "mac-mini", handle: "Bob" },
+          ],
+        });
+        yield* seedRoomRows({
+          groupId: "topic-room",
+          name: "Topic room",
+          members: [
+            { botId: "bot-1", machineId: "local", handle: "Alice" },
+            { botId: "bot-2", machineId: "local", handle: "Bob" },
+          ],
+          topics: [
+            { id: "t1", title: "Topic one" },
+            { id: "t2", title: "Topic two" },
+          ],
+        });
+        yield* seedRoomRows({
+          groupId: "other-room",
+          name: "Other room",
+          members: [{ botId: "bot-2", machineId: "local", handle: "Bob" }],
+          topics: [{ id: "other-topic", title: "Other" }],
+        });
+        yield* seedRoomMessage({
+          messageId: "msg-t1-1",
+          groupId: "topic-room",
+          threadId: "t1",
+          sequence: 1,
+          senderKind: "user",
+          text: "hello topic one",
+          clientRequestId: "seed-t1-1",
+        });
+        yield* seedRoomMessage({
+          messageId: "msg-t1-2",
+          groupId: "topic-room",
+          threadId: "t1",
+          sequence: 2,
+          senderKind: "bot",
+          senderBotId: "bot-2",
+          text: "@Alice hi from Bob",
+          clientRequestId: "seed-t1-2",
+        });
+        yield* seedRoomMessage({
+          messageId: "msg-t2-1",
+          groupId: "topic-room",
+          threadId: "t2",
+          sequence: 3,
+          senderKind: "user",
+          text: "private topic two",
+          clientRequestId: "seed-t2-1",
+        });
+        yield* seedRoomMessage({
+          messageId: "msg-other-1",
+          groupId: "other-room",
+          threadId: "other-topic",
+          sequence: 1,
+          senderKind: "user",
+          text: "other tenant secret",
+          clientRequestId: "seed-other-1",
+        });
+
+        const listed = yield* callTool("bot_room_list", {}, boundScope);
+        expect(listed.isError, JSON.stringify(declaredFailure(listed))).toBe(false);
+        expect(listed.structuredContent).toMatchObject({
+          botId: "bot-1",
+          epoch: 1,
+          hostMachineId: String(environmentId),
+          roomsTruncated: false,
+          rooms: [
+            {
+              groupId: "empty-room",
+              name: "Empty room",
+              hostMachineId: String(environmentId),
+              self: { botId: "bot-1", handle: "Alice", machineId: "local", available: true },
+              members: [
+                { botId: "bot-1", handle: "Alice", available: true },
+                { botId: "bot-2", handle: "Bob", machineId: "mac-mini", available: false },
+              ],
+              topics: [],
+              topicsTruncated: false,
+            },
+            {
+              groupId: "topic-room",
+              name: "Topic room",
+              topics: [
+                { threadId: "t1", title: "Topic one" },
+                { threadId: "t2", title: "Topic two" },
+              ],
+              topicsTruncated: false,
+            },
+          ],
+        });
+        const roomIds = (
+          listed.structuredContent as { rooms: ReadonlyArray<{ groupId: string }> }
+        ).rooms.map((room) => room.groupId);
+        expect(roomIds).not.toContain("other-room");
+
+        const newest = yield* callTool(
+          "bot_room_read",
+          { groupId: "topic-room", threadId: "t1", limit: 1 },
+          boundScope,
+        );
+        expect(newest.isError, JSON.stringify(declaredFailure(newest))).toBe(false);
+        expect(newest.structuredContent).toMatchObject({
+          botId: "bot-1",
+          epoch: 1,
+          topic: { threadId: "t1", title: "Topic one" },
+          messages: [
+            {
+              messageId: "msg-t1-2",
+              threadId: "t1",
+              senderKind: "bot",
+              senderBotId: "bot-2",
+              senderHandle: "Bob",
+              text: "@Alice hi from Bob",
+              textTruncated: false,
+            },
+          ],
+          hasMoreOlder: true,
+          nextBeforeSequence: 2,
+        });
+        const older = yield* callTool(
+          "bot_room_read",
+          { groupId: "topic-room", threadId: "t1", limit: 1, beforeSequence: 2 },
+          boundScope,
+        );
+        expect(older.isError).toBe(false);
+        expect(older.structuredContent).toMatchObject({
+          messages: [{ messageId: "msg-t1-1", text: "hello topic one" }],
+          hasMoreOlder: false,
+          nextBeforeSequence: null,
+        });
+        expect(
+          (older.structuredContent as { messages: ReadonlyArray<{ text: string }> }).messages
+            .map((message) => message.text)
+            .join(" "),
+        ).not.toContain("private topic two");
+
+        const missingTopic = yield* callTool(
+          "bot_room_read",
+          { groupId: "topic-room", threadId: "missing-topic" },
+          boundScope,
+        );
+        expect(missingTopic.isError).toBe(true);
+        expect(declaredFailure(missingTopic)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+        const db = yield* BotDatabase.BotDatabase;
+        const threads = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql<{ readonly thread_id: string }>`
+              SELECT thread_id FROM bot_group_threads
+              WHERE group_id = 'topic-room'
+              ORDER BY thread_id ASC
+            `,
+          ),
+        );
+        expect(threads.map((row) => row.thread_id)).toEqual(["t1", "t2"]);
+
+        const otherRoom = yield* callTool(
+          "bot_room_read",
+          { groupId: "other-room", threadId: "other-topic" },
+          boundScope,
+        );
+        expect(otherRoom.isError).toBe(true);
+        expect(declaredFailure(otherRoom)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+
+        const missingRoom = yield* callTool(
+          "bot_room_read",
+          { groupId: "missing-room", threadId: "other-topic" },
+          boundScope,
+        );
+        expect(missingRoom.isError).toBe(true);
+        const missingRoomFailure = declaredFailure(missingRoom);
+        expect(missingRoomFailure).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_unavailable",
+        });
+        expect(String(missingRoomFailure?.["message"])).toContain(
+          "no trusted room-store peer transport",
+        );
+
+        const bot2ThreadId = ThreadId.make("thread-room-bot-2");
+        const bot2SessionId = "session-room-bot-2";
+        yield* bindSession({
+          botId: "bot-2",
+          threadId: bot2ThreadId,
+          providerSessionId: bot2SessionId,
+          bindingId: "chat:chat-room-home-bot2:g1",
+        });
+        const bot2Scope = threadScope(bot2ThreadId, bot2SessionId);
+        const bot2List = yield* callTool("bot_room_list", {}, bot2Scope);
+        expect(bot2List.isError).toBe(false);
+        expect(
+          (bot2List.structuredContent as { rooms: ReadonlyArray<{ groupId: string }> }).rooms.map(
+            (room) => room.groupId,
+          ),
+        ).toContain("other-room");
+      }).pipe(Effect.provide(layerHarness(stateDir))),
+    ),
+);
+
+it.effect(
+  "bot_room_post requires an owner-directed Home run and posts once with explicit target and idempotent replay",
+  () =>
+    withTempDir((stateDir) => {
+      const projections: Record<
+        string,
+        {
+          runs: Array<Record<string, unknown>>;
+          messages: Array<Record<string, unknown>>;
+        }
+      > = {
+        [String(boundThreadId)]: {
+          runs: [{ id: "run-owner-1", status: "running", userMessageId: "msg-owner-1" }],
+          messages: [
+            {
+              id: "msg-owner-1",
+              role: "user",
+              createdBy: "user",
+              creationSource: "web",
+              text: "Please tell Bob in the room",
+            },
+          ],
+        },
+      };
+      return Effect.gen(function* () {
+        yield* seedBot("bot-1");
+        yield* seedBot("bot-2");
+        yield* seedBot("bot-3");
+        yield* seedChatRow({ botId: "bot-1", chatId: "chat-post-home", kind: "home" });
+        yield* bindSession({
+          botId: "bot-1",
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+          bindingId: "chat:chat-post-home:g1",
+        });
+        yield* seedRoomRows({
+          groupId: "room-main",
+          name: "Main room",
+          members: [
+            { botId: "bot-1", machineId: "local", handle: "Alice" },
+            { botId: "bot-2", machineId: "local", handle: "Bob" },
+            { botId: "bot-3", machineId: "local", handle: "Carol" },
+          ],
+          topics: [{ id: "topic-1", title: "Release topic" }],
+        });
+        yield* seedRoomRows({
+          groupId: "room-other",
+          name: "Other room",
+          members: [{ botId: "bot-2", machineId: "local", handle: "Bob" }],
+          topics: [{ id: "topic-x", title: "X" }],
+        });
+
+        const posted = yield* callTool(
+          "bot_room_post",
+          {
+            clientRequestId: "room-post-1",
+            groupId: "room-main",
+            threadId: "topic-1",
+            text: "@Bob please check the release",
+          },
+          boundScope,
+        );
+        expect(posted.isError, JSON.stringify(declaredFailure(posted))).toBe(false);
+        expect(posted.structuredContent).toMatchObject({
+          botId: "bot-1",
+          epoch: 1,
+          groupId: "room-main",
+          threadId: "topic-1",
+          replayed: false,
+          targets: ["bot-2"],
+          hopDepth: 0,
+          nextHopDepth: 1,
+          loopStopped: false,
+          turnGeneration: 0,
+          message: {
+            groupId: "room-main",
+            threadId: "topic-1",
+            senderKind: "bot",
+            senderBotId: "bot-1",
+            senderHandle: "Alice",
+            text: "@Bob please check the release",
+            mentionedAll: false,
+          },
+        });
+        const messageId = (posted.structuredContent as { message: { messageId: string } }).message
+          .messageId;
+
+        const replay = yield* callTool(
+          "bot_room_post",
+          {
+            clientRequestId: "room-post-1",
+            groupId: "room-main",
+            threadId: "topic-1",
+            text: "@Bob please check the release",
+          },
+          boundScope,
+        );
+        expect(replay.isError).toBe(false);
+        expect(replay.structuredContent).toMatchObject({
+          replayed: true,
+          message: { messageId },
+        });
+
+        const db = yield* BotDatabase.BotDatabase;
+        const countMessages = () =>
+          db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql<{ readonly count: number }>`
+                SELECT COUNT(*) AS count FROM bot_group_messages
+                WHERE group_id = 'room-main' AND thread_id = 'topic-1'
+              `,
+            ),
+          );
+        const rowsAfterReplay = yield* countMessages();
+        expect(rowsAfterReplay[0]?.count).toBe(1);
+        const turnRows = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql<{ readonly active_turns_json: string }>`
+              SELECT active_turns_json FROM bot_group_turn_state
+              WHERE group_id = 'room-main' AND thread_id = 'topic-1'
+            `,
+          ),
+        );
+        expect(JSON.parse(turnRows[0]?.active_turns_json ?? "[]")).toMatchObject([
+          { botId: "bot-2", hopDepth: 1, status: "active" },
+        ]);
+
+        const conflict = yield* callTool(
+          "bot_room_post",
+          {
+            clientRequestId: "room-post-1",
+            groupId: "room-main",
+            threadId: "topic-1",
+            text: "different message",
+          },
+          boundScope,
+        );
+        expect(conflict.isError).toBe(true);
+        expect(declaredFailure(conflict)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+
+        const broadcast = yield* callTool(
+          "bot_room_post",
+          {
+            clientRequestId: "room-post-broadcast",
+            groupId: "room-main",
+            threadId: "topic-1",
+            text: "@everyone status update",
+          },
+          boundScope,
+        );
+        expect(broadcast.isError).toBe(false);
+        expect(broadcast.structuredContent).toMatchObject({
+          targets: [],
+          message: { mentionedAll: false },
+        });
+        const turnRowsAfterBroadcast = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql<{ readonly active_turns_json: string }>`
+              SELECT active_turns_json FROM bot_group_turn_state
+              WHERE group_id = 'room-main' AND thread_id = 'topic-1'
+            `,
+          ),
+        );
+        expect(JSON.parse(turnRowsAfterBroadcast[0]?.active_turns_json ?? "[]")).toHaveLength(1);
+
+        const missingTopic = yield* callTool(
+          "bot_room_post",
+          {
+            clientRequestId: "room-post-missing-topic",
+            groupId: "room-main",
+            threadId: "missing-topic",
+            text: "no implicit topic",
+          },
+          boundScope,
+        );
+        expect(missingTopic.isError).toBe(true);
+        expect(declaredFailure(missingTopic)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+        const threads = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql<{ readonly thread_id: string }>`
+              SELECT thread_id FROM bot_group_threads WHERE group_id = 'room-main'
+            `,
+          ),
+        );
+        expect(threads.map((row) => row.thread_id)).toEqual(["topic-1"]);
+
+        const nonMember = yield* callTool(
+          "bot_room_post",
+          {
+            clientRequestId: "room-post-nonmember",
+            groupId: "room-other",
+            threadId: "topic-x",
+            text: "not a member",
+          },
+          boundScope,
+        );
+        expect(nonMember.isError).toBe(true);
+        expect(declaredFailure(nonMember)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+
+        // An automation/agent-originated run in Home is not owner authorization.
+        projections[String(boundThreadId)] = {
+          runs: [{ id: "run-auto", status: "running", userMessageId: "msg-auto" }],
+          messages: [
+            {
+              id: "msg-auto",
+              role: "user",
+              createdBy: "agent",
+              creationSource: "server",
+              text: "automation prompt",
+            },
+          ],
+        };
+        const agentRun = yield* callTool(
+          "bot_room_post",
+          {
+            clientRequestId: "room-post-agent-run",
+            groupId: "room-main",
+            threadId: "topic-1",
+            text: "should not post",
+          },
+          boundScope,
+        );
+        expect(agentRun.isError).toBe(true);
+        expect(declaredFailure(agentRun)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+        expect((yield* countMessages())[0]?.count).toBe(2);
+
+        // No active run is refused instead of guessing an owner turn.
+        projections[String(boundThreadId)] = { runs: [], messages: [] };
+        const noRun = yield* callTool(
+          "bot_room_post",
+          {
+            clientRequestId: "room-post-no-run",
+            groupId: "room-main",
+            threadId: "topic-1",
+            text: "should not post either",
+          },
+          boundScope,
+        );
+        expect(noRun.isError).toBe(true);
+        expect(declaredFailure(noRun)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+
+        // A bot woken in the same room topic replies normally, never through bot_room_post.
+        projections[String(boundThreadId)] = {
+          runs: [{ id: "run-owner-1", status: "running", userMessageId: "msg-owner-1" }],
+          messages: [
+            {
+              id: "msg-owner-1",
+              role: "user",
+              createdBy: "user",
+              creationSource: "web",
+              text: "Please tell Bob in the room",
+            },
+          ],
+        };
+        const groupThreadId = ThreadId.make("thread-room-group-session");
+        const groupSessionId = "session-room-group-session";
+        yield* seedChatRow({
+          botId: "bot-1",
+          chatId: "chat-room-group-session",
+          kind: "group",
+          metadataJson: JSON.stringify({
+            kind: "group",
+            groupId: "room-main",
+            groupThreadId: "topic-1",
+            machineId: "local",
+            memberActive: true,
+          }),
+        });
+        yield* bindSession({
+          botId: "bot-1",
+          threadId: groupThreadId,
+          providerSessionId: groupSessionId,
+          bindingId: "chat:chat-room-group-session:g1",
+        });
+        const groupScope = threadScope(groupThreadId, groupSessionId);
+        const duplicate = yield* callTool(
+          "bot_room_post",
+          {
+            clientRequestId: "room-post-duplicate",
+            groupId: "room-main",
+            threadId: "topic-1",
+            text: "duplicate final reply",
+          },
+          groupScope,
+        );
+        expect(duplicate.isError).toBe(true);
+        expect(declaredFailure(duplicate)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+        expect(String(declaredFailure(duplicate)?.["message"])).toContain("Reply normally");
+        expect((yield* countMessages())[0]?.count).toBe(2);
+
+        const groupRead = yield* callTool(
+          "bot_room_read",
+          { groupId: "room-main", threadId: "topic-1" },
+          groupScope,
+        );
+        expect(groupRead.isError).toBe(false);
+        expect(groupRead.structuredContent).toMatchObject({
+          messages: [{ messageId }, { text: "@everyone status update" }],
+        });
+
+        // Look-around session mode is fenced from writing rooms.
+        yield* seedBot("bot-look");
+        yield* seedChatRow({ botId: "bot-look", chatId: "chat-look-home", kind: "home" });
+        const lookThreadId = ThreadId.make("thread-room-look");
+        const lookSessionId = "session-room-look";
+        yield* bindSession({
+          botId: "bot-look",
+          threadId: lookThreadId,
+          providerSessionId: lookSessionId,
+          bindingId: "chat:chat-look-home:g1",
+          sessionMode: "look_around",
+        });
+        const lookScope = threadScope(lookThreadId, lookSessionId);
+        const lookWrite = yield* callTool(
+          "bot_room_post",
+          {
+            clientRequestId: "room-post-look",
+            groupId: "room-main",
+            threadId: "topic-1",
+            text: "look around cannot post",
+          },
+          lookScope,
+        );
+        expect(lookWrite.isError).toBe(true);
+        expect(declaredFailure(lookWrite)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+      }).pipe(
+        Effect.provide(
+          layerHarness(stateDir, BotSchema.BOT_FULL_MIGRATIONS, { threadProjections: projections }),
+        ),
+      );
+    }),
 );
 
 it.effect(
@@ -9079,6 +9849,12 @@ it.live("work-role escalation is rejected on B and on H without writing either s
           },
         ],
         ["bot_suggest", { title: "Nope", why: "Nope", ask: "Nope" }],
+        ["bot_room_list", {}],
+        ["bot_room_read", { groupId: "room", threadId: "topic" }],
+        [
+          "bot_room_post",
+          { clientRequestId: "esc-room", groupId: "room", threadId: "topic", text: "Nope" },
+        ],
       ];
       for (const [name, args] of calls) {
         const denied = yield* b.callTool(name, args, workerScope);
@@ -9105,6 +9881,9 @@ it.live("work-role escalation is rejected on B and on H without writing either s
         ["owner.ask", "write"],
         ["worker.dispatch", "write"],
         ["suggest", "read"],
+        ["room.list", "read"],
+        ["room.read", "read"],
+        ["room.post", "write"],
       ] as const;
       for (const [operation, mode] of coordinatorOnlyOps) {
         const result = yield* h.executeTrustedHomeMcp(
@@ -9335,6 +10114,172 @@ it.live(
     ),
 );
 
+it.live(
+  "remote room list, read and post use the trusted Home MCP transport with exact membership",
+  () => {
+    const projections: NonNullable<LayerHarnessOptions["threadProjections"]> = {
+      [String(boundThreadId)]: {
+        runs: [{ id: "run-owner-remote", status: "running", userMessageId: "msg-owner-remote" }],
+        messages: [
+          {
+            id: "msg-owner-remote",
+            role: "user",
+            createdBy: "user",
+            creationSource: "web",
+            text: "Please post to the room",
+          },
+        ],
+      },
+    };
+    return withRemoteBotMachines(
+      ({ b, h, forwardedPaths }) =>
+        Effect.gen(function* () {
+          const botId = "bot-remote-rooms";
+          const chatId = "chat-remote-rooms";
+          yield* seedRemoteCoordinatorSetup({
+            b,
+            h,
+            botId,
+            chatId,
+            bind: {
+              threadId: boundThreadId,
+              providerSessionId: boundProviderSessionId,
+            },
+          });
+          yield* h.database.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* sql`
+                    INSERT INTO bot_groups (
+                      group_id, name, reply_mode_json, scope, created_at, updated_at
+                    ) VALUES (
+                      'remote-room', 'Remote room', '{"kind":"mentions"}', 'group_room',
+                      ${seededAt}, ${seededAt}
+                    )
+                  `;
+                yield* sql`
+                    INSERT INTO bot_group_members (
+                      group_id, machine_id, bot_id, handle, session_id, active, joined_at, left_at
+                    ) VALUES (
+                      'remote-room', 'local', ${botId}, 'Alice', NULL, 1, ${seededAt}, NULL
+                    )
+                  `;
+                yield* sql`
+                    INSERT INTO bot_group_threads (
+                      group_id, thread_id, title, created_at, updated_at
+                    ) VALUES (
+                      'remote-room', 'topic-r', 'Remote topic', ${seededAt}, ${seededAt}
+                    )
+                  `;
+                yield* sql`
+                    INSERT INTO bot_group_messages (
+                      message_id, group_id, thread_id, sequence, sender_kind, sender_bot_id,
+                      text, client_request_id, created_at
+                    ) VALUES (
+                      'msg-remote-1', 'remote-room', 'topic-r', 1, 'user', NULL,
+                      'hello remote room', 'seed-remote-1', ${seededAt}
+                    )
+                  `;
+              }),
+            ),
+          );
+          const bScope: McpInvocationContext.McpInvocationScope = {
+            ...threadScope(boundThreadId, boundProviderSessionId),
+            environmentId: REMOTE_MACHINE_B,
+          };
+
+          const listed = yield* b.callTool("bot_room_list", {}, bScope);
+          expect(listed.isError, JSON.stringify(declaredFailure(listed))).toBe(false);
+          expect(listed.structuredContent).toMatchObject({
+            botId,
+            epoch: REMOTE_EPOCH,
+            hostMachineId: String(REMOTE_MACHINE_H),
+            rooms: [
+              {
+                groupId: "remote-room",
+                name: "Remote room",
+                hostMachineId: String(REMOTE_MACHINE_H),
+                self: { botId, handle: "Alice", machineId: "local", available: true },
+                topics: [{ threadId: "topic-r", title: "Remote topic" }],
+              },
+            ],
+          });
+
+          const read = yield* b.callTool(
+            "bot_room_read",
+            { groupId: "remote-room", threadId: "topic-r" },
+            bScope,
+          );
+          expect(read.isError, JSON.stringify(declaredFailure(read))).toBe(false);
+          expect(read.structuredContent).toMatchObject({
+            botId,
+            epoch: REMOTE_EPOCH,
+            messages: [{ messageId: "msg-remote-1", text: "hello remote room" }],
+          });
+
+          const posted = yield* b.callTool(
+            "bot_room_post",
+            {
+              clientRequestId: "remote-room-post-1",
+              groupId: "remote-room",
+              threadId: "topic-r",
+              text: "hello from the moved bot",
+            },
+            bScope,
+          );
+          expect(posted.isError, JSON.stringify(declaredFailure(posted))).toBe(false);
+          expect(posted.structuredContent).toMatchObject({
+            botId,
+            epoch: REMOTE_EPOCH,
+            groupId: "remote-room",
+            threadId: "topic-r",
+            replayed: false,
+            message: {
+              senderKind: "bot",
+              senderBotId: botId,
+              senderHandle: "Alice",
+              text: "hello from the moved bot",
+            },
+            targets: [],
+            hopDepth: 0,
+          });
+          const replay = yield* b.callTool(
+            "bot_room_post",
+            {
+              clientRequestId: "remote-room-post-1",
+              groupId: "remote-room",
+              threadId: "topic-r",
+              text: "hello from the moved bot",
+            },
+            bScope,
+          );
+          expect(replay.isError).toBe(false);
+          expect(replay.structuredContent).toMatchObject({ replayed: true });
+          const hMessages = yield* h.database.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql<{
+                readonly sender_kind: string;
+                readonly sender_bot_id: string | null;
+                readonly text: string;
+              }>`
+                SELECT sender_kind, sender_bot_id, text FROM bot_group_messages
+                WHERE group_id = 'remote-room' AND thread_id = 'topic-r'
+                ORDER BY sequence ASC
+              `,
+            ),
+          );
+          expect(hMessages).toEqual([
+            { sender_kind: "user", sender_bot_id: null, text: "hello remote room" },
+            { sender_kind: "bot", sender_bot_id: botId, text: "hello from the moved bot" },
+          ]);
+          expect(forwardedPaths).toContain("/bot-switch/home-mcp");
+        }),
+      { threadProjections: projections },
+    );
+  },
+);
+
 it.live("unreachable H fails closed with OrchestratorMcpFailure and writes zero rows to B", () => {
   const unreachablePeerLinks = {
     resolve: (target: EnvironmentId) =>
@@ -9389,6 +10334,29 @@ it.live("unreachable H fails closed with OrchestratorMcpFailure and writes zero 
           _tag: "OrchestratorMcpFailure",
           code: "orchestration_error",
         });
+
+        const roomList = yield* b.callTool("bot_room_list", {}, bScope);
+        expect(roomList.isError).toBe(true);
+        const roomListFailure = declaredFailure(roomList);
+        expect(roomListFailure).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "orchestration_error",
+        });
+        expect(String(roomListFailure?.["message"])).toContain("machine-h");
+        expect(String(roomListFailure?.["message"])).toContain("room.list");
+
+        const roomRead = yield* b.callTool(
+          "bot_room_read",
+          { groupId: "remote-room", threadId: "topic-r" },
+          bScope,
+        );
+        expect(roomRead.isError).toBe(true);
+        const roomReadFailure = declaredFailure(roomRead);
+        expect(roomReadFailure).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "orchestration_error",
+        });
+        expect(String(roomReadFailure?.["message"])).toContain("room.read");
 
         for (const machine of [b, h]) {
           const ctx = Effect.provideContext(machine.baseContext);

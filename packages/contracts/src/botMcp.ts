@@ -198,6 +198,165 @@ export type BotAutomationId = typeof BotAutomationId.Type;
 export const BotMcpChatKind = Schema.Literals(["home", "side", "automation", "external", "group"]);
 export type BotMcpChatKind = typeof BotMcpChatKind.Type;
 
+const BOT_ROOM_READ_MAX_LIMIT = 50;
+const BOT_ROOM_POST_MAX_TEXT_CHARS = 100_000;
+
+export const BotRoomId = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+export type BotRoomId = typeof BotRoomId.Type;
+
+export const BotRoomTopicId = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+export type BotRoomTopicId = typeof BotRoomTopicId.Type;
+
+export const BotRoomReplyMode = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("mentions") }),
+  Schema.Struct({ kind: Schema.Literal("all") }),
+  Schema.Struct({ kind: Schema.Literal("bot"), botId: TrimmedNonEmptyString }),
+]);
+export type BotRoomReplyMode = typeof BotRoomReplyMode.Type;
+
+export const BotRoomMemberView = Schema.Struct({
+  botId: BotId,
+  handle: TrimmedNonEmptyString,
+  machineId: TrimmedNonEmptyString,
+  mentionKey: TrimmedNonEmptyString,
+  available: Schema.Boolean.annotate({
+    description:
+      "True when this member's machine is the bound machine or the room's host. Remote member hosts this Home cannot resolve are reported unavailable instead of assumed.",
+  }),
+});
+export type BotRoomMemberView = typeof BotRoomMemberView.Type;
+
+export const BotRoomTopicView = Schema.Struct({
+  threadId: BotRoomTopicId,
+  title: TrimmedNonEmptyString,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+export type BotRoomTopicView = typeof BotRoomTopicView.Type;
+
+export const BotRoomView = Schema.Struct({
+  groupId: BotRoomId,
+  name: TrimmedNonEmptyString,
+  scope: Schema.Literal("group_room"),
+  replyMode: BotRoomReplyMode,
+  hostMachineId: TrimmedNonEmptyString,
+  self: BotRoomMemberView,
+  members: Schema.Array(BotRoomMemberView),
+  membersTruncated: Schema.Boolean,
+  topics: Schema.Array(BotRoomTopicView),
+  topicsTruncated: Schema.Boolean,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+export type BotRoomView = typeof BotRoomView.Type;
+
+export const BotRoomListInput = Schema.Struct({
+  ...botClaimFields,
+});
+export type BotRoomListInput = typeof BotRoomListInput.Type;
+
+export const BotRoomListResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  hostMachineId: TrimmedNonEmptyString,
+  rooms: Schema.Array(BotRoomView),
+  roomsTruncated: Schema.Boolean,
+});
+export type BotRoomListResult = typeof BotRoomListResult.Type;
+
+export const BotRoomMessageView = Schema.Struct({
+  messageId: TrimmedNonEmptyString,
+  groupId: BotRoomId,
+  threadId: BotRoomTopicId,
+  sequence: PositiveInt,
+  senderKind: Schema.Literals(["user", "bot"]),
+  senderBotId: Schema.NullOr(BotId),
+  senderHandle: Schema.NullOr(TrimmedNonEmptyString),
+  text: Schema.String,
+  textTruncated: Schema.Boolean,
+  scope: Schema.Literal("group_room"),
+  mentions: Schema.Array(TrimmedNonEmptyString),
+  mentionedAll: Schema.Boolean,
+  targets: Schema.Array(TrimmedNonEmptyString),
+  loopStopped: Schema.Boolean,
+  hopDepth: NonNegativeInt,
+  nextHopDepth: NonNegativeInt,
+  createdAt: IsoDateTime,
+});
+export type BotRoomMessageView = typeof BotRoomMessageView.Type;
+
+export const BotRoomReadInput = Schema.Struct({
+  groupId: BotRoomId.annotate({
+    description:
+      "Explicit room id from bot_room_list; membership is checked for this bot and machine.",
+  }),
+  threadId: BotRoomTopicId.annotate({
+    description:
+      "Explicit topic id from bot_room_list. Reading requires an existing topic and never creates one.",
+  }),
+  limit: Schema.optionalKey(
+    PositiveInt.check(Schema.isLessThanOrEqualTo(BOT_ROOM_READ_MAX_LIMIT)).annotate({
+      description: `Maximum recent messages to return (default 20, max ${BOT_ROOM_READ_MAX_LIMIT}).`,
+    }),
+  ),
+  beforeSequence: Schema.optionalKey(
+    NonNegativeInt.annotate({
+      description: "Return messages older than this sequence for bounded backward paging.",
+    }),
+  ),
+  ...botClaimFields,
+});
+export type BotRoomReadInput = typeof BotRoomReadInput.Type;
+
+export const BotRoomReadResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  room: BotRoomView,
+  topic: BotRoomTopicView,
+  messages: Schema.Array(BotRoomMessageView),
+  hasMoreOlder: Schema.Boolean,
+  hasMoreNewer: Schema.Boolean,
+  latestSequence: NonNegativeInt,
+  nextBeforeSequence: Schema.NullOr(PositiveInt),
+});
+export type BotRoomReadResult = typeof BotRoomReadResult.Type;
+
+export const BotRoomPostInput = Schema.Struct({
+  clientRequestId: OrchestratorMcpClientRequestId.annotate({
+    description:
+      "Stable idempotency key; retry with the same key and identical room, topic and text to replay the same bot message without posting twice.",
+  }),
+  groupId: BotRoomId.annotate({
+    description:
+      "Explicit room id from bot_room_list. bot_room_post only runs from an owner-directed private Home turn and never infers a room from the current chat or UI lists.",
+  }),
+  threadId: BotRoomTopicId.annotate({
+    description:
+      "Explicit existing topic id from bot_room_list. Posting never creates a topic or falls back to another room.",
+  }),
+  text: TrimmedNonEmptyString.check(Schema.isMaxLength(BOT_ROOM_POST_MAX_TEXT_CHARS)).annotate({
+    description:
+      "Message body posted as this bound bot. Address selected members only with explicit @Handle mentions; @everyone never broadcasts.",
+  }),
+  ...botClaimFields,
+});
+export type BotRoomPostInput = typeof BotRoomPostInput.Type;
+
+export const BotRoomPostResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  groupId: BotRoomId,
+  threadId: BotRoomTopicId,
+  message: BotRoomMessageView,
+  replayed: Schema.Boolean,
+  targets: Schema.Array(TrimmedNonEmptyString),
+  hopDepth: NonNegativeInt,
+  nextHopDepth: NonNegativeInt,
+  loopStopped: Schema.Boolean,
+  turnGeneration: NonNegativeInt,
+});
+export type BotRoomPostResult = typeof BotRoomPostResult.Type;
+
 export const BotMcpChatStatus = Schema.Literals(["open", "archived", "closed"]);
 export type BotMcpChatStatus = typeof BotMcpChatStatus.Type;
 

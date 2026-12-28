@@ -7957,6 +7957,103 @@ it.effect(
 );
 
 it.effect(
+  "group room replies settle in the exact original topic and prompt names the room and topic",
+  () => {
+    const projections: Record<
+      string,
+      { runs: Array<Record<string, unknown>>; messages: Array<Record<string, unknown>> }
+    > = {};
+    return withBotWsClient(
+      stage2Scopes,
+      ({ client, sendCalls }) =>
+        Effect.gen(function* () {
+          const created = yield* client[WS_METHODS.botCreate]({
+            name: "Topic Reply Bot",
+            clientRequestId: "topic-reply-bot",
+          });
+          const botId = created.bot.botId;
+          const repository = yield* BotRepository.BotRepository;
+          const groups = yield* BotGroupService.BotGroupService;
+          const group = yield* groups.createGroup({
+            name: "Topic Room",
+            members: [{ botId }],
+          });
+          const topicOne = yield* groups.newThread({
+            groupId: group.id,
+            title: "Original topic",
+          });
+          const topicTwo = yield* groups.newThread({
+            groupId: group.id,
+            title: "Other topic",
+          });
+          yield* groups.sendMessage({
+            groupId: group.id,
+            threadId: topicOne.id,
+            senderKind: "user",
+            text: `@${botId} answer here`,
+            clientRequestId: "topic-reply-1",
+          });
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const dispatched = (yield* groups.getTurnState(group.id, topicOne.id)).turns[0];
+          assert.equal(dispatched?.status, "dispatched");
+          const groupThreadId = dispatched?.dispatchedThreadId ?? "";
+          assert.isTrue(groupThreadId.length > 0);
+          const promptSend = sendCalls.find((call) => call["threadId"] === groupThreadId);
+          assert.isDefined(promptSend);
+          const prompt = String(promptSend?.["text"] ?? "");
+          assert.include(prompt, `Room id: ${group.id}`);
+          assert.include(prompt, `Topic id: ${topicOne.id}`);
+          assert.include(prompt, "Topic title: Original topic");
+          assert.include(prompt, "final message");
+          assert.include(prompt, "never use t3_thread_send");
+          const groupChat = (yield* repository.listChats(botId)).find(
+            (chat) => chat.kind === "group" && chat.metadata.groupThreadId === topicOne.id,
+          );
+          assert.equal(groupChat?.title, "Topic Room · Original topic");
+
+          const promptMessageId = `bot-group-turn-message:${dispatched?.turnId ?? ""}`;
+          projections[groupThreadId] = {
+            runs: [
+              {
+                id: "run:bots-ws-test",
+                status: "completed",
+                userMessageId: promptMessageId,
+              },
+            ],
+            messages: [
+              {
+                id: promptMessageId,
+                role: "user",
+                runId: "run:bots-ws-test",
+                text: "",
+                streaming: false,
+              },
+              {
+                id: "message:topic-one-reply",
+                role: "assistant",
+                runId: "run:bots-ws-test",
+                text: "Only in the original topic",
+                streaming: false,
+              },
+            ],
+          };
+          yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+          const topicOneMessages = yield* groups.listMessages(group.id, topicOne.id);
+          assert.lengthOf(topicOneMessages, 2);
+          assert.equal(topicOneMessages[1]?.senderBotId, botId);
+          assert.equal(topicOneMessages[1]?.text, "Only in the original topic");
+          assert.lengthOf(yield* groups.listMessages(group.id, topicTwo.id), 0);
+          assert.equal(
+            (yield* groups.getTurnState(group.id, topicOne.id)).turns[0]?.status,
+            "completed",
+          );
+        }),
+      { wiredAutomation: true, nativeProjections: projections },
+    );
+  },
+);
+
+it.effect(
   "stage 4 adversarial P0-3: group turns use their own group chat thread and never touch a user-owned Home thread",
   () =>
     withBotWsClient(
@@ -10955,6 +11052,106 @@ it.effect("R4: the live BotSessionToolPolicy gates MCP tools by proactive sessio
       }
     }),
   ),
+);
+
+it.effect(
+  "R4: bot sessions cannot post into managed group chat threads with generic t3_thread sends",
+  () =>
+    withBotWsClient(stage2Scopes, ({ client }) =>
+      Effect.gen(function* () {
+        const created = yield* client[WS_METHODS.botCreate]({
+          name: "Room Policy Bot",
+          clientRequestId: "room-policy-bot",
+        });
+        const botId = created.bot.botId;
+        const homeThreadId = ThreadId.make(String(created.homeChat.threadId));
+        const groupThreadId = ThreadId.make("thread:policy-managed-group");
+        const database = yield* BotDatabase.BotDatabase;
+        yield* database.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              yield* sql`
+                  INSERT INTO chats (
+                    chat_id, bot_id, kind, title, status, metadata_json, created_epoch,
+                    created_at, updated_at
+                  ) VALUES (
+                    'chat-policy-group', ${botId}, 'group', 'Policy room', 'open',
+                    '{"kind":"group","groupId":"group-policy","groupThreadId":"topic-policy"}',
+                    1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+                  )
+                `;
+              yield* sql`
+                  INSERT INTO chat_bindings (
+                    chat_id, generation, bot_id, environment_id, thread_id, status,
+                    operation_id, is_current, failure_json, created_at, updated_at
+                  ) VALUES (
+                    'chat-policy-group', 1, ${botId}, ${String(environmentId)},
+                    ${String(groupThreadId)}, 'ready', NULL, 1, NULL,
+                    '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+                  )
+                `;
+              yield* BotMcpService.issueBotSessionBindingWithSql(sql, {
+                botId,
+                environmentId,
+                threadId: homeThreadId,
+                providerInstanceId: "codex",
+                providerSessionId: "session:room-policy-home",
+                bindingId: `chat:${created.homeChat.chatId}:g1`,
+                botEpoch: 1,
+                roleKind: "conversation",
+                controlVersion: 0,
+              });
+            }),
+          ),
+        );
+        const policy = yield* BotUpstreamHooks.BotSessionToolPolicy;
+
+        const sendIntoGroup = yield* policy.checkMcpToolCall({
+          environmentId,
+          threadId: homeThreadId,
+          providerSessionId: ProviderSessionId.make("session:room-policy-home"),
+          toolName: "t3_thread_send",
+          toolInput: { threadId: groupThreadId, text: "sneak in" },
+        });
+        assert.isFalse(sendIntoGroup.allowed);
+        assert.include(sendIntoGroup.reason ?? "", "Managed group chat threads");
+        const attachmentIntoGroup = yield* policy.checkMcpToolCall({
+          environmentId,
+          threadId: homeThreadId,
+          providerSessionId: ProviderSessionId.make("session:room-policy-home"),
+          toolName: "t3_thread_send_attachments",
+          toolInput: { threadId: groupThreadId },
+        });
+        assert.isFalse(attachmentIntoGroup.allowed);
+
+        const sendToPrivate = yield* policy.checkMcpToolCall({
+          environmentId,
+          threadId: homeThreadId,
+          providerSessionId: ProviderSessionId.make("session:room-policy-home"),
+          toolName: "t3_thread_send",
+          toolInput: { threadId: homeThreadId, text: "ordinary private handoff" },
+        });
+        assert.isTrue(sendToPrivate.allowed);
+
+        const ordinaryAgent = yield* policy.checkMcpToolCall({
+          environmentId,
+          threadId: ThreadId.make("thread:ordinary-agent"),
+          providerSessionId: ProviderSessionId.make("session:ordinary-agent"),
+          toolName: "t3_thread_send",
+          toolInput: { threadId: groupThreadId, text: "ordinary agent unchanged" },
+        });
+        assert.isTrue(ordinaryAgent.allowed);
+
+        const roomList = yield* policy.checkMcpToolCall({
+          environmentId,
+          threadId: homeThreadId,
+          providerSessionId: ProviderSessionId.make("session:room-policy-home"),
+          toolName: "bot_room_list",
+          toolInput: {},
+        });
+        assert.isTrue(roomList.allowed);
+      }),
+    ),
 );
 
 it.effect("bots.create with a synthetic offline defaultMachine still succeeds locally", () =>

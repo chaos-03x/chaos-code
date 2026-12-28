@@ -554,9 +554,11 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
           if (Option.isSome(scope)) {
             const thread = scope.value.thread;
             const decision = yield* botSessionToolPolicy.value.checkMcpToolCall({
+              environmentId: scope.value.environmentId,
               threadId: thread?.threadId,
               providerSessionId: providerSessionIdOf(thread?.providerSessionId),
               toolName: name,
+              toolInput: params,
             });
             if (!decision.allowed) {
               return yield* new OrchestratorMcpFailure({

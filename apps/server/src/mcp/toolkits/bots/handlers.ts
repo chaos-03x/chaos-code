@@ -175,6 +175,29 @@ export const layer = McpToolAccess.toLayer(BotToolkit, {
       }),
     { linkedCallers },
   ),
+  bot_room_list: McpToolAccess.reads((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const service = yield* BotMcpService.BotMcpService;
+      return yield* service.listRooms(scope, input);
+    }),
+  ),
+  bot_room_read: McpToolAccess.reads((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const service = yield* BotMcpService.BotMcpService;
+      return yield* service.readRoom(scope, input);
+    }),
+  ),
+  bot_room_post: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.postRoom(scope, input);
+      }),
+    { linkedCallers },
+  ),
   bot_suggest: McpToolAccess.writes(
     (input) =>
       Effect.gen(function* () {

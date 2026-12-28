@@ -3985,7 +3985,6 @@ export const layerBotSessionToolPolicy: Layer.Layer<
         );
         if (!reading.ok) return { allowed: false, reason: SESSION_MODE_UNREADABLE_REFUSAL };
         const mode = reading.mode;
-        if (mode === null || mode === "") return { allowed: true };
         if (mode === "look_around") {
           const decision = BotLookAroundPrompt.lookAroundMcpToolDecision(input.toolName);
           return decision.decision === "allow"
@@ -3993,6 +3992,92 @@ export const layerBotSessionToolPolicy: Layer.Layer<
             : { allowed: false, reason: decision.reason };
         }
         if (mode === "reply_only") return { allowed: false, reason: REPLY_ONLY_TOOL_REFUSAL };
+        if (
+          input.toolName !== "t3_thread_send" &&
+          input.toolName !== "t3_thread_send_attachments"
+        ) {
+          return { allowed: true };
+        }
+        const toolInput =
+          typeof input.toolInput === "object" && input.toolInput !== null
+            ? (input.toolInput as { readonly threadId?: unknown })
+            : undefined;
+        const targetThreadId =
+          typeof toolInput?.threadId === "string" ? toolInput.threadId.trim() : "";
+        if (targetThreadId.length === 0 || !database.enabled) return { allowed: true };
+        const providerSessionId = input.providerSessionId?.trim() ?? "";
+        const callerThreadId = input.threadId?.trim() ?? "";
+        const environmentId = input.environmentId?.trim() ?? "";
+        const policy = yield* database
+          .transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                const bindingRows =
+                  providerSessionId.length > 0
+                    ? yield* sql<{ readonly binding_id: string }>`
+                        SELECT binding_id
+                        FROM bot_session_bindings
+                        WHERE provider_session_id = ${providerSessionId}
+                          AND status = 'active'
+                          AND revoked_at IS NULL
+                          AND (${callerThreadId.length === 0} OR thread_id = ${callerThreadId})
+                        LIMIT 1
+                      `
+                    : callerThreadId.length > 0
+                      ? yield* sql<{ readonly binding_id: string }>`
+                          SELECT binding_id
+                          FROM bot_session_bindings
+                          WHERE thread_id = ${callerThreadId}
+                            AND status = 'active'
+                            AND revoked_at IS NULL
+                          LIMIT 1
+                        `
+                      : [];
+                if (bindingRows.length === 0) {
+                  return { kind: "ordinary" as const };
+                }
+                const groupRows = yield* sql<{ readonly chat_id: string }>`
+                  SELECT b.chat_id
+                  FROM chat_bindings b
+                  JOIN chats c ON c.chat_id = b.chat_id
+                  WHERE b.thread_id = ${targetThreadId}
+                    AND b.is_current = 1
+                    AND b.status = 'ready'
+                    AND c.kind = 'group'
+                    AND (${environmentId.length === 0} OR b.environment_id = ${environmentId})
+                  LIMIT 1
+                `;
+                return groupRows.length > 0
+                  ? { kind: "bot_to_managed_group" as const }
+                  : { kind: "bot_other_target" as const };
+              }),
+            ),
+          )
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Bot group target policy could not be read", {
+                    threadId: input.threadId,
+                    targetThreadId,
+                    toolName: input.toolName,
+                    cause,
+                  }).pipe(Effect.as({ kind: "unreadable" as const })),
+            ),
+          );
+        if (policy.kind === "unreadable") {
+          return {
+            allowed: false,
+            reason: "Bot group target policy could not be read, so the tool is refused.",
+          };
+        }
+        if (policy.kind === "bot_to_managed_group") {
+          return {
+            allowed: false,
+            reason:
+              "Managed group chat threads accept messages only through the room turn: reply normally in your final message when woken in that room topic, or use bot_room_post from an owner-directed Home run. t3_thread_send cannot post into a managed group chat thread.",
+          };
+        }
         return { allowed: true };
       }),
     });
@@ -5928,13 +6013,18 @@ function botGroupTurnPrompt(turn: BotGroupService.BotGroupDispatchTurn): string 
     const speaker = message.senderKind === "user" ? "owner" : `@${handleOf(message.senderBotId)}`;
     return `${speaker}: ${message.text}`;
   });
+  const scopeLine =
+    turn.threadId === null
+      ? `Room id: ${turn.group.id}. This is the room's original topic.`
+      : `Room id: ${turn.group.id}. Topic id: ${turn.threadId}. Topic title: ${turn.topicTitle ?? "(untitled)"}.`;
   return [
     `Bot group room "${turn.group.name}" (scope: ${BotGroupService.BOT_GROUP_MESSAGE_SCOPE}).`,
-    `You are @${turn.turn.handle}. Members: ${turn.members.map((member) => `@${member.handle}`).join(", ")}.`,
+    scopeLine,
+    `You are @${turn.turn.handle}. Members in this room: ${turn.members.map((member) => `@${member.handle}`).join(", ")}.`,
     history.length === 0
       ? "No messages yet."
-      : `Room messages, oldest first:\n${history.join("\n")}`,
-    `Reply once as @${turn.turn.handle}. Mention another member by name only when they should act next; mention no one when the work is done.`,
+      : `Room messages in this topic, oldest first:\n${history.join("\n")}`,
+    `Reply once as @${turn.turn.handle} in your final message; it lands in this exact room topic and settles this turn. Never call bot_room_post for this topic and never use t3_thread_send to post into this managed group chat thread. Mention another member by name only when they should act next; mention no one when the work is done.`,
     `Bot hop ${turn.turn.hopDepth} of ${turn.maxBotHopDepth}.`,
   ].join("\n\n");
 }
@@ -5978,12 +6068,17 @@ const makeBotGroupTurnExecutor = (
         );
       }
     }
+    const groupChatTitle =
+      turn.topicTitle === null || turn.topicTitle.length === 0
+        ? turn.group.name
+        : `${turn.group.name} · ${turn.topicTitle}`;
     const groupChat = yield* services.conversation
       .ensureGroupChatReady({
         botId: bot.botId,
         groupId: turn.group.id,
         groupThreadId: turn.threadId ?? "",
         machineId: turn.turn.machineId,
+        title: groupChatTitle,
       })
       .pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
     if (

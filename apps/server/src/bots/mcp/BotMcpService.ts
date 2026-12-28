@@ -29,6 +29,9 @@ import {
   BotMemorySearchResult,
   BotMemoryUndoInput,
   BotMemoryWriteResult,
+  BotRoomListInput,
+  BotRoomPostInput,
+  BotRoomReadInput,
   BotWaitResolveInput,
   BotWaitUpsertInput,
   BotWorkerDispatchInput,
@@ -59,6 +62,13 @@ import {
   type BotMemoryForgetFile,
   type BotMemoryUndoResult,
   type BotMemoryWriteInput,
+  type BotRoomListResult,
+  type BotRoomMemberView,
+  type BotRoomMessageView,
+  type BotRoomPostResult,
+  type BotRoomReadResult,
+  type BotRoomTopicView,
+  type BotRoomView,
   type BotSessionBinding,
   type BotWaitResolveResult,
   type BotWaitUpsertResult,
@@ -105,6 +115,7 @@ import * as Scheduler from "../../scheduling/Scheduler.ts";
 import { sourceControlDefinitions } from "../../sourceControl/sourceControlDefinitions.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
+import * as BotGroupService from "../groups/BotGroupService.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
 import * as BotMemoryGuard from "../memory/memoryGuard.ts";
 import * as BotMemorySearch from "../memory/memorySearch.ts";
@@ -1088,6 +1099,9 @@ const HOME_MCP_OPERATION_MODES: Readonly<
   "worker.dispatch": "write",
   "worker.list": "read",
   "worker.report": "write",
+  "room.list": "read",
+  "room.read": "read",
+  "room.post": "write",
   // A suggestion is the one write a read-only look session may make, so it resolves as a read.
   suggest: "read",
 };
@@ -2523,6 +2537,18 @@ export class BotMcpService extends Context.Service<
       scope: McpInvocationContext.McpInvocationScope,
       input: BotWorkerReportInput,
     ) => Effect.Effect<BotWorkerReportResult, OrchestratorMcpFailure>;
+    readonly listRooms: (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: BotRoomListInput,
+    ) => Effect.Effect<BotRoomListResult, OrchestratorMcpFailure>;
+    readonly readRoom: (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: BotRoomReadInput,
+    ) => Effect.Effect<BotRoomReadResult, OrchestratorMcpFailure>;
+    readonly postRoom: (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: BotRoomPostInput,
+    ) => Effect.Effect<BotRoomPostResult, OrchestratorMcpFailure>;
     readonly suggest: (
       scope: McpInvocationContext.McpInvocationScope,
       input: BotSuggestInput,
@@ -2640,6 +2666,20 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   const resolvePeerForwarding = Effect.fnUntraced(function* () {
     if (Option.isSome(peerForwardingAtMake)) return peerForwardingAtMake.value;
     return Option.getOrUndefined(yield* Effect.serviceOption(PeerForwarding.PeerForwarding));
+  });
+
+  let fallbackGroupService: BotGroupService.BotGroupService["Service"] | undefined;
+  const resolveGroupService = Effect.fnUntraced(function* () {
+    const provided = yield* Effect.serviceOption(BotGroupService.BotGroupService);
+    if (Option.isSome(provided)) return provided.value;
+    if (fallbackGroupService !== undefined) return fallbackGroupService;
+    const layer = BotGroupService.layerWithOptions({}).pipe(
+      Layer.provideMerge(Layer.succeed(BotDatabase.BotDatabase, database)),
+    );
+    const context = yield* Effect.scoped(Layer.build(layer));
+    const service = Context.get(context, BotGroupService.BotGroupService);
+    fallbackGroupService = service;
+    return service;
   });
 
   const resolveCallerBinding = Effect.fn("BotMcpService.resolveCallerBinding")(function* (
@@ -4244,6 +4284,464 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       });
     }
     return yield* resetChatWithBinding(route.binding, input);
+  });
+
+  const ROOM_MESSAGE_TEXT_MAX_CHARS = 4_000;
+  const truncateRoomMessageText = (
+    text: string,
+  ): { readonly text: string; readonly truncated: boolean } => {
+    if (text.length <= ROOM_MESSAGE_TEXT_MAX_CHARS) return { text, truncated: false };
+    let end = ROOM_MESSAGE_TEXT_MAX_CHARS;
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    return { text: text.slice(0, end), truncated: true };
+  };
+
+  const mapRoomFailure = (error: BotGroupService.BotGroupServiceError): OrchestratorMcpFailure => {
+    switch (error._tag) {
+      case "BotGroupNotFoundError":
+        return new OrchestratorMcpFailure({
+          code: "capability_unavailable",
+          message: `Room ${error.groupId} is not available in the bot's Home room store on this machine. Rooms hosted on another machine have no trusted room-store peer transport in this release, so the request failed closed.`,
+        });
+      case "BotGroupMemberLeftError":
+        return new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: `Bot ${error.botId} is not an active member of room ${error.groupId} on the bound machine.`,
+        });
+      case "BotGroupThreadNotFoundError":
+        return new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `Topic ${error.threadId} does not exist in room ${error.groupId}; room tools never create topics implicitly.`,
+        });
+      case "BotGroupClientRequestConflictError":
+        return new OrchestratorMcpFailure({ code: "invalid_request", message: error.message });
+      case "BotGroupAmbiguousMemberError":
+        return new OrchestratorMcpFailure({ code: "capability_denied", message: error.message });
+      case "BotGroupInvalidInputError":
+      case "BotGroupValidationError":
+        return new OrchestratorMcpFailure({ code: "invalid_request", message: error.message });
+      default:
+        return new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message });
+    }
+  };
+
+  const mapRoomMemberView = (member: BotGroupService.BotRoomMemberSummary): BotRoomMemberView => ({
+    botId: member.botId,
+    handle: member.handle,
+    machineId: member.machineId,
+    mentionKey: member.mentionKey,
+    available: member.available,
+  });
+
+  const mapRoomTopicView = (thread: BotGroupService.BotGroupThreadRecord): BotRoomTopicView => ({
+    threadId: thread.id,
+    title: thread.title,
+    createdAt: thread.createdAt,
+    updatedAt: thread.updatedAt,
+  });
+
+  const mapRoomSummaryView = (room: BotGroupService.BotRoomSummaryRecord): BotRoomView => ({
+    groupId: room.group.id,
+    name: room.group.name,
+    scope: room.group.scope,
+    replyMode: room.group.replyMode,
+    hostMachineId: room.hostMachineId,
+    self: mapRoomMemberView(room.self),
+    members: room.members.map(mapRoomMemberView),
+    membersTruncated: room.membersTruncated,
+    topics: room.topics.map(mapRoomTopicView),
+    topicsTruncated: room.topicsTruncated,
+    createdAt: room.group.createdAt,
+    updatedAt: room.group.updatedAt,
+  });
+
+  const handleForRoomSender = (
+    members: ReadonlyArray<BotGroupService.BotRoomMemberSummary>,
+    senderBotId: string | null,
+  ): string | null => {
+    if (senderBotId === null) return null;
+    const matches = members.filter((member) => member.botId === senderBotId);
+    return matches.length === 1 ? matches[0]!.handle : null;
+  };
+
+  const mapRoomMessageView = (
+    message: BotGroupService.BotGroupMessageRecord,
+    fallbackThreadId: string,
+    senderHandle: string | null,
+  ): BotRoomMessageView => {
+    const bounded = truncateRoomMessageText(message.text);
+    return {
+      messageId: message.id,
+      groupId: message.groupId,
+      threadId: message.threadId ?? fallbackThreadId,
+      sequence: message.sequence,
+      senderKind: message.senderKind,
+      senderBotId: message.senderBotId,
+      senderHandle,
+      text: bounded.text,
+      textTruncated: bounded.truncated,
+      scope: message.scope,
+      mentions: message.mentions,
+      mentionedAll: message.mentionedAll,
+      targets: message.targets,
+      loopStopped: message.loopStopped,
+      hopDepth: message.hopDepth,
+      nextHopDepth: message.nextHopDepth,
+      createdAt: message.createdAt,
+    };
+  };
+
+  const chatIdFromBindingId = (bindingId: string): string | null => {
+    const match = /^chat:(.+):g([1-9]\d*)$/.exec(bindingId);
+    return match?.[1] ?? null;
+  };
+
+  interface BoundChatRowForRoom {
+    readonly chatId: string;
+    readonly kind: string;
+    readonly status: string;
+    readonly metadata: Readonly<Record<string, unknown>>;
+  }
+
+  const readBoundChatForRoomWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
+  ) {
+    const chatId = chatIdFromBindingId(binding.bindingId);
+    if (chatId === null || !(yield* tableExistsWithSql(sql, "chats"))) return null;
+    const rows = yield* sql<{
+      readonly kind: string;
+      readonly status: string;
+      readonly metadata_json: string;
+    }>`
+      SELECT kind, status, metadata_json
+      FROM chats
+      WHERE chat_id = ${chatId} AND bot_id = ${binding.botId}
+      LIMIT 1
+    `;
+    const row = rows[0];
+    if (row === undefined) return null;
+    return {
+      chatId,
+      kind: row.kind,
+      status: row.status,
+      metadata: parseJsonObject(row.metadata_json),
+    } satisfies BoundChatRowForRoom;
+  });
+
+  const isCurrentOpenHomeChatWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
+    chatId: string,
+  ) {
+    const rows = yield* sql<{ readonly chat_id: string }>`
+      SELECT chat_id
+      FROM chats
+      WHERE bot_id = ${binding.botId} AND kind = 'home' AND status = 'open'
+      ORDER BY updated_at DESC, chat_id DESC
+      LIMIT 1
+    `;
+    return rows[0]?.chat_id === chatId;
+  });
+
+  const roomPostChatFailure = (
+    bound: BoundChatRowForRoom | null,
+    currentHome: boolean,
+    input: BotRoomPostInput,
+  ): OrchestratorMcpFailure | null => {
+    if (bound === null) {
+      return new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message:
+          "bot_room_post requires an owner-directed private Home chat run, but this session is not bound to a Home chat; no room message was posted.",
+      });
+    }
+    if (bound.kind === "group") {
+      const groupId =
+        typeof bound.metadata["groupId"] === "string" ? bound.metadata["groupId"] : "";
+      const groupThreadId =
+        typeof bound.metadata["groupThreadId"] === "string" ? bound.metadata["groupThreadId"] : "";
+      if (groupId === input.groupId && groupThreadId === input.threadId) {
+        return new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message:
+            "You were woken in this room topic. Reply normally in your final message so the room turn records it once; bot_room_post never duplicates an in-room reply.",
+        });
+      }
+      return new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message:
+          "bot_room_post is only allowed from an owner-directed private Home run, not from a group room turn. Reply normally in the room topic where you were woken.",
+      });
+    }
+    const proactive =
+      bound.metadata["proactiveKind"] !== undefined || bound.metadata["hidden"] === true;
+    const sessionMode = typeof bound.metadata["sessionMode"] === "string";
+    if (
+      bound.kind !== "home" ||
+      bound.status !== "open" ||
+      proactive ||
+      sessionMode ||
+      !currentHome
+    ) {
+      return new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message:
+          "bot_room_post is only allowed from the bot's current open private Home chat during an owner-directed run; side, automation, external, proactive, archived or closed chats cannot post to rooms.",
+      });
+    }
+    return null;
+  };
+
+  const verifyOwnerDirectedHomeRunForRoomPost = Effect.fnUntraced(function* (
+    binding: ResolvedBotBinding,
+    input: BotRoomPostInput,
+  ) {
+    const boundState = yield* database
+      .transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            const bound = yield* readBoundChatForRoomWithSql(sql, binding);
+            const currentHome =
+              bound === null
+                ? false
+                : yield* isCurrentOpenHomeChatWithSql(sql, binding, bound.chatId);
+            return { bound, currentHome };
+          }),
+        ),
+      )
+      .pipe(Effect.mapError(mapStorageFailure));
+    const chatFailure = roomPostChatFailure(boundState.bound, boundState.currentHome, input);
+    if (chatFailure !== null) return yield* chatFailure;
+    const threadManagement = yield* resolveThreadManagement();
+    if (threadManagement === undefined) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_unavailable",
+        message:
+          "bot_room_post requires a server-verified owner-directed Home run, but this machine has no thread projection service to verify the active turn; no room message was posted. Reply normally when woken in a room topic, or ask the owner to send the request from Home.",
+      });
+    }
+    const projection = yield* threadManagement
+      .getThreadProjection(ThreadId.make(String(binding.threadId)))
+      .pipe(
+        Effect.map((value) => ({ ok: true as const, value })),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Bot room post could not read the bound Home thread", {
+                botId: binding.botId,
+                threadId: String(binding.threadId),
+                cause,
+              }).pipe(Effect.as({ ok: false as const })),
+        ),
+      );
+    if (!projection.ok) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_unavailable",
+        message:
+          "bot_room_post could not read the bound Home thread projection to verify the active owner turn; no room message was posted.",
+      });
+    }
+    const activeRuns = projection.value.runs.filter(
+      (run) => run.status === "running" || run.status === "starting",
+    );
+    if (activeRuns.length === 0) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message:
+          "bot_room_post requires an active owner-directed Home run; the bound Home thread has no active run, so no room message was posted.",
+      });
+    }
+    for (const run of activeRuns) {
+      const userMessage = projection.value.messages.find(
+        (message) => message.id === run.userMessageId,
+      );
+      const ownerDirected =
+        userMessage !== undefined &&
+        userMessage.role === "user" &&
+        userMessage.createdBy === "user" &&
+        userMessage.scheduledTaskId === undefined &&
+        userMessage.notification === undefined &&
+        userMessage.delegatedCompletion === undefined &&
+        !/^\s*\/[^\s/]+(?:\s|$)/u.test(userMessage.text);
+      if (!ownerDirected) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message:
+            "bot_room_post is only allowed during a run started by an owner message in the private Home chat; automations, proactive runs, group turns, workers and model-initiated turns cannot post to rooms.",
+        });
+      }
+    }
+  });
+
+  const listRoomsForBinding = Effect.fnUntraced(function* (
+    binding: ResolvedBotBinding,
+    hostMachineId: string,
+    _input: BotRoomListInput,
+  ) {
+    const groups = yield* resolveGroupService();
+    const listed = yield* groups
+      .listMemberRooms({
+        botId: binding.botId,
+        environmentId: String(binding.environmentId),
+        hostMachineId,
+      })
+      .pipe(Effect.mapError(mapRoomFailure));
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      hostMachineId: listed.hostMachineId,
+      rooms: listed.rooms.map(mapRoomSummaryView),
+      roomsTruncated: listed.roomsTruncated,
+    } satisfies BotRoomListResult;
+  });
+
+  const readRoomForBinding = Effect.fnUntraced(function* (
+    binding: ResolvedBotBinding,
+    hostMachineId: string,
+    input: BotRoomReadInput,
+  ) {
+    const groups = yield* resolveGroupService();
+    const read = yield* groups
+      .readMemberRoom({
+        botId: binding.botId,
+        environmentId: String(binding.environmentId),
+        hostMachineId,
+        groupId: input.groupId,
+        threadId: input.threadId,
+        ...(input.limit === undefined ? {} : { limit: input.limit }),
+        ...(input.beforeSequence === undefined ? {} : { beforeSequence: input.beforeSequence }),
+      })
+      .pipe(Effect.mapError(mapRoomFailure));
+    const room = mapRoomSummaryView(read.room);
+    const messages = read.messages.map((message) =>
+      mapRoomMessageView(
+        message,
+        input.threadId,
+        handleForRoomSender(read.room.members, message.senderBotId),
+      ),
+    );
+    const firstMessage = read.messages[0];
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      room,
+      topic: mapRoomTopicView(read.topic),
+      messages,
+      hasMoreOlder: read.hasMoreOlder,
+      hasMoreNewer: read.hasMoreNewer,
+      latestSequence: read.latestSequence,
+      nextBeforeSequence:
+        read.hasMoreOlder && firstMessage !== undefined ? firstMessage.sequence : null,
+    } satisfies BotRoomReadResult;
+  });
+
+  const postRoomForBindingWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
+    hostMachineId: string,
+    input: BotRoomPostInput,
+  ) {
+    const bound = yield* readBoundChatForRoomWithSql(sql, binding);
+    const currentHome =
+      bound === null ? false : yield* isCurrentOpenHomeChatWithSql(sql, binding, bound.chatId);
+    const chatFailure = roomPostChatFailure(bound, currentHome, input);
+    if (chatFailure !== null) return yield* chatFailure;
+    const groups = yield* resolveGroupService();
+    const posted = yield* groups
+      .postMemberRoom({
+        botId: binding.botId,
+        environmentId: String(binding.environmentId),
+        hostMachineId,
+        groupId: input.groupId,
+        threadId: input.threadId,
+        clientRequestId: input.clientRequestId,
+        text: input.text,
+        hopDepth: 0,
+      })
+      .pipe(Effect.mapError(mapRoomFailure));
+    const message = mapRoomMessageView(posted.route.message, input.threadId, posted.sender.handle);
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      groupId: input.groupId,
+      threadId: input.threadId,
+      message,
+      replayed: posted.route.replayed,
+      targets: posted.route.targets,
+      hopDepth: posted.route.hopDepth,
+      nextHopDepth: posted.route.nextHopDepth,
+      loopStopped: posted.route.loopStopped,
+      turnGeneration: posted.route.turnGeneration,
+    } satisfies BotRoomPostResult;
+  });
+
+  const listRooms = Effect.fn("BotMcpService.listRooms")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotRoomListInput,
+  ) {
+    const routed = yield* withHomeRoutedBotDetailed(
+      "room.list",
+      "read",
+      scope,
+      input,
+      (_sql, binding) => listRoomsForBinding(binding, String(binding.environmentId), input),
+    );
+    return routed.value;
+  });
+
+  const readRoom = Effect.fn("BotMcpService.readRoom")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotRoomReadInput,
+  ) {
+    const routed = yield* withHomeRoutedBotDetailed(
+      "room.read",
+      "read",
+      scope,
+      input,
+      (_sql, binding) => readRoomForBinding(binding, String(binding.environmentId), input),
+    );
+    return routed.value;
+  });
+
+  const postRoom = Effect.fn("BotMcpService.postRoom")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotRoomPostInput,
+  ) {
+    const route = yield* authorizeHomeRouted("room.post", "write", scope, input);
+    yield* verifyOwnerDirectedHomeRunForRoomPost(route.binding, input);
+    if (route.kind === "remote") {
+      return yield* forwardHomeMcp<BotRoomPostResult>({
+        operation: "room.post",
+        mode: "write",
+        scope,
+        binding: route.binding,
+        authority: route.authority,
+        payload: input,
+      });
+    }
+    const expectedBindingId = route.binding.bindingId;
+    const expectedThreadId = route.binding.threadId;
+    const routed = yield* withHomeRoutedBotDetailed(
+      "room.post",
+      "write",
+      scope,
+      input,
+      (sql, binding) => {
+        if (binding.bindingId !== expectedBindingId || binding.threadId !== expectedThreadId) {
+          return Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message:
+                "The bound Home session changed before bot_room_post could commit; no room message was posted.",
+            }),
+          );
+        }
+        return postRoomForBindingWithSql(sql, binding, String(binding.environmentId), input);
+      },
+    );
+    return routed.value;
   });
 
   const createItemWithSql = Effect.fnUntraced(function* (
@@ -6050,6 +6548,32 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           );
           return yield* runFenced(suggestWithBinding(binding, payload));
         }
+        case "room.list": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotRoomListInput),
+          );
+          return yield* runSql(() => listRoomsForBinding(binding, localMachineId, payload));
+        }
+        case "room.read": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotRoomReadInput),
+          );
+          return yield* runSql(() => readRoomForBinding(binding, localMachineId, payload));
+        }
+        case "room.post": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotRoomPostInput),
+          );
+          return yield* runSql((sql) =>
+            postRoomForBindingWithSql(sql, binding, localMachineId, payload),
+          );
+        }
       }
     });
     const gated =
@@ -6123,6 +6647,11 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     listWorkerDispatches,
     reportWorker: Effect.fn("BotMcpService.reportWorker")((scope, input) =>
       withMaintenanceWrite(reportWorker(scope, input)),
+    ),
+    listRooms,
+    readRoom,
+    postRoom: Effect.fn("BotMcpService.postRoom")((scope, input) =>
+      withMaintenanceWrite(postRoom(scope, input)),
     ),
     suggest: Effect.fn("BotMcpService.suggest")((scope, input) =>
       withMaintenanceWrite(suggest(scope, input)),
@@ -6244,6 +6773,9 @@ export const withWorkerDispatchServices = (
     ),
     upsertWait: Effect.fn("BotMcpService.withWorkerDispatchServices.upsertWait")((scope, input) =>
       withServices(service.upsertWait(scope, input)),
+    ),
+    postRoom: Effect.fn("BotMcpService.withWorkerDispatchServices.postRoom")((scope, input) =>
+      withServices(service.postRoom(scope, input)),
     ),
     executeTrustedHomeMcp: Effect.fn(
       "BotMcpService.withWorkerDispatchServices.executeTrustedHomeMcp",

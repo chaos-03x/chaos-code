@@ -10,6 +10,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -4830,4 +4831,19 @@ it.effect(
         );
       }),
     ),
+);
+
+const decodeHomeMcpOperation = Schema.decodeEffect(Home.BotHomeMcpOperationSchema);
+
+it.effect("accepts room operations on the trusted Home MCP operation schema", () =>
+  Effect.gen(function* () {
+    for (const operation of Home.BOT_HOME_ROOM_MCP_OPERATIONS) {
+      const decoded = yield* decodeHomeMcpOperation(operation);
+      assert.equal(decoded, operation);
+    }
+    assert.deepEqual(
+      [...Home.BOT_HOME_ROOM_MCP_OPERATIONS],
+      ["room.list", "room.read", "room.post"],
+    );
+  }),
 );

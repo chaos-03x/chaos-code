@@ -683,7 +683,13 @@ export const BOT_HOME_MCP_OPERATIONS = [
   "suggest",
 ] as const;
 
-export const BotHomeMcpOperationSchema = Schema.Literals(BOT_HOME_MCP_OPERATIONS);
+/** Room operations travel on the same /bot-switch/home-mcp trusted transport. */
+export const BOT_HOME_ROOM_MCP_OPERATIONS = ["room.list", "room.read", "room.post"] as const;
+
+export const BotHomeMcpOperationSchema = Schema.Literals([
+  ...BOT_HOME_MCP_OPERATIONS,
+  ...BOT_HOME_ROOM_MCP_OPERATIONS,
+]);
 export type BotHomeMcpOperation = typeof BotHomeMcpOperationSchema.Type;
 
 export interface BotSwitchPeerHomeMcpInput {

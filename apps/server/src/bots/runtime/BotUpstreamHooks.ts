@@ -97,9 +97,11 @@ export class BotSessionToolPolicy extends Context.Service<
   BotSessionToolPolicy,
   {
     readonly checkMcpToolCall: (input: {
+      readonly environmentId?: EnvironmentId | undefined;
       readonly threadId?: ThreadId | undefined;
       readonly providerSessionId?: ProviderSessionId | undefined;
       readonly toolName: string;
+      readonly toolInput?: unknown;
     }) => Effect.Effect<BotSessionToolPolicyDecision>;
   }
 >()("t3/bots/runtime/BotUpstreamHooks/BotSessionToolPolicy") {}

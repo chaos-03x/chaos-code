@@ -499,6 +499,9 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Report", "Reporting", "Reported", "a bot worker result"],
     "environment-update",
   ),
+  bot_room_list: tool(["List", "Listing", "Listed", "bot rooms"], "environment-read"),
+  bot_room_read: tool(["Read", "Reading", "Read", "a bot room topic"], "environment-read"),
+  bot_room_post: tool(["Post", "Posting", "Posted", "to a bot room topic"], "environment-update"),
   t3_mcp_servers_read: tool(["List", "Listing", "Listed", "MCP servers"], "mcp-server-list"),
   t3_mcp_server_update: tool(
     ["Set up", "Setting up", "Set up", "an MCP server"],
