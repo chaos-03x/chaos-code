@@ -384,9 +384,58 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           owner: "chaos-03x",
           repo: "chaos-code",
           releaseType: "release",
+          publishAutoUpdate: false,
         },
       ]);
     }),
+  );
+
+  it.effect(
+    "publishes RC update metadata under the tagged prerelease and disables it for unsigned builds",
+    () =>
+      Effect.gen(function* () {
+        const config = (platform: "mac" | "win", signed: boolean) =>
+          createBuildConfig(
+            platform,
+            platform === "mac" ? "dmg" : "nsis",
+            "0.2.0-rc.7",
+            signed,
+            false,
+            undefined,
+            undefined,
+          ).pipe(
+            Effect.provide(
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({
+                  env: {
+                    GITHUB_REPOSITORY: "chaos-03x/chaos-code",
+                    AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: "T3",
+                    AZURE_TRUSTED_SIGNING_ENDPOINT: "https://eus.codesigning.azure.net/",
+                    AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: "profile",
+                    AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: "account",
+                  },
+                }),
+              ),
+            ),
+            Effect.map((value) => value.publish as ReadonlyArray<Record<string, unknown>>),
+          );
+
+        for (const platform of ["mac", "win"] as const) {
+          const signed = yield* config(platform, true);
+          assert.deepStrictEqual(signed, [
+            {
+              provider: "github",
+              owner: "chaos-03x",
+              repo: "chaos-code",
+              releaseType: "prerelease",
+            },
+          ]);
+          const unsigned = yield* config(platform, false);
+          assert.equal(unsigned[0]?.releaseType, "prerelease");
+          assert.notProperty(unsigned[0] ?? {}, "channel");
+          assert.equal(unsigned[0]?.publishAutoUpdate, false);
+        }
+      }),
   );
 
   it.effect("packages every platform with Node inspector flags off and run-as-Node left on", () =>

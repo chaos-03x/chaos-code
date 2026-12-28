@@ -1,15 +1,17 @@
 name: Chaos CI
 
-# Public-repository CI for four unsigned artifacts:
+# Public-repository CI for release artifacts:
 #   node26-linux-server  Node 26 sharded test suites + self-contained Linux x64 runtime archive
 #                        (chaos-linux-x64-runtime) and desktop/server/web bundle
 #   android-debug-apk    standalone Release Android APK with embedded JS bundle
-#   desktop-mac-x64      unsigned macOS x64 DMG + ZIP
-#   desktop-win-x64      unsigned Windows x64 NSIS installer
+#   desktop-mac-x64      macOS x64 DMG + ZIP
+#   desktop-win-x64      Windows x64 NSIS installer
 #
-# Every job runs on a GitHub-hosted runner. No credential, token, signing
-# identity, or certificate is used anywhere; third-party actions are pinned
-# to full commit SHAs.
+# Artifacts are unsigned by default. Desktop signing is enabled only on
+# non-pull-request runs when the complete signing secret set is configured;
+# the same jobs verify the signed output before recording it in the artifact
+# metadata consumed by Chaos Publish. Third-party actions are pinned to full
+# commit SHAs.
 #
 # `.repos/` is a vendored tree of orphaned gitlinks with no .gitmodules entry,
 # so checkout fetches the commit and sparse-checkouts everything except it.
@@ -643,11 +645,33 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Write Linux runtime artifact metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHAOS_VERSION="$(node -p 'JSON.parse(require("node:fs").readFileSync("chaos-upstream.json","utf8")).chaosVersion')"
+          archive="release-cli/chaos-${CHAOS_VERSION}-linux-x64.tar.gz"
+          test -f "$archive"
+          node scripts/publish-chaos-release.mjs write-metadata \
+            --output release-cli/chaos-artifact-metadata.json \
+            --artifact-name chaos-linux-x64-runtime \
+            --platform linux \
+            --arch x64 \
+            --kind cli \
+            --version "$CHAOS_VERSION" \
+            --signed false \
+            --verified false \
+            --signing-kind none \
+            --updater-enabled false \
+            --files "$archive"
+
       - name: Upload self-contained Linux x64 runtime archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: chaos-linux-x64-runtime
-          path: release-cli/chaos-*-linux-x64.tar.gz
+          path: |
+            release-cli/chaos-*-linux-x64.tar.gz
+            release-cli/chaos-artifact-metadata.json
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -902,11 +926,39 @@ jobs:
             echo "apksigner not available; skipping signature verification summary."
           fi
 
+      - name: Stage the standalone APK for release
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHAOS_VERSION="$(node -p 'JSON.parse(require("node:fs").readFileSync("chaos-upstream.json","utf8")).chaosVersion')"
+          apk_dir="apps/mobile/android/app/build/outputs/apk/release"
+          mapfile -t apks < <(find "$apk_dir" -maxdepth 1 -type f -name '*.apk' | sort)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one release APK in $apk_dir, found ${#apks[@]}." >&2
+            exit 1
+          fi
+          rm -rf release-android
+          mkdir -p release-android
+          apk_name="Chaos-${CHAOS_VERSION}-android.apk"
+          cp "${apks[0]}" "release-android/${apk_name}"
+          node scripts/publish-chaos-release.mjs write-metadata \
+            --output release-android/chaos-artifact-metadata.json \
+            --artifact-name chaos-android-standalone-apk \
+            --platform android \
+            --arch arm64 \
+            --kind android \
+            --version "$CHAOS_VERSION" \
+            --signed false \
+            --verified false \
+            --signing-kind debug-keystore \
+            --updater-enabled false \
+            --files "release-android/${apk_name}"
+
       - name: Upload the standalone APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: chaos-android-standalone-apk
-          path: apps/mobile/android/app/build/outputs/apk/release/*.apk
+          path: release-android/*
           if-no-files-found: error
           retention-days: 7
 
@@ -974,11 +1026,130 @@ jobs:
             sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
           fi
 
+      - name: Resolve macOS desktop signing configuration
+        id: signing
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          MACOS_PROVISIONING_PROFILE: ${{ secrets.MACOS_PROVISIONING_PROFILE }}
+        run: |
+          set -euo pipefail
+          enabled=false
+          if [[ -n "$CSC_LINK" && -n "$CSC_KEY_PASSWORD" && -n "$APPLE_API_KEY" && -n "$APPLE_API_KEY_ID" && -n "$APPLE_API_ISSUER" && -n "$APPLE_TEAM_ID" && -n "$MACOS_PROVISIONING_PROFILE" ]]; then
+            key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+            (umask 077 && printf '%s' "$APPLE_API_KEY" > "$key_path")
+            profile_path="$RUNNER_TEMP/chaos.provisionprofile"
+            printf '%s' "$MACOS_PROVISIONING_PROFILE" | base64 -D > "$profile_path"
+            security cms -D -i "$profile_path" >/dev/null
+            echo "apple_api_key_path=$key_path" >> "$GITHUB_OUTPUT"
+            echo "provisioning_profile_path=$profile_path" >> "$GITHUB_OUTPUT"
+            enabled=true
+          fi
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+          if [[ "$enabled" == "true" ]]; then
+            echo "macOS desktop signing enabled."
+          else
+            echo "macOS desktop signing disabled (missing signing secrets); building unsigned."
+          fi
+
+      - name: Build signed macOS x64 DMG and ZIP
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          T3CODE_DESKTOP_SIGNED: "true"
+          CSC_IDENTITY_AUTO_DISCOVERY: "true"
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ steps.signing.outputs.apple_api_key_path }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          T3CODE_APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          T3CODE_MACOS_PROVISIONING_PROFILE: ${{ steps.signing.outputs.provisioning_profile_path }}
+          T3CODE_CLERK_PASSKEY_RP_DOMAINS: ${{ vars.CLERK_PASSKEY_RP_DOMAINS }}
+        run: vp run dist:desktop:dmg:x64
+
       - name: Build unsigned macOS x64 DMG and ZIP
+        if: steps.signing.outputs.enabled != 'true'
         env:
           T3CODE_DESKTOP_SIGNED: "false"
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: vp run dist:desktop:dmg:x64
+
+      - name: Verify signed macOS x64 artifact
+        if: steps.signing.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          zips=(release/Chaos-*.zip)
+          dmgs=(release/Chaos-*.dmg)
+          test "${#zips[@]}" -eq 1
+          test "${#dmgs[@]}" -eq 1
+          verify_dir="$RUNNER_TEMP/chaos-mac-verify"
+          dmg_mount="$RUNNER_TEMP/chaos-mac-dmg"
+          rm -rf "$verify_dir" "$dmg_mount"
+          mkdir -p "$verify_dir" "$dmg_mount"
+          ditto -x -k "${zips[0]}" "$verify_dir"
+          app="$(find "$verify_dir" -maxdepth 2 -type d -name '*.app' -print -quit)"
+          test -n "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv --verbose=4 "$app" 2>&1 | grep -q 'Authority=Developer ID Application'
+          xcrun stapler validate "$app"
+          hdiutil attach -nobrowse -readonly -mountpoint "$dmg_mount" "${dmgs[0]}"
+          trap 'hdiutil detach "$dmg_mount" -force >/dev/null 2>&1 || true' EXIT
+          dmg_app="$(find "$dmg_mount" -maxdepth 2 -type d -name '*.app' -print -quit)"
+          test -n "$dmg_app"
+          codesign --verify --deep --strict --verbose=2 "$dmg_app"
+          xcrun stapler validate "$dmg_app"
+          hdiutil detach "$dmg_mount" >/dev/null
+          trap - EXIT
+
+      - name: Write macOS x64 artifact metadata
+        shell: bash
+        env:
+          SIGNED: ${{ steps.signing.outputs.enabled == 'true' && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          CHAOS_VERSION="$(node -p 'JSON.parse(require("node:fs").readFileSync("chaos-upstream.json","utf8")).chaosVersion')"
+          shopt -s nullglob
+          files=(release/Chaos-*.dmg release/Chaos-*.zip release/*.blockmap release/*.yml)
+          filtered=()
+          for file in "${files[@]}"; do
+            case "$(basename "$file")" in
+              builder-debug.yml) ;;
+              *) filtered+=("$file") ;;
+            esac
+          done
+          if [[ ${#filtered[@]} -eq 0 ]]; then
+            echo "::error::No macOS release files were produced." >&2
+            exit 1
+          fi
+          signing_kind="none"
+          if [[ "$SIGNED" == "true" ]]; then
+            signing_kind="apple-developer-id"
+          fi
+          args=(
+            --output release/chaos-artifact-metadata.json
+            --artifact-name chaos-desktop-mac-x64
+            --platform darwin
+            --arch x64
+            --kind desktop
+            --version "$CHAOS_VERSION"
+            --signed "$SIGNED"
+            --verified "$SIGNED"
+            --signing-kind "$signing_kind"
+            --updater-enabled "$SIGNED"
+          )
+          for file in "${filtered[@]}"; do
+            args+=(--files "$file")
+          done
+          node scripts/publish-chaos-release.mjs write-metadata "${args[@]}"
 
       - name: Upload the macOS x64 desktop artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -987,6 +1158,10 @@ jobs:
           path: |
             release/Chaos-*.dmg
             release/Chaos-*.zip
+            release/*.blockmap
+            release/latest*.yml
+            release/nightly*.yml
+            release/chaos-artifact-metadata.json
           if-no-files-found: error
           retention-days: 7
 
@@ -1036,16 +1211,117 @@ jobs:
         shell: bash
         run: rustup target add x86_64-pc-windows-msvc
 
+      - name: Resolve Windows desktop signing configuration
+        id: signing
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
+          AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
+          AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME }}
+        run: |
+          set -euo pipefail
+          enabled=false
+          if [[ -n "$AZURE_TENANT_ID" && -n "$AZURE_CLIENT_ID" && -n "$AZURE_CLIENT_SECRET" && -n "$AZURE_TRUSTED_SIGNING_ENDPOINT" && -n "$AZURE_TRUSTED_SIGNING_ACCOUNT_NAME" && -n "$AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME" && -n "$AZURE_TRUSTED_SIGNING_PUBLISHER_NAME" ]]; then
+            enabled=true
+          fi
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+          if [[ "$enabled" == "true" ]]; then
+            echo "Windows desktop signing enabled (Azure Trusted Signing)."
+          else
+            echo "Windows desktop signing disabled (missing signing secrets); building unsigned."
+          fi
+
+      - name: Build signed Windows x64 installer
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          T3CODE_DESKTOP_SIGNED: "true"
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
+          AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
+          AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME }}
+        run: vp run dist:desktop:win:x64
+
       - name: Build unsigned Windows x64 installer
+        if: steps.signing.outputs.enabled != 'true'
         env:
           T3CODE_DESKTOP_SIGNED: "false"
         run: vp run dist:desktop:win:x64
+
+      - name: Verify signed Windows x64 installer
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME }}
+        run: |
+          $exe = Get-ChildItem -Path release -Filter 'Chaos-*.exe' | Select-Object -First 1
+          if (-not $exe) { throw 'Expected a Windows installer in release/.' }
+          $signature = Get-AuthenticodeSignature -FilePath $exe.FullName
+          if ($signature.Status -ne 'Valid') { throw "Installer signature status is $($signature.Status)." }
+          $publisher = $env:AZURE_TRUSTED_SIGNING_PUBLISHER_NAME
+          if (-not $publisher -or -not $signature.SignerCertificate.Subject.Contains($publisher)) {
+            throw 'Installer signer does not match AZURE_TRUSTED_SIGNING_PUBLISHER_NAME.'
+          }
+          Write-Host "Verified Authenticode signature: $($signature.SignerCertificate.Subject)"
+
+      - name: Write Windows x64 artifact metadata
+        shell: bash
+        env:
+          SIGNED: ${{ steps.signing.outputs.enabled == 'true' && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          CHAOS_VERSION="$(node -p 'JSON.parse(require("node:fs").readFileSync("chaos-upstream.json","utf8")).chaosVersion')"
+          shopt -s nullglob
+          files=(release/Chaos-*.exe release/*.blockmap release/*.yml)
+          filtered=()
+          for file in "${files[@]}"; do
+            case "$(basename "$file")" in
+              builder-debug.yml) ;;
+              *) filtered+=("$file") ;;
+            esac
+          done
+          if [[ ${#filtered[@]} -eq 0 ]]; then
+            echo "::error::No Windows release files were produced." >&2
+            exit 1
+          fi
+          signing_kind="none"
+          if [[ "$SIGNED" == "true" ]]; then
+            signing_kind="azure-trusted-signing"
+          fi
+          args=(
+            --output release/chaos-artifact-metadata.json
+            --artifact-name chaos-desktop-win-x64
+            --platform win32
+            --arch x64
+            --kind desktop
+            --version "$CHAOS_VERSION"
+            --signed "$SIGNED"
+            --verified "$SIGNED"
+            --signing-kind "$signing_kind"
+            --updater-enabled "$SIGNED"
+          )
+          for file in "${filtered[@]}"; do
+            args+=(--files "$file")
+          done
+          node scripts/publish-chaos-release.mjs write-metadata "${args[@]}"
 
       - name: Upload the Windows x64 desktop artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: chaos-desktop-win-x64
-          path: release/Chaos-*.exe
+          path: |
+            release/Chaos-*.exe
+            release/*.blockmap
+            release/latest*.yml
+            release/nightly*.yml
+            release/chaos-artifact-metadata.json
           if-no-files-found: error
           retention-days: 7
 

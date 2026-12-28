@@ -2871,6 +2871,7 @@ export function resolveDesktopRuntimeDependencies(
 
 export const resolveGitHubPublishConfig = Effect.fn("resolveGitHubPublishConfig")(function* (
   updateChannel: "latest" | "nightly",
+  releaseType?: "release" | "prerelease",
 ) {
   const env = yield* Config.all({
     updateRepository: Config.String("T3CODE_DESKTOP_UPDATE_REPOSITORY").pipe(Config.option),
@@ -2893,7 +2894,7 @@ export const resolveGitHubPublishConfig = Effect.fn("resolveGitHubPublishConfig"
     provider: "github",
     owner,
     repo,
-    releaseType: updateChannel === "nightly" ? "prerelease" : "release",
+    releaseType: releaseType ?? (updateChannel === "nightly" ? "prerelease" : "release"),
     ...(updateChannel === "nightly" ? { channel: "nightly" as const } : {}),
   };
 });
@@ -3013,9 +3014,15 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   // Missing publish config infers a GitHub feed from tokens; staging has no repository, so manifest generation would crash.
   buildConfig.publish = null;
   if (!isDesktopPreviewVersion(version)) {
-    const publishConfig = yield* resolveGitHubPublishConfig(updateChannel);
+    const publishReleaseType = version.includes("-") ? "prerelease" : "release";
+    const publishConfig = yield* resolveGitHubPublishConfig(updateChannel, publishReleaseType);
     if (publishConfig) {
-      buildConfig.publish = [publishConfig];
+      const resolvedPublishConfig: Record<string, unknown> = { ...publishConfig };
+      if (!signed) {
+        // Unsigned builds must not generate updater manifests that a client could trust.
+        resolvedPublishConfig.publishAutoUpdate = false;
+      }
+      buildConfig.publish = [resolvedPublishConfig];
     } else if (mockUpdates) {
       buildConfig.publish = [
         {

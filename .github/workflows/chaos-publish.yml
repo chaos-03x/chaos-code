@@ -1,0 +1,186 @@
+name: Chaos Publish
+
+# Stages the exact artifacts from one successful all-platform Chaos CI run
+# into a draft GitHub Release, verifies every staged checksum, and only then
+# publishes the release at the source commit's tag.
+#
+# workflow_dispatch requires this workflow to be registered from the default
+# branch first. The narrow push trigger below only records a registration run
+# when this file changes on chaos (it never publishes); after that run, the
+# workflow can be dispatched against chaos with `gh workflow run --ref chaos`
+# even while main does not contain this file.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ci_run_id:
+        description: "Exact successful Chaos CI workflow run ID"
+        required: true
+        type: string
+  push:
+    branches:
+      - chaos
+      - main
+    paths:
+      - .github/workflows/chaos-publish.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chaos-publish
+  cancel-in-progress: false
+
+jobs:
+  register:
+    name: Register publish workflow
+    if: ${{ github.event_name == 'push' && github.repository == 'chaos-03x/chaos-code' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Record registration only
+        run: |
+          echo "Chaos Publish is registered. Dispatch it with ci_run_id to publish a verified Chaos CI run."
+
+  prepare:
+    name: Validate and stage release
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.ci_run_id != '' && github.repository == 'chaos-03x/chaos-code' && (github.ref == 'refs/heads/chaos' || github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout publisher scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /package.json
+            /scripts/publish-chaos-release.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: package.json
+
+      - name: Validate source Chaos CI run
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+        run: |
+          set -euo pipefail
+          node scripts/publish-chaos-release.mjs inspect-run \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$CI_RUN_ID" \
+            --token-env GH_TOKEN \
+            --trusted-branch chaos \
+            --trusted-branch main \
+            --out "$RUNNER_TEMP/source.json"
+
+      - name: Download Linux runtime artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chaos-linux-x64-runtime
+          path: ${{ runner.temp }}/source/linux
+          run-id: ${{ inputs.ci_run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+
+      - name: Download Android artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chaos-android-standalone-apk
+          path: ${{ runner.temp }}/source/android
+          run-id: ${{ inputs.ci_run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+
+      - name: Download macOS x64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chaos-desktop-mac-x64
+          path: ${{ runner.temp }}/source/mac
+          run-id: ${{ inputs.ci_run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+
+      - name: Download Windows x64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chaos-desktop-win-x64
+          path: ${{ runner.temp }}/source/win
+          run-id: ${{ inputs.ci_run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+
+      - name: Stage and verify release assets
+        id: stage
+        run: |
+          set -euo pipefail
+          node scripts/publish-chaos-release.mjs stage \
+            --repo "$GITHUB_REPOSITORY" \
+            --source "$RUNNER_TEMP/source.json" \
+            --source-dir "$RUNNER_TEMP/source" \
+            --out-dir "$RUNNER_TEMP/staged"
+
+      - name: Upload staged release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chaos-release-staged
+          path: ${{ runner.temp }}/staged/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare]
+    if: ${{ !failure() && !cancelled() && needs.prepare.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.ci_run_id != '' && github.repository == 'chaos-03x/chaos-code' && (github.ref == 'refs/heads/chaos' || github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout publisher scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /package.json
+            /scripts/publish-chaos-release.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: package.json
+
+      - name: Download staged release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chaos-release-staged
+          path: ${{ runner.temp }}/staged
+          github-token: ${{ github.token }}
+
+      - name: Publish verified draft release
+        env:
+          GH_TOKEN: ${{ secrets.CHAOS_RELEASE_TOKEN || github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+        run: |
+          set -euo pipefail
+          node scripts/publish-chaos-release.mjs publish \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$CI_RUN_ID" \
+            --token-env GH_TOKEN \
+            --staged-dir "$RUNNER_TEMP/staged" \
+            --plan "$RUNNER_TEMP/staged/release-plan.json" \
+            --trusted-branch chaos \
+            --trusted-branch main
