@@ -4,6 +4,7 @@ import { DesktopUpdateStateSchema } from "@t3tools/contracts/ipc";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import type * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
@@ -23,6 +24,95 @@ import * as DesktopUpdates from "./DesktopUpdates.ts";
 import { flushCallbacks, makeHarness } from "./updatesTestHarness.ts";
 
 const encodeUpdateState = Schema.encodeEffect(DesktopUpdateStateSchema);
+
+const jsonResponse = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
+const chaosAppUpdateYml = () =>
+  ["provider: github", "owner: chaos-03x", "repo: chaos-code", ""].join("\n");
+
+const chaosRcAssets = (version: string) => [
+  { name: `Chaos-${version}-x64.dmg`, state: "uploaded" },
+  { name: `Chaos-${version}-x64.zip`, state: "uploaded" },
+  { name: `Chaos-${version}-x64.exe`, state: "uploaded" },
+  { name: `Chaos-${version}-metadata.json`, state: "uploaded" },
+];
+
+const chaosRcRelease = ({
+  version,
+  prerelease = true,
+  name,
+  body = "- fix: RC release notes",
+  assets,
+}: {
+  readonly version: string;
+  readonly prerelease?: boolean;
+  readonly name?: string;
+  readonly body?: string;
+  readonly assets?: ReadonlyArray<{ readonly name: string; readonly state?: string }>;
+}) => ({
+  tag_name: `v${version}`,
+  name: name ?? `Chaos ${version}`,
+  body,
+  prerelease,
+  draft: false,
+  assets: assets ?? chaosRcAssets(version),
+});
+
+const chaosRcMetadata = (
+  version: string,
+  platformOverrides: Partial<Record<"darwin-x64" | "win32-x64", Record<string, unknown>>> = {},
+) => ({
+  schemaVersion: 1,
+  version,
+  tag: `v${version}`,
+  prerelease: true,
+  source: { repository: "chaos-03x/chaos-code" },
+  updater: {
+    platforms: {
+      "darwin-x64": {
+        enabled: true,
+        signed: true,
+        verified: true,
+        manifest: "latest-mac.yml",
+        blockmaps: [],
+        reason: null,
+        ...platformOverrides["darwin-x64"],
+      },
+      "win32-x64": {
+        enabled: true,
+        signed: true,
+        verified: true,
+        manifest: "latest.yml",
+        blockmaps: [],
+        reason: null,
+        ...platformOverrides["win32-x64"],
+      },
+    },
+  },
+});
+
+const chaosReleaseHttp =
+  (
+    version: string,
+    metadata: unknown,
+    releaseOverrides: Partial<ReturnType<typeof chaosRcRelease>> = {},
+  ) =>
+  (request: HttpClientRequest.HttpClientRequest) => {
+    if (request.url.startsWith("https://api.github.com/repos/chaos-03x/chaos-code/releases?")) {
+      return jsonResponse([{ ...chaosRcRelease({ version }), ...releaseOverrides }]);
+    }
+    if (
+      request.url ===
+      `https://github.com/chaos-03x/chaos-code/releases/download/${encodeURIComponent(`v${version}`)}/${encodeURIComponent(`Chaos-${version}-metadata.json`)}`
+    ) {
+      return jsonResponse(metadata);
+    }
+    return new Response(null, { status: 404 });
+  };
 
 // Subscribes before emitting, so the state the emit publishes is the one awaited, not a scheduler yield.
 const nextPublishedState = (emit: () => void) =>
@@ -1060,6 +1150,278 @@ describe("DesktopUpdates", () => {
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
+
+  it.effect(
+    "follows Chaos RC releases on Linux with the rc prerelease stream and keeps one-click install",
+    () => {
+      const offered = "0.2.0-rc.8";
+      const harness = makeHarness({
+        platform: "linux",
+        packageType: "deb",
+        appVersion: "0.2.0-rc.7",
+        appUpdateYml: chaosAppUpdateYml(),
+        env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
+        checkForUpdates: Effect.sync(() =>
+          harness.emit("update-available", {
+            version: offered,
+            releaseNotes: "- fix: RC",
+          }),
+        ),
+        downloadUpdate: Effect.sync(() => harness.emit("update-downloaded", { version: offered })),
+      });
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+          assert.deepEqual(harness.channels(), ["rc"]);
+          assert.deepEqual(harness.allowPrereleases(), [true]);
+
+          assert.isTrue((yield* updates.check("menu")).checked);
+          yield* flushCallbacks;
+          const offeredState = yield* updates.getState;
+          assert.equal(offeredState.status, "available");
+          assert.equal(offeredState.channel, "latest");
+          assert.equal(offeredState.availableVersion, offered);
+          assert.isTrue(offeredState.enabled);
+          assert.equal(harness.checkCount(), 1);
+          assert.equal(harness.httpRequests().length, 0);
+
+          assert.isTrue((yield* updates.download).completed);
+          yield* flushCallbacks;
+          assert.equal((yield* updates.getState).downloadedVersion, offered);
+          assert.isTrue((yield* updates.install).accepted);
+          assert.equal(harness.quitAndInstalls(), 1);
+        }),
+      ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+    },
+  );
+
+  it.effect("discovers Chaos RC prereleases as a manual download entry on macOS and Windows", () =>
+    Effect.gen(function* () {
+      for (const platform of ["darwin", "win32"] as const) {
+        const offered = "0.2.0-rc.8";
+        const harness = makeHarness({
+          platform,
+          appVersion: "0.2.0-rc.7",
+          appUpdateYml: chaosAppUpdateYml(),
+          env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
+          httpResponse: chaosReleaseHttp(offered, chaosRcMetadata(offered)),
+        });
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const updates = yield* DesktopUpdates.DesktopUpdates;
+            yield* updates.configure;
+            assert.deepEqual(harness.channels(), ["rc"]);
+            assert.deepEqual(harness.allowPrereleases(), [true]);
+            const initial = yield* updates.getState;
+            assert.equal(initial.status, "idle");
+            assert.isFalse(initial.enabled);
+            assert.include(initial.message ?? "", "installs updates manually");
+
+            assert.isTrue((yield* updates.check("menu")).checked);
+            const state = yield* updates.getState;
+            assert.equal(state.status, "manual");
+            assert.equal(state.availableVersion, offered);
+            assert.isFalse(state.enabled);
+            assert.equal(
+              state.message,
+              "Automatic installation isn't available for this build. Download Chaos 0.2.0-rc.8 from GitHub Releases.",
+            );
+            assert.equal(harness.checkCount(), 0);
+            assert.isFalse((yield* updates.download).accepted);
+            assert.isFalse((yield* updates.install).accepted);
+            assert.equal(harness.downloadCount(), 0);
+            assert.equal(harness.quitAndInstalls(), 0);
+
+            assert.equal(harness.httpRequests().length, 2);
+            for (const request of harness.httpRequests()) {
+              const headers = JSON.stringify(request.headers).toLowerCase();
+              assert.notInclude(headers, "authorization");
+              assert.notInclude(headers, "cookie");
+              assert.notInclude(request.url, "secret");
+            }
+          }),
+        ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+      }
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "keeps manual download state accurate when release metadata or installer assets are missing",
+    () =>
+      Effect.gen(function* () {
+        const offered = "0.2.0-rc.8";
+        const missingMetadataHarness = makeHarness({
+          appVersion: "0.2.0-rc.7",
+          appUpdateYml: chaosAppUpdateYml(),
+          env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
+          httpResponse: chaosReleaseHttp(offered, chaosRcMetadata(offered), {
+            assets: chaosRcAssets(offered).filter(
+              (asset) => !asset.name.endsWith("-metadata.json"),
+            ),
+          }),
+        });
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const updates = yield* DesktopUpdates.DesktopUpdates;
+            yield* updates.configure;
+            assert.isTrue((yield* updates.check("menu")).checked);
+            const state = yield* updates.getState;
+            assert.equal(state.status, "manual");
+            assert.equal(state.availableVersion, offered);
+            assert.include(state.message ?? "", "Release details for 0.2.0-rc.8 are not available");
+            assert.equal(missingMetadataHarness.httpRequests().length, 1);
+            assert.equal(missingMetadataHarness.checkCount(), 0);
+            assert.isFalse((yield* updates.download).accepted);
+          }),
+        ).pipe(Effect.provide(Layer.merge(TestClock.layer(), missingMetadataHarness.layer)));
+
+        const missingInstallerHarness = makeHarness({
+          appVersion: "0.2.0-rc.7",
+          appUpdateYml: chaosAppUpdateYml(),
+          env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
+          httpResponse: chaosReleaseHttp(offered, chaosRcMetadata(offered), {
+            assets: chaosRcAssets(offered).filter((asset) => !asset.name.endsWith(".dmg")),
+          }),
+        });
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const updates = yield* DesktopUpdates.DesktopUpdates;
+            yield* updates.configure;
+            assert.isTrue((yield* updates.check("menu")).checked);
+            const state = yield* updates.getState;
+            assert.equal(state.status, "manual");
+            assert.equal(state.availableVersion, offered);
+            assert.include(
+              state.message ?? "",
+              "The macOS installer for 0.2.0-rc.8 isn't available",
+            );
+            assert.equal(missingInstallerHarness.httpRequests().length, 2);
+            assert.equal(missingInstallerHarness.checkCount(), 0);
+            assert.isFalse((yield* updates.install).accepted);
+          }),
+        ).pipe(Effect.provide(Layer.merge(TestClock.layer(), missingInstallerHarness.layer)));
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "keeps explicit Stable opt-in off the rc stream and lets a default RC build switch to Stable",
+    () => {
+      const offered = "0.2.0-rc.8";
+      const savedHarness = makeHarness({
+        appVersion: "0.2.0-rc.7",
+        savedChannel: "latest",
+        appUpdateYml: chaosAppUpdateYml(),
+        env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
+        checkForUpdates: Effect.sync(() =>
+          savedHarness.emit("update-available", { version: offered }),
+        ),
+      });
+
+      return Effect.gen(function* () {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const updates = yield* DesktopUpdates.DesktopUpdates;
+            yield* updates.configure;
+            assert.deepEqual(savedHarness.channels(), ["latest"]);
+            assert.deepEqual(savedHarness.allowPrereleases(), [false]);
+            assert.isTrue((yield* updates.check("menu")).checked);
+            yield* flushCallbacks;
+            const state = yield* updates.getState;
+            assert.equal(state.status, "up-to-date");
+            assert.isNull(state.availableVersion);
+            assert.equal(savedHarness.checkCount(), 1);
+            assert.equal(savedHarness.httpRequests().length, 0);
+          }),
+        ).pipe(Effect.provide(Layer.merge(TestClock.layer(), savedHarness.layer)));
+
+        const switchingHarness = makeHarness({
+          appVersion: "0.2.0-rc.7",
+          appUpdateYml: chaosAppUpdateYml(),
+          env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
+          beforeSetUpdateChannel: Effect.void,
+        });
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const settings = yield* DesktopAppSettings.DesktopAppSettings;
+            const updates = yield* DesktopUpdates.DesktopUpdates;
+            yield* updates.configure;
+            const state = yield* updates.setChannel("latest");
+            const persisted = yield* settings.get;
+            assert.equal(state.channel, "latest");
+            assert.isTrue(persisted.updateChannelConfiguredByUser);
+            assert.deepEqual(switchingHarness.channels(), ["rc", "latest"]);
+            assert.deepEqual(switchingHarness.allowPrereleases(), [true, false]);
+            assert.equal(switchingHarness.checkCount(), 1);
+            assert.equal(switchingHarness.httpRequests().length, 0);
+          }),
+        ).pipe(Effect.provide(Layer.merge(TestClock.layer(), switchingHarness.layer)));
+      }).pipe(Effect.provide(TestClock.layer()));
+    },
+  );
+
+  it.effect("ignores Nightly offers and RC tags that are not GitHub prereleases", () => {
+    const harness = makeHarness({
+      appVersion: "0.2.0-rc.7",
+      appUpdateYml: chaosAppUpdateYml(),
+      env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
+      httpResponse: (request) =>
+        request.url.startsWith("https://api.github.com/repos/chaos-03x/chaos-code/releases?")
+          ? jsonResponse([chaosRcRelease({ version: "0.2.0-rc.8", prerelease: false })])
+          : new Response(null, { status: 404 }),
+    });
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        harness.emit("update-available", { version: "0.2.0-nightly.20261228.1" });
+        yield* flushCallbacks;
+        assert.equal((yield* updates.getState).status, "up-to-date");
+        assert.isNull((yield* updates.getState).availableVersion);
+
+        assert.isTrue((yield* updates.check("menu")).checked);
+        const state = yield* updates.getState;
+        assert.equal(state.status, "up-to-date");
+        assert.isNull(state.availableVersion);
+        assert.equal(harness.checkCount(), 0);
+        assert.equal(harness.httpRequests().length, 1);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  it.effect(
+    "falls back to the feed with retry preserved when release metadata cannot be read",
+    () => {
+      const harness = makeHarness({
+        appVersion: "0.2.0-rc.7",
+        appUpdateYml: chaosAppUpdateYml(),
+        env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
+        httpResponse: () => new Response(null, { status: 503 }),
+        checkForUpdates: Effect.fail(
+          new ElectronUpdater.ElectronUpdaterCheckForUpdatesError({
+            channel: "rc",
+            cause: new Error("offline"),
+          }),
+        ),
+      });
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+          assert.isTrue((yield* updates.check("menu")).checked);
+          const state = yield* updates.getState;
+          assert.equal(state.status, "error");
+          assert.equal(state.errorContext, "check");
+          assert.isTrue(state.canRetry);
+          assert.equal(harness.checkCount(), 1);
+          assert.equal(harness.httpRequests().length, 1);
+        }),
+      ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+    },
+  );
 });
 
 describe("describeUpdateErrorCause", () => {
@@ -1179,6 +1541,32 @@ describe("DesktopUpdates under a managed policy", () => {
         assert.isTrue(stable.enabled);
         assert.isUndefined(stable.channelBlockedByPolicy);
         assert.equal(harness.checkCount(), 1);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  it.effect("keeps a managed RC build on its configured mirror instead of the rc stream", () => {
+    const harness = makeHarness({
+      appVersion: "0.2.0-rc.7",
+      appUpdateYml: chaosAppUpdateYml(),
+      env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
+      policy: managed({ feedUrl: "https://updates.example.com/t3code?token=feed-secret" }),
+    });
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        const state = yield* updates.getState;
+        assert.equal(state.status, "idle");
+        assert.equal(state.channel, "latest");
+        assert.deepEqual(harness.channels(), ["latest"]);
+        assert.deepEqual(harness.allowPrereleases(), [false]);
+        assert.deepEqual(harness.feedUrls(), [
+          { provider: "generic", url: "https://updates.example.com/t3code?token=feed-secret" },
+        ]);
+        assert.equal(harness.httpRequests().length, 0);
+        assert.notInclude(JSON.stringify(state), "feed-secret");
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });

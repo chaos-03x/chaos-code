@@ -59,4 +59,38 @@ describe("versionSkew", () => {
       });
     },
   );
+
+  it("warns when a newer same-core Chaos RC client faces an older RC server", () => {
+    branding.APP_VERSION = "0.2.0-rc.7";
+
+    expect(resolveVersionMismatch("0.2.0-rc.6")).toEqual({
+      clientVersion: "0.2.0-rc.7",
+      serverVersion: "0.2.0-rc.6",
+      hint: MISMATCH_HINT,
+    });
+    expect(resolveVersionMismatch("0.2.0-rc.7")).toBeNull();
+    expect(resolveVersionMismatch("0.2.0")).toBeNull();
+    expect(resolveVersionMismatch("0.2.0-rc.8")).toBeNull();
+  });
+
+  it("warns when a stable client faces an older same-core RC server and vice versa", () => {
+    branding.APP_VERSION = "0.2.0";
+
+    expect(resolveVersionMismatch("0.2.0-rc.6")).toEqual({
+      clientVersion: "0.2.0",
+      serverVersion: "0.2.0-rc.6",
+      hint: MISMATCH_HINT,
+    });
+
+    branding.APP_VERSION = "0.2.0-rc.6";
+    expect(resolveVersionMismatch("0.2.0")).toBeNull();
+  });
+
+  it("keeps stable and nightly hosts on the same core unrelated", () => {
+    branding.APP_VERSION = "0.2.0";
+    expect(resolveVersionMismatch("0.2.0-nightly.20261228.1")).toBeNull();
+
+    branding.APP_VERSION = "0.2.0-nightly.20261228.1";
+    expect(resolveVersionMismatch("0.2.0")).toBeNull();
+  });
 });

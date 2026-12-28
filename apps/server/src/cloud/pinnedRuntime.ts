@@ -18,6 +18,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import {
   CLI_RELEASE_CHECKSUMS_FILE,
+  classifyCliReleaseSource,
   cliArchiveFileName,
   cliArchivePlatformKey,
   cliArchiveTarCommand,
@@ -441,9 +442,26 @@ const fetchNamedReleaseAsset = Effect.fn("cloud.pinned_runtime.fetch_named_relea
   },
 );
 
+const validateReleaseSource = Effect.fn("cloud.pinned_runtime.validate_release_source")(function* (
+  input: PinnedRuntimeInstallInput,
+) {
+  if (input.releaseBaseUrl === undefined) return;
+  const problem = classifyCliReleaseSource(input.releaseBaseUrl);
+  if (problem === null) return;
+  return yield* new PinnedRuntimeInstallError({
+    step:
+      problem === "upstream"
+        ? "refusing the official upstream t3 release source"
+        : problem === "insecure"
+          ? "refusing an insecure t3 release source"
+          : "refusing an invalid t3 release source",
+  });
+});
+
 const downloadArchive = Effect.fn("cloud.pinned_runtime.download_archive")(function* (
   input: PinnedRuntimeInstallInput,
 ) {
+  yield* validateReleaseSource(input);
   const platformKey = cliArchivePlatformKey(input.platform, input.arch);
   if (platformKey === undefined) {
     return yield* new PinnedRuntimeInstallError({
@@ -518,6 +536,7 @@ const publishedArchive = Effect.fn("cloud.pinned_runtime.published_archive")(fun
   input: PinnedRuntimeInstallInput,
   platformKey: CliArchivePlatformKey,
 ) {
+  yield* validateReleaseSource(input);
   const fileName = cliArchiveFileName(input.version, platformKey);
   const canUseGithubApi = input.releaseBaseUrl === undefined && input.githubToken !== undefined;
   let releaseAssets: ReadonlyMap<string, string> | undefined;

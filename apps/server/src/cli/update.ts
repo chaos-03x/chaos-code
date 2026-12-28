@@ -2,7 +2,10 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   CLI_RELEASE_BASE_URL_ENV,
   CLI_RELEASE_CHANNELS,
+  CLI_RELEASE_REPOSITORY,
+  classifyCliReleaseSource,
   cliReleaseChannelOf,
+  isOfficialUpstreamReleaseRepository,
   newestCliReleaseVersion,
   releaseAssetUrl,
   updateFeedFileName,
@@ -86,6 +89,18 @@ export const CHAOS_UPSTREAM_UPDATE_DISABLED_REASON =
 
 const isPinnedRuntimeInstallError = Schema.is(PinnedRuntimeInstallError);
 
+/** Why an update source override cannot be used, or undefined when it may download releases. */
+function chaosReleaseSourceRefusal(
+  source: string,
+  label: string = CLI_RELEASE_BASE_URL_ENV,
+): string | undefined {
+  const problem = classifyCliReleaseSource(source);
+  if (problem === "upstream") return CHAOS_UPSTREAM_UPDATE_DISABLED_REASON;
+  if (problem === "insecure") return `${label} must use https.`;
+  if (problem === "invalid") return `${label} must be a valid https URL.`;
+  return undefined;
+}
+
 const updateReleaseIndexPageUrl = (repository: string, page: number, pageSize = 100) =>
   `https://api.github.com/repos/${repository}/releases?per_page=${pageSize}&page=${page}`;
 
@@ -107,6 +122,9 @@ const parseUpdateRepository = Effect.fn("cli.update.parse_update_repository")(fu
     return yield* new CliUpdateError({
       reason: `${CHAOS_UPDATE_REPOSITORY_ENV} must be a GitHub owner/repo pair.`,
     });
+  }
+  if (isOfficialUpstreamReleaseRepository(configured)) {
+    return yield* new CliUpdateError({ reason: CHAOS_UPSTREAM_UPDATE_DISABLED_REASON });
   }
   return configured;
 });
@@ -136,10 +154,7 @@ export const resolveNewestVersion = Effect.fn("cli.update.resolve_newest")(funct
 ) {
   const httpClient = yield* HttpClient.HttpClient;
   const environment = yield* HostProcess.Environment;
-  const repository = yield* parseUpdateRepository(environment);
-  if (repository === undefined) {
-    return yield* new CliUpdateError({ reason: CHAOS_UPSTREAM_UPDATE_DISABLED_REASON });
-  }
+  const repository = (yield* parseUpdateRepository(environment)) ?? CLI_RELEASE_REPOSITORY;
   const githubToken = resolveGithubToken(explicitGithubToken, environment);
   // GitHub includes every asset and release note. Try a short first page for frequent
   // background checks, then restart at page one at full size to avoid skipping releases.
@@ -212,6 +227,13 @@ export const resolveMirrorVersion = Effect.fn("cli.update.resolve_mirror")(funct
     return yield* new CliUpdateError({
       reason: `${mirror.organization}'s update mirror has no preview builds.`,
     });
+  }
+  const sourceRefusal = chaosReleaseSourceRefusal(
+    mirror.feedUrl,
+    `${mirror.organization}'s update mirror`,
+  );
+  if (sourceRefusal !== undefined) {
+    return yield* new CliUpdateError({ reason: sourceRefusal });
   }
   const httpClient = yield* HttpClient.HttpClient;
   const fileName = updateFeedFileName(
@@ -525,12 +547,15 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
   if (refusal !== undefined) {
     return yield* new CliUpdateError({ reason: refusal });
   }
-  if (
-    mirror === undefined &&
-    configuredReleaseBaseUrl === undefined &&
-    customRepository === undefined
-  ) {
-    return yield* new CliUpdateError({ reason: CHAOS_UPSTREAM_UPDATE_DISABLED_REASON });
+  const sourceRefusal =
+    (mirror === undefined
+      ? undefined
+      : chaosReleaseSourceRefusal(mirror.feedUrl, `${mirror.organization}'s update mirror`)) ??
+    (configuredReleaseBaseUrl === undefined
+      ? undefined
+      : chaosReleaseSourceRefusal(configuredReleaseBaseUrl));
+  if (sourceRefusal !== undefined) {
+    return yield* new CliUpdateError({ reason: sourceRefusal });
   }
   if (input.requestedVersion !== undefined && !isExactServiceVersion(input.requestedVersion)) {
     return yield* new CliUpdateError({
@@ -656,7 +681,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
   const releaseBaseUrl =
     mirror?.feedUrl ??
     configuredReleaseBaseUrl ??
-    (customRepository === undefined
+    (customRepository === undefined || customRepository === CLI_RELEASE_REPOSITORY
       ? undefined
       : `https://github.com/${customRepository}/releases/download`);
   const runtime = yield* ensurePinnedRuntimeInstalled({

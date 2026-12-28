@@ -20,6 +20,9 @@ import * as Effect from "effect/Effect";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -52,6 +55,7 @@ import {
   normalizeDesktopUpdateReleaseNotes,
   releaseNotesOfOfferedVersion,
 } from "./releaseNotes.ts";
+import { CHAOS_UPDATE_REPOSITORY } from "@t3tools/shared/chaosIdentity";
 import { desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import {
@@ -82,6 +86,8 @@ const UPDATE_CHECK_WAIT = Duration.seconds(90);
 const INSTALL_APPLY_GRACE_MS = 5 * 60_000;
 
 type UpdateAction = "check" | "download" | "install" | "install-recovery" | "channel";
+type UpdateStream = DesktopUpdateChannel | "rc";
+type VersionUpdateStream = UpdateStream | "other";
 
 interface DesktopPreparedUpdateInstallResult extends DesktopUpdateActionResult {
   readonly failed: boolean;
@@ -89,6 +95,88 @@ interface DesktopPreparedUpdateInstallResult extends DesktopUpdateActionResult {
 
 const AppUpdateYmlConfig = Schema.Record(Schema.String, Schema.String);
 type AppUpdateYmlConfig = typeof AppUpdateYmlConfig.Type;
+
+const STABLE_VERSION_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+(?:\+[0-9A-Za-z.-]+)?$/u;
+const NIGHTLY_VERSION_PATTERN =
+  /^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+(?:\+[0-9A-Za-z.-]+)?$/u;
+const RC_VERSION_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+(?:\+[0-9A-Za-z.-]+)?$/u;
+const RC_RELEASE_TAG_PATTERN = /^v([0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+)$/u;
+const CHAOS_RELEASE_MAX_PAGES = 5;
+const CHAOS_RELEASE_LIST_MAX_CHARS = 4_000_000;
+const CHAOS_RELEASE_METADATA_MAX_CHARS = 512_000;
+const REQUEST_TIMEOUT_MS = 15_000;
+
+const ChaosReleasePlatform = Schema.Struct({
+  enabled: Schema.Boolean,
+  signed: Schema.Boolean,
+  verified: Schema.Boolean,
+  manifest: Schema.NullOr(Schema.String),
+  blockmaps: Schema.Array(Schema.String),
+  reason: Schema.NullOr(Schema.String),
+});
+const ChaosReleaseMetadata = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  version: Schema.String,
+  tag: Schema.String,
+  prerelease: Schema.Boolean,
+  source: Schema.Struct({ repository: Schema.String }),
+  updater: Schema.Struct({
+    platforms: Schema.Record(Schema.String, ChaosReleasePlatform),
+  }),
+});
+type ChaosReleaseMetadata = typeof ChaosReleaseMetadata.Type;
+
+const GitHubRelease = Schema.Struct({
+  tag_name: Schema.String,
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  body: Schema.optional(Schema.NullOr(Schema.String)),
+  prerelease: Schema.Boolean,
+  draft: Schema.Boolean,
+  assets: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      state: Schema.optional(Schema.String),
+    }),
+  ),
+});
+const decodeGitHubReleases = Schema.decodeUnknownOption(Schema.Array(GitHubRelease));
+const decodeChaosReleaseMetadata = Schema.decodeUnknownOption(ChaosReleaseMetadata);
+
+type ChaosRcRelease =
+  | {
+      readonly kind: "release";
+      readonly version: string;
+      readonly metadata: ChaosReleaseMetadata | undefined;
+      readonly body: string | undefined;
+      readonly installerAvailable: boolean;
+    }
+  | { readonly kind: "none" }
+  | { readonly kind: "failed" };
+
+function updateStreamOfVersion(version: string): VersionUpdateStream {
+  if (STABLE_VERSION_PATTERN.test(version)) return "latest";
+  if (NIGHTLY_VERSION_PATTERN.test(version)) return "nightly";
+  if (RC_VERSION_PATTERN.test(version)) return "rc";
+  return "other";
+}
+
+function isOfficialChaosUpdateFeed(feed: AppUpdateYmlConfig): boolean {
+  return (
+    feed.provider === "github" &&
+    `${feed.owner ?? ""}/${feed.repo ?? ""}` === CHAOS_UPDATE_REPOSITORY
+  );
+}
+
+function expectedManualInstallerName(
+  platform: NodeJS.Platform,
+  appArch: DesktopRuntimeInfo["appArch"],
+  version: string,
+): string | undefined {
+  if (appArch === "other") return undefined;
+  if (platform === "darwin") return `Chaos-${version}-${appArch}.dmg`;
+  if (platform === "win32") return `Chaos-${version}-${appArch}.exe`;
+  return undefined;
+}
 
 const UpdateInfo = Schema.Struct({
   version: Schema.String,
@@ -195,6 +283,28 @@ export class DesktopUpdateUnexpectedActionError extends Schema.TaggedError<Deskt
 ) {
   override get message(): string {
     return `Desktop update ${this.action} action failed unexpectedly.`;
+  }
+}
+
+const ChaosReleaseMetadataErrorReason = Schema.Literals([
+  "request-failed",
+  "response-too-large",
+  "invalid-json",
+  "invalid-release-list",
+  "missing-release-metadata",
+  "invalid-release-metadata",
+  "metadata-mismatch",
+]);
+
+class ChaosReleaseMetadataError extends Schema.TaggedError<ChaosReleaseMetadataError>()(
+  "ChaosReleaseMetadataError",
+  {
+    reason: ChaosReleaseMetadataErrorReason,
+    cause: Schema.optionalKey(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return `Chaos release metadata failed: ${this.reason}.`;
   }
 }
 
@@ -316,19 +426,206 @@ export function describeUpdateErrorCause(cause: unknown): string {
   }
 }
 
+function unquoteYamlScalar(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === "string") return parsed;
+    } catch {}
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replaceAll("''", "'");
+  }
+  return trimmed;
+}
+
 function parseAppUpdateYml(raw: string): Effect.Effect<Option.Option<AppUpdateYmlConfig>> {
   const entries: Record<string, string> = {};
-  for (const line of raw.split("\n")) {
-    const match = line.match(/^(\w+):\s*(.+)$/);
-    if (match?.[1] && match[2]) {
-      entries[match[1]] = match[2].trim();
+  let listKey: string | undefined;
+  let listValues: Array<string> = [];
+  const flushList = () => {
+    if (listKey !== undefined && listValues.length > 0) {
+      entries[listKey] = listValues.join(",");
+    }
+    listKey = undefined;
+    listValues = [];
+  };
+
+  for (const rawLine of raw.split(/\r?\n/u)) {
+    if (!rawLine.trim() || rawLine.trimStart().startsWith("#")) continue;
+    const listItem = /^\s+-\s*(.*)$/u.exec(rawLine);
+    if (listItem && listKey !== undefined) {
+      const value = unquoteYamlScalar(listItem[1] ?? "");
+      if (value.length > 0) listValues.push(value);
+      continue;
+    }
+    const match = /^(\w+):(?:\s*(.*))?$/u.exec(rawLine);
+    if (!match?.[1]) continue;
+    flushList();
+    const value = (match[2] ?? "").trim();
+    if (value.length === 0) {
+      listKey = match[1];
+    } else {
+      entries[match[1]] = unquoteYamlScalar(value);
     }
   }
+  flushList();
 
   return decodeAppUpdateYmlConfig(entries).pipe(
     Effect.map((config) => (config.provider ? Option.some(config) : Option.none())),
     Effect.orElseSucceed(() => Option.none<AppUpdateYmlConfig>()),
   );
+}
+
+const releaseMetadataError = (
+  reason: typeof ChaosReleaseMetadataErrorReason.Type,
+  cause?: unknown,
+) =>
+  cause === undefined
+    ? new ChaosReleaseMetadataError({ reason })
+    : new ChaosReleaseMetadataError({ reason, cause });
+
+const fetchChaosJsonText = Effect.fn("desktop.updates.fetchChaosJsonText")(
+  function* (httpClient: HttpClient.HttpClient, url: string, maxCharacters: number) {
+    const request = HttpClientRequest.get(url).pipe(
+      HttpClientRequest.setHeaders({
+        accept: "application/json",
+        "user-agent": "ChaosDesktopUpdater",
+      }),
+    );
+    const response = yield* httpClient
+      .execute(request)
+      .pipe(Effect.mapError((cause) => releaseMetadataError("request-failed", cause)));
+    const ok = yield* HttpClientResponse.filterStatusOk(response).pipe(
+      Effect.mapError((cause) => releaseMetadataError("request-failed", cause)),
+    );
+    const text = yield* ok.text.pipe(
+      Effect.mapError((cause) => releaseMetadataError("request-failed", cause)),
+    );
+    if (text.length > maxCharacters) {
+      return yield* releaseMetadataError("response-too-large");
+    }
+    return text;
+  },
+  (effect) =>
+    effect.pipe(
+      Effect.timeoutOrElse({
+        duration: Duration.millis(REQUEST_TIMEOUT_MS),
+        orElse: () => Effect.fail(releaseMetadataError("request-failed")),
+      }),
+    ),
+);
+
+const decodeJsonUnknown = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const parseJsonUnknown = (text: string) =>
+  decodeJsonUnknown(text).pipe(
+    Effect.mapError((cause) => releaseMetadataError("invalid-json", cause)),
+  );
+
+const fetchChaosReleaseMetadata = Effect.fn("desktop.updates.fetchChaosReleaseMetadata")(function* (
+  httpClient: HttpClient.HttpClient,
+  version: string,
+) {
+  const metadataName = `Chaos-${version}-metadata.json`;
+  const metadataUrl = `https://github.com/${CHAOS_UPDATE_REPOSITORY}/releases/download/${encodeURIComponent(`v${version}`)}/${encodeURIComponent(metadataName)}`;
+  const metadataText = yield* fetchChaosJsonText(
+    httpClient,
+    metadataUrl,
+    CHAOS_RELEASE_METADATA_MAX_CHARS,
+  );
+  const metadataRaw = yield* parseJsonUnknown(metadataText);
+  const decodedMetadata = decodeChaosReleaseMetadata(metadataRaw);
+  if (Option.isNone(decodedMetadata)) {
+    return yield* releaseMetadataError("invalid-release-metadata");
+  }
+  const metadata = decodedMetadata.value;
+  if (
+    metadata.version !== version ||
+    metadata.tag !== `v${version}` ||
+    !metadata.prerelease ||
+    metadata.source.repository !== CHAOS_UPDATE_REPOSITORY
+  ) {
+    return yield* releaseMetadataError("metadata-mismatch");
+  }
+  return metadata;
+});
+
+const fetchLatestChaosRcRelease: (
+  httpClient: HttpClient.HttpClient,
+  currentVersion: string,
+  platform: NodeJS.Platform,
+  appArch: DesktopRuntimeInfo["appArch"],
+) => Effect.Effect<ChaosRcRelease, ChaosReleaseMetadataError> = Effect.fn(
+  "desktop.updates.fetchLatestChaosRcRelease",
+)(function* (
+  httpClient: HttpClient.HttpClient,
+  currentVersion: string,
+  platform: NodeJS.Platform,
+  appArch: DesktopRuntimeInfo["appArch"],
+) {
+  for (let page = 1; page <= CHAOS_RELEASE_MAX_PAGES; page += 1) {
+    const releasesUrl = `https://api.github.com/repos/${CHAOS_UPDATE_REPOSITORY}/releases?per_page=100&page=${page}`;
+    const text = yield* fetchChaosJsonText(httpClient, releasesUrl, CHAOS_RELEASE_LIST_MAX_CHARS);
+    const raw = yield* parseJsonUnknown(text);
+    const releases = decodeGitHubReleases(raw);
+    if (Option.isNone(releases)) {
+      return yield* releaseMetadataError("invalid-release-list");
+    }
+
+    for (const release of releases.value) {
+      if (release.draft || !release.prerelease) continue;
+      const match = RC_RELEASE_TAG_PATTERN.exec(release.tag_name);
+      if (!match?.[1]) continue;
+      const version = match[1];
+      if (compareSemverVersions(version, currentVersion) <= 0) {
+        return { kind: "none" };
+      }
+
+      const metadataName = `Chaos-${version}-metadata.json`;
+      const hasMetadataAsset = release.assets.some(
+        (candidate) =>
+          candidate.name === metadataName &&
+          (candidate.state === undefined || candidate.state === "uploaded"),
+      );
+      const metadata = hasMetadataAsset
+        ? yield* fetchChaosReleaseMetadata(httpClient, version).pipe(Effect.option)
+        : Option.none<ChaosReleaseMetadata>();
+      const installerName = expectedManualInstallerName(platform, appArch, version);
+      const installerAvailable =
+        installerName !== undefined &&
+        release.assets.some(
+          (candidate) =>
+            candidate.name === installerName &&
+            (candidate.state === undefined || candidate.state === "uploaded"),
+        );
+      return {
+        kind: "release",
+        version,
+        metadata: Option.getOrUndefined(metadata),
+        body: release.body ?? undefined,
+        installerAvailable,
+      };
+    }
+    if (releases.value.length < 100) return { kind: "none" };
+  }
+  return { kind: "failed" };
+});
+
+function manualUpdateMessage(args: {
+  readonly version: string;
+  readonly metadataAvailable: boolean;
+  readonly installerAvailable: boolean;
+  readonly platform: NodeJS.Platform;
+}): string {
+  if (!args.installerAvailable) {
+    const platformName = args.platform === "darwin" ? "macOS" : "Windows";
+    return `The ${platformName} installer for ${args.version} isn't available in this release yet. Download it from GitHub Releases.`;
+  }
+  if (!args.metadataAvailable) {
+    return `Release details for ${args.version} are not available yet. Download it from GitHub Releases.`;
+  }
+  return `Automatic installation isn't available for this build. Download Chaos ${args.version} from GitHub Releases.`;
 }
 
 function createBaseUpdateState(
@@ -445,6 +742,7 @@ export const make = Effect.gen(function* () {
   const electronWindow = yield* ElectronWindow.ElectronWindow;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const fileSystem = yield* FileSystem.FileSystem;
+  const httpClient = yield* HttpClient.HttpClient;
   const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
   const policy = yield* DesktopUpdatePolicy.DesktopUpdatePolicy;
   // Any user can set the mock flag, so it never replaces an administrator's update source.
@@ -465,6 +763,7 @@ export const make = Effect.gen(function* () {
   // through such a switch, and never below that release: version order alone cannot tell whether
   // a Stable knows a Nightly's migrations.
   const releaseFloorRef = yield* Ref.make(Option.none<string>());
+  const updateStreamRef = yield* Ref.make<UpdateStream>("latest");
   const updateStateRef = yield* Ref.make<DesktopUpdateState>(
     createInitialDesktopUpdateState(
       environment.appVersion,
@@ -522,22 +821,46 @@ export const make = Effect.gen(function* () {
       : false;
 
   const officialFeed = Option.exists(appUpdateYmlConfig, isOfficialUpstreamUpdateFeed);
+  const officialChaosFeed =
+    Option.exists(appUpdateYmlConfig, isOfficialChaosUpdateFeed) &&
+    policy.feedUrl === undefined &&
+    !mockUpdates;
+  const manualOnlyChaosCopy =
+    officialChaosFeed && (environment.platform === "darwin" || environment.platform === "win32");
   // AUR also unpacks AppImages. Leave system-owned copies to their package manager.
   const userId = yield* HostProcess.UserId;
   const manualInstall =
-    (mockUpdates || officialFeed) &&
-    environment.platform === "linux" &&
-    environment.isPackaged &&
-    !isDebPackage &&
-    Option.isNone(config.appImagePath) &&
-    policy.message === null &&
-    policy.feedUrl === undefined &&
-    userId !== undefined &&
-    userId !== 0 &&
-    (yield* fileSystem.stat(environment.path.join(environment.resourcesPath, "..", "AppRun")).pipe(
-      Effect.map((info) => info.type === "File" && Option.contains(info.uid, userId)),
-      Effect.orElseSucceed(() => false),
-    ));
+    manualOnlyChaosCopy ||
+    ((mockUpdates || officialFeed) &&
+      environment.platform === "linux" &&
+      environment.isPackaged &&
+      !isDebPackage &&
+      Option.isNone(config.appImagePath) &&
+      policy.message === null &&
+      policy.feedUrl === undefined &&
+      userId !== undefined &&
+      userId !== 0 &&
+      (yield* fileSystem
+        .stat(environment.path.join(environment.resourcesPath, "..", "AppRun"))
+        .pipe(
+          Effect.map((info) => info.type === "File" && Option.contains(info.uid, userId)),
+          Effect.orElseSucceed(() => false),
+        )));
+  const manualOnlyChaosMessage = manualOnlyChaosCopy
+    ? "This build installs updates manually. Download the latest release from GitHub."
+    : null;
+  const resolveUpdateStream = (
+    settings: Pick<
+      DesktopAppSettings.DesktopSettings,
+      "updateChannel" | "updateChannelConfiguredByUser"
+    >,
+  ): UpdateStream =>
+    officialChaosFeed &&
+    RC_VERSION_PATTERN.test(environment.appVersion) &&
+    settings.updateChannel === "latest" &&
+    !settings.updateChannelConfiguredByUser
+      ? "rc"
+      : settings.updateChannel;
 
   const resolveDisabledReason = Effect.sync(() => {
     return Option.fromNullishOr(
@@ -569,9 +892,10 @@ export const make = Effect.gen(function* () {
       : Option.none();
 
   const offerable = (version: string, state: DesktopUpdateState) =>
-    Ref.get(releaseFloorRef).pipe(
-      Effect.map((floor) => {
+    Effect.all([Ref.get(releaseFloorRef), Ref.get(updateStreamRef)]).pipe(
+      Effect.map(([floor, stream]) => {
         if (desktopUpdateChannelOf(version) !== state.channel) return false;
+        if (updateStreamOfVersion(version) !== stream) return false;
         if (Option.isSome(floor) && compareSemverVersions(version, floor.value) < 0) return false;
         // Manual checks follow the saved track without a reinstall or a downgrade.
         if (manualInstall) return compareSemverVersions(version, environment.appVersion) > 0;
@@ -587,7 +911,10 @@ export const make = Effect.gen(function* () {
     Effect.map(Ref.get(releaseFloorRef), (floor) => {
       const buildChannel = desktopUpdateChannelOf(environment.appVersion);
       if (manualInstall || Option.isSome(floor) || buildChannel === state.channel) {
-        return reduceDesktopUpdateStateOnNoUpdate(state, checkedAt);
+        const reduced = reduceDesktopUpdateStateOnNoUpdate(state, checkedAt);
+        return manualOnlyChaosMessage === null
+          ? reduced
+          : { ...reduced, message: manualOnlyChaosMessage };
       }
       const blocked = channelBlockedReason(buildChannel);
       if (Option.isSome(blocked)) {
@@ -645,16 +972,21 @@ export const make = Effect.gen(function* () {
   });
 
   const applyAutoUpdaterChannel = Effect.fn("desktop.updates.applyAutoUpdaterChannel")(function* (
-    channel: DesktopUpdateChannel,
+    settings: Pick<
+      DesktopAppSettings.DesktopSettings,
+      "updateChannel" | "updateChannelConfiguredByUser"
+    >,
   ) {
+    const channel = resolveUpdateStream(settings);
     yield* Effect.annotateCurrentSpan({ channel });
-    const allowsPrerelease = channel === "nightly";
+    const allowsPrerelease = channel !== "latest";
     yield* electronUpdater.setChannel(channel);
     yield* electronUpdater.setAllowPrerelease(allowsPrerelease);
     // An older build can lack migrations this one ran. Only checks for a track switch may offer
     // one.
     yield* electronUpdater.setAllowDowngrade(false);
     yield* electronUpdater.setFullChangelog(allowsPrerelease);
+    yield* Ref.set(updateStreamRef, channel);
     yield* logUpdaterInfo("using update channel", {
       channel,
       allowPrerelease: allowsPrerelease,
@@ -673,6 +1005,71 @@ export const make = Effect.gen(function* () {
       .pipe(
         Effect.ensuring(electronUpdater.setAllowDowngrade(restoreDowngrade).pipe(Effect.ignore)),
       );
+  });
+
+  const checkChaosRcMetadata = Effect.fn("desktop.updates.checkChaosRcMetadata")(function* () {
+    if ((yield* Ref.get(updateStreamRef)) !== "rc" || !manualOnlyChaosCopy) {
+      return "continue" as const;
+    }
+    const found = yield* fetchLatestChaosRcRelease(
+      httpClient,
+      environment.appVersion,
+      environment.platform,
+      environment.runtimeInfo.appArch,
+    ).pipe(
+      Effect.catch((error) =>
+        logUpdaterWarning(
+          "Could not read Chaos release metadata; falling back to the update feed.",
+          {
+            reason: error.reason,
+            ...(error.cause === undefined ? {} : { cause: describeUpdateErrorCause(error.cause) }),
+          },
+        ).pipe(Effect.as({ kind: "failed" as const })),
+      ),
+    );
+    if (found.kind === "failed") return "continue" as const;
+    if (found.kind === "none") {
+      const current = yield* Ref.get(updateStateRef);
+      const checkedAt = yield* currentIsoTimestamp;
+      yield* setState(yield* noOfferState(current, checkedAt));
+      yield* Ref.set(lastLoggedDownloadMilestoneRef, -1);
+      return "handled" as const;
+    }
+
+    const current = yield* Ref.get(updateStateRef);
+    const reason = manualUpdateMessage({
+      version: found.version,
+      metadataAvailable: found.metadata !== undefined,
+      installerAvailable: found.installerAvailable,
+      platform: environment.platform,
+    });
+    if (
+      current.status === "manual" &&
+      current.availableVersion === found.version &&
+      current.message === reason
+    ) {
+      return "handled" as const;
+    }
+    const checkedAt = yield* currentIsoTimestamp;
+    const { releaseNotes, omittedReleaseCount } = normalizeDesktopUpdateReleaseNotes(
+      found.body,
+      found.version,
+      current.channel,
+    );
+    yield* setState({
+      ...reduceDesktopUpdateStateOnUpdateAvailable(
+        current,
+        found.version,
+        checkedAt,
+        releaseNotes,
+        omittedReleaseCount,
+      ),
+      status: "manual",
+      message: reason,
+    });
+    yield* Ref.set(lastLoggedDownloadMilestoneRef, -1);
+    yield* logUpdaterInfo("manual update required", { version: found.version, reason });
+    return "handled" as const;
   });
 
   const checkForUpdates = Effect.fn("desktop.updates.checkForUpdates")(function* (
@@ -706,6 +1103,10 @@ export const make = Effect.gen(function* () {
         yield* setState(reduceDesktopUpdateStateOnCheckStart(state, yield* currentIsoTimestamp));
       }
       yield* logUpdaterInfo("checking for updates", { reason });
+      if ((yield* checkChaosRcMetadata()) === "handled") {
+        yield* Ref.set(lastCheckFailedRef, false);
+        return true;
+      }
 
       // The release a guarded switch cleared stays on offer until this build leaves its track.
       const switchPending =
@@ -1028,6 +1429,9 @@ export const make = Effect.gen(function* () {
     Ref.get(notAppliedVersionRef).pipe(
       Effect.map((notAppliedVersion) => ({
         ...createBaseUpdateState(channel, disabledReason, manualInstall, environment),
+        ...(manualOnlyChaosMessage !== null && Option.isNone(disabledReason)
+          ? { message: manualOnlyChaosMessage }
+          : {}),
         // Callers fall back to the channel's reason only when nothing else turns updates off.
         ...(Option.isSome(disabledReason) &&
         disabledReason.value === Option.getOrUndefined(channelBlockedReason(channel))
@@ -1398,6 +1802,7 @@ export const make = Effect.gen(function* () {
             yield* setState({
               ...reduceDesktopUpdateStateOnUpdateAvailable(state, info.version, checkedAt),
               status: "manual",
+              ...(manualOnlyChaosMessage === null ? {} : { message: manualOnlyChaosMessage }),
             });
             return;
           }
@@ -1673,7 +2078,7 @@ export const make = Effect.gen(function* () {
 
       yield* electronUpdater.setAutoDownload(false);
       yield* electronUpdater.setAutoInstallOnAppQuit(false);
-      yield* applyAutoUpdaterChannel(settings.updateChannel);
+      yield* applyAutoUpdaterChannel(settings);
       yield* electronUpdater.setDisableDifferentialDownload(
         isArm64HostRunningIntelBuild(environment.runtimeInfo),
       );
@@ -1744,12 +2149,21 @@ export const make = Effect.gen(function* () {
           Option.fromNullishOr(options?.minimumVersion),
         );
         const state = yield* Ref.get(updateStateRef);
+        const settingsBefore = yield* desktopSettings.get;
+        const previousStream = resolveUpdateStream(settingsBefore);
+        const nextSettings = {
+          ...settingsBefore,
+          updateChannel: nextChannel,
+          updateChannelConfiguredByUser: true,
+        };
+        const nextStream = resolveUpdateStream(nextSettings);
         const retained = state.downloadedVersion ?? state.availableVersion;
         // A build from another track re-checks, so retrying a track switch finds an older release.
         // So does a retained offer below the new floor, which must not install.
         if (
           nextChannel === state.channel &&
           nextChannel === desktopUpdateChannelOf(environment.appVersion) &&
+          nextStream === previousStream &&
           (retained === null || (yield* offerable(retained, state)))
         ) {
           return state;
@@ -1762,6 +2176,8 @@ export const make = Effect.gen(function* () {
           ),
         );
 
+        const persistedSettings = yield* desktopSettings.get;
+        yield* Ref.set(updateStreamRef, resolveUpdateStream(persistedSettings));
         const disabledReason = yield* resolveDisabledReason;
         yield* setState(yield* baseUpdateState(nextChannel, disabledReason));
 
@@ -1769,7 +2185,7 @@ export const make = Effect.gen(function* () {
           return yield* Ref.get(updateStateRef);
         }
 
-        yield* applyAutoUpdaterChannel(nextChannel);
+        yield* applyAutoUpdaterChannel(persistedSettings);
         // Only leaving the running build's track can need an older release.
         yield* checkForUpdates(
           "channel-change",

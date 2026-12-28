@@ -169,6 +169,25 @@ describe("SidebarUpdatePill update everything", () => {
 });
 
 describe("SidebarUpdatePill install", () => {
+  it("downloads an offered RC update through the one-click update action", async () => {
+    const update: DesktopUpdateState = {
+      ...nightlyUpdate([]),
+      channel: "latest",
+      currentVersion: "0.2.0-rc.7",
+      availableVersion: "0.2.0-rc.8",
+      status: "available",
+    };
+    const downloadUpdate = vi.fn(async () => ({ accepted: true, completed: false, state: update }));
+    using _bridge = stubGlobal("desktopBridge", { downloadUpdate });
+    setup(update);
+    await using screen = await render(<SidebarUpdatePill />);
+
+    const button = screen.getByRole("button", { name: "Update 0.2.0-rc.8 ready to download" });
+    await expect.element(button).toBeVisible();
+    await userEvent.click(button);
+    await vi.waitFor(() => expect(downloadUpdate).toHaveBeenCalledOnce());
+  });
+
   it("moves the release notes into the install dialog when a screen reader opens it", async () => {
     using _bridge = stubGlobal("desktopBridge", { getLocalEnvironmentBootstraps: () => [] });
     setup({
@@ -212,6 +231,110 @@ describe("SidebarUpdatePill install", () => {
       )
       .toBeVisible();
     await expect.element(notes).toHaveLength(1);
+  });
+});
+
+describe("SidebarUpdatePill manual fallback", () => {
+  const manualReason =
+    "Automatic installation isn't available for this build. Download Chaos 0.2.0-rc.8 from GitHub Releases.";
+
+  it("offers an honest Download entry to the exact release instead of one-click install", async () => {
+    const openExternal = vi.fn(async () => true);
+    using _bridge = stubGlobal("desktopBridge", { openExternal });
+    setup({
+      ...nightlyUpdate([]),
+      channel: "latest",
+      currentVersion: "0.2.0-rc.7",
+      status: "manual",
+      enabled: false,
+      availableVersion: "0.2.0-rc.8",
+      message: manualReason,
+    });
+    await using screen = await render(<SidebarUpdatePill />);
+
+    await expect
+      .element(page.getByRole("button", { name: /ready to download|restart and install/ }))
+      .not.toBeInTheDocument();
+    const notice = screen.getByRole("button", { name: "Download", exact: true });
+    await expect.element(notice).toBeVisible();
+    await userEvent.click(notice);
+    await expect.element(page.getByText("Update 0.2.0-rc.8 available")).toBeVisible();
+    await expect.element(page.getByText(manualReason)).toBeVisible();
+    await expect.element(page.getByText(/Run the AppImage/)).not.toBeInTheDocument();
+
+    await userEvent.click(page.getByRole("button", { name: "Download", exact: true }).last());
+    expect(openExternal).toHaveBeenCalledWith(
+      "https://github.com/chaos-03x/chaos-code/releases/tag/v0.2.0-rc.8",
+    );
+  });
+
+  it("keeps the official releases Download entry available before a version is offered", async () => {
+    const openExternal = vi.fn(async () => true);
+    using _bridge = stubGlobal("desktopBridge", { openExternal });
+    setup({
+      ...nightlyUpdate([]),
+      channel: "latest",
+      currentVersion: "0.2.0-rc.7",
+      status: "idle",
+      enabled: false,
+      availableVersion: null,
+      message: "This build installs updates manually. Download the latest release from GitHub.",
+    });
+    await using screen = await render(<SidebarUpdatePill />);
+
+    const notice = screen.getByRole("button", { name: "Download", exact: true });
+    await expect.element(notice).toBeVisible();
+    await userEvent.click(notice);
+    await expect
+      .element(
+        page.getByText(
+          "This build installs updates manually. Download the latest release from GitHub.",
+        ),
+      )
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
+    await userEvent.click(page.getByRole("button", { name: "Download", exact: true }).last());
+    expect(openExternal).toHaveBeenCalledWith("https://github.com/chaos-03x/chaos-code/releases");
+  });
+
+  it("keeps the Download entry available when the RC check fails", async () => {
+    const openExternal = vi.fn(async () => true);
+    using _bridge = stubGlobal("desktopBridge", { openExternal });
+    setup({
+      ...nightlyUpdate([]),
+      channel: "latest",
+      currentVersion: "0.2.0-rc.7",
+      status: "error",
+      enabled: false,
+      availableVersion: null,
+      errorContext: "check",
+      canRetry: true,
+      message: "Electron updater failed to check for updates on channel rc.",
+    });
+    await using screen = await render(<SidebarUpdatePill />);
+
+    const notice = screen.getByRole("button", { name: "Download", exact: true });
+    await expect.element(notice).toBeVisible();
+    await userEvent.click(notice);
+    await expect
+      .element(page.getByText("Electron updater failed to check for updates on channel rc."))
+      .toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Download", exact: true }).last());
+    expect(openExternal).toHaveBeenCalledWith("https://github.com/chaos-03x/chaos-code/releases");
+  });
+
+  it("leaves a disabled unconfigured update feed hidden", async () => {
+    setup({
+      ...nightlyUpdate([]),
+      status: "disabled",
+      enabled: false,
+      availableVersion: null,
+      message: "Automatic updates are not available because no update feed is configured.",
+    });
+    await using _screen = await render(<SidebarUpdatePill />);
+    await expect
+      .element(page.getByRole("button", { name: "Download", exact: true }))
+      .not.toBeInTheDocument();
   });
 });
 

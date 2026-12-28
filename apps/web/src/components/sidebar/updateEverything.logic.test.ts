@@ -91,6 +91,12 @@ describe("resolveFleetTargetVersion", () => {
     expect(resolveFleetTargetVersion(offered, "0.1.15")).toBe(offered);
     expect(resolveFleetTargetVersion(offered, null)).toBe(offered);
   });
+
+  it("moves same-core Chaos RC targets forward without offering a lateral downgrade", () => {
+    expect(resolveFleetTargetVersion("0.2.0-rc.6", "0.2.0-rc.7")).toBe("0.2.0-rc.7");
+    expect(resolveFleetTargetVersion("0.2.0-rc.7", "0.2.0-rc.6")).toBe("0.2.0-rc.7");
+    expect(resolveFleetTargetVersion("0.2.0-rc.7", null)).toBe("0.2.0-rc.7");
+  });
 });
 
 describe("collectServerUpdateTargets", () => {
@@ -137,6 +143,25 @@ describe("collectServerUpdateTargets", () => {
       ["wsl-backend", "update Chaos on that machine"],
       ["refused", "old launcher"],
     ]);
+  });
+
+  it("updates a newer same-core Chaos RC and never offers an older RC to a newer host", () => {
+    const { targets, skipped } = collectServerUpdateTargets(
+      [
+        machine("old-rc", "0.2.0-rc.6", "boot-service"),
+        machine("new-rc", "0.2.0-rc.7", "boot-service"),
+      ],
+      "0.2.0-rc.7",
+    );
+    expect(targets.map((target) => [target.serverLabel, target.targetVersion])).toEqual([
+      ["old-rc", "0.2.0-rc.7"],
+    ]);
+    expect(skipped).toEqual([]);
+
+    expect(
+      collectServerUpdateTargets([machine("new-rc", "0.2.0-rc.7", "boot-service")], "0.2.0-rc.6")
+        .targets,
+    ).toEqual([]);
   });
 });
 

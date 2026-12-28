@@ -108,6 +108,66 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
     }),
   );
 
+  it.effect("defaults to the fixed Chaos release source without a GitHub token", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pinned-default-source-" });
+      const requests: string[] = [];
+      const paths = yield* ensurePinnedRuntimeInstalled({
+        baseDir,
+        version,
+        fs,
+        path,
+        platform: "linux",
+        arch: "x64",
+        httpClient: releaseHttpClient(yield* validChecksums, requests),
+        runner: extractingRunner(fs, path),
+        validate: () => Effect.void,
+      });
+      assert.equal(paths.entryPath, path.join(paths.versionDir, "t3"));
+      assert.deepEqual(requests, [
+        `https://github.com/chaos-03x/chaos-code/releases/download/v${version}/SHA256SUMS`,
+        `https://github.com/chaos-03x/chaos-code/releases/download/v${version}/${archiveName}`,
+      ]);
+    }),
+  );
+
+  it.effect(
+    "refuses official upstream and insecure release sources before requesting anything",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        for (const [releaseBaseUrl, step] of [
+          [
+            "https://github.com/pingdotgg/t3code/releases/download",
+            "refusing the official upstream t3 release source",
+          ],
+          ["http://mirror.example/download", "refusing an insecure t3 release source"],
+          ["not a url", "refusing an invalid t3 release source"],
+        ] as const) {
+          const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pinned-bad-source-" });
+          const requests: string[] = [];
+          const error = yield* ensurePinnedRuntimeInstalled({
+            baseDir,
+            version,
+            fs,
+            path,
+            platform: "linux",
+            arch: "x64",
+            releaseBaseUrl,
+            httpClient: releaseHttpClient("", requests),
+            runner: extractingRunner(fs, path),
+            validate: () => Effect.die("must not validate an untrusted release source"),
+          }).pipe(Effect.flip);
+          assert.instanceOf(error, PinnedRuntimeInstallError);
+          assert.equal(error.step, step);
+          assert.deepEqual(requests, []);
+        }
+      }),
+  );
+
   it.effect.each([
     { name: "body fails after the host answered", first: "body fails", honorsRange: true },
     {

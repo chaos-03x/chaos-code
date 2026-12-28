@@ -26,6 +26,8 @@ import * as HttpClient from "effect/http/HttpClient";
 
 import {
   CLI_RELEASE_BASE_URL_ENV,
+  CLI_RELEASE_DEFAULT_BASE_URL,
+  classifyCliReleaseSource,
   cliReleaseChannelOf,
   crossesReleaseTrack,
 } from "@t3tools/shared/cliRelease";
@@ -188,8 +190,22 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   const envReleaseBaseUrl = Option.getOrUndefined(
     yield* Config.String(CLI_RELEASE_BASE_URL_ENV).pipe(Config.option),
   );
-  const releaseBaseUrl = mirror?.feedUrl ?? (envReleaseBaseUrl?.trim() || undefined);
-  const upstreamUpdatesBlocked = releaseBaseUrl === undefined;
+  const configuredReleaseBaseUrl = mirror?.feedUrl ?? (envReleaseBaseUrl?.trim() || undefined);
+  const configuredSourceProblem =
+    configuredReleaseBaseUrl === undefined
+      ? null
+      : classifyCliReleaseSource(configuredReleaseBaseUrl);
+  const releaseSourceLabel =
+    mirror === undefined ? CLI_RELEASE_BASE_URL_ENV : `${mirror.organization}'s update mirror`;
+  const releaseSourceRefusal =
+    configuredSourceProblem === "upstream"
+      ? CHAOS_UPSTREAM_UPDATE_DISABLED_REASON
+      : configuredSourceProblem === "insecure"
+        ? `${releaseSourceLabel} must use https.`
+        : configuredSourceProblem === "invalid"
+          ? `${releaseSourceLabel} must be a valid https URL.`
+          : undefined;
+  const releaseBaseUrl = configuredReleaseBaseUrl ?? CLI_RELEASE_DEFAULT_BASE_URL;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const installing = yield* Ref.make(false);
   const refusedUpdates = yield* RefusedUpdates;
@@ -236,8 +252,8 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
         "This server is managed by the Chaos desktop app on its machine; update the desktop app to update it.",
       );
     }
-    if (upstreamUpdatesBlocked) {
-      return yield* failWith(CHAOS_UPSTREAM_UPDATE_DISABLED_REASON);
+    if (releaseSourceRefusal !== undefined) {
+      return yield* failWith(releaseSourceRefusal);
     }
     // The target must accept the launcher that will run it, which can be older than this server.
     const launcherProtocol = launcher.protocol;
@@ -342,6 +358,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   const channel = cliReleaseChannelOf(packageJson.version);
   if (
     mirror !== undefined &&
+    releaseSourceRefusal === undefined &&
     capability === "boot-service" &&
     launcher.protocol !== undefined &&
     serverConfig.devUrl === undefined &&

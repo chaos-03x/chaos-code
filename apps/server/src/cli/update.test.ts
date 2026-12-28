@@ -124,12 +124,37 @@ it.effect("authenticates each release page until the requested channel is found"
   }),
 );
 
-it.effect("refuses to poll the upstream repository without an explicit repository override", () =>
+it.effect("polls the fixed Chaos repository when no repository override is configured", () =>
+  Effect.gen(function* () {
+    const requested: string[] = [];
+    const version = yield* resolveNewestVersion("stable").pipe(
+      Effect.provideService(HostProcess.Environment, {}),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) => {
+          requested.push(request.url);
+          assert.isUndefined(request.headers.authorization);
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(request, Response.json([{ tag_name: "v1.2.3" }])),
+          );
+        }),
+      ),
+    );
+    assert.equal(version, "1.2.3");
+    assert.deepStrictEqual(requested, [
+      "https://api.github.com/repos/chaos-03x/chaos-code/releases?per_page=20&page=1",
+    ]);
+  }),
+);
+
+it.effect("refuses to poll the official upstream repository override", () =>
   Effect.gen(function* () {
     let requests = 0;
     const error = yield* resolveNewestVersion("stable").pipe(
       Effect.flip,
-      Effect.provideService(HostProcess.Environment, {}),
+      Effect.provideService(HostProcess.Environment, {
+        CHAOS_CODE_UPDATE_REPOSITORY: "pingdotgg/t3code",
+      }),
       Effect.provideService(
         HttpClient.HttpClient,
         HttpClient.make(() => {
@@ -193,6 +218,25 @@ it.effect("reads the newest version from the update feed file a mirror publishes
       "Could not read latest.yml from Example Corp's update mirror.",
     );
     assert.include(yield* resolve("preview", "win32", "x64", ""), "has no preview builds");
+  }),
+);
+
+it.effect("refuses insecure and official upstream update mirror sources", () =>
+  Effect.gen(function* () {
+    const resolve = (feedUrl: string) =>
+      resolveMirrorVersion({ organization: "Example Corp", feedUrl }, "stable").pipe(
+        Effect.flip,
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.Architecture, "x64"),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die("unexpected mirror request")),
+        ),
+      );
+    const insecure = yield* resolve("http://updates.example.com/t3code");
+    assert.equal(insecure.reason, "Example Corp's update mirror must use https.");
+    const upstream = yield* resolve("https://github.com/pingdotgg/t3code/releases/download");
+    assert.equal(upstream.reason, CHAOS_UPSTREAM_UPDATE_DISABLED_REASON);
   }),
 );
 
@@ -273,43 +317,82 @@ it.layer(NodeServices.layer)("t3 update under a managed policy", (it) => {
   );
 });
 
-it.layer(NodeServices.layer)("t3 update upstream cutoff", (it) => {
-  it.effect("refuses upstream updates without a mirror or explicit override", () =>
-    Effect.gen(function* () {
-      const requests: string[] = [];
-      const error = yield* runUpdate({
-        baseDir: "/unused",
-        logsDir: "/unused",
-        databasePath: "/unused",
-        serverRuntimeStatePath: "/unused",
-        channel: undefined,
-        requestedVersion: "1.2.0",
-        allowDowngrade: false,
-        assumeYes: true,
-      }).pipe(
-        Effect.flip,
-        Effect.provide(
-          Layer.mergeAll(
-            ManagedPolicy.layerTest(),
-            emptyBootServiceLayer({ baseDir: "/unused", logsDir: "/unused" }),
-            unusedProcessRunnerLayer,
-            Layer.succeed(
-              HttpClient.HttpClient,
-              HttpClient.make((request) => {
-                requests.push(request.url);
-                return Effect.die("unexpected upstream release request");
-              }),
-            ),
-          ),
-        ),
-      );
-      assert.equal(error.message, CHAOS_UPSTREAM_UPDATE_DISABLED_REASON);
-      assert.deepStrictEqual(requests, []);
+it.layer(NodeServices.layer)("t3 update release source policy", (it) => {
+  const runWithEnvironment = (
+    baseDir: string,
+    environment: Readonly<Record<string, string | undefined>>,
+    httpClient: HttpClient.HttpClient,
+  ) =>
+    runUpdate({
+      baseDir,
+      logsDir: baseDir,
+      databasePath: `${baseDir}/userdata/statev2.sqlite`,
+      serverRuntimeStatePath: `${baseDir}/server-runtime.json`,
+      channel: undefined,
+      requestedVersion: "1.2.0",
+      allowDowngrade: false,
+      assumeYes: true,
     }).pipe(
+      Effect.flip,
+      Effect.provide(
+        Layer.mergeAll(
+          ManagedPolicy.layerTest(),
+          emptyBootServiceLayer({ baseDir, logsDir: baseDir }),
+          unusedProcessRunnerLayer,
+          Layer.succeed(HttpClient.HttpClient, httpClient),
+        ),
+      ),
       Effect.provideService(HostProcess.Platform, "linux"),
       Effect.provideService(HostProcess.Architecture, "x64"),
-      Effect.provideService(HostProcess.Environment, { PATH: "" }),
-    ),
+      Effect.provideService(HostProcess.Environment, { PATH: "", ...environment }),
+    );
+
+  it.effect("uses the fixed Chaos release source without a mirror or explicit override", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-default-source-" });
+      const requests: string[] = [];
+      const error = yield* runWithEnvironment(
+        baseDir,
+        {},
+        HttpClient.make((request) => {
+          requests.push(request.url);
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(request, new Response("", { status: 404 })),
+          );
+        }),
+      );
+      assert.deepStrictEqual(requests, [
+        "https://github.com/chaos-03x/chaos-code/releases/download/v1.2.0/SHA256SUMS",
+      ]);
+      assert.notEqual(error.message, CHAOS_UPSTREAM_UPDATE_DISABLED_REASON);
+      assert.include(error.message, "No release archive was found for t3@1.2.0");
+    }),
+  );
+
+  it.effect.each([
+    {
+      source: "https://github.com/pingdotgg/t3code/releases/download",
+      reason: CHAOS_UPSTREAM_UPDATE_DISABLED_REASON,
+    },
+    { source: "http://mirror.example.com/t3code", reason: "must use https" },
+    { source: "not a url", reason: "must be a valid https URL" },
+  ])("refuses $source before any release request", ({ source, reason }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-refused-source-" });
+      const requests: string[] = [];
+      const error = yield* runWithEnvironment(
+        baseDir,
+        { T3CODE_RELEASE_BASE_URL: source },
+        HttpClient.make((request) => {
+          requests.push(request.url);
+          return Effect.die("unexpected request from a refused release source");
+        }),
+      );
+      assert.include(error.message, reason);
+      assert.deepStrictEqual(requests, []);
+    }),
   );
 });
 

@@ -166,6 +166,31 @@ describe("ServerUpdateAction", () => {
       expect(testState.updateServer).toHaveBeenCalledTimes(allowed ? 1 : 0);
     },
   );
+
+  it("updates a newer same-core Chaos RC in one click", async () => {
+    using _state = setup();
+    testState.serverVersions.set("env-test", "0.2.0-rc.6");
+    testState.updateServer.mockResolvedValue(success("boot-service", "0.2.0-rc.7"));
+
+    await using screen = await renderAction({ targetVersion: "0.2.0-rc.7" });
+    expect(button(screen, "Update")!.disabled).toBe(false);
+    await click(screen, "Update");
+
+    expect(testState.updateServer).toHaveBeenCalledWith({
+      environmentId: "env-test",
+      input: { targetVersion: "0.2.0-rc.7" },
+    });
+  });
+
+  it("does not offer a lateral downgrade to an older same-core Chaos RC", async () => {
+    using _state = setup();
+    testState.serverVersions.set("env-test", "0.2.0-rc.7");
+
+    await using screen = await renderAction({ targetVersion: "0.2.0-rc.6" });
+    expect(button(screen, "Update")!.disabled).toBe(true);
+    await click(screen, "Update");
+    expect(testState.updateServer).not.toHaveBeenCalled();
+  });
 });
 
 describe("ServerUpdatesAction", () => {
@@ -223,5 +248,33 @@ describe("ServerUpdatesAction", () => {
     expect(testState.toast).toHaveBeenCalledWith(
       expect.objectContaining({ type: "success", title: "Office updated" }),
     );
+  });
+
+  it("skips a server already ahead of an older same-core Chaos RC target", async () => {
+    using _state = setup();
+    testState.serverVersions.set("batch-a", "0.2.0-rc.7");
+    testState.serverVersions.set("batch-b", "0.2.0-rc.6");
+    testState.updateServer.mockResolvedValue(success("boot-service", "0.2.0-rc.7"));
+    await using screen = await mount([
+      {
+        environmentId: "batch-a" as EnvironmentId,
+        serverLabel: "Newer RC",
+        selfUpdate: "boot-service",
+        targetVersion: "0.2.0-rc.6",
+      },
+      {
+        environmentId: "batch-b" as EnvironmentId,
+        serverLabel: "Older RC",
+        selfUpdate: "boot-service",
+        targetVersion: "0.2.0-rc.7",
+      },
+    ]);
+    await click(screen, "Update all");
+
+    expect(testState.updateServer).toHaveBeenCalledTimes(1);
+    expect(testState.updateServer).toHaveBeenCalledWith({
+      environmentId: "batch-b",
+      input: { targetVersion: "0.2.0-rc.7" },
+    });
   });
 });

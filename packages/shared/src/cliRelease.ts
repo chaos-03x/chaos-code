@@ -4,10 +4,49 @@ import * as Schema from "effect/Schema";
 import { CHAOS_REPOSITORY_URL, CHAOS_UPDATE_REPOSITORY } from "./chaosIdentity.ts";
 import { compareSemverVersions } from "./semver.ts";
 
-const CLI_RELEASE_REPOSITORY = CHAOS_UPDATE_REPOSITORY;
+export const CLI_RELEASE_REPOSITORY = CHAOS_UPDATE_REPOSITORY;
 export const CLI_RELEASES_PAGE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases`;
 export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
 export const CLI_RELEASE_BASE_URL_ENV = "T3CODE_RELEASE_BASE_URL";
+export const CLI_RELEASE_DEFAULT_BASE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases/download`;
+
+const UPSTREAM_RELEASE_OWNER = "pingdotgg";
+const UPSTREAM_RELEASE_REPO = "t3code";
+
+export type CliReleaseSourceProblem = "invalid" | "insecure" | "upstream";
+
+export function isOfficialUpstreamReleaseRepository(repository: string): boolean {
+  const [owner, repo, ...rest] = repository.trim().toLowerCase().split("/");
+  return rest.length === 0 && owner === UPSTREAM_RELEASE_OWNER && repo === UPSTREAM_RELEASE_REPO;
+}
+
+/** Why a configured release source is unsafe to download from, or null when it is an HTTPS mirror. */
+export function classifyCliReleaseSource(baseUrl: string): CliReleaseSourceProblem | null {
+  let url: URL;
+  try {
+    url = new URL(baseUrl.trim());
+  } catch {
+    return "invalid";
+  }
+  if (url.protocol !== "https:") return "insecure";
+  const host = url.hostname.toLowerCase();
+  const segments = url.pathname
+    .split("/")
+    .filter((segment) => segment.length > 0)
+    .map((segment) => segment.toLowerCase());
+  const upstream =
+    ((host === "github.com" || host === "www.github.com") &&
+      segments[0] === UPSTREAM_RELEASE_OWNER &&
+      segments[1] === UPSTREAM_RELEASE_REPO) ||
+    (host === "api.github.com" &&
+      segments[0] === "repos" &&
+      segments[1] === UPSTREAM_RELEASE_OWNER &&
+      segments[2] === UPSTREAM_RELEASE_REPO) ||
+    (host === "raw.githubusercontent.com" &&
+      segments[0] === UPSTREAM_RELEASE_OWNER &&
+      segments[1] === UPSTREAM_RELEASE_REPO);
+  return upstream ? "upstream" : null;
+}
 
 // Keep archive keys aligned with the Linux matrix, Windows ARM64 build, and cli_archive rows in release.yml,
 // and with the SSH runner's host check in packages/ssh/src/tunnel.ts.
@@ -42,8 +81,6 @@ export function cliArchiveTarCommand(
 export function cliArchiveFileName(version: string, platformKey: CliArchivePlatformKey): string {
   return `chaos-${version}-${platformKey}.${platformKey.startsWith("win32") ? "zip" : "tar.gz"}`;
 }
-
-const CLI_RELEASE_DEFAULT_BASE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases/download`;
 
 export function cliReleaseDownloadBaseUrl(
   version: string,
@@ -150,13 +187,14 @@ export function newestCliReleaseVersion(
   channel: CliReleaseChannel,
   options?: { readonly includeDrafts?: boolean },
 ): string | undefined {
+  let newest: string | undefined;
   for (const release of releases) {
     if (release.draft && options?.includeDrafts !== true) continue;
     const version = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(release.tag_name)?.[1];
-    if (version === undefined) continue;
-    if (cliReleaseChannelOf(version) === channel) return version;
+    if (version === undefined || cliReleaseChannelOf(version) !== channel) continue;
+    if (newest === undefined || compareSemverVersions(version, newest) > 0) newest = version;
   }
-  return undefined;
+  return newest;
 }
 
 const NpmReleaseMigrationManifest = Schema.Struct({

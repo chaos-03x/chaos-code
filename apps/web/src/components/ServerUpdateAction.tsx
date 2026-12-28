@@ -42,6 +42,7 @@ import { environmentPresentations } from "~/state/presentation";
 import { ManagedControl } from "./ManagedPolicy";
 import { manualServerUpdateCommand } from "~/versionSkew";
 import { crossesReleaseTrack } from "@t3tools/shared/cliRelease";
+import { compareSemverVersions } from "@t3tools/shared/semver";
 import { Button } from "./ui/button";
 import { toastManager } from "./ui/toast";
 import { SharedTooltipTrigger } from "./ui/shared-tooltip";
@@ -66,6 +67,23 @@ function readUpdatesDenial(environmentId: EnvironmentId, m: M): string | undefin
     appAtomRegistry.get(environmentPresentations.serverConfigsAtom).get(environmentId)
       ?.managedPolicy,
     m,
+  );
+}
+
+/** A remote update must be newer than the server it replaces; stale targets stay manual. */
+function targetNotNewer(
+  target: {
+    readonly selfUpdate: ServerSelfUpdateCapability | null;
+    readonly targetVersion: string;
+    readonly channel?: DesktopUpdateChannel | undefined;
+  },
+  serverVersion: string | undefined,
+): boolean {
+  return (
+    target.channel === undefined &&
+    target.selfUpdate !== null &&
+    serverVersion !== undefined &&
+    compareSemverVersions(target.targetVersion, serverVersion) <= 0
   );
 }
 
@@ -236,7 +254,11 @@ export function ServerUpdatesAction({
       managedUpdatesDenial(serverConfigs.get(target.environmentId)?.managedPolicy, messages) ===
         undefined &&
       refusedUpdateReason(serverConfigs.get(target.environmentId), target.targetVersion) === null &&
-      !refusedCrossing(target, serverConfigs.get(target.environmentId)?.environment.serverVersion),
+      !refusedCrossing(
+        target,
+        serverConfigs.get(target.environmentId)?.environment.serverVersion,
+      ) &&
+      !targetNotNewer(target, serverConfigs.get(target.environmentId)?.environment.serverVersion),
   );
   const handleUpdate = async () => {
     if (pending.current) return;
@@ -438,6 +460,10 @@ export function ServerUpdateAction({
   if (refusedCrossing({ selfUpdate, targetVersion, channel }, serverVersion)) {
     return <CrossTrackNote />;
   }
+  const targetIsCurrentOrOlder = targetNotNewer(
+    { selfUpdate, targetVersion, channel },
+    serverVersion,
+  );
 
   const manualCommand =
     selfUpdate === null ? manualServerUpdateCommand(targetVersion, installation) : null;
@@ -461,7 +487,7 @@ export function ServerUpdateAction({
             variant="ghost-muted"
             className={className}
             aria-label={gt`${{ action: actionLabel }} for ${{ serverLabel }}`}
-            disabled={manualCommand === null && !canUpdate}
+            disabled={manualCommand === null && (!canUpdate || targetIsCurrentOrOlder)}
             onClick={onClick}
           />
         }
@@ -477,7 +503,7 @@ export function ServerUpdateAction({
       size={size}
       variant={variant}
       className={className}
-      disabled={manualCommand === null && !canUpdate}
+      disabled={manualCommand === null && (!canUpdate || targetIsCurrentOrOlder)}
       onClick={onClick}
     >
       {actionLabel}

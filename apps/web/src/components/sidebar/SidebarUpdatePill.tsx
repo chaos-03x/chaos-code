@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
 import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts/ipc";
+import { CHAOS_UPDATE_REPOSITORY } from "@t3tools/shared/chaosIdentity";
 import { desktopDownloadPage } from "@t3tools/shared/cliRelease";
 import * as Schema from "effect/Schema";
 import { ArrowUpCircleIcon, TriangleAlertIcon } from "lucide-react";
@@ -27,6 +28,7 @@ import {
   getDesktopUpdateDownloadedVersion,
   getDesktopUpdateIdleTooltip,
   getDesktopUpdateInstallConfirmationMessage,
+  getDesktopUpdateReleaseUrl,
   installDesktopUpdate,
   isDesktopUpdateButtonDisabled,
   manualUpdateGuidance,
@@ -239,44 +241,40 @@ export async function confirmAndInstallLocalUpdate(
   await installLocalUpdate(bridge, version);
 }
 
-function ManualUpdateNotice({
-  version,
-  channel,
-}: {
-  version: string;
-  channel: DesktopUpdateState["channel"];
-}) {
+function ManualUpdateNotice({ state }: { readonly state: DesktopUpdateState }) {
   const gt = useGT();
   const messages = useMessages();
+  const version = state.status === "manual" ? state.availableVersion : null;
   const [dismissed, dismiss] = useLocalStorage("t3code:dismissed-manual-update", "", Schema.String);
-  if (dismissed === version) return null;
-  const title = gt`Update ${{ version }} available`;
+  if (version !== null && dismissed === version) return null;
+  const title = version === null ? gt`Manual update required` : gt`Update ${{ version }} available`;
+  const guidance = state.message?.trim() || messages(manualUpdateGuidance);
+  const downloadUrl =
+    version === null
+      ? desktopDownloadPage(state.channel)
+      : (getDesktopUpdateReleaseUrl(version, CHAOS_UPDATE_REPOSITORY) ??
+        desktopDownloadPage(state.channel));
   return (
     <SidebarMenuItem data-sidebar-update="" className="ms-auto shrink-0">
       <Popover>
         <PopoverTrigger
           render={
-            <Button
-              variant="warning-outline"
-              size="icon-sm-pill"
-              aria-label={gt`Manual update required`}
-            />
+            <Button variant="warning-outline" size="icon-sm-pill" aria-label={gt`Download`} />
           }
         >
           <ArrowUpCircleIcon />
         </PopoverTrigger>
         <PopoverPopup side="top" align="end" width="md">
           <PopoverTitle>{title}</PopoverTitle>
-          <p className="mt-2 text-sm text-muted-foreground">{messages(manualUpdateGuidance)}</p>
+          <p className="mt-2 text-sm text-muted-foreground">{guidance}</p>
           <div className="mt-3 flex justify-end gap-2">
-            <Button size="sm" variant="ghost" onClick={() => dismiss(version)}>
-              <T>Dismiss</T>
-            </Button>
-            <Button
-              size="sm"
-              onClick={() => void ensureLocalApi().shell.openExternal(desktopDownloadPage(channel))}
-            >
-              <T>Open downloads</T>
+            {version === null ? null : (
+              <Button size="sm" variant="ghost" onClick={() => dismiss(version)}>
+                <T>Dismiss</T>
+              </Button>
+            )}
+            <Button size="sm" onClick={() => void ensureLocalApi().shell.openExternal(downloadUrl)}>
+              <T>Download</T>
             </Button>
           </div>
         </PopoverPopup>
@@ -510,6 +508,14 @@ function SidebarUpdateControl() {
 
   const manualVersion =
     state?.status === "manual" && !updatesDenial ? state.availableVersion : null;
+  const manualNoticeState =
+    !updatesDenial && state
+      ? state.status === "manual"
+        ? state
+        : state.enabled === false && state.status !== "disabled" && state.status !== "checking"
+          ? state
+          : null
+      : null;
   const confirmDialog = (
     <UpdateEverythingDialog
       open={isConfirmingEverything}
@@ -536,8 +542,8 @@ function SidebarUpdateControl() {
 
   const canRetryUpdateCheck =
     isElectron &&
-    state?.enabled === true &&
-    (state.status === "error" || providerCheckFailed) &&
+    (state?.enabled === true || state?.status === "error") &&
+    (state?.status === "error" || providerCheckFailed) &&
     getDesktopUpdateDisabledReason(state, updatesDenial, messages) === null;
 
   let control: ReactNode = null;
@@ -725,9 +731,7 @@ function SidebarUpdateControl() {
 
   return (
     <>
-      {manualVersion && state && !run ? (
-        <ManualUpdateNotice version={manualVersion} channel={state.channel} />
-      ) : null}
+      {manualNoticeState && !run ? <ManualUpdateNotice state={manualNoticeState} /> : null}
       {control}
       {confirmDialog}
     </>

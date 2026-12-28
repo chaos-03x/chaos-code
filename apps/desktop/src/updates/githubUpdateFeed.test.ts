@@ -6,18 +6,25 @@ import { describe, expect, it } from "vite-plus/test";
 type ProviderArgs = ConstructorParameters<typeof GitHubProvider>;
 
 // electron-updater's own dependency, which apps/desktop does not declare.
-const semver = NodeModule.createRequire(
+const electronUpdaterRequire = NodeModule.createRequire(
   NodeModule.createRequire(import.meta.url).resolve("electron-updater"),
-)("semver") as { parse: (version: string) => ProviderArgs[1]["currentVersion"] };
+);
+const semver = electronUpdaterRequire("semver") as {
+  parse: (version: string) => ProviderArgs[1]["currentVersion"];
+};
+const { HttpError } = electronUpdaterRequire("builder-util-runtime") as {
+  HttpError: new (statusCode: number, message?: string) => Error;
+};
 
 const REPO = "/pingdotgg/t3code";
+const CHAOS_REPO = "/chaos-03x/chaos-code";
 const nightly = (build: number) => `v0.1.10-nightly.20261112.${build}`;
 
-const atomFeed = (tags: ReadonlyArray<string>) =>
+const atomFeed = (tags: ReadonlyArray<string>, repo = REPO) =>
   `<feed xmlns="http://www.w3.org/2005/Atom">${tags
     .map(
       (tag) =>
-        `<entry><link rel="alternate" type="text/html" href="https://github.com${REPO}/releases/tag/${tag}"/><title>${tag}</title><content type="html">${tag} feed notes</content></entry>`,
+        `<entry><link rel="alternate" type="text/html" href="https://github.com${repo}/releases/tag/${tag}"/><title>${tag}</title><content type="html">${tag} feed notes</content></entry>`,
     )
     .join("")}</feed>`;
 
@@ -104,4 +111,69 @@ describe("GitHubProvider nightly lookup", () => {
       timeout,
     );
   });
+});
+
+describe("GitHubProvider RC lookup", () => {
+  it.each([
+    ["latest-mac.yml", "darwin", "rc-mac.yml"],
+    ["latest.yml", "win32", "rc.yml"],
+    ["latest-linux.yml", "linux", "rc-linux.yml"],
+  ] as const)(
+    "finds a normal GitHub RC prerelease and falls back to the standard %s manifest",
+    async (standardManifest, platform, customChannelFile) => {
+      const requests: Array<string> = [];
+      let apiScans = 0;
+      const request = async ({ path = "" }: { readonly path?: string | null }) => {
+        requests.push(path ?? "");
+        if (path === `${CHAOS_REPO}/releases.atom`) {
+          return atomFeed(["v0.2.0-preview.20261228.1"], CHAOS_REPO);
+        }
+        if (path === `${CHAOS_REPO}/releases/download/update-feed/rc.json`) {
+          throw new HttpError(404, "Not Found");
+        }
+        if (path === `${CHAOS_REPO}/releases/download/v0.2.0-rc.8/${customChannelFile}`) {
+          throw new HttpError(404, "Not Found");
+        }
+        if (path === `${CHAOS_REPO}/releases/download/v0.2.0-rc.8/${standardManifest}`) {
+          return "version: 0.2.0-rc.8\npath: Chaos-0.2.0-rc.8-x64.zip\nsha512: abc\n";
+        }
+        if ((path ?? "").startsWith(`/repos${CHAOS_REPO}/releases?`)) {
+          apiScans += 1;
+          return JSON.stringify([
+            {
+              tag_name: "v0.2.0-rc.8",
+              name: "Chaos 0.2.0-rc.8",
+              body: "RC API notes",
+              draft: false,
+            },
+          ]);
+        }
+        throw new Error(`Unexpected GitHub path: ${path}`);
+      };
+      const provider = new GitHubProvider(
+        { provider: "github", owner: "chaos-03x", repo: "chaos-code" },
+        {
+          allowPrerelease: true,
+          channel: "rc",
+          currentVersion: semver.parse("0.2.0-rc.7"),
+          fullChangelog: true,
+        } as ProviderArgs[1],
+        {
+          isUseMultipleRangeRequest: false,
+          platform,
+          executor: { request },
+        } as ProviderArgs[2],
+      );
+
+      const { tag, version, releaseNotes } = await provider.getLatestVersion();
+      expect(tag).toBe("v0.2.0-rc.8");
+      expect(version).toBe("0.2.0-rc.8");
+      expect(releaseNotes).toBe("RC API notes");
+      expect(apiScans).toBe(1);
+      expect(requests).toContain(
+        `${CHAOS_REPO}/releases/download/v0.2.0-rc.8/${customChannelFile}`,
+      );
+      expect(requests).toContain(`${CHAOS_REPO}/releases/download/v0.2.0-rc.8/${standardManifest}`);
+    },
+  );
 });

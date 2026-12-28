@@ -5,6 +5,7 @@ import { DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE } from "@t3tools/contracts/deskt
 import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
 import type { ServerUpdateRefusal } from "@t3tools/contracts/server";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -23,6 +24,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import packageJson from "../../package.json" with { type: "json" };
+import { CHAOS_UPSTREAM_UPDATE_DISABLED_REASON } from "../cli/update.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as DesktopAppUpdate from "../desktopUpdate/DesktopAppUpdate.ts";
@@ -51,6 +53,7 @@ interface HarnessOptions {
   readonly requestUpdate?: ServiceLauncherClient.ServiceLauncherClient["Service"]["requestUpdate"];
   readonly desktopAppUpdate?: DesktopAppUpdate.DesktopAppUpdate["Service"];
   readonly policy?: ManagedPolicyDocument;
+  readonly env?: Readonly<Record<string, string>>;
 }
 
 // Three full days before the test clock's start, so background staging runs.
@@ -212,9 +215,10 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
     Effect.provideService(HostProcess.Platform, "linux"),
     Effect.provideService(HostProcess.Architecture, "x64"),
     Effect.provide(
-      Layer.merge(
+      Layer.mergeAll(
         ServerConfig.layer({ ...config, mode: options.mode ?? "web" }),
         ManagedPolicy.layerTest(options.policy),
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: options.env ?? {} })),
       ),
     ),
   );
@@ -589,26 +593,92 @@ it.layer(NodeServices.layer)("server self update", (it) => {
     }),
   );
 
-  it.effect("does not stage or download upstream releases without a mirror", () =>
-    Effect.gen(function* () {
-      const { selfUpdate, refusedUpdates, order, urls } = yield* makeHarness();
-      yield* TestClock.adjust("1 minute");
-      yield* TestClock.adjust("1 hour");
-      expect(urls).toEqual([]);
-      expect(order).toEqual([]);
-      expect(yield* SubscriptionRef.get(refusedUpdates)).toEqual([]);
+  it.effect(
+    "updates on demand from the fixed Chaos release source and never auto-stages it without a mirror",
+    () =>
+      Effect.gen(function* () {
+        const { selfUpdate, refusedUpdates, order, urls } = yield* makeHarness();
+        yield* TestClock.adjust("1 minute");
+        yield* TestClock.adjust("1 hour");
+        expect(urls).toEqual([]);
+        expect(order).toEqual([]);
+        expect(yield* SubscriptionRef.get(refusedUpdates)).toEqual([]);
 
-      for (const input of [
-        { targetVersion: "1.1.0" },
-        { targetVersion: "1.1.0", stageOnly: true },
-      ]) {
-        const error = yield* selfUpdate.update(input).pipe(Effect.flip);
-        expect(error.reason).toBe(
-          "Chaos updates are distributed as Chaos builds; upstream Chaos auto-updates are disabled.",
+        expect(yield* selfUpdate.update({ targetVersion: "1.1.0" })).toEqual({
+          targetVersion: "1.1.0",
+          method: "boot-service",
+          updateId: "launcher-id",
+        });
+        expect(urls).toEqual([
+          "https://github.com/chaos-03x/chaos-code/releases/download/v1.1.0/SHA256SUMS",
+          "https://github.com/chaos-03x/chaos-code/releases/download/v1.1.0/chaos-1.1.0-linux-x64.tar.gz",
+        ]);
+        expect(order).toEqual(["download", "extract", "preflight", "accept"]);
+      }),
+  );
+
+  it.effect("stages the fixed Chaos release without asking the launcher to restart", () =>
+    Effect.gen(function* () {
+      const { selfUpdate, order, urls } = yield* makeHarness();
+      expect(yield* selfUpdate.update({ targetVersion: "1.1.0", stageOnly: true })).toEqual({
+        targetVersion: "1.1.0",
+        method: "boot-service",
+      });
+      expect(urls).toEqual([
+        "https://github.com/chaos-03x/chaos-code/releases/download/v1.1.0/SHA256SUMS",
+        "https://github.com/chaos-03x/chaos-code/releases/download/v1.1.0/chaos-1.1.0-linux-x64.tar.gz",
+      ]);
+      expect(order).toEqual(["download", "extract", "preflight"]);
+    }),
+  );
+
+  it.effect(
+    "uses an explicit HTTPS release source override and keeps the policy mirror first",
+    () =>
+      Effect.gen(function* () {
+        const override = yield* makeHarness({
+          env: { T3CODE_RELEASE_BASE_URL: "https://mirror.example.com/t3code/" },
+        });
+        expect((yield* override.selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe(
+          "launcher-id",
         );
+        expect(override.urls).toEqual([
+          "https://mirror.example.com/t3code/v1.1.0/SHA256SUMS",
+          "https://mirror.example.com/t3code/v1.1.0/chaos-1.1.0-linux-x64.tar.gz",
+        ]);
+
+        const policy = yield* makeHarness({
+          policy: mirrorPolicy,
+          env: { T3CODE_RELEASE_BASE_URL: "https://github.com/pingdotgg/t3code/releases/download" },
+        });
+        expect((yield* policy.selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe(
+          "launcher-id",
+        );
+        expect(policy.urls.length).toBeGreaterThan(0);
+        for (const url of policy.urls) {
+          expect(url).toMatch(/^https:\/\/updates\.example\.com\/v1\.1\.0\//);
+        }
+      }),
+  );
+
+  it.effect("refuses the official upstream and insecure release sources before any download", () =>
+    Effect.gen(function* () {
+      for (const [source, reason] of [
+        [
+          "https://github.com/pingdotgg/t3code/releases/download",
+          CHAOS_UPSTREAM_UPDATE_DISABLED_REASON,
+        ],
+        ["http://github.com/chaos-03x/chaos-code/releases/download", "must use https"],
+        ["not a url", "must be a valid https URL"],
+      ] as const) {
+        const { selfUpdate, order, urls } = yield* makeHarness({
+          env: { T3CODE_RELEASE_BASE_URL: source },
+        });
+        const error = yield* selfUpdate.update({ targetVersion: "1.1.0" }).pipe(Effect.flip);
+        expect(error.reason).toContain(reason);
+        expect(urls).toEqual([]);
+        expect(order).toEqual([]);
       }
-      expect(urls).toEqual([]);
-      expect(order).toEqual([]);
     }),
   );
 });
