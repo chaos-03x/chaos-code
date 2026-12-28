@@ -21,10 +21,14 @@ import {
   MessageId,
   RunId,
 } from "@t3tools/contracts/baseSchemas";
+import {
+  CLIENT_GUARDED_BOT_RPC_SCOPES,
+  clientRpcRequiredScopes,
+} from "@t3tools/contracts/clientRpcPermissions";
 import { IssueTrackerKind } from "@t3tools/contracts/issue";
 import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
+import { BotWsRpcGroup, WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
 import { SecretProviderId } from "@t3tools/contracts/secretReference";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "@effect/vitest";
@@ -44,6 +48,37 @@ import * as RpcAuthorization from "./RpcAuthorization.ts";
 describe("RPC authorization scopes", () => {
   it("declares exactly one scope for every RPC in the server group", () => {
     expect(new Set(Object.keys(RPC_REQUIRED_SCOPES))).toEqual(new Set(WsRpcGroup.requests.keys()));
+  });
+
+  it("keeps bot client guards in the bot group without extending the server group registry", () => {
+    const guardedBotMethods = [
+      WS_METHODS.botOffersGet,
+      WS_METHODS.botOffersPreview,
+      WS_METHODS.botOffersConfirm,
+      WS_METHODS.botOffersDismiss,
+      WS_METHODS.botUpdate,
+    ] as const;
+    expect(new Set(Object.keys(CLIENT_GUARDED_BOT_RPC_SCOPES))).toEqual(new Set(guardedBotMethods));
+    for (const method of guardedBotMethods) {
+      expect(WsRpcGroup.requests.has(method)).toBe(false);
+      expect(BotWsRpcGroup.requests.has(method)).toBe(true);
+      expect(Object.hasOwn(RPC_REQUIRED_SCOPES, method)).toBe(false);
+    }
+    expect(clientRpcRequiredScopes(WS_METHODS.botOffersGet, {})).toEqual([
+      AuthOrchestrationReadScope,
+    ]);
+    expect(clientRpcRequiredScopes(WS_METHODS.botOffersPreview, {})).toEqual([
+      AuthOrchestrationReadScope,
+    ]);
+    expect(clientRpcRequiredScopes(WS_METHODS.botOffersConfirm, {})).toEqual([
+      AuthOrchestrationOperateScope,
+    ]);
+    expect(clientRpcRequiredScopes(WS_METHODS.botOffersDismiss, {})).toEqual([
+      AuthOrchestrationOperateScope,
+    ]);
+    expect(clientRpcRequiredScopes(WS_METHODS.botUpdate, {})).toEqual([
+      AuthOrchestrationOperateScope,
+    ]);
   });
 
   it("keeps webhook delivery logs, which hold request bodies, behind operate scope", () => {

@@ -21,7 +21,7 @@ describe("Bot conversation model selection inheritance", () => {
     ).toBe(false);
   });
 
-  it("leaves ordinary T3 thread selection behavior unchanged", () => {
+  it("leaves ordinary Chaos thread selection behavior unchanged", () => {
     expect(
       shouldInheritBotModelSelection({
         isBotConversationThread: false,

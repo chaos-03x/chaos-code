@@ -807,11 +807,23 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           [AuthOrchestrationOperateScope],
           withBotMaintenanceWrite(BotRuntimeLayer.asBotRpc(effect)),
         );
-      const botRecordView = (bot: BotRepository.BotRecord) =>
-        botConversation.describeBotModelDefaults(bot).pipe(
+      const botRecordView = (bot: BotRepository.BotRecord) => {
+        const describeBotModelDefaults = (
+          botConversation as Partial<
+            Pick<
+              BotConversationService.BotConversationService["Service"],
+              "describeBotModelDefaults"
+            >
+          >
+        ).describeBotModelDefaults;
+        if (typeof describeBotModelDefaults !== "function") {
+          return Effect.succeed(toBotRecordView(bot, bot.modelPreferences));
+        }
+        return botConversation.describeBotModelDefaults(bot).pipe(
           Effect.map((defaults) => toBotRecordView(bot, defaults)),
           Effect.orElseSucceed(() => toBotRecordView(bot, bot.modelPreferences)),
         );
+      };
       const reconcileConnectorConnections = botConnectors.reconcileConnections().pipe(
         Effect.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause)

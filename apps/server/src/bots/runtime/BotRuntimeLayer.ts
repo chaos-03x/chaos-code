@@ -4099,6 +4099,28 @@ export const layerBotSessionToolPolicy: Layer.Layer<
   }),
 );
 
+/**
+ * A partial or legacy conversation service may not carry the model resolver; keep its absence
+ * from turning a turn send into a non-iterable defect while real services always resolve.
+ */
+const resolveConversationModelSelection = (
+  conversation: BotConversationService.BotConversationService["Service"] | undefined,
+):
+  | BotConversationService.BotConversationService["Service"]["resolveChatModelSelection"]
+  | undefined => {
+  const resolve = (
+    conversation as
+      | Partial<
+          Pick<
+            BotConversationService.BotConversationService["Service"],
+            "resolveChatModelSelection"
+          >
+        >
+      | undefined
+  )?.resolveChatModelSelection;
+  return typeof resolve === "function" ? resolve : undefined;
+};
+
 export interface BotThreadTurnServices {
   readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
   readonly threadControl: ThreadControlStore.ThreadControlStore["Service"];
@@ -4205,16 +4227,19 @@ export const sendBotThreadTurn = Effect.fn("BotRuntimeLayer.sendBotThreadTurn")(
     if (shell === null) {
       return yield* dispatchError(`Thread ${input.threadId} was not found.`);
     }
-    const resolvedModel = yield* services
-      .conversation!.resolveChatModelSelection({
-        botId: input.botId,
-        chatId: String(conversationRole.chatId),
-      })
-      .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+    const resolveModelSelection = resolveConversationModelSelection(services.conversation);
+    const resolvedModel =
+      resolveModelSelection === undefined
+        ? undefined
+        : yield* resolveModelSelection({
+            botId: input.botId,
+            chatId: String(conversationRole.chatId),
+          }).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
     const requestedMode = input.mode ?? "auto";
     // A server-driven turn only advances future idle/queued work: an active run keeps its model.
     const modelSelection =
-      requestedMode === "queue" || shell.activeRunId === null || shell.activeRunId === undefined
+      resolvedModel !== undefined &&
+      (requestedMode === "queue" || shell.activeRunId === null || shell.activeRunId === undefined)
         ? resolvedModel.modelSelection
         : undefined;
     return yield* services.threadManagement
@@ -4629,6 +4654,7 @@ const resolveLocalCoordinatorChatModelSelection = Effect.fnUntraced(function* (i
     coordinator.home_machine_id !== input.localMachineId
       ? coordinator.home_machine_id
       : null;
+  const resolveModelSelection = resolveConversationModelSelection(input.conversation);
   if (homeMachineId !== null && coordinator !== null) {
     const switchId = coordinator.active_switch_id;
     if (switchId === null || switchId.trim().length === 0) {
@@ -4665,13 +4691,20 @@ const resolveLocalCoordinatorChatModelSelection = Effect.fnUntraced(function* (i
         ),
       ),
     );
-    const localSelection = yield* input.conversation.resolveChatModelSelection({
-      botId: input.botId,
-      chatId: input.chatId,
-    });
+    const localSelection =
+      resolveModelSelection === undefined
+        ? undefined
+        : yield* resolveModelSelection({
+            botId: input.botId,
+            chatId: input.chatId,
+          });
     // A deliberate pick on this executor's exact conversation wins over Home's live default for
     // this active coordinator tenure; inherited local values never override Home.
-    if (localSelection.source === "explicit" && !localSelection.inherited) {
+    if (
+      localSelection !== undefined &&
+      localSelection.source === "explicit" &&
+      !localSelection.inherited
+    ) {
       return localSelection;
     }
     if (confirmed.resolvedModelSelection !== undefined) {
@@ -4681,12 +4714,28 @@ const resolveLocalCoordinatorChatModelSelection = Effect.fnUntraced(function* (i
         inherited: confirmed.resolvedModelSelection.inherited,
       };
     }
-    return localSelection;
+    return (
+      localSelection ?? {
+        modelSelection: undefined,
+        source: "environment",
+        inherited: true,
+      }
+    );
   }
-  return yield* input.conversation.resolveChatModelSelection({
-    botId: input.botId,
-    chatId: input.chatId,
-  });
+  const localSelection =
+    resolveModelSelection === undefined
+      ? undefined
+      : yield* resolveModelSelection({
+          botId: input.botId,
+          chatId: input.chatId,
+        });
+  return (
+    localSelection ?? {
+      modelSelection: undefined,
+      source: "environment",
+      inherited: true,
+    }
+  );
 });
 
 export const layerBotOrchestrationModelSelectionHook: Layer.Layer<
@@ -4759,6 +4808,15 @@ export const layerBotOrchestrationModelSelectionHook: Layer.Layer<
           return;
         }
       }
+      const rememberExplicitChatModelSelection = (
+        conversation as Partial<
+          Pick<
+            BotConversationService.BotConversationService["Service"],
+            "rememberExplicitChatModelSelection"
+          >
+        >
+      ).rememberExplicitChatModelSelection;
+      if (typeof rememberExplicitChatModelSelection !== "function") return;
       yield* conversation
         .rememberExplicitChatModelSelection({
           environmentId,

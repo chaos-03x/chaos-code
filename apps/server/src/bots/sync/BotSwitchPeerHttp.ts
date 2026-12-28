@@ -2711,23 +2711,36 @@ export const makeConfirmHomeCoordinator =
             peerSwitchFailure(localMachineId, "confirmHomeCoordinator", cause),
           ),
         );
-      if (input.chatId === undefined || conversation === undefined) return confirmed;
-      const resolved = yield* conversation
-        .resolveChatModelSelection({ botId: input.botId, chatId: input.chatId })
-        .pipe(
-          Effect.mapError(
-            (cause) =>
-              new BotSwitchPeerError({
-                machineId: localMachineId,
-                operation: "confirmHomeCoordinator",
-                reason: cause.message,
-                code:
-                  cause._tag === "BotNotFoundError"
-                    ? "chat_not_found"
-                    : "model_selection_unavailable",
-              }),
-          ),
-        );
+      const resolveChatModelSelection = (
+        conversation as
+          | Partial<
+              Pick<
+                BotConversationService.BotConversationService["Service"],
+                "resolveChatModelSelection"
+              >
+            >
+          | undefined
+      )?.resolveChatModelSelection;
+      if (input.chatId === undefined || typeof resolveChatModelSelection !== "function") {
+        return confirmed;
+      }
+      const resolved = yield* resolveChatModelSelection({
+        botId: input.botId,
+        chatId: input.chatId,
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new BotSwitchPeerError({
+              machineId: localMachineId,
+              operation: "confirmHomeCoordinator",
+              reason: cause.message,
+              code:
+                cause._tag === "BotNotFoundError"
+                  ? "chat_not_found"
+                  : "model_selection_unavailable",
+            }),
+        ),
+      );
       return {
         ...confirmed,
         resolvedModelSelection: {
@@ -2954,7 +2967,7 @@ export const makeExecuteLocalTurn =
       ).resolveChatModelSelection;
       const resolvedModelSelection: BotSwitchPeerResolvedModelSelection | undefined =
         input.resolvedModelSelection ??
-        (resolveChatModelSelection === undefined
+        (typeof resolveChatModelSelection !== "function"
           ? undefined
           : yield* resolveChatModelSelection({ botId: input.botId, chatId: chat.chatId }).pipe(
               Effect.map((resolved): BotSwitchPeerResolvedModelSelection => ({

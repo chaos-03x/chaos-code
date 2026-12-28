@@ -365,6 +365,12 @@ it.effect("executes locally when this machine is the active coordinator", () =>
             generation: 1,
             locationState: "ready",
           }),
+        resolveChatModelSelection: () =>
+          Effect.succeed({
+            modelSelection: undefined,
+            source: "environment" as const,
+            inherited: true,
+          }),
       } as unknown as BotConversationService.BotConversationService["Service"];
       const threadManagement = {
         getThreadShell: () => Effect.succeed({ projectId: ProjectId.make("project-1") }),

@@ -179,6 +179,12 @@ const localConversation = {
       generation: 1,
       locationState: "ready",
     }),
+  resolveChatModelSelection: () =>
+    Effect.succeed({
+      modelSelection: undefined,
+      source: "environment" as const,
+      inherited: true,
+    }),
   ensureProactiveChat: (botId: string, kind: "look_around" | "tidy_up") =>
     Effect.succeed({
       chatId: `proactive:${kind === "tidy_up" ? "tidy-up" : "look-around"}:${botId}`,

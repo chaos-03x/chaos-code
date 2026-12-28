@@ -85,13 +85,6 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.vcsSwitchRef]: AuthSourceControlWriteScope,
   [WS_METHODS.vcsInit]: AuthSourceControlWriteScope,
 
-  // Bot reads/writes use the same orchestration read/operate authority as their RPC handlers.
-  [WS_METHODS.botOffersGet]: AuthOrchestrationReadScope,
-  [WS_METHODS.botOffersPreview]: AuthOrchestrationReadScope,
-  [WS_METHODS.botOffersConfirm]: AuthOrchestrationOperateScope,
-  [WS_METHODS.botOffersDismiss]: AuthOrchestrationOperateScope,
-  [WS_METHODS.botUpdate]: AuthOrchestrationOperateScope,
-
   // Starts an agent session on this environment that can read its logs and database.
   [WS_METHODS.serverPrepareTriage]: AuthOrchestrationOperateScope,
   [WS_METHODS.scheduledTasksUpsert]: AuthOrchestrationOperateScope,
@@ -126,7 +119,21 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // Send stores and sends a report from a thread's turn: the bar of running that thread.
   [WS_METHODS.agentFeedbackAnswerRequest]: AuthOrchestrationOperateScope,
 } as const;
-export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
+/**
+ * Bot RPCs are their own group, outside the server's exhaustive `WsRpcGroup` authorization map.
+ * These guards still reach the shared client surface without claiming entries in that registry.
+ */
+export const CLIENT_GUARDED_BOT_RPC_SCOPES = {
+  // Bot reads/writes use the same orchestration read/operate authority as their RPC handlers.
+  [WS_METHODS.botOffersGet]: AuthOrchestrationReadScope,
+  [WS_METHODS.botOffersPreview]: AuthOrchestrationReadScope,
+  [WS_METHODS.botOffersConfirm]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botOffersDismiss]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botUpdate]: AuthOrchestrationOperateScope,
+} as const;
+export type ClientGuardedRpcTag =
+  | keyof typeof CLIENT_GUARDED_RPC_SCOPES
+  | keyof typeof CLIENT_GUARDED_BOT_RPC_SCOPES;
 
 const decodePrepareThread = Schema.decodeUnknownSync(GitPreparePullRequestThreadInput);
 const decodeStackedAction = Schema.decodeUnknownSync(GitRunStackedActionInput);
@@ -161,7 +168,11 @@ export function clientRpcRequiredScopes(
   if (method === WS_METHODS.serverCheckSecretSource) {
     return [AuthSettingsWriteScope, AuthProvidersManageScope];
   }
-  return Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)
-    ? [CLIENT_GUARDED_RPC_SCOPES[method as ClientGuardedRpcTag]]
-    : [];
+  if (Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)) {
+    return [CLIENT_GUARDED_RPC_SCOPES[method as keyof typeof CLIENT_GUARDED_RPC_SCOPES]];
+  }
+  if (Object.hasOwn(CLIENT_GUARDED_BOT_RPC_SCOPES, method)) {
+    return [CLIENT_GUARDED_BOT_RPC_SCOPES[method as keyof typeof CLIENT_GUARDED_BOT_RPC_SCOPES]];
+  }
+  return [];
 }
