@@ -151,7 +151,7 @@ export function BotSettingsScreen({
                 {
                   key: "organization",
                   icon: "folder",
-                  label: gt`Organization`,
+                  label: gt`Groups & pinning`,
                   description: gt`Folders and pinning`,
                   onPress: () => openSection("organization"),
                 },

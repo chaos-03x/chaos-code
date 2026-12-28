@@ -44,7 +44,39 @@ const mocks = vi.hoisted(() => ({
   catalogOptions: null as unknown,
   catalogFormOpens: [] as Array<unknown>,
   customUrlOpens: 0,
+  threadShells: [] as ReadonlyArray<unknown>,
 }));
+
+function threadShellFixtures() {
+  return [
+    makeThreadShellFixture({
+      environmentId: ENVIRONMENT_ID,
+      id: ThreadId.make("thread-shell-release"),
+      title: "Ship Android release",
+      updatedAt: "2026-12-22T00:05:00.000Z",
+    }),
+    makeThreadShellFixture({
+      environmentId: ENVIRONMENT_ID,
+      id: ThreadId.make("thread-shell-triage"),
+      title: "Triage CI failure",
+      updatedAt: "2026-12-22T00:04:00.000Z",
+      archivedAt: null,
+    }),
+    makeThreadShellFixture({
+      environmentId: OTHER_ENVIRONMENT_ID,
+      id: ThreadId.make("thread-shell-laptop"),
+      title: "Laptop-only work",
+      updatedAt: "2026-12-22T00:03:00.000Z",
+    }),
+    makeThreadShellFixture({
+      environmentId: ENVIRONMENT_ID,
+      id: ThreadId.make("thread-shell-archived"),
+      title: "Archived release notes",
+      updatedAt: "2026-12-22T00:02:00.000Z",
+      archivedAt: "2026-12-22T00:02:30.000Z",
+    }),
+  ];
+}
 
 vi.mock("react-native", async () => {
   const React = await import("react");
@@ -471,6 +503,7 @@ vi.mock("../settings/SettingsToolsRouteScreen", () => ({
 
 vi.mock("../../state/entities", () => ({
   useProjects: () => [],
+  useDestinationThreadShells: () => mocks.threadShells,
   useEnvironmentServerConfig: () => ({
     providers: [],
     environment: { capabilities: { bots: true } },
@@ -573,6 +606,7 @@ vi.mock("./useMobileBots", async (importOriginal) => {
 import { BotHomeScreen } from "./BotHomeScreen";
 import { BotSectionScreen } from "./BotSettingsScreen";
 import { ThreadHeader } from "../threads/ThreadHeader";
+import { makeThreadShellFixture } from "../../test-fixtures";
 
 function writeIntent(overrides: Partial<BotHomeWriteIntentView> = {}): BotHomeWriteIntentView {
   return {
@@ -762,6 +796,7 @@ function configureBotHomeMocks(input: {
   mocks.catalogOptions = null;
   mocks.catalogFormOpens = [];
   mocks.customUrlOpens = 0;
+  mocks.threadShells = threadShellFixtures();
   mocks.home = botHomeFixture({
     homeWriteIntents: input.intents ?? [],
     closedHomeWriteIntents: input.closedIntents ?? [],
@@ -1381,6 +1416,10 @@ describe("mobile worker stop and Home authority render", () => {
     });
     const mounted = await mountBotSection("advanced");
     try {
+      expect(mounted.host.querySelector('input[aria-label="Recorded Home machine id"]')).toBeNull();
+      await clickElement(
+        mounted.host.querySelector('[aria-label="Technical details for Home authority"]'),
+      );
       const input = mounted.host.querySelector(
         'input[aria-label="Recorded Home machine id"]',
       ) as HTMLInputElement | null;
@@ -1944,6 +1983,32 @@ describe("mobile Bot connectors and GitHub PR watch placement", () => {
       expect(mocks.preventRemove.prevented).toBe(true);
       await clickElement(mounted.host.querySelector('[aria-label="Hide GitHub PR watch"]'));
       expect(mocks.preventRemove.prevented).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+});
+
+describe("mobile Bot Home created/preparing render", () => {
+  it("shows the created Bot and its preparing Home chat with Retry", async () => {
+    configureBotHomeMocks({ canOperate: true });
+    mocks.home = botHomeFixture({
+      bot: { ...botHomeFixture().bot, name: "MyBrain" },
+      homeChat: {
+        ...botChatFixture(),
+        environmentId: null,
+        threadId: null,
+        locationState: "preparing",
+      },
+    });
+    const mounted = await mountBotHome();
+    try {
+      expect(mounted.host.textContent).toContain("MyBrain");
+      expect(mounted.host.textContent).toContain("Home");
+      expect(mounted.host.textContent).toContain("Starting…");
+      const retry = buttonsWithText(mounted.host, "Retry");
+      expect(retry).toHaveLength(1);
+      expect(retry[0]?.disabled).toBe(false);
     } finally {
       await mounted.cleanup();
     }

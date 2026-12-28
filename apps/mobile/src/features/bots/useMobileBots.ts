@@ -117,6 +117,7 @@ import {
   botChangeTouchesBot,
   botChatThreadState,
   botConnectorAccountSummaryFromView,
+  botCreateFailureKind,
   botErrorMessage,
   botGroupEarliestSequence,
   botGroupScopeMatches,
@@ -1479,6 +1480,10 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
       if (environmentId !== null) {
         rememberKnownChatForBot(environmentId, result.value.bot.botId, result.value.homeChat);
       }
+      refresh();
+    } else if (botCreateFailureKind(result.error) === "unknown") {
+      // The server may have committed before the connection failed; reload the authoritative list
+      // while the pending request id keeps a later retry on the same Bot.
       refresh();
     }
     return result;

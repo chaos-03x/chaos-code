@@ -57,8 +57,6 @@ export function TopSummaryCard(props: {
   readonly onReconfirm: MobileBotHomeReturn["reconfirmCoordinator"];
   readonly onCancelSwitch: MobileBotHomeReturn["cancelSwitch"];
   readonly onSetStatus: MobileBotHomeReturn["setBotStatus"];
-  readonly onOpenSettings: () => void;
-  readonly onAddItem?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const [machineOpen, setMachineOpen] = useState(false);
@@ -263,30 +261,18 @@ export function TopSummaryCard(props: {
         </View>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={gt`Bot settings`}
-          onPress={props.onOpenSettings}
-          className="min-h-11 min-w-11 items-center justify-center rounded-xl active:opacity-70"
-        >
-          <SymbolView
-            name="gearshape"
-            size={20}
-            tintColorClassName="accent-icon-muted"
-            type="monochrome"
-          />
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
           accessibilityLabel={gt`More actions`}
           accessibilityState={{ expanded: moreOpen }}
           onPress={() => {
             setError(null);
             setMoreOpen(true);
           }}
-          className="min-h-11 min-w-11 items-center justify-center rounded-xl active:opacity-70"
+          className="min-h-11 flex-row items-center justify-center gap-1 rounded-full bg-subtle px-3 active:opacity-70"
         >
+          <Text className="text-xs font-t3-medium text-foreground">{gt`More`}</Text>
           <SymbolView
             name="ellipsis"
-            size={20}
+            size={16}
             tintColorClassName="accent-icon-muted"
             type="monochrome"
           />
@@ -456,25 +442,6 @@ export function TopSummaryCard(props: {
                 <Text className="text-sm font-t3-medium text-foreground">
                   {props.bot.status === "active" ? gt`Pause Bot` : gt`Resume Bot`}
                 </Text>
-              </Pressable>
-            )}
-            {props.onAddItem === undefined ? null : (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={gt`Add item`}
-                onPress={() => {
-                  setMoreOpen(false);
-                  props.onAddItem?.();
-                }}
-                className="min-h-12 flex-row items-center gap-3 rounded-xl border border-border px-3 py-2 active:opacity-70"
-              >
-                <SymbolView
-                  name="plus"
-                  size={16}
-                  tintColorClassName="accent-icon-muted"
-                  type="monochrome"
-                />
-                <Text className="text-sm font-t3-medium text-foreground">{gt`Add item`}</Text>
               </Pressable>
             )}
             {error !== null ? <Notice tone="danger" message={error} /> : null}

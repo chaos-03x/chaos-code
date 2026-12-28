@@ -1,11 +1,14 @@
 import { useGT } from "gt-react-native";
 import { useState } from "react";
-import { View } from "react-native";
+import { Pressable, View } from "react-native";
 
+import { AppActivityIndicator } from "../../../components/ui/AppActivityIndicator";
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
+import { SymbolView } from "../../../components/ui/AppSymbol";
 import { Button } from "../../../components/ui/Button";
 import * as Dialog from "../../../components/ui/Dialog";
 import { Notice } from "../../../components/ui/Notice";
+import { cn } from "../../../lib/cn";
 import { useReportBotDraftDirty } from "../botDraftGuard";
 import type {
   BotCallResult,
@@ -15,11 +18,53 @@ import type {
 } from "../useMobileBots";
 import {
   BotCard,
-  BotPill,
   ToggleRow,
   errorMessage,
   type BotProfileUpdateInput,
 } from "./botSectionPrimitives";
+
+function FolderChoiceRow(props: {
+  readonly label: string;
+  readonly selected: boolean;
+  readonly disabled: boolean;
+  readonly busy: boolean;
+  readonly separated: boolean;
+  readonly onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="radio"
+      accessibilityLabel={props.label}
+      accessibilityState={{
+        checked: props.selected,
+        disabled: props.disabled,
+        busy: props.busy,
+      }}
+      disabled={props.disabled}
+      onPress={props.onPress}
+      className={cn(
+        "min-h-14 flex-row items-center gap-3 px-4 py-3 active:opacity-70",
+        props.separated && "border-t border-border-subtle",
+        props.disabled && "opacity-50",
+      )}
+    >
+      <Text numberOfLines={2} className="min-w-0 flex-1 text-sm font-t3-medium text-foreground">
+        {props.label}
+      </Text>
+      {props.busy ? (
+        <AppActivityIndicator colorClassName="accent-icon-muted" />
+      ) : props.selected ? (
+        <SymbolView
+          name="checkmark"
+          size={16}
+          tintColorClassName="accent-icon"
+          type="monochrome"
+          weight="semibold"
+        />
+      ) : null}
+    </Pressable>
+  );
+}
 
 export function FoldersCard(props: {
   readonly bot: BotRecordView;
@@ -33,6 +78,7 @@ export function FoldersCard(props: {
 }) {
   const gt = useGT();
   const [newFolderName, setNewFolderName] = useState("");
+  const [creatingFolder, setCreatingFolder] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -82,7 +128,15 @@ export function FoldersCard(props: {
       return;
     }
     setNewFolderName("");
+    setCreatingFolder(false);
     setNotice(gt`Folder created.`);
+  };
+
+  const cancelCreateFolder = () => {
+    if (disabled) return;
+    setNewFolderName("");
+    setCreatingFolder(false);
+    setError(null);
   };
 
   const renameFolder = (folder: BotFolderView) => {
@@ -130,7 +184,7 @@ export function FoldersCard(props: {
   };
 
   return (
-    <BotCard title={gt`Folders & pinning`} subtitle={gt`Group and pin bots on the bots strip`}>
+    <BotCard title={gt`Folders`} subtitle={gt`Group and pin bots on the bots strip`}>
       <ToggleRow
         label={gt`Pin this bot`}
         subtitle={gt`Show it first on the bots strip`}
@@ -146,19 +200,23 @@ export function FoldersCard(props: {
       />
       <View className="gap-1.5">
         <Text className="text-xs font-t3-bold uppercase text-foreground-muted">{gt`Folder`}</Text>
-        <View className="flex-row flex-wrap gap-2">
-          <BotPill
+        <View className="overflow-hidden rounded-[18px] border border-border bg-card">
+          <FolderChoiceRow
             label={gt`No folder`}
             selected={botFolderId === null}
             disabled={disabled}
+            busy={busy === "folder:none"}
+            separated={false}
             onPress={() => void assignFolder(null, "")}
           />
           {props.folders.map((folder) => (
-            <BotPill
+            <FolderChoiceRow
               key={folder.folderId}
               label={folder.name}
               selected={botFolderId === folder.folderId}
               disabled={disabled}
+              busy={busy === `folder:${folder.folderId}`}
+              separated
               onPress={() => void assignFolder(folder.folderId, folder.name)}
             />
           ))}
@@ -168,45 +226,69 @@ export function FoldersCard(props: {
         <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
           {gt`Manage folders`}
         </Text>
-        <View className="flex-row items-center gap-2">
-          <AppTextInput
-            accessibilityLabel={gt`New folder name`}
-            placeholder={gt`New folder name`}
-            value={newFolderName}
-            onChangeText={setNewFolderName}
-            className="min-w-0 flex-1"
-          />
+        {creatingFolder ? (
+          <View className="gap-2 rounded-xl border border-border-subtle p-3">
+            <AppTextInput
+              accessibilityLabel={gt`New folder name`}
+              placeholder={gt`New folder name`}
+              value={newFolderName}
+              editable={!disabled}
+              onChangeText={setNewFolderName}
+              className="min-w-0"
+            />
+            <View className="flex-row flex-wrap gap-2">
+              <Button
+                label={gt`Create`}
+                loading={busy === "create-folder"}
+                disabled={disabled || newFolderName.trim().length === 0}
+                onPress={() => void createFolder()}
+              />
+              <Button
+                label={gt`Cancel`}
+                tone="secondary"
+                disabled={disabled}
+                onPress={cancelCreateFolder}
+              />
+            </View>
+          </View>
+        ) : (
           <Button
-            label={gt`Add`}
-            loading={busy === "create-folder"}
-            disabled={disabled || newFolderName.trim().length === 0}
-            onPress={() => void createFolder()}
+            label={gt`New folder`}
+            icon="plus"
+            tone="secondary"
+            disabled={disabled}
+            onPress={() => {
+              setError(null);
+              setCreatingFolder(true);
+            }}
           />
-        </View>
+        )}
         {props.folders.length === 0 ? (
           <Text className="text-xs text-foreground-muted">{gt`No folders yet.`}</Text>
         ) : (
           props.folders.map((folder) => (
             <View
               key={folder.folderId}
-              className="flex-row items-center gap-2 rounded-xl border border-border-subtle p-3"
+              className="gap-2 rounded-xl border border-border-subtle p-3"
             >
-              <Text numberOfLines={1} className="min-w-0 flex-1 font-t3-medium text-foreground">
+              <Text numberOfLines={2} className="font-t3-medium text-foreground">
                 {folder.name}
               </Text>
-              <Button
-                label={gt`Rename`}
-                tone="secondary"
-                disabled={disabled}
-                onPress={() => renameFolder(folder)}
-              />
-              <Button
-                label={gt`Delete`}
-                accessibilityLabel={gt`Delete folder ${{ name: folder.name }}`}
-                tone="danger"
-                disabled={disabled}
-                onPress={() => removeFolder(folder)}
-              />
+              <View className="flex-row flex-wrap gap-2">
+                <Button
+                  label={gt`Rename`}
+                  tone="secondary"
+                  disabled={disabled}
+                  onPress={() => renameFolder(folder)}
+                />
+                <Button
+                  label={gt`Delete`}
+                  accessibilityLabel={gt`Delete folder ${{ name: folder.name }}`}
+                  tone="danger"
+                  disabled={disabled}
+                  onPress={() => removeFolder(folder)}
+                />
+              </View>
             </View>
           ))
         )}

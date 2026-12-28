@@ -40,7 +40,7 @@ import {
   resolveBotReconfirmTargetEnvironmentId,
   type BotSectionKey,
 } from "./botLogic";
-import { ChatsSection } from "./sections/BotHomeChatsSection";
+import { ChatsSection, HomeChatCard } from "./sections/BotHomeChatsSection";
 import {
   InProgressSection,
   NewItemSheet,
@@ -48,12 +48,14 @@ import {
   WaitingSection,
 } from "./sections/BotHomeItemsSection";
 import { NeedsYouSection, TopSummaryCard } from "./sections/BotHomeOverviewSection";
+import { OrcaSection } from "./sections/botSectionPrimitives";
 import { SuggestionsSection } from "./sections/BotSuggestionsSection";
 import { useBotFocusAndForeground } from "./useBotFocusAndForeground";
 import {
   useBotHome,
   useBotMascotTurnItemActivity,
   useResolvedBotEnvironmentId,
+  type BotGroupView,
 } from "./useMobileBots";
 
 export type BotHomeScreenParams = {
@@ -61,6 +63,41 @@ export type BotHomeScreenParams = {
   readonly environmentId?: string;
   readonly threadId?: string;
 };
+
+const BOT_GROUP_LOCAL_MACHINE_ID = "local";
+
+function roomIsForCurrentBot(
+  group: BotGroupView,
+  botId: string,
+  currentMachineId: string | null,
+  localEnvironmentId: string | null,
+): boolean {
+  if (Array.isArray(group.members)) {
+    return group.members.some((member) => {
+      if (!member.active || String(member.botId) !== botId) return false;
+      if (currentMachineId === null) return true;
+      const memberMachineId =
+        member.machineId === BOT_GROUP_LOCAL_MACHINE_ID ? localEnvironmentId : member.machineId;
+      return memberMachineId === currentMachineId;
+    });
+  }
+  if (Array.isArray(group.memberBotIds)) {
+    return group.memberBotIds.some((memberBotId) => String(memberBotId) === botId);
+  }
+  return true;
+}
+
+function WorkSection(props: { readonly onAddItem: () => void }) {
+  const gt = useGT();
+  return (
+    <OrcaSection title={gt`Work`}>
+      <View className="gap-2 rounded-[18px] border border-border bg-card px-4 py-3">
+        <Text className="text-sm text-foreground-muted">{gt`No active work.`}</Text>
+        <Button label={gt`Add work item`} icon="plus" tone="secondary" onPress={props.onAddItem} />
+      </View>
+    </OrcaSection>
+  );
+}
 
 export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>) {
   const gt = useGT();
@@ -148,6 +185,15 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
         ? null
         : String(params.threadId)
       : String(home.homeChat.threadId);
+  const homeChatSection = {
+    homeChat: home.homeChat,
+    homeHistory: home.chatHistoryChatId === home.homeChat?.chatId ? (home.chatHistory ?? []) : [],
+    historyLoading: home.chatHistoryLoading === true,
+    historyError: home.chatHistoryError ?? null,
+    onLoadHistory: home.loadChatHistory,
+    onOpenHomeChat: home.openHomeChat,
+    onResetHomeChat: home.resetHomeChat,
+  };
   const mainTurnActivity = useBotMascotTurnItemActivity({
     environmentId: mainThreadEnvironmentId,
     threadId: mainThreadId,
@@ -271,6 +317,14 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
   const activeItemCount = (home.items ?? []).filter(
     (item) => item.status !== "done" && item.status !== "canceled",
   ).length;
+  const currentBotId = home.bot === null ? null : String(home.bot.botId);
+  const currentBotMachineId = activeMachineId.length > 0 ? activeMachineId : localEnvironmentId;
+  const homeRoomGroups =
+    currentBotId === null
+      ? []
+      : (home.groups ?? []).filter((group) =>
+          roomIsForCurrentBot(group, currentBotId, currentBotMachineId, localEnvironmentId),
+        );
   const hasActiveSections =
     (home.now?.needs?.length ?? 0) > 0 ||
     (home.now?.passiveWaits?.length ?? 0) > 0 ||
@@ -330,21 +384,13 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
       onComment: home.addItemComment,
     },
     chats: {
-      homeChat: home.homeChat,
-      homeHistory: home.chatHistoryChatId === home.homeChat?.chatId ? (home.chatHistory ?? []) : [],
-      historyLoading: home.chatHistoryLoading === true,
-      historyError: home.chatHistoryError ?? null,
-      onLoadHistory: home.loadChatHistory,
-      onOpenHomeChat: home.openHomeChat,
-      onResetHomeChat: home.resetHomeChat,
       sideChats: home.sideChats ?? [],
       onOpenSideChat: home.openSideChat,
       onCloseSideChat: home.closeSideChat,
       onEnsureReady: home.ensureChatReady,
       rooms: {
-        groups: home.groups ?? [],
+        groups: homeRoomGroups,
         onOpenRoom: (groupId: string) => openSection("groups", groupId),
-        onOpenRooms: () => openSection("groups"),
       },
     },
   };
@@ -400,12 +446,8 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                   />
                 ) : (
                   <>
-                    <TopSummaryCard
-                      {...sections.overview}
-                      bot={home.bot}
-                      onOpenSettings={openSettings}
-                      onAddItem={() => setNewItemOpen(true)}
-                    />
+                    <TopSummaryCard {...sections.overview} bot={home.bot} />
+                    <HomeChatCard {...homeChatSection} />
                     {hasActiveSections ? (
                       <>
                         <NeedsYouSection {...sections.needs} />
@@ -415,6 +457,9 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                         ) : null}
 
                         <InProgressSection {...sections.items} />
+                        {activeWorkerCount === 0 && activeItemCount === 0 ? (
+                          <WorkSection onAddItem={() => setNewItemOpen(true)} />
+                        ) : null}
                         <RecentReportsSection
                           workers={coordinatorWorkers}
                           workerIds={home.workerIds ?? {}}
@@ -427,20 +472,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                         <WaitingSection now={home.now} />
                       </>
                     ) : (
-                      <View className="items-center gap-2 px-4 py-6">
-                        <Text className="text-sm font-t3-medium text-foreground">
-                          {gt`All quiet right now.`}
-                        </Text>
-                        <Text className="text-center text-xs text-foreground-muted">
-                          {gt`Nothing needs you, and nothing is running.`}
-                        </Text>
-                        <Button
-                          label={gt`Add item`}
-                          icon="plus"
-                          tone="secondary"
-                          onPress={() => setNewItemOpen(true)}
-                        />
-                      </View>
+                      <WorkSection onAddItem={() => setNewItemOpen(true)} />
                     )}
 
                     <ChatsSection {...sections.chats} />
@@ -468,10 +500,10 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                             <Text className="text-sm font-t3-medium text-foreground">
                               {gt`Connectors`}
                             </Text>
-                            <Text numberOfLines={1} className="text-xs text-foreground-muted">
+                            <Text numberOfLines={2} className="text-xs text-foreground-muted">
                               {(home.connectorAccounts ?? []).length > 0
                                 ? gt`${{ count: String((home.connectorAccounts ?? []).length) }} connected`
-                                : gt`Connect Telegram or Lark`}
+                                : gt`Connect chat apps and services`}
                             </Text>
                           </View>
                           <SymbolView
@@ -484,7 +516,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                         <View className="border-t border-border-subtle" />
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel={gt`Open bot settings`}
+                          accessibilityLabel={gt`Bot settings`}
                           onPress={openSettings}
                           className="min-h-14 flex-row items-center gap-3 px-4 py-3 active:opacity-70"
                         >

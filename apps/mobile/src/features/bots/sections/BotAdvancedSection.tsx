@@ -4,8 +4,13 @@ import { isBotHomeAuthorityMismatchText } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react-native";
 
 import { useBotHome } from "../useMobileBots";
-import { CoordinatorDiagnosticsCard, HomeAuthorityCard } from "./BotAuthoritySection";
-import { ActionsCard, HomeWriteIntentsCard, UndeliveredResultsCard } from "./BotMemorySection";
+import {
+  AdvancedActionsCard,
+  AdvancedHomeAuthorityCard,
+  AdvancedHomeWriteIntentsCard,
+  AdvancedUndeliveredResultsCard,
+  BotStatusHostCard,
+} from "./BotDiagnosticsDetails";
 import { ThreadControlCard } from "./BotWorkersSection";
 import { BotSectionFrame, BotSectionState } from "./BotSectionFrame";
 import type { WorkspaceEnvironment } from "./botSectionPrimitives";
@@ -31,7 +36,7 @@ export function BotAdvancedSection(props: {
       <BotSectionState botId={props.botId} home={home}>
         {bot === null ? null : (
           <>
-            <HomeAuthorityCard
+            <AdvancedHomeAuthorityCard
               mismatchText={
                 home.error !== null && isBotHomeAuthorityMismatchText(home.error)
                   ? home.error
@@ -43,8 +48,13 @@ export function BotAdvancedSection(props: {
               lastRebind={home.homeAuthorityRebind}
               onRebind={home.rebindHomeAuthority}
             />
-            <CoordinatorDiagnosticsCard bot={bot} status={home.coordinatorStatus} />
-            <HomeWriteIntentsCard
+            <BotStatusHostCard
+              bot={bot}
+              status={home.coordinatorStatus}
+              environments={props.environments}
+              localEnvironmentId={props.environmentId}
+            />
+            <AdvancedHomeWriteIntentsCard
               intents={home.homeWriteIntents ?? []}
               closedIntents={home.closedHomeWriteIntents ?? []}
               localEnvironmentId={props.environmentId}
@@ -53,8 +63,13 @@ export function BotAdvancedSection(props: {
               onLoadClosed={home.loadClosedHomeWriteIntents}
               onRefresh={home.refresh}
             />
-            <UndeliveredResultsCard results={home.undeliveredResults ?? []} />
-            <ActionsCard actions={home.actions ?? []} onRecheck={home.recheckAction} />
+            <AdvancedUndeliveredResultsCard results={home.undeliveredResults ?? []} />
+            <AdvancedActionsCard
+              actions={home.actions ?? []}
+              environments={props.environments}
+              localEnvironmentId={props.environmentId}
+              onRecheck={home.recheckAction}
+            />
             <ThreadControlCard
               workers={home.workers ?? []}
               workerIds={home.workerIds ?? {}}
@@ -62,6 +77,8 @@ export function BotAdvancedSection(props: {
               initialThreadId={null}
               botId={String(bot.botId)}
               mascot={bot.mascot ?? null}
+              environmentId={props.environmentId}
+              environments={props.environments}
               onInspect={home.inspectThreadControl}
               onTakeOver={home.takeOverThread}
               onHandBack={home.handBackThread}

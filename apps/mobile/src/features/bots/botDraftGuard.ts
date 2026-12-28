@@ -28,15 +28,45 @@ export function useBotDraftGuard(input: {
   readonly busyMessage?: string | undefined;
   readonly title?: string | undefined;
   readonly message?: string | undefined;
+  /** The screen's own pending navigation (for example its post-success replace) is intentional. */
+  readonly allowRemove?: (() => boolean) | undefined;
+  /**
+   * Opts a busy screen into leaving while its in-flight work is safely detached. Return false to
+   * ignore a stale dialog whose pending operation already settled or replaced this screen.
+   */
+  readonly onLeaveWhileBusy?: (() => boolean | void) | undefined;
 }): boolean {
   const gt = useGT();
   const navigation = useNavigation();
   const guarded = input.dirty || input.busy === true;
   usePreventRemove(guarded, ({ data }) => {
+    if (input.allowRemove?.() === true) {
+      navigation.dispatch(data.action);
+      return;
+    }
     if (input.busy === true) {
+      const busyTitle = input.busyTitle ?? gt`Still saving`;
+      const busyMessage = input.busyMessage ?? gt`Wait for this change to finish before leaving.`;
+      const onLeaveWhileBusy = input.onLeaveWhileBusy;
+      if (onLeaveWhileBusy === undefined) {
+        Dialog.alert(busyTitle, busyMessage);
+        return;
+      }
       Dialog.alert(
-        input.busyTitle ?? gt`Still saving`,
-        input.busyMessage ?? gt`Wait for this change to finish before leaving.`,
+        busyTitle,
+        busyMessage,
+        [
+          { text: gt`Stay`, style: "cancel" },
+          {
+            text: gt`Leave anyway`,
+            style: "destructive",
+            onPress: () => {
+              if (onLeaveWhileBusy() === false) return;
+              navigation.dispatch(data.action);
+            },
+          },
+        ],
+        { cancelable: true },
       );
       return;
     }

@@ -5,11 +5,8 @@ import { useState } from "react";
 
 import { useBotDraftGuard } from "../botDraftGuard";
 import { useBotHome, useBotMemory, useBotTemplates } from "../useMobileBots";
-import {
-  BackupAndImportCard,
-  MaintenanceRestoreCard,
-  PersonalTemplatesCard,
-} from "./BotAuthorityBackupSection";
+import { PersonalTemplatesCard } from "./BotAuthorityBackupSection";
+import { BotServerMaintenanceCard } from "./BotBackupActions";
 import { BotSectionFrame, BotSectionState } from "./BotSectionFrame";
 
 export function BotBackupSection(props: {
@@ -29,12 +26,11 @@ export function BotBackupSection(props: {
     saveTemplate,
     deleteTemplate,
   } = useBotTemplates(props.environmentId);
-  const [backupDirty, setBackupDirty] = useState(false);
-  const [restoreDirty, setRestoreDirty] = useState(false);
   const [templateDirty, setTemplateDirty] = useState(false);
+  const [maintenanceDirty, setMaintenanceDirty] = useState(false);
   const guarded = useBotDraftGuard({
-    dirty: backupDirty || restoreDirty || templateDirty,
-    message: gt`Your unsaved backup, restore or template draft will be lost.`,
+    dirty: maintenanceDirty || templateDirty,
+    message: gt`Your unsaved template or server maintenance draft will be lost.`,
   });
   return (
     <BotSectionFrame
@@ -52,22 +48,6 @@ export function BotBackupSection(props: {
       <BotSectionState botId={props.botId} home={home}>
         {home.bot === null ? null : (
           <>
-            <BackupAndImportCard
-              manifest={home.backupManifest}
-              verification={home.backupVerification}
-              plan={home.importPlan}
-              applyResult={home.importApplyResult}
-              onCreate={home.createBackup}
-              onVerify={home.verifyBackup}
-              onPlan={home.planImport}
-              onApply={home.applyImport}
-              onDraftDirtyChange={setBackupDirty}
-            />
-            <MaintenanceRestoreCard
-              onVerify={home.verifyBackup}
-              onRestore={home.restoreBackup}
-              onDraftDirtyChange={setRestoreDirty}
-            />
             <PersonalTemplatesCard
               bot={home.bot}
               templates={customTemplates ?? []}
@@ -80,6 +60,19 @@ export function BotBackupSection(props: {
               onDelete={deleteTemplate}
               onRefresh={refreshTemplates}
               onDraftDirtyChange={setTemplateDirty}
+            />
+            <BotServerMaintenanceCard
+              environmentId={props.environmentId}
+              manifest={home.backupManifest}
+              verification={home.backupVerification}
+              plan={home.importPlan}
+              applyResult={home.importApplyResult}
+              onCreate={home.createBackup}
+              onVerify={home.verifyBackup}
+              onPlan={home.planImport}
+              onApply={home.applyImport}
+              onRestore={home.restoreBackup}
+              onDraftDirtyChange={setMaintenanceDirty}
             />
           </>
         )}

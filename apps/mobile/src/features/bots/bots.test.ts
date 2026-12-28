@@ -137,7 +137,9 @@ import {
   botLarkWebhookPath,
   botLarkWebhookUrl,
   botCoordinatorStateFromSwitch,
+  botCreateDestination,
   botCreateDisabled,
+  botCreateFailureKind,
   botCreateInputFromDraft,
   botErrorMessage,
   botGroupEarliestSequence,
@@ -2047,6 +2049,55 @@ describe("bot request guards", () => {
     // The first read arrives before the second resolves; it must not land on the re-selected bot.
     expect(acceptBotHomeResult(firstBotOne)).toBe(false);
     expect(acceptBotHomeResult(secondBotOne)).toBe(true);
+  });
+});
+
+describe("bot create result helpers", () => {
+  it("opens the bound thread only for a ready Home chat and leaves every other state on Bot Home", () => {
+    const target = { environmentId: ENVIRONMENT_ID, threadId: THREAD_ID };
+    expect(
+      botCreateDestination({
+        botId: BOT_ID,
+        environmentId: ENVIRONMENT_ID,
+        homeChat: { ...target, locationState: "ready" },
+      }),
+    ).toEqual({ kind: "thread", target });
+    for (const homeChat of [
+      null,
+      { environmentId: null, threadId: null, locationState: "preparing" as const },
+      { environmentId: null, threadId: null, locationState: "failed" as const },
+      { ...target, locationState: "failed" as const },
+      { ...target, locationState: "closed" as const },
+    ]) {
+      expect(
+        botCreateDestination({
+          botId: BOT_ID,
+          environmentId: ENVIRONMENT_ID,
+          homeChat,
+        }),
+      ).toEqual({ kind: "home", botId: BOT_ID, environmentId: ENVIRONMENT_ID });
+    }
+  });
+
+  it("distinguishes unknown transport/offline outcomes from an application rejection", () => {
+    expect(
+      botCreateFailureKind(
+        toBotRpcFailure({ _tag: "RpcClientError", cause: { _tag: "SocketError" } }),
+      ),
+    ).toBe("unknown");
+    expect(
+      botCreateFailureKind({
+        message: "The bot request failed.",
+        disabled: false,
+        conflict: null,
+        cause: new Error("offline"),
+      }),
+    ).toBe("unknown");
+    expect(
+      botCreateFailureKind(
+        toBotRpcFailure({ _tag: "BotConflictError", message: "That name is already used." }),
+      ),
+    ).toBe("failed");
   });
 });
 

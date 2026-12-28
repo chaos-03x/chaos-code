@@ -1,14 +1,10 @@
 import type { MenuAction } from "@react-native-menu/menu";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import {
-  BOT_MASCOT_GLAZES,
-  BOT_MASCOT_MATERIALS,
-  BOT_MASCOT_SHAPES,
   brandStarCMascotAppearance,
   defaultBotMascotAppearance,
   environmentSupportsBots,
   filterTemplatesByCategoryAndQuery,
-  isBrandStarCMascot,
   parseBotMascot,
   serializeBotMascot,
   type BotMascotAppearance,
@@ -18,9 +14,9 @@ import {
 } from "@t3tools/client-runtime/bots";
 import type { BotTemplateSummary } from "@t3tools/contracts/bots";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { useGT } from "gt-react-native";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -39,8 +35,9 @@ import { useWorkspaceEnvironments } from "../../state/workspace";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import {
   BOT_TEMPLATE_CATEGORIES,
-  botChatThreadState,
+  botCreateDestination,
   botCreateDisabled,
+  botCreateFailureKind,
   botCustomTemplateSummary,
   botMachineLabel,
   botTemplatePrefill,
@@ -51,6 +48,7 @@ import {
   type BotTemplateSummaryWithPreview,
 } from "./botLogic";
 import { useBotDraftGuard } from "./botDraftGuard";
+import { BotCreateAppearanceSheet, mascotAppearanceSummary } from "./BotCreateAppearance";
 import { BotMascot } from "./BotMascot";
 import { ChaosBrandMascot } from "./ChaosBrandMascot";
 import { useBotFocusAndForeground } from "./useBotFocusAndForeground";
@@ -76,55 +74,6 @@ function categoryLabel(category: BotTemplateCategoryFilter, gt: ReturnType<typeo
       return gt`Ops`;
     case "personal":
       return gt`Personal`;
-  }
-}
-
-function mascotShapeLabel(shape: BotMascotShapeId, gt: ReturnType<typeof useGT>): string {
-  switch (shape) {
-    case "cube":
-      return gt`Mochi Cube`;
-    case "dumpling":
-      return gt`Dumpling Dome`;
-    case "cloud":
-      return gt`Cloud Pebble`;
-    case "drop":
-      return gt`Pudgy Drop`;
-    case "onigiri":
-      return gt`Chubby Onigiri`;
-    case "bear":
-      return gt`Bear-Ear Pebble`;
-    case "poop":
-      return gt`Swirl Poop`;
-  }
-}
-
-function mascotGlazeLabel(glaze: BotMascotGlazeId, gt: ReturnType<typeof useGT>): string {
-  switch (glaze) {
-    case "ivory":
-      return gt`Warm Ivory`;
-    case "celadon":
-      return gt`Mint Celadon`;
-    case "apricot":
-      return gt`Butter Apricot`;
-    case "sky":
-      return gt`Sky Celadon`;
-    case "lavender":
-      return gt`Soft Lavender`;
-    case "peach":
-      return gt`Peach Blush`;
-    case "tangerine":
-      return gt`Tangerine Glaze`;
-    case "obsidian":
-      return gt`Matte Obsidian`;
-  }
-}
-
-function mascotMaterialLabel(material: BotMascotMaterial, gt: ReturnType<typeof useGT>): string {
-  switch (material) {
-    case "ceramic":
-      return gt`Ceramic`;
-    case "plush":
-      return gt`Plush`;
   }
 }
 
@@ -212,10 +161,10 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
   const [mode, setMode] = useState<CreateMode>("blank");
   const [mascot, setMascot] = useState<string | null>(null);
   const [mascotTouched, setMascotTouched] = useState(false);
-  const [pressedShape, setPressedShape] = useState<BotMascotShapeId | null>(null);
   const [appearance, setAppearance] = useState<BotMascotAppearance>(() =>
     defaultBotMascotAppearance("new-bot"),
   );
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [name, setName] = useState("");
   const [nameTouched, setNameTouched] = useState(false);
   const [purpose, setPurpose] = useState("");
@@ -231,7 +180,28 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorUncertain, setErrorUncertain] = useState(false);
   const submittingRef = useRef(false);
+  const allowRemoveRef = useRef(false);
+  const successReplacedRef = useRef(false);
+  const mountedRef = useRef(true);
+  const submissionRef = useRef<{ readonly environmentId: EnvironmentId } | null>(null);
+  const targetEnvironmentIdRef = useRef<EnvironmentId | null>(targetEnvironmentId);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks this route's mounted lifetime so a late create result cannot navigate after unmount or Back
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      submissionRef.current = null;
+      allowRemoveRef.current = false;
+    };
+  }, []);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the async scope check aligned with the resolved target environment
+  useEffect(() => {
+    targetEnvironmentIdRef.current = targetEnvironmentId;
+  }, [targetEnvironmentId]);
 
   const customSummaries: ReadonlyArray<BotTemplateSummary> = (customTemplates ?? []).map(
     botCustomTemplateSummary,
@@ -326,7 +296,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     templatesDisabled,
   });
   const previewState = name.trim().length > 0 ? "greeting" : "idle";
-  const isStarCSelected = isBrandStarCMascot(appearance);
+  const avatarSummary = mascotAppearanceSummary(appearance, gt);
   const dirty =
     name.trim().length > 0 ||
     purpose.trim().length > 0 ||
@@ -339,8 +309,21 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     dirty,
     busy: creating,
     busyTitle: gt`Creating bot`,
-    busyMessage: gt`Wait for the bot to finish creating before leaving.`,
+    busyMessage: gt`You can leave this screen and check the bot list for the new bot.`,
     message: gt`Your unsaved new bot draft will be lost.`,
+    allowRemove: () => {
+      if (!allowRemoveRef.current) return false;
+      allowRemoveRef.current = false;
+      return true;
+    },
+    onLeaveWhileBusy: () => {
+      if (!mountedRef.current || successReplacedRef.current) return false;
+      submissionRef.current = null;
+      submittingRef.current = false;
+      allowRemoveRef.current = false;
+      setCreating(false);
+      return true;
+    },
   });
 
   const applyMascotAppearance = (next: BotMascotAppearance) => {
@@ -450,9 +433,13 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
       return;
     }
     if (createBlocked || submittingRef.current) return;
+    const submittedEnvironmentId = targetEnvironmentId;
+    const submission = { environmentId: submittedEnvironmentId };
+    submissionRef.current = submission;
     submittingRef.current = true;
     setCreating(true);
     setError(null);
+    setErrorUncertain(false);
     const result = await createBot({
       name: name.trim().length === 0 ? null : name,
       templateId: mode === "configure" ? selectedTemplateId : null,
@@ -463,24 +450,55 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
       projectIds: projectIds.map(String),
       timeZone: deviceTimeZone(),
     });
+    if (!mountedRef.current || submissionRef.current !== submission) return;
+    submissionRef.current = null;
+    const scopeIsCurrent =
+      targetEnvironmentIdRef.current === submittedEnvironmentId &&
+      (typeof navigation.isFocused !== "function" || navigation.isFocused());
     if (!result.ok) {
       submittingRef.current = false;
       setCreating(false);
-      setError(result.error.message);
+      if (!scopeIsCurrent) {
+        setErrorUncertain(false);
+        setError(result.error.message);
+        return;
+      }
+      const uncertain = botCreateFailureKind(result.error) === "unknown";
+      setErrorUncertain(uncertain);
+      setError(
+        uncertain
+          ? gt`Could not confirm whether the bot was created. Check the bots list before trying again; this draft reuses the same request. ${{ message: result.error.message }}`
+          : result.error.message,
+      );
       return;
     }
-    const created = result.value.bot;
-    const target = botChatThreadState(result.value.homeChat).target;
+    const destination = botCreateDestination({
+      botId: result.value.bot.botId,
+      environmentId: submittedEnvironmentId,
+      homeChat: result.value.homeChat,
+    });
+    if (!scopeIsCurrent) {
+      submittingRef.current = false;
+      setCreating(false);
+      setErrorUncertain(true);
+      setError(
+        gt`The bot was created, but this screen changed before it could open. Find it in the bots list.`,
+      );
+      return;
+    }
     // Keep `creating` true until this screen is replaced so a second tap can never create twice.
+    // The remove blocker stays armed for Back, so explicitly allow this intentional replace.
+    allowRemoveRef.current = true;
+    successReplacedRef.current = true;
     navigation.dispatch(
-      target === null
-        ? StackActions.replace("BotHome", {
-            botId: String(created.botId),
-            environmentId: String(targetEnvironmentId),
+      destination.kind === "thread"
+        ? StackActions.replace("Thread", {
+            environmentId: String(destination.target.environmentId),
+            threadId: String(destination.target.threadId),
           })
-        : StackActions.replace("Thread", {
-            environmentId: String(target.environmentId),
-            threadId: String(target.threadId),
+        : StackActions.replace("BotHome", {
+            botId: String(destination.botId),
+            environmentId: String(destination.environmentId),
           }),
     );
   };
@@ -508,18 +526,20 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
 
   const configureForm = (
     <>
-      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      {error !== null ? (
+        <Notice tone={errorUncertain ? "warning" : "danger"} message={error} />
+      ) : null}
       {templatesDisabled ? (
         <Notice message={gt`Bots are disabled on this server. Creating a bot is unavailable.`} />
       ) : null}
       <View className="gap-3 rounded-[18px] border border-border bg-card p-4">
         <View className="flex-row items-center gap-3">
-          <View className="size-[76px] items-center justify-center rounded-2xl border border-border-subtle bg-grouped-card">
+          <View className="size-14 items-center justify-center rounded-2xl border border-border-subtle bg-grouped-card">
             <BotMascot
               appearance={appearance}
               state={previewState}
               allowBlush={previewState === "greeting"}
-              size={68}
+              size={48}
               badge
               accessibilityLabel={gt`Bot mascot preview`}
               testID="bot-create-mascot"
@@ -539,161 +559,28 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
             />
           </View>
         </View>
-        <View className="gap-2">
-          <Text className="text-xs font-t3-bold uppercase text-foreground-muted">{gt`Mascot`}</Text>
-          <Pressable
-            testID="bot-create-mascot-star-c"
-            accessibilityRole="radio"
-            accessibilityLabel={gt`Chaos · Star-C`}
-            accessibilityState={{ selected: isStarCSelected }}
-            onPress={chooseStarC}
-            className={cn(
-              "min-h-11 min-w-11 flex-row items-center gap-3 rounded-xl border px-3 py-2 active:opacity-75",
-              isStarCSelected ? "border-primary bg-subtle" : "border-border-subtle bg-card",
-            )}
-          >
-            <View className="size-10 items-center justify-center rounded-xl border border-border-subtle bg-grouped-card">
-              <ChaosBrandMascot size={32} />
+        <Pressable
+          testID="bot-create-change-avatar"
+          accessibilityRole="button"
+          accessibilityLabel={gt`Change avatar`}
+          accessibilityHint={avatarSummary}
+          onPress={() => setAppearanceOpen(true)}
+          className="min-h-11 min-w-11 android:min-h-[48px] flex-row items-center gap-3 rounded-xl bg-subtle px-3 py-2 active:opacity-70"
+        >
+          <View className="min-w-0 flex-1 gap-0.5">
+            <View className="flex-row flex-wrap items-center gap-2">
+              <Text className="text-sm font-t3-medium text-foreground">{gt`Change avatar`}</Text>
+              <Text className="text-xs text-foreground-muted">{gt`Optional`}</Text>
             </View>
-            <View className="min-w-0 flex-1">
-              <Text
-                className={cn(
-                  "text-sm font-t3-medium",
-                  isStarCSelected ? "text-foreground" : "text-foreground-muted",
-                )}
-              >
-                {gt`Chaos · Star-C`}
-              </Text>
-              <Text className="text-xs text-foreground-muted">
-                {gt`Official Chaos brand mascot`}
-              </Text>
-            </View>
-            <SymbolView
-              name={isStarCSelected ? "checkmark.circle.fill" : "circle"}
-              size={16}
-              tintColorClassName={isStarCSelected ? "accent-primary" : "accent-icon-muted"}
-            />
-          </Pressable>
-          <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-            {gt`Mascot material`}
-          </Text>
-          <Text className="text-xs text-foreground-muted">
-            {gt`Pick a material, silhouette and glaze.`}
-          </Text>
-          <View className="flex-row gap-2">
-            {BOT_MASCOT_MATERIALS.map((material) => {
-              const selected = !isStarCSelected && appearance.kind === material;
-              const label = mascotMaterialLabel(material, gt);
-              return (
-                <Pressable
-                  key={material}
-                  accessibilityRole="radio"
-                  accessibilityLabel={label}
-                  accessibilityState={{ selected }}
-                  onPress={() => chooseMaterial(material)}
-                  className={cn(
-                    "min-h-11 min-w-11 flex-1 items-center justify-center rounded-xl border px-3 py-2 active:opacity-75",
-                    selected ? "border-primary bg-subtle" : "border-border-subtle bg-card",
-                  )}
-                >
-                  <Text
-                    className={cn(
-                      "text-sm font-t3-medium",
-                      selected ? "text-foreground" : "text-foreground-muted",
-                    )}
-                  >
-                    {label}
-                  </Text>
-                </Pressable>
-              );
-            })}
+            <Text className="text-xs text-foreground-muted">{avatarSummary}</Text>
           </View>
-          <View className="flex-row flex-wrap gap-2">
-            {BOT_MASCOT_SHAPES.map((shape) => {
-              const selected = !isStarCSelected && appearance.shape === shape.id;
-              const label = mascotShapeLabel(shape.id, gt);
-              return (
-                <Pressable
-                  key={shape.id}
-                  accessibilityRole="radio"
-                  accessibilityLabel={label}
-                  accessibilityState={{ selected }}
-                  onPress={() => chooseShape(shape.id)}
-                  onPressIn={() => setPressedShape(shape.id)}
-                  onPressOut={() =>
-                    setPressedShape((current) => (current === shape.id ? null : current))
-                  }
-                  className={cn(
-                    "min-h-11 min-w-11 flex-1 basis-[30%] items-center justify-center gap-0.5 rounded-xl border px-1 py-1.5 active:opacity-75",
-                    selected ? "border-primary bg-subtle" : "border-border-subtle bg-card",
-                  )}
-                >
-                  <View
-                    className={cn(
-                      "items-center justify-center rounded-xl",
-                      appearance.kind === "plush" &&
-                        "border border-border-subtle bg-grouped-card p-0.5",
-                    )}
-                  >
-                    <BotMascot
-                      appearance={{
-                        kind: isStarCSelected ? "ceramic" : appearance.kind,
-                        shape: shape.id,
-                        glaze: appearance.glaze,
-                      }}
-                      state="idle"
-                      pressed={pressedShape === shape.id}
-                      size={36}
-                      badge={false}
-                    />
-                  </View>
-                  <Text
-                    numberOfLines={1}
-                    className={cn(
-                      "text-[10px] font-t3-medium",
-                      selected ? "text-foreground" : "text-foreground-muted",
-                    )}
-                  >
-                    {label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          <View className="flex-row flex-wrap gap-2">
-            {BOT_MASCOT_GLAZES.map((glaze) => {
-              const selected = !isStarCSelected && appearance.glaze === glaze.id;
-              const label = mascotGlazeLabel(glaze.id, gt);
-              return (
-                <Pressable
-                  key={glaze.id}
-                  accessibilityRole="radio"
-                  accessibilityLabel={label}
-                  accessibilityState={{ selected }}
-                  onPress={() => chooseGlaze(glaze.id)}
-                  className={cn(
-                    "min-h-11 min-w-11 flex-1 basis-[22%] flex-row items-center justify-center gap-1.5 rounded-xl border px-1.5 py-1.5 active:opacity-75",
-                    selected ? "border-primary bg-subtle" : "border-border-subtle bg-card",
-                  )}
-                >
-                  <View
-                    className="size-3.5 rounded-full border border-border-subtle"
-                    style={{ backgroundColor: glaze.hex }}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    className={cn(
-                      "min-w-0 flex-1 text-[10px] font-t3-medium",
-                      selected ? "text-foreground" : "text-foreground-muted",
-                    )}
-                  >
-                    {label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
+          <SymbolView
+            name="chevron.right"
+            size={14}
+            tintColorClassName="accent-chevron"
+            type="monochrome"
+          />
+        </Pressable>
         <View className="gap-1">
           <Text className="text-xs text-foreground-muted">{gt`Purpose`}</Text>
           <AppTextInput
@@ -1090,7 +977,9 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
 
         {mode === "templates" ? (
           <>
-            {error !== null ? <Notice tone="danger" message={error} /> : null}
+            {error !== null ? (
+              <Notice tone={errorUncertain ? "warning" : "danger"} message={error} />
+            ) : null}
             {templatesDisabled ? (
               <Notice
                 message={gt`Bots are disabled on this server. Creating a bot is unavailable.`}
@@ -1216,6 +1105,17 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
             </View>
             {previewSection}
           </>
+        ) : null}
+        {appearanceOpen ? (
+          <BotCreateAppearanceSheet
+            appearance={appearance}
+            previewState={previewState}
+            onChooseStarC={chooseStarC}
+            onChooseMaterial={chooseMaterial}
+            onChooseShape={chooseShape}
+            onChooseGlaze={chooseGlaze}
+            onClose={() => setAppearanceOpen(false)}
+          />
         ) : null}
       </ScrollView>
     </SettingsScreen>

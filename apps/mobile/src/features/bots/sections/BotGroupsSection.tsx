@@ -7,9 +7,15 @@ import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { Chip } from "../../../components/ui/Chip";
 import { Notice } from "../../../components/ui/Notice";
-import { botGroupDrafts } from "@t3tools/client-runtime/bots";
+import {
+  botGroupDrafts,
+  botGroupMemberDisplay,
+  botGroupMemberMentionKey,
+  botGroupMemberMentionLabel,
+} from "@t3tools/client-runtime/bots";
 import type { BotSummary } from "@t3tools/contracts/bots";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { useWorkspaceEnvironments } from "../../../state/workspace";
 import { useReportBotDraftDirty } from "../botDraftGuard";
 import { BotMascot } from "../BotMascot";
 import type {
@@ -54,7 +60,9 @@ export function GroupsCard(props: {
   readonly onDraftDirtyChange?: ((dirty: boolean) => void) | undefined;
 }) {
   const gt = useGT();
+  const environments = useWorkspaceEnvironments();
   const [showNewGroup, setShowNewGroup] = useState(false);
+  const [showNewThread, setShowNewThread] = useState(false);
   const [name, setName] = useState("");
   const [memberIds, setMemberIds] = useState<ReadonlyArray<string>>([]);
   const [memberBotId, setMemberBotId] = useState("");
@@ -66,6 +74,20 @@ export function GroupsCard(props: {
   const [notice, setNotice] = useState<string | null>(null);
 
   const selectedGroup = props.groups.find((group) => group.id === props.selectedGroupId) ?? null;
+  const currentEnvironmentId = props.environmentId === null ? null : String(props.environmentId);
+  const machines = environments.map((environment) => ({
+    environmentId: String(environment.environmentId),
+    label: environment.environmentLabel,
+  }));
+  const memberDisplayFor = (member: BotGroupMemberView) =>
+    botGroupMemberDisplay({
+      member,
+      bots: props.bots,
+      machines,
+      currentEnvironmentId,
+      fallbackBotLabel: gt`Bot`,
+      fallbackMachineLabel: gt`Unknown machine`,
+    });
   const draftScope =
     props.environmentId === null || selectedGroup === null || props.selectedThreadId === null
       ? null
@@ -125,6 +147,7 @@ export function GroupsCard(props: {
       return;
     }
     setThreadTitle("");
+    setShowNewThread(false);
     setNotice(gt`Started thread ${{ title: result.value.thread.title }}.`);
   };
 
@@ -192,7 +215,18 @@ export function GroupsCard(props: {
     setMemberBotId("");
     setMemberMachineId("");
     setMemberHandle("");
-    setNotice(gt`Added ${{ name: result.value.member.handle || botId }}.`);
+    setNotice(gt`Added ${{ name: memberDisplayFor(result.value.member).displayName }}.`);
+  };
+
+  const appendMention = (member: BotGroupMemberView) => {
+    if (draftScope === null) return;
+    const key = botGroupMemberMentionKey(member);
+    if (message.includes(key)) return;
+    const trimmedMessage = message.trimEnd();
+    botGroupDrafts.set(
+      draftScope,
+      trimmedMessage.length === 0 ? `${key} ` : `${trimmedMessage} ${key} `,
+    );
   };
 
   const removeMember = async (member: BotGroupMemberView) => {
@@ -217,7 +251,18 @@ export function GroupsCard(props: {
   return (
     <BotCard title={gt`Group chats`} subtitle={gt`Talk with several bots in one shared thread`}>
       {props.groups.length === 0 ? (
-        <Text className="text-sm text-foreground-muted">{gt`No group chats yet.`}</Text>
+        <View className="gap-2 rounded-xl border border-dashed border-border-subtle p-3">
+          <Text className="text-sm font-t3-medium text-foreground">{gt`Start a group chat`}</Text>
+          <Text className="text-xs text-foreground-muted">{gt`No group chats yet.`}</Text>
+          {showNewGroup ? null : (
+            <Button
+              label={gt`New group`}
+              icon="plus"
+              tone="secondary"
+              onPress={() => setShowNewGroup(true)}
+            />
+          )}
+        </View>
       ) : (
         <ScrollView
           horizontal
@@ -272,9 +317,8 @@ export function GroupsCard(props: {
             ) : (
               <View className="gap-2">
                 {(props.members ?? []).map((member) => {
-                  const bot =
-                    props.bots.find((candidate) => String(candidate.id) === member.botId) ?? null;
-                  const nameLabel = member.handle.trim() || bot?.name || member.botId;
+                  const display = memberDisplayFor(member);
+                  const bot = display.bot;
                   return (
                     <View
                       key={`${member.groupId}:${member.botId}:${member.machineId}`}
@@ -290,17 +334,17 @@ export function GroupsCard(props: {
                       )}
                       <View className="min-w-0 flex-1">
                         <Text numberOfLines={1} className="font-t3-medium text-foreground">
-                          {nameLabel}
+                          {display.displayName}
                         </Text>
                         <Text numberOfLines={1} className="text-xs text-foreground-muted">
-                          {gt`${{ botId: member.botId }} · ${{ machine: member.machineId }}`}
+                          {display.machineLabel}
                           {member.active ? "" : gt` · left`}
                         </Text>
                       </View>
                       {member.active && props.onRemoveMember !== undefined ? (
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel={gt`Remove ${{ name: nameLabel }}`}
+                          accessibilityLabel={gt`Remove ${{ name: display.displayName }}`}
                           disabled={busy !== null}
                           onPress={() => void removeMember(member)}
                           className="min-h-11 min-w-11 items-center justify-center rounded-full bg-subtle px-3 active:opacity-70"
@@ -401,9 +445,48 @@ export function GroupsCard(props: {
               <AppActivityIndicator colorClassName="accent-icon-muted" />
             </View>
           ) : (
-            <Text className="text-xs text-foreground-muted">
-              {gt`No threads yet. Start one below.`}
-            </Text>
+            <View className="gap-2 rounded-xl border border-dashed border-border-subtle p-3">
+              <Text className="text-xs text-foreground-muted">
+                {gt`No threads yet. Start one below.`}
+              </Text>
+              {showNewThread ? (
+                <View className="gap-2">
+                  <AppTextInput
+                    accessibilityLabel={gt`New group thread title`}
+                    placeholder={gt`New thread title`}
+                    value={threadTitle}
+                    onChangeText={setThreadTitle}
+                  />
+                  <View className="flex-row flex-wrap gap-2">
+                    <Button
+                      label={gt`Create topic`}
+                      icon="plus"
+                      tone="secondary"
+                      loading={busy === "thread"}
+                      disabled={busy !== null}
+                      onPress={() => void createThread()}
+                    />
+                    <Button
+                      label={gt`Cancel`}
+                      tone="secondary"
+                      disabled={busy !== null}
+                      onPress={() => {
+                        setShowNewThread(false);
+                        setThreadTitle("");
+                      }}
+                    />
+                  </View>
+                </View>
+              ) : (
+                <Button
+                  label={gt`Create topic`}
+                  icon="plus"
+                  tone="secondary"
+                  disabled={busy !== null}
+                  onPress={() => setShowNewThread(true)}
+                />
+              )}
+            </View>
           )}
           {props.threadsError !== null ? (
             <Notice tone="danger" message={props.threadsError} />
@@ -443,6 +526,22 @@ export function GroupsCard(props: {
               {props.messagesError !== null ? (
                 <Notice tone="danger" message={props.messagesError} />
               ) : null}
+              {(props.members ?? []).length === 0 ? null : (
+                <View className="flex-row flex-wrap gap-2">
+                  {(props.members ?? []).map((member) => {
+                    const display = memberDisplayFor(member);
+                    return (
+                      <Chip
+                        key={`${member.groupId}:${member.botId}:${member.machineId}:mention`}
+                        size="small"
+                        label={botGroupMemberMentionLabel(display, member)}
+                        disabled={busy !== null}
+                        onPress={() => appendMention(member)}
+                      />
+                    );
+                  })}
+                </View>
+              )}
               <AppTextInput
                 accessibilityLabel={gt`Group message`}
                 placeholder={gt`Message the group`}
@@ -473,23 +572,25 @@ export function GroupsCard(props: {
             </View>
           )}
 
-          <View className="flex-row gap-2">
-            <AppTextInput
-              accessibilityLabel={gt`New group thread title`}
-              placeholder={gt`New thread title`}
-              value={threadTitle}
-              onChangeText={setThreadTitle}
-              className="min-h-11 flex-1 py-2"
-            />
-            <Button
-              label={gt`New thread`}
-              icon="plus"
-              tone="secondary"
-              loading={busy === "thread"}
-              disabled={busy !== null}
-              onPress={() => void createThread()}
-            />
-          </View>
+          {props.threads.length > 0 || props.selectedThreadId !== null ? (
+            <View className="flex-row gap-2">
+              <AppTextInput
+                accessibilityLabel={gt`New group thread title`}
+                placeholder={gt`New thread title`}
+                value={threadTitle}
+                onChangeText={setThreadTitle}
+                className="min-h-11 flex-1 py-2"
+              />
+              <Button
+                label={gt`New thread`}
+                icon="plus"
+                tone="secondary"
+                loading={busy === "thread"}
+                disabled={busy !== null}
+                onPress={() => void createThread()}
+              />
+            </View>
+          ) : null}
         </View>
       )}
 
@@ -547,7 +648,7 @@ export function GroupsCard(props: {
             />
           </View>
         </View>
-      ) : (
+      ) : props.groups.length === 0 ? null : (
         <Button
           label={gt`New group`}
           icon="plus"

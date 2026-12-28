@@ -42,7 +42,7 @@ function SideChatRow(props: {
             ? gt`Not ready`
             : gt`Ready`;
   return (
-    <View className="min-h-[52px] flex-row items-center gap-1 px-1">
+    <View className="gap-1 rounded-xl border border-border-subtle p-3">
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={gt`Open ${{ title }}`}
@@ -55,68 +55,60 @@ function SideChatRow(props: {
             threadId: String(target.threadId),
           });
         }}
-        className="min-h-11 min-w-0 flex-1 justify-center gap-0.5 py-2 active:opacity-70"
+        className="min-h-11 min-w-0 flex-row items-center gap-2 active:opacity-70"
       >
-        <Text numberOfLines={1} className="text-sm font-t3-medium text-foreground">
-          {title}
-        </Text>
-        <Text numberOfLines={1} className="text-xs text-foreground-muted">
-          {stateLabel}
-        </Text>
+        <SymbolView
+          name="bubble.left"
+          size={14}
+          tintColorClassName="accent-icon-muted"
+          type="monochrome"
+        />
+        <View className="min-w-0 flex-1 gap-0.5">
+          <Text numberOfLines={2} className="text-sm font-t3-medium text-foreground">
+            {title}
+          </Text>
+          <Text numberOfLines={1} className="text-xs text-foreground-muted">
+            {stateLabel}
+          </Text>
+        </View>
+        {target === null ? null : (
+          <SymbolView
+            name="chevron.right"
+            size={12}
+            tintColorClassName="accent-chevron"
+            type="monochrome"
+          />
+        )}
       </Pressable>
-      {thread.locationState === "failed" ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={gt`Retry ${{ title }}`}
-          accessibilityState={{
-            busy: props.busy === `ensure:${props.chat.chatId}`,
-            disabled: props.busy !== null,
-          }}
-          disabled={props.busy !== null}
-          onPress={() => props.onRetry(props.chat.chatId)}
-          className="min-h-11 min-w-11 items-center justify-center rounded-xl active:opacity-70"
-        >
-          {props.busy === `ensure:${props.chat.chatId}` ? (
-            <AppActivityIndicator colorClassName="accent-icon-muted" />
-          ) : (
-            <SymbolView
-              name="arrow.clockwise"
-              size={15}
-              tintColorClassName="accent-icon-muted"
-              type="monochrome"
+      {thread.locationState === "failed" || props.chat.status === "open" ? (
+        <View className="flex-row flex-wrap gap-2">
+          {thread.locationState === "failed" ? (
+            <Button
+              label={gt`Retry`}
+              accessibilityLabel={gt`Retry ${{ title }}`}
+              tone="secondary"
+              loading={props.busy === `ensure:${props.chat.chatId}`}
+              disabled={props.busy !== null}
+              onPress={() => props.onRetry(props.chat.chatId)}
             />
-          )}
-        </Pressable>
-      ) : null}
-      {props.chat.status === "open" ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={gt`Close ${{ title }}`}
-          accessibilityState={{
-            busy: props.busy === props.chat.chatId,
-            disabled: props.busy !== null,
-          }}
-          disabled={props.busy !== null}
-          onPress={() => props.onClose(props.chat.chatId)}
-          className="min-h-11 min-w-11 items-center justify-center rounded-xl active:opacity-70"
-        >
-          {props.busy === props.chat.chatId ? (
-            <AppActivityIndicator colorClassName="accent-icon-muted" />
-          ) : (
-            <SymbolView
-              name="xmark"
-              size={14}
-              tintColorClassName="accent-icon-muted"
-              type="monochrome"
+          ) : null}
+          {props.chat.status === "open" ? (
+            <Button
+              label={gt`Close`}
+              accessibilityLabel={gt`Close ${{ title }}`}
+              tone="secondary"
+              loading={props.busy === props.chat.chatId}
+              disabled={props.busy !== null}
+              onPress={() => props.onClose(props.chat.chatId)}
             />
-          )}
-        </Pressable>
+          ) : null}
+        </View>
       ) : null}
     </View>
   );
 }
 
-export function ChatsSection(props: {
+export function HomeChatCard(props: {
   readonly homeChat: BotChatView | null;
   readonly homeHistory: ReadonlyArray<BotChatHistorySegmentView>;
   readonly historyLoading: boolean;
@@ -124,35 +116,19 @@ export function ChatsSection(props: {
   readonly onLoadHistory: MobileBotHomeReturn["loadChatHistory"];
   readonly onOpenHomeChat: MobileBotHomeReturn["openHomeChat"];
   readonly onResetHomeChat: MobileBotHomeReturn["resetHomeChat"];
-  readonly sideChats: ReadonlyArray<BotChatView>;
-  readonly onOpenSideChat: MobileBotHomeReturn["openSideChat"];
-  readonly onCloseSideChat: MobileBotHomeReturn["closeSideChat"];
-  readonly onEnsureReady: MobileBotHomeReturn["ensureChatReady"];
-  readonly rooms?:
-    | {
-        readonly groups: ReadonlyArray<BotGroupView>;
-        readonly onOpenRoom: (groupId: string) => void;
-        readonly onOpenRooms: () => void;
-      }
-    | undefined;
 }) {
   const gt = useGT();
   const locale = useLocale();
   const openThread = useOpenThread();
   const [homeBusy, setHomeBusy] = useState<"open" | "reset" | "history" | null>(null);
   const [homeError, setHomeError] = useState<string | null>(null);
-  const [sideBusy, setSideBusy] = useState<string | null>(null);
-  const [sideError, setSideError] = useState<string | null>(null);
-  const [sideTitle, setSideTitle] = useState("");
-  const [moreOpen, setMoreOpen] = useState(false);
+  const [optionsOpen, setOptionsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [newChatOpen, setNewChatOpen] = useState(false);
 
   const homeThread = botChatThreadState(props.homeChat);
   const homeTarget = homeThread.target;
   const homeStuck =
     homeThread.locationState === "preparing" || homeThread.locationState === "failed";
-  const homeTitle = props.homeChat?.title ?? gt`Home chat`;
   const homeStateLabel =
     props.homeChat === null
       ? gt`Not ready`
@@ -176,12 +152,16 @@ export function ChatsSection(props: {
     setHomeBusy("open");
     setHomeError(null);
     const result = await props.onOpenHomeChat();
-    setHomeBusy(null);
-    if (result === null) return;
+    if (result === null) {
+      setHomeBusy(null);
+      return;
+    }
     if (!result.ok) {
+      setHomeBusy(null);
       setHomeError(errorMessage(result));
       return;
     }
+    setHomeBusy(null);
     const target = botChatThreadState(result.value.chat).target;
     if (target !== null) {
       openThread({
@@ -219,10 +199,189 @@ export function ChatsSection(props: {
   };
 
   const openHistory = () => {
-    setMoreOpen(false);
+    setOptionsOpen(false);
     setHistoryOpen(true);
     void loadHistory();
   };
+
+  return (
+    <View className="gap-2">
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={gt`Open home chat`}
+        accessibilityState={{ busy: homeBusy === "open" }}
+        onPress={() => void openHome()}
+        className="min-h-16 flex-row items-center gap-3 rounded-[18px] bg-primary px-4 py-3 active:opacity-80"
+      >
+        <View className="size-10 items-center justify-center rounded-full border border-primary-foreground/20">
+          <SymbolView
+            name="bubble.left"
+            size={20}
+            tintColorClassName="accent-primary-foreground"
+            type="monochrome"
+          />
+        </View>
+        <View className="min-w-0 flex-1 gap-0.5">
+          <Text numberOfLines={2} className="text-base font-t3-bold text-primary-foreground">
+            {gt`Home chat`}
+          </Text>
+          <Text numberOfLines={2} className="text-xs text-primary-foreground/80">
+            {homeStateLabel}
+          </Text>
+        </View>
+        {homeBusy === "open" ? (
+          <AppActivityIndicator colorClassName="accent-primary-foreground" />
+        ) : (
+          <SymbolView
+            name="chevron.right"
+            size={14}
+            tintColorClassName="accent-primary-foreground"
+            type="monochrome"
+          />
+        )}
+      </Pressable>
+      <View className="flex-row flex-wrap items-center gap-2">
+        {homeStuck ? (
+          <Button
+            label={gt`Retry`}
+            tone="secondary"
+            loading={homeBusy === "open"}
+            disabled={homeBusy !== null}
+            onPress={() => void openHome()}
+          />
+        ) : null}
+        <Button
+          label={gt`Chat options`}
+          icon="ellipsis"
+          tone="secondary"
+          disabled={homeBusy !== null}
+          onPress={() => {
+            setHomeError(null);
+            setOptionsOpen(true);
+          }}
+        />
+      </View>
+      {!optionsOpen && !historyOpen && homeError !== null ? (
+        <Notice tone="danger" message={homeError} />
+      ) : null}
+      {optionsOpen ? (
+        <Sheet title={gt`Chat options`} onClose={() => setOptionsOpen(false)}>
+          <SheetScrollView
+            contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 8 }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt`Archived History`}
+              accessibilityState={{
+                disabled: historyUnavailable || homeBusy !== null,
+                busy: homeBusy === "history",
+              }}
+              disabled={historyUnavailable || homeBusy !== null}
+              onPress={openHistory}
+              className="min-h-12 flex-row items-center gap-3 rounded-xl border border-border px-3 py-2 active:opacity-70"
+            >
+              <SymbolView
+                name="archivebox"
+                size={16}
+                tintColorClassName="accent-icon-muted"
+                type="monochrome"
+              />
+              <View className="min-w-0 flex-1 gap-0.5">
+                <Text className="text-sm font-t3-medium text-foreground">
+                  {gt`Archived History`}
+                </Text>
+                <Text className="text-xs text-foreground-muted">
+                  {gt`View earlier messages from this home chat`}
+                </Text>
+              </View>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt`Reset Home`}
+              accessibilityState={{ disabled: homeBusy !== null }}
+              disabled={homeBusy !== null}
+              onPress={() => {
+                setOptionsOpen(false);
+                resetHome();
+              }}
+              className="min-h-12 flex-row items-center gap-3 rounded-xl border border-border px-3 py-2 active:opacity-70"
+            >
+              <SymbolView
+                name="arrow.clockwise"
+                size={16}
+                tintColorClassName="accent-danger-foreground"
+                type="monochrome"
+              />
+              <View className="min-w-0 flex-1 gap-0.5">
+                <Text className="text-sm font-t3-medium text-danger-foreground">
+                  {gt`Reset Home`}
+                </Text>
+                <Text className="text-xs text-foreground-muted">
+                  {gt`Clear the home chat and start fresh`}
+                </Text>
+              </View>
+            </Pressable>
+            {homeError !== null ? <Notice tone="danger" message={homeError} /> : null}
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+      {historyOpen ? (
+        <Sheet title={gt`Archived History`} onClose={() => setHistoryOpen(false)}>
+          <SheetScrollView
+            contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 10 }}
+          >
+            {props.historyLoading || homeBusy === "history" ? (
+              <View className="items-center py-4">
+                <AppActivityIndicator colorClassName="accent-icon-muted" />
+              </View>
+            ) : null}
+            {props.historyError ? <Notice tone="danger" message={props.historyError} /> : null}
+            {homeError !== null ? <Notice tone="danger" message={homeError} /> : null}
+            {props.homeHistory.length === 0 && !props.historyLoading && homeBusy !== "history" ? (
+              <Text className="text-sm text-foreground-muted">{gt`No archived history yet.`}</Text>
+            ) : (
+              props.homeHistory.map((segment) => (
+                <View
+                  key={`${segment.chatId}:${segment.generation}:${segment.originEventId}`}
+                  className="gap-0.5 rounded-xl border border-border-subtle p-3"
+                >
+                  <Text className="text-xs font-t3-medium text-foreground-muted">
+                    {gt`${{ role: segment.role }} · ${{ source: segment.source ?? "home" }}`}
+                    {segment.occurredAt.length > 0
+                      ? ` · ${formatMoment(segment.occurredAt, locale) ?? segment.occurredAt}`
+                      : ""}
+                  </Text>
+                  <Text selectable className="text-sm text-foreground">
+                    {segment.text}
+                  </Text>
+                </View>
+              ))
+            )}
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+    </View>
+  );
+}
+
+export function ChatsSection(props: {
+  readonly sideChats: ReadonlyArray<BotChatView>;
+  readonly onOpenSideChat: MobileBotHomeReturn["openSideChat"];
+  readonly onCloseSideChat: MobileBotHomeReturn["closeSideChat"];
+  readonly onEnsureReady: MobileBotHomeReturn["ensureChatReady"];
+  readonly rooms?:
+    | {
+        readonly groups: ReadonlyArray<BotGroupView>;
+        readonly onOpenRoom: (groupId: string) => void;
+      }
+    | undefined;
+}) {
+  const gt = useGT();
+  const openThread = useOpenThread();
+  const [sideBusy, setSideBusy] = useState<string | null>(null);
+  const [sideError, setSideError] = useState<string | null>(null);
+  const [sideTitle, setSideTitle] = useState("");
+  const [newChatOpen, setNewChatOpen] = useState(false);
 
   const openSide = async () => {
     const trimmed = sideTitle.trim();
@@ -271,84 +430,11 @@ export function ChatsSection(props: {
     }
   };
 
+  const groups = props.rooms?.groups ?? [];
+
   return (
-    <OrcaSection
-      title={gt`Chats & rooms`}
-      trailing={
-        <View className="ml-auto flex-row items-center gap-0.5">
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={gt`New side chat`}
-            onPress={() => {
-              setSideError(null);
-              setNewChatOpen(true);
-            }}
-            className="min-h-11 min-w-11 items-center justify-center rounded-xl active:opacity-70"
-          >
-            <SymbolView
-              name="plus"
-              size={18}
-              tintColorClassName="accent-icon-muted"
-              type="monochrome"
-            />
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={gt`Chat options`}
-            accessibilityState={{ expanded: moreOpen }}
-            onPress={() => {
-              setHomeError(null);
-              setMoreOpen(true);
-            }}
-            className="min-h-11 min-w-11 items-center justify-center rounded-xl active:opacity-70"
-          >
-            <SymbolView
-              name="ellipsis"
-              size={18}
-              tintColorClassName="accent-icon-muted"
-              type="monochrome"
-            />
-          </Pressable>
-        </View>
-      }
-    >
-      <View className="gap-0.5">
-        <View className="min-h-[56px] flex-row items-center gap-1 px-1">
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={homeTarget === null ? gt`Open home chat` : gt`Open thread`}
-            accessibilityState={{ busy: homeBusy === "open" }}
-            onPress={() => void openHome()}
-            className="min-h-11 min-w-0 flex-1 justify-center gap-0.5 py-2 active:opacity-70"
-          >
-            <View className="flex-row items-center gap-1.5">
-              <SymbolView
-                name="bubble.left"
-                size={14}
-                tintColorClassName="accent-icon-muted"
-                type="monochrome"
-              />
-              <Text
-                numberOfLines={1}
-                className="min-w-0 flex-1 text-sm font-t3-bold text-foreground"
-              >
-                {homeTitle}
-              </Text>
-            </View>
-            <Text numberOfLines={1} className="text-xs text-foreground-muted">
-              {homeStateLabel}
-            </Text>
-          </Pressable>
-          {homeStuck ? (
-            <Button
-              label={gt`Retry`}
-              tone="secondary"
-              loading={homeBusy === "open"}
-              disabled={homeBusy !== null}
-              onPress={() => void openHome()}
-            />
-          ) : null}
-        </View>
+    <OrcaSection title={gt`Chats & rooms`}>
+      <View className="gap-1">
         {props.sideChats.map((chat) => (
           <SideChatRow
             key={chat.chatId}
@@ -358,8 +444,19 @@ export function ChatsSection(props: {
             onRetry={(chatId) => void retrySide(chatId)}
           />
         ))}
-        {props.rooms === undefined ? null : (
-          <View className="gap-1 pt-1">
+        <View className="pt-1">
+          <Button
+            label={gt`New side chat`}
+            icon="plus"
+            tone="secondary"
+            onPress={() => {
+              setSideError(null);
+              setNewChatOpen(true);
+            }}
+          />
+        </View>
+        {props.rooms !== undefined && groups.length > 0 ? (
+          <View className="gap-1 pt-2">
             <View className="min-h-8 flex-row items-center gap-2 px-1">
               <SymbolView
                 name="person.2"
@@ -368,13 +465,9 @@ export function ChatsSection(props: {
                 type="monochrome"
               />
               <Text className="text-xs font-t3-bold text-foreground-muted">{gt`Rooms`}</Text>
-              {props.rooms.groups.length > 0 ? (
-                <Text className="text-xs text-foreground-muted">
-                  {String(props.rooms.groups.length)}
-                </Text>
-              ) : null}
+              <Text className="text-xs text-foreground-muted">{String(groups.length)}</Text>
             </View>
-            {props.rooms.groups.map((group) => (
+            {groups.map((group) => (
               <Pressable
                 key={group.id}
                 accessibilityRole="button"
@@ -389,7 +482,7 @@ export function ChatsSection(props: {
                   type="monochrome"
                 />
                 <View className="min-w-0 flex-1 gap-0.5 py-1">
-                  <Text numberOfLines={1} className="text-sm font-t3-medium text-foreground">
+                  <Text numberOfLines={2} className="text-sm font-t3-medium text-foreground">
                     {group.name}
                   </Text>
                   <Text numberOfLines={1} className="text-xs text-foreground-muted">
@@ -404,136 +497,10 @@ export function ChatsSection(props: {
                 />
               </Pressable>
             ))}
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={gt`Group rooms`}
-              onPress={props.rooms.onOpenRooms}
-              className="min-h-11 flex-row items-center gap-2 rounded-xl px-1 active:opacity-70"
-            >
-              <SymbolView
-                name="person.2"
-                size={14}
-                tintColorClassName="accent-icon-muted"
-                type="monochrome"
-              />
-              <Text className="min-w-0 flex-1 text-sm font-t3-medium text-foreground">
-                {props.rooms.groups.length === 0 ? gt`Create a group room` : gt`Manage rooms`}
-              </Text>
-              <SymbolView
-                name="chevron.right"
-                size={12}
-                tintColorClassName="accent-chevron"
-                type="monochrome"
-              />
-            </Pressable>
           </View>
-        )}
+        ) : null}
       </View>
-      {!moreOpen && !newChatOpen && !historyOpen && homeError !== null ? (
-        <Notice tone="danger" message={homeError} />
-      ) : null}
-      {!moreOpen && !newChatOpen && !historyOpen && sideError !== null ? (
-        <Notice tone="danger" message={sideError} />
-      ) : null}
-
-      {moreOpen ? (
-        <Sheet title={gt`Chat options`} onClose={() => setMoreOpen(false)}>
-          <SheetScrollView
-            contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 8 }}
-          >
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={gt`Archived History`}
-              accessibilityState={{
-                disabled: historyUnavailable || homeBusy !== null,
-                busy: homeBusy === "history",
-              }}
-              disabled={historyUnavailable || homeBusy !== null}
-              onPress={openHistory}
-              className="min-h-12 flex-row items-center gap-3 rounded-xl border border-border px-3 py-2 active:opacity-70"
-            >
-              <SymbolView
-                name="archivebox"
-                size={16}
-                tintColorClassName="accent-icon-muted"
-                type="monochrome"
-              />
-              <View className="min-w-0 flex-1 gap-0.5">
-                <Text className="text-sm font-t3-medium text-foreground">
-                  {gt`Archived History`}
-                </Text>
-                <Text className="text-xs text-foreground-muted">
-                  {gt`View earlier messages from this home chat`}
-                </Text>
-              </View>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={gt`Reset Home`}
-              accessibilityState={{ disabled: homeBusy !== null }}
-              disabled={homeBusy !== null}
-              onPress={() => {
-                setMoreOpen(false);
-                resetHome();
-              }}
-              className="min-h-12 flex-row items-center gap-3 rounded-xl border border-border px-3 py-2 active:opacity-70"
-            >
-              <SymbolView
-                name="arrow.clockwise"
-                size={16}
-                tintColorClassName="accent-danger-foreground"
-                type="monochrome"
-              />
-              <View className="min-w-0 flex-1 gap-0.5">
-                <Text className="text-sm font-t3-medium text-danger-foreground">
-                  {gt`Reset Home`}
-                </Text>
-                <Text className="text-xs text-foreground-muted">
-                  {gt`Clear the home chat and start fresh`}
-                </Text>
-              </View>
-            </Pressable>
-            {homeError !== null ? <Notice tone="danger" message={homeError} /> : null}
-          </SheetScrollView>
-        </Sheet>
-      ) : null}
-
-      {historyOpen ? (
-        <Sheet title={gt`Archived History`} onClose={() => setHistoryOpen(false)}>
-          <SheetScrollView
-            contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 10 }}
-          >
-            {props.historyLoading || homeBusy === "history" ? (
-              <View className="items-center py-4">
-                <AppActivityIndicator colorClassName="accent-icon-muted" />
-              </View>
-            ) : null}
-            {props.historyError ? <Notice tone="danger" message={props.historyError} /> : null}
-            {homeError !== null ? <Notice tone="danger" message={homeError} /> : null}
-            {props.homeHistory.length === 0 && !props.historyLoading && homeBusy !== "history" ? (
-              <Text className="text-sm text-foreground-muted">{gt`No archived history yet.`}</Text>
-            ) : (
-              props.homeHistory.map((segment) => (
-                <View
-                  key={`${segment.chatId}:${segment.generation}:${segment.originEventId}`}
-                  className="gap-0.5 rounded-xl border border-border-subtle p-3"
-                >
-                  <Text className="text-xs font-t3-medium text-foreground-muted">
-                    {gt`${{ role: segment.role }} · ${{ source: segment.source ?? "home" }}`}
-                    {segment.occurredAt.length > 0
-                      ? ` · ${formatMoment(segment.occurredAt, locale) ?? segment.occurredAt}`
-                      : ""}
-                  </Text>
-                  <Text selectable className="text-sm text-foreground">
-                    {segment.text}
-                  </Text>
-                </View>
-              ))
-            )}
-          </SheetScrollView>
-        </Sheet>
-      ) : null}
-
+      {!newChatOpen && sideError !== null ? <Notice tone="danger" message={sideError} /> : null}
       {newChatOpen ? (
         <Sheet
           title={gt`New side chat`}

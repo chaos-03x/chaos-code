@@ -1,27 +1,43 @@
-import { type ThreadId, ThreadId as ThreadIdSchema } from "@t3tools/contracts/baseSchemas";
+import {
+  type EnvironmentId,
+  type ThreadId,
+  ThreadId as ThreadIdSchema,
+} from "@t3tools/contracts/baseSchemas";
 import {
   botMascotAvatarKey,
-  botWorkerRunStatusLabel,
   isBotWorkerActiveRunStatus,
   resolveBotMascotState,
   type BotMascotActivity,
   type BotMascotState,
 } from "@t3tools/client-runtime/bots";
-import { useGT } from "gt-react-native";
-import { useContext, useState } from "react";
-import { View } from "react-native";
+import { useGT, useLocale } from "gt-react-native";
+import { useContext, useMemo, useState } from "react";
+import { Pressable, View } from "react-native";
 
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
+import { SymbolView } from "../../../components/ui/AppSymbol";
 import { Button } from "../../../components/ui/Button";
 import { Notice } from "../../../components/ui/Notice";
-import { botMascotWorkerAvatarId, botWorkerKey, type MobileBotWorkerSummary } from "../botLogic";
+import { useDestinationThreadShells } from "../../../state/entities";
+import {
+  botMachineLabel,
+  botMascotWorkerAvatarId,
+  botWorkerKey,
+  type MobileBotWorkerSummary,
+} from "../botLogic";
 import { BotMascot, BotMascotCoordinatorContext, BotMascotTransferHost } from "../BotMascot";
 import {
   useBotMascotTurnItemActivity,
   type BotThreadControlView,
   type MobileBotHomeReturn,
 } from "../useMobileBots";
-import { BotCard, errorMessage } from "./botSectionPrimitives";
+import {
+  BotCard,
+  errorMessage,
+  formatMoment,
+  type WorkspaceEnvironment,
+} from "./botSectionPrimitives";
+import { BotTechnicalDetails, controlStateDetail } from "./BotDiagnosticsDetails";
 
 type ControlWorkerControlBucket = MobileBotWorkerSummary["controlState"];
 
@@ -42,6 +58,40 @@ function controlWorkerBucketLabel(
       return gt`Taken over`;
     case "user_owned":
       return gt`User-owned`;
+  }
+}
+
+function controlWorkerSummary(
+  state: ControlWorkerControlBucket,
+  gt: ReturnType<typeof useGT>,
+): string {
+  switch (state) {
+    case "bot_managed":
+      return gt`Bot manages this thread`;
+    case "user_taken_over":
+      return gt`You took over this thread`;
+    case "user_owned":
+      return gt`You own this thread`;
+  }
+}
+
+function workerRunStatusText(
+  status: MobileBotWorkerSummary["status"],
+  gt: ReturnType<typeof useGT>,
+): string {
+  switch (status) {
+    case "running":
+      return gt`Working`;
+    case "waiting":
+      return gt`Waiting`;
+    case "idle":
+      return gt`Idle`;
+    case "completed":
+      return gt`Done`;
+    case "failed":
+      return gt`Failed`;
+    case "unknown":
+      return gt`Status unavailable`;
   }
 }
 
@@ -76,8 +126,8 @@ export function ControlWorkerRow(props: {
   });
   const workerMascotActivity: BotMascotActivity =
     workerMascotState === "working" && preciseActivity !== "focus" ? preciseActivity : "focus";
-  const title =
-    props.worker.title?.trim() || gt`Thread ${{ id: String(props.worker.threadId).slice(0, 8) }}`;
+  const title = props.worker.title?.trim() || gt`Untitled thread`;
+  const runStatus = workerRunStatusText(props.worker.status, gt);
 
   const takeOver = async () => {
     setPending("takeover");
@@ -130,14 +180,11 @@ export function ControlWorkerRow(props: {
           <Text numberOfLines={1} className="font-t3-medium text-foreground">
             {title}
           </Text>
-          <Text selectable className="text-xs text-foreground-muted">
-            {gt`${{ botId: String(props.worker.botId) }} · ${{ control: props.worker.controlState }} · v${{ version: String(props.worker.controlVersion) }}`}
+          <Text className="text-xs text-foreground-muted">
+            {controlWorkerSummary(props.worker.controlState, gt)}
           </Text>
-          <Text selectable className="text-xs text-foreground-muted">
-            {gt`Run status: ${{ status: botWorkerRunStatusLabel(props.worker.status) }}`}
-            {props.worker.latestRunId === null
-              ? ""
-              : gt` · run ${{ runId: props.worker.latestRunId }}`}
+          <Text className="text-xs text-foreground-muted">
+            {gt`Run status: ${{ status: runStatus }}`}
           </Text>
         </View>
       </View>
@@ -171,6 +218,38 @@ export function ControlWorkerRow(props: {
           />
         ) : null}
       </View>
+      <BotTechnicalDetails accessibilityLabel={gt`Technical details for ${{ title }}`}>
+        <Text selectable className="text-xs text-foreground-muted">
+          {gt`Thread ID: ${{ id: String(props.worker.threadId) }}`}
+        </Text>
+        <Text selectable className="text-xs text-foreground-muted">
+          {gt`Machine ID: ${{ id: String(props.worker.environmentId) }}`}
+        </Text>
+        <Text selectable className="text-xs text-foreground-muted">
+          {gt`Bot ID: ${{ id: String(props.worker.botId) }}`}
+        </Text>
+        <Text selectable className="text-xs text-foreground-muted">
+          {gt`Control state: ${{ state: props.worker.controlState }} · Version ${{ version: String(props.worker.controlVersion) }}`}
+        </Text>
+        <Text selectable className="text-xs text-foreground-muted">
+          {gt`Raw run status: ${{ status: props.worker.status }}`}
+        </Text>
+        {props.worker.latestRunId === null ? null : (
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt`Latest run ID: ${{ id: props.worker.latestRunId }}`}
+          </Text>
+        )}
+        {props.workerId === null ? null : (
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt`Worker ID: ${{ id: props.workerId }}`}
+          </Text>
+        )}
+        {props.bindingId === null ? null : (
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt`Binding ID: ${{ id: props.bindingId }}`}
+          </Text>
+        )}
+      </BotTechnicalDetails>
     </View>
   );
 }
@@ -181,6 +260,8 @@ export function ThreadControlCard(props: {
   readonly control: BotThreadControlView | null;
   readonly initialThreadId: ThreadId | null;
   readonly botId: string | null;
+  readonly environmentId: EnvironmentId | null;
+  readonly environments: ReadonlyArray<WorkspaceEnvironment>;
   readonly mascot?: string | null | undefined;
   readonly mainBotState?: BotMascotState | null | undefined;
   readonly mainBotActivity?: BotMascotActivity | null | undefined;
@@ -192,11 +273,57 @@ export function ThreadControlCard(props: {
   readonly workerBindingId: MobileBotHomeReturn["workerBindingId"];
 }) {
   const gt = useGT();
+  const locale = useLocale();
+  const availableThreads = useDestinationThreadShells();
   const [threadIdInput, setThreadIdInput] = useState(() =>
     props.initialThreadId === null ? "" : String(props.initialThreadId),
   );
+  const [threadSearch, setThreadSearch] = useState("");
+  const [showAllThreads, setShowAllThreads] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const currentEnvironmentId = props.environmentId === null ? null : String(props.environmentId);
+  const hostLabel = botMachineLabel(props.environments, currentEnvironmentId, gt`this server`);
+  const serverThreads = useMemo(() => {
+    if (currentEnvironmentId === null) return [];
+    return availableThreads
+      .filter(
+        (thread) =>
+          String(thread.environmentId) === currentEnvironmentId && thread.archivedAt === null,
+      )
+      .slice()
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+  }, [availableThreads, currentEnvironmentId]);
+  const normalizedSearch = threadSearch.trim().toLowerCase();
+  const filteredThreads =
+    normalizedSearch.length === 0
+      ? serverThreads
+      : serverThreads.filter((thread) => {
+          const title = thread.title.trim() || gt`Untitled thread`;
+          return title.toLowerCase().includes(normalizedSearch);
+        });
+  const visibleThreads =
+    normalizedSearch.length > 0 || showAllThreads ? filteredThreads : filteredThreads.slice(0, 6);
+  const selectedThreadId = threadIdInput.trim();
+  const selectedThread =
+    selectedThreadId.length === 0
+      ? null
+      : (serverThreads.find((thread) => String(thread.id) === selectedThreadId) ?? null);
+  const selectedTitle =
+    selectedThreadId.length === 0
+      ? null
+      : selectedThread === null
+        ? gt`Selected thread`
+        : selectedThread.title.trim() || gt`Untitled thread`;
+  const controlThreadId = props.control?.threadId ?? null;
+  const controlThread =
+    controlThreadId === null
+      ? null
+      : (serverThreads.find((thread) => String(thread.id) === String(controlThreadId)) ?? null);
+  const controlTitle =
+    controlThread === null ? null : controlThread.title.trim() || gt`Untitled thread`;
   const buckets = {
     bot_managed: props.workers.filter((worker) => worker.controlState === "bot_managed"),
     user_taken_over: props.workers.filter((worker) => worker.controlState === "user_taken_over"),
@@ -206,11 +333,12 @@ export function ThreadControlCard(props: {
   const inspect = async () => {
     const trimmed = threadIdInput.trim();
     if (trimmed.length === 0) {
-      setError(gt`Enter a thread reference to inspect.`);
+      setError(gt`Choose a thread or enter a thread ID before inspecting.`);
       return;
     }
     setBusy("inspect");
     setError(null);
+    setNotice(null);
     const result = await props.onInspect(ThreadIdSchema.make(trimmed));
     if (result !== null && !result.ok) setError(errorMessage(result));
     setBusy(null);
@@ -219,7 +347,7 @@ export function ThreadControlCard(props: {
   const handOff = async () => {
     const trimmed = threadIdInput.trim();
     if (trimmed.length === 0) {
-      setError(gt`Enter a thread reference to hand off.`);
+      setError(gt`Choose a thread or enter a thread ID before handing it off.`);
       return;
     }
     if (props.botId === null) {
@@ -228,11 +356,15 @@ export function ThreadControlCard(props: {
     }
     setBusy("handoff");
     setError(null);
+    setNotice(null);
     const result = await props.onHandOff({
       threadId: ThreadIdSchema.make(trimmed),
       botId: props.botId,
     });
     if (result !== null && !result.ok) setError(errorMessage(result));
+    if (result !== null && result.ok) {
+      setNotice(gt`Handed this thread off to the bot.`);
+    }
     setBusy(null);
   };
 
@@ -333,43 +465,194 @@ export function ThreadControlCard(props: {
             )}
           </View>
         )}
-        {error !== null ? <Notice tone="danger" message={error} /> : null}
-        <View className="flex-row gap-2">
-          <AppTextInput
-            accessibilityLabel={gt`Thread reference for control and handoff`}
-            placeholder={gt`Thread reference`}
-            autoCapitalize="none"
-            autoCorrect={false}
-            value={threadIdInput}
-            onChangeText={setThreadIdInput}
-            className="min-h-11 flex-1 py-2"
-          />
-          <Button
-            label={gt`Inspect`}
-            loading={busy === "inspect"}
-            disabled={busy !== null}
-            onPress={() => void inspect()}
-          />
-          <Button
-            label={gt`Hand off`}
-            tone="primary"
-            loading={busy === "handoff"}
-            disabled={busy !== null}
-            onPress={() => void handOff()}
-          />
-        </View>
-        {props.control !== null ? (
-          <View className="gap-2 rounded-xl bg-subtle p-3">
-            <Text className="text-sm font-t3-medium text-foreground">
-              {props.control.threadId === null
-                ? gt`No thread bound`
-                : gt`Thread ${{ id: String(props.control.threadId) }}`}
+        <View className="gap-2">
+          <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+            {gt`Control a thread`}
+          </Text>
+          <Text className="text-xs text-foreground-muted">
+            {gt`Only threads on ${{ host: hostLabel }} can be inspected or handed off here.`}
+          </Text>
+          <Text className="text-xs text-foreground-muted">
+            {gt`Choose a thread to see its control state, or hand it to this bot.`}
+          </Text>
+          {serverThreads.length > 0 ? (
+            <>
+              <AppTextInput
+                accessibilityLabel={gt`Search available threads`}
+                placeholder={gt`Search threads on ${{ host: hostLabel }}`}
+                autoCapitalize="none"
+                autoCorrect={false}
+                value={threadSearch}
+                onChangeText={setThreadSearch}
+                className="min-h-11 py-2"
+              />
+              {filteredThreads.length === 0 ? (
+                <Text className="text-xs text-foreground-muted">
+                  {gt`No threads on ${{ host: hostLabel }} match your search.`}
+                </Text>
+              ) : (
+                <View className="gap-1.5">
+                  {visibleThreads.map((thread) => {
+                    const title = thread.title.trim() || gt`Untitled thread`;
+                    const selected = String(thread.id) === selectedThreadId;
+                    const updated = formatMoment(thread.updatedAt, locale);
+                    return (
+                      <Pressable
+                        key={String(thread.id)}
+                        accessibilityRole="button"
+                        accessibilityLabel={gt`Choose thread ${{ title }}`}
+                        accessibilityState={{ selected }}
+                        onPress={() => {
+                          setThreadIdInput(String(thread.id));
+                          setError(null);
+                          setNotice(null);
+                        }}
+                        className={
+                          selected
+                            ? "min-h-11 flex-row items-center gap-2 rounded-xl border border-primary bg-card px-3 py-2 active:opacity-70"
+                            : "min-h-11 flex-row items-center gap-2 rounded-xl border border-border-subtle px-3 py-2 active:opacity-70"
+                        }
+                      >
+                        <View className="min-w-0 flex-1 gap-0.5">
+                          <Text
+                            numberOfLines={1}
+                            className="text-sm font-t3-medium text-foreground"
+                          >
+                            {title}
+                          </Text>
+                          {updated === null ? null : (
+                            <Text className="text-xs text-foreground-muted">
+                              {gt`Updated ${{ time: updated }}`}
+                            </Text>
+                          )}
+                        </View>
+                        {selected ? (
+                          <SymbolView
+                            name="checkmark"
+                            size={14}
+                            tintColorClassName="accent-primary"
+                          />
+                        ) : null}
+                      </Pressable>
+                    );
+                  })}
+                  {normalizedSearch.length === 0 && serverThreads.length > 6 ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        showAllThreads ? gt`Show fewer threads` : gt`Show all threads`
+                      }
+                      accessibilityState={{ expanded: showAllThreads }}
+                      onPress={() => setShowAllThreads((value) => !value)}
+                      className="min-h-11 items-center justify-center rounded-xl border border-border-subtle px-3 py-2 active:opacity-70"
+                    >
+                      <Text className="text-xs font-t3-medium text-foreground">
+                        {showAllThreads
+                          ? gt`Show fewer threads`
+                          : gt`Show all ${{ count: String(serverThreads.length) }} threads`}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              )}
+            </>
+          ) : (
+            <Text className="text-xs text-foreground-muted">
+              {gt`No threads are listed on ${{ host: hostLabel }} yet. Start or open a thread there, or use the manual thread ID below.`}
             </Text>
-            <Text selectable className="text-xs text-foreground-muted">
-              {gt`${{ state: props.control.state }} · v${{ version: String(props.control.controlVersion) }} · bot ${{ botId: props.control.botId ?? "none" }}`}
+          )}
+          {selectedTitle === null ? null : (
+            <Text className="text-xs text-foreground-muted">
+              {gt`Selected: ${{ title: selectedTitle }}`}
             </Text>
+          )}
+          <View className="flex-row flex-wrap gap-2">
+            <Button
+              label={gt`Inspect`}
+              loading={busy === "inspect"}
+              disabled={busy !== null || selectedThreadId.length === 0}
+              onPress={() => void inspect()}
+            />
+            <Button
+              label={gt`Hand off`}
+              tone="primary"
+              loading={busy === "handoff"}
+              disabled={busy !== null || selectedThreadId.length === 0}
+              onPress={() => void handOff()}
+            />
           </View>
-        ) : null}
+          {error !== null ? <Notice tone="danger" message={error} /> : null}
+          {notice !== null ? <Notice message={notice} onDismiss={() => setNotice(null)} /> : null}
+          {props.control === null ? null : (
+            <View className="gap-2 rounded-xl bg-subtle p-3">
+              <Text className="text-sm font-t3-medium text-foreground">
+                {props.control.threadId === null
+                  ? gt`No thread is controlled yet.`
+                  : controlTitle === null
+                    ? gt`A thread on the server is controlled.`
+                    : gt`Controlled thread: ${{ title: controlTitle }}`}
+              </Text>
+              <Text className="text-xs text-foreground-muted">
+                {controlStateDetail(props.control.state, gt)}
+              </Text>
+              <BotTechnicalDetails accessibilityLabel={gt`Technical details for controlled thread`}>
+                <Text selectable className="text-xs text-foreground-muted">
+                  {gt`Thread ID: ${{ id: props.control.threadId === null ? "-" : String(props.control.threadId) }}`}
+                </Text>
+                <Text selectable className="text-xs text-foreground-muted">
+                  {gt`State: ${{ state: props.control.state }} · Version ${{ version: String(props.control.controlVersion) }}`}
+                </Text>
+                <Text selectable className="text-xs text-foreground-muted">
+                  {gt`Environment ID: ${{ id: String(props.control.environmentId) }}`}
+                </Text>
+                <Text selectable className="text-xs text-foreground-muted">
+                  {gt`Bot ID: ${{ id: props.control.botId ?? "-" }}`}
+                </Text>
+                {props.control.bindingId === null ? null : (
+                  <Text selectable className="text-xs text-foreground-muted">
+                    {gt`Binding ID: ${{ id: props.control.bindingId }}`}
+                  </Text>
+                )}
+              </BotTechnicalDetails>
+            </View>
+          )}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt`Manual thread ID`}
+            accessibilityState={{ expanded: manualOpen }}
+            onPress={() => setManualOpen((value) => !value)}
+            className="min-h-11 flex-row items-center gap-2 rounded-xl border border-border-subtle px-3 py-2 active:opacity-70"
+          >
+            <View className="min-w-0 flex-1 gap-0.5">
+              <Text className="text-xs font-t3-medium text-foreground">{gt`Manual thread ID`}</Text>
+              <Text className="text-xs text-foreground-muted">
+                {gt`Advanced fallback when the thread is not in the list.`}
+              </Text>
+            </View>
+            <SymbolView
+              name={manualOpen ? "chevron.up" : "chevron.down"}
+              size={14}
+              tintColorClassName="accent-chevron"
+              type="monochrome"
+            />
+          </Pressable>
+          {manualOpen ? (
+            <View className="gap-2 rounded-xl bg-subtle p-3">
+              <Text className="text-xs text-foreground-muted">
+                {gt`Paste the native thread ID from the thread's own details or a support log. Inspect and Hand off use this ID on ${{ host: hostLabel }}.`}
+              </Text>
+              <AppTextInput
+                accessibilityLabel={gt`Thread ID for control and handoff`}
+                placeholder={gt`Thread ID`}
+                autoCapitalize="none"
+                autoCorrect={false}
+                value={threadIdInput}
+                onChangeText={setThreadIdInput}
+                className="min-h-11 py-2"
+              />
+            </View>
+          ) : null}
+        </View>
       </BotCard>
     </BotMascotTransferHost>
   );

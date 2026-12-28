@@ -28,6 +28,7 @@ import {
   botSoulSeed,
   buildBotCreateDraft,
   humanizeBotScheduleLocalized,
+  isBotRpcTransportFailure,
   isBotWorkerActiveRunStatus,
   localizedBotTimeZoneLabel,
   parseScheduleToPreset,
@@ -410,6 +411,24 @@ export function toBotRpcFailure(error: unknown): BotRpcFailure {
   };
 }
 
+const BOT_OFFLINE_MESSAGE_PATTERN =
+  /\b(offline|network|socket|timed out|timeout|unreachable|econn\w*|enotfound|eai_again)\b/i;
+
+function botFailureLooksOffline(failure: BotRpcFailure): boolean {
+  if (isBotRpcTransportFailure(failure) || isBotRpcTransportFailure(failure.cause)) return true;
+  const cause = failure.cause;
+  if (cause instanceof Error) {
+    if (BOT_OFFLINE_MESSAGE_PATTERN.test(cause.message)) return true;
+    if (cause.name === "AbortError" || cause.name === "TimeoutError") return true;
+  }
+  return BOT_OFFLINE_MESSAGE_PATTERN.test(failure.message);
+}
+
+/** An offline/transport failure leaves the server outcome unknown; an application rejection is a failure. */
+export function botCreateFailureKind(failure: BotRpcFailure): "unknown" | "failed" {
+  return botFailureLooksOffline(failure) ? "unknown" : "failed";
+}
+
 export function buildBotCreateRequest(input: BotCreateDraftInput): BotCreateDraft {
   return buildBotCreateDraft(input);
 }
@@ -593,6 +612,31 @@ export function botChatThreadState(
     locationState:
       target === null ? (chat?.locationState ?? "unbound") : (chat?.locationState ?? "ready"),
   };
+}
+
+export type BotCreateDestination =
+  | { readonly kind: "thread"; readonly target: BotChatThreadTarget }
+  | {
+      readonly kind: "home";
+      readonly botId: BotId;
+      readonly environmentId: EnvironmentId;
+    };
+
+/**
+ * A successful create means the Bot is durable even while its Home chat is still preparing or
+ * failed. Only a ready Home chat opens the bound thread; every other state opens Bot Home so the
+ * created Bot, its chat status and retry/back controls stay visible.
+ */
+export function botCreateDestination(input: {
+  readonly botId: BotId;
+  readonly environmentId: EnvironmentId;
+  readonly homeChat: Parameters<typeof botChatThreadState>[0];
+}): BotCreateDestination {
+  const home = botChatThreadState(input.homeChat);
+  if (home.locationState === "ready" && home.target !== null) {
+    return { kind: "thread", target: home.target };
+  }
+  return { kind: "home", botId: input.botId, environmentId: input.environmentId };
 }
 
 export interface BotWorkerControlLike {

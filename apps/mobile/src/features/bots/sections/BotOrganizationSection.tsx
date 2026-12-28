@@ -24,10 +24,10 @@ export function BotOrganizationSection(props: {
   const bot = home.bot;
   return (
     <BotSectionFrame
-      title={gt`Organization`}
+      title={gt`Groups & pinning`}
       guardBack={guarded}
       refresh={{
-        accessibilityLabel: gt`Refresh organization`,
+        accessibilityLabel: gt`Refresh groups and pinning`,
         onPress: () => {
           home.refresh();
           botList.refresh();

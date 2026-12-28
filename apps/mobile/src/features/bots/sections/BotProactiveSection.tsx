@@ -1,24 +1,81 @@
-import {
-  botRecurringScheduleDraftFromSchedule,
-  botScheduleDraftDirty,
-  botScheduleDraftToExpression,
-  type BotScheduleDraft,
-} from "../botLogic";
-import { BOT_PROACTIVE_TIME_ZONE } from "../botLogic";
-import { useGT } from "gt-react-native";
-import { useState } from "react";
-import { View } from "react-native";
+import { humanizeBotScheduleLocalized } from "@t3tools/client-runtime/bots";
+import { useGT, useLocale, useMessages } from "gt-react-native";
+import { useState, type ReactNode } from "react";
+import { Pressable, View } from "react-native";
 
 import { AppActivityIndicator } from "../../../components/ui/AppActivityIndicator";
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import * as Dialog from "../../../components/ui/Dialog";
 import { Notice } from "../../../components/ui/Notice";
-import type { BotProactiveSettingsView, MobileBotHomeReturn } from "../useMobileBots";
-import type { BotProactiveLookAroundDraft, BotProactiveTidyUpDraft } from "../botLogic";
+import { ThemedSwitch } from "../../../components/ui/ThemedSwitch";
+import {
+  botRecurringScheduleDraftFromSchedule,
+  botScheduleDraftDirty,
+  botScheduleDraftPreview,
+  botScheduleDraftToExpression,
+  BOT_PROACTIVE_TIME_ZONE,
+  type BotProactiveLookAroundDraft,
+  type BotProactiveTidyUpDraft,
+  type BotScheduleDraft,
+} from "../botLogic";
 import { useReportBotDraftDirty } from "../botDraftGuard";
+import type { BotProactiveSettingsView, MobileBotHomeReturn } from "../useMobileBots";
 import { SchedulePresetPicker } from "./BotAutomationsSection";
-import { BotCard, ToggleRow, errorMessage } from "./botSectionPrimitives";
+import { BotCard, errorMessage } from "./botSectionPrimitives";
+
+function ProactiveSummaryCard(props: {
+  readonly title: string;
+  readonly enabled: boolean;
+  readonly disabled: boolean;
+  readonly expanded: boolean;
+  readonly summary: string;
+  readonly accessibilityLabel: string;
+  readonly editLabel: string;
+  readonly hideLabel: string;
+  readonly onToggle: (value: boolean) => void;
+  readonly onToggleExpanded: () => void;
+  readonly children?: ReactNode;
+}) {
+  const gt = useGT();
+  return (
+    <View className="gap-2 rounded-xl border border-border-subtle p-3">
+      <View className="flex-row items-start gap-3">
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={props.accessibilityLabel}
+          accessibilityHint={props.summary}
+          accessibilityState={{ expanded: props.expanded, disabled: props.disabled }}
+          disabled={props.disabled}
+          onPress={props.onToggleExpanded}
+          className="min-h-11 min-w-0 flex-1 justify-center gap-1 active:opacity-70"
+        >
+          <View className="flex-row flex-wrap items-center gap-2">
+            <Text className="text-sm font-t3-medium text-foreground">{props.title}</Text>
+            <View className="rounded-full bg-subtle px-2 py-0.5">
+              <Text className="text-[11px] font-t3-bold text-foreground-muted">
+                {props.enabled ? gt`On` : gt`Off`}
+              </Text>
+            </View>
+          </View>
+          <Text className="text-xs text-foreground-muted">{props.summary}</Text>
+          <Text className="text-xs font-t3-medium text-primary-text">
+            {props.expanded ? props.hideLabel : props.editLabel}
+          </Text>
+        </Pressable>
+        <View className="min-h-11 justify-center">
+          <ThemedSwitch
+            accessibilityLabel={props.title}
+            disabled={props.disabled}
+            value={props.enabled}
+            onValueChange={props.onToggle}
+          />
+        </View>
+      </View>
+      {props.children}
+    </View>
+  );
+}
 
 export function ProactiveSettingsCard(props: {
   readonly botId: string | null;
@@ -74,6 +131,8 @@ export function ProactiveSettingsContent(props: {
   readonly onDraftDirtyChange?: ((dirty: boolean) => void) | undefined;
 }) {
   const gt = useGT();
+  const locale = useLocale();
+  const resolve = useMessages();
   const [lookAroundEnabled, setLookAroundEnabled] = useState(props.proactive.lookAround.enabled);
   const [lookAroundSchedule, setLookAroundSchedule] = useState<BotScheduleDraft>(() =>
     botRecurringScheduleDraftFromSchedule(props.proactive.lookAround.schedule),
@@ -83,6 +142,8 @@ export function ProactiveSettingsContent(props: {
   const [tidyUpSchedule, setTidyUpSchedule] = useState<BotScheduleDraft>(() =>
     botRecurringScheduleDraftFromSchedule(props.proactive.tidyUp.schedule),
   );
+  const [lookAroundOpen, setLookAroundOpen] = useState(false);
+  const [tidyUpOpen, setTidyUpOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [lookAroundError, setLookAroundError] = useState<string | null>(null);
   const [tidyUpError, setTidyUpError] = useState<string | null>(null);
@@ -95,6 +156,26 @@ export function ProactiveSettingsContent(props: {
   const tidyUpDirty =
     tidyUpEnabled !== props.proactive.tidyUp.enabled ||
     botScheduleDraftDirty(tidyUpSchedule, props.proactive.tidyUp.schedule);
+  const lookAroundTitle = gt`Look Around`;
+  const tidyUpTitle = gt`Memory Upkeep`;
+  const savedLookAroundSummary = humanizeBotScheduleLocalized(
+    props.proactive.lookAround.schedule,
+    BOT_PROACTIVE_TIME_ZONE,
+    { resolve, locale },
+  );
+  const savedTidyUpSummary = humanizeBotScheduleLocalized(
+    props.proactive.tidyUp.schedule,
+    BOT_PROACTIVE_TIME_ZONE,
+    { resolve, locale },
+  );
+  const lookAroundSummary =
+    botScheduleDraftPreview(lookAroundSchedule, BOT_PROACTIVE_TIME_ZONE, { resolve, locale }) ??
+    savedLookAroundSummary;
+  const tidyUpSummary =
+    botScheduleDraftPreview(tidyUpSchedule, BOT_PROACTIVE_TIME_ZONE, { resolve, locale }) ??
+    savedTidyUpSummary;
+  const editScheduleLabel = gt`Edit schedule`;
+  const hideScheduleLabel = gt`Hide schedule`;
 
   useReportBotDraftDirty(lookAroundDirty || tidyUpDirty, props.onDraftDirtyChange);
 
@@ -230,41 +311,58 @@ export function ProactiveSettingsContent(props: {
       title={gt`Look Around & Memory Upkeep`}
       subtitle={gt`Quiet check-ins between conversations`}
     >
-      <View className="gap-2 rounded-xl border border-border-subtle p-3">
-        <ToggleRow
-          label={gt`Look Around`}
-          subtitle={gt`Occasionally spots next steps worth suggesting`}
-          value={lookAroundEnabled}
-          disabled={disabled}
-          onValueChange={setLookAroundEnabled}
-        />
-        <SchedulePresetPicker
-          draft={lookAroundSchedule}
-          onChange={(draft) => {
-            setLookAroundSchedule(draft);
-            setLookAroundError(null);
-          }}
-          disabled={disabled}
-          allowEvent={false}
-          previewTimeZone={BOT_PROACTIVE_TIME_ZONE}
-        />
+      <ProactiveSummaryCard
+        title={lookAroundTitle}
+        enabled={lookAroundEnabled}
+        disabled={disabled}
+        expanded={lookAroundOpen}
+        summary={lookAroundSummary}
+        accessibilityLabel={
+          lookAroundOpen
+            ? gt`Hide ${{ name: lookAroundTitle }} schedule`
+            : gt`Edit ${{ name: lookAroundTitle }} schedule`
+        }
+        editLabel={editScheduleLabel}
+        hideLabel={hideScheduleLabel}
+        onToggle={setLookAroundEnabled}
+        onToggleExpanded={() => setLookAroundOpen((open) => !open)}
+      >
+        {lookAroundOpen ? (
+          <View className="gap-2 rounded-xl bg-subtle p-3">
+            <Text className="text-xs text-foreground-muted">
+              {gt`Occasionally spots next steps worth suggesting`}
+            </Text>
+            <SchedulePresetPicker
+              draft={lookAroundSchedule}
+              onChange={(draft) => {
+                setLookAroundSchedule(draft);
+                setLookAroundError(null);
+              }}
+              disabled={disabled}
+              allowEvent={false}
+              previewTimeZone={BOT_PROACTIVE_TIME_ZONE}
+            />
+            <AppTextInput
+              accessibilityLabel={gt`Look Around focus`}
+              placeholder={gt`What should it keep an eye on? (optional)`}
+              value={lookAroundFocus}
+              editable={!disabled}
+              onChangeText={setLookAroundFocus}
+            />
+            <View className="flex-row flex-wrap gap-2">
+              <Button
+                label={gt`Save`}
+                accessibilityLabel={gt`Save Look Around`}
+                tone="secondary"
+                loading={busy === "save-look"}
+                disabled={disabled || !lookAroundDirty}
+                onPress={() => void saveLookAround()}
+              />
+            </View>
+          </View>
+        ) : null}
         {lookAroundError === null ? null : <Notice tone="danger" message={lookAroundError} />}
-        <AppTextInput
-          accessibilityLabel={gt`Look Around focus`}
-          placeholder={gt`What should it keep an eye on? (optional)`}
-          value={lookAroundFocus}
-          editable={!disabled}
-          onChangeText={setLookAroundFocus}
-        />
         <View className="flex-row flex-wrap gap-2">
-          <Button
-            label={gt`Save`}
-            accessibilityLabel={gt`Save Look Around`}
-            tone="secondary"
-            loading={busy === "save-look"}
-            disabled={disabled || !lookAroundDirty}
-            onPress={() => void saveLookAround()}
-          />
           <Button
             label={gt`Look now`}
             tone="primary"
@@ -273,35 +371,50 @@ export function ProactiveSettingsContent(props: {
             onPress={() => void lookNow()}
           />
         </View>
-      </View>
-      <View className="gap-2 rounded-xl border border-border-subtle p-3">
-        <ToggleRow
-          label={gt`Memory Upkeep`}
-          subtitle={gt`Keeps the bot's memory tidy`}
-          value={tidyUpEnabled}
-          disabled={disabled}
-          onValueChange={setTidyUpEnabled}
-        />
-        <SchedulePresetPicker
-          draft={tidyUpSchedule}
-          onChange={(draft) => {
-            setTidyUpSchedule(draft);
-            setTidyUpError(null);
-          }}
-          disabled={disabled}
-          allowEvent={false}
-          previewTimeZone={BOT_PROACTIVE_TIME_ZONE}
-        />
+      </ProactiveSummaryCard>
+      <ProactiveSummaryCard
+        title={tidyUpTitle}
+        enabled={tidyUpEnabled}
+        disabled={disabled}
+        expanded={tidyUpOpen}
+        summary={tidyUpSummary}
+        accessibilityLabel={
+          tidyUpOpen
+            ? gt`Hide ${{ name: tidyUpTitle }} schedule`
+            : gt`Edit ${{ name: tidyUpTitle }} schedule`
+        }
+        editLabel={editScheduleLabel}
+        hideLabel={hideScheduleLabel}
+        onToggle={setTidyUpEnabled}
+        onToggleExpanded={() => setTidyUpOpen((open) => !open)}
+      >
+        {tidyUpOpen ? (
+          <View className="gap-2 rounded-xl bg-subtle p-3">
+            <Text className="text-xs text-foreground-muted">{gt`Keeps the bot's memory tidy`}</Text>
+            <SchedulePresetPicker
+              draft={tidyUpSchedule}
+              onChange={(draft) => {
+                setTidyUpSchedule(draft);
+                setTidyUpError(null);
+              }}
+              disabled={disabled}
+              allowEvent={false}
+              previewTimeZone={BOT_PROACTIVE_TIME_ZONE}
+            />
+            <View className="flex-row flex-wrap gap-2">
+              <Button
+                label={gt`Save`}
+                accessibilityLabel={gt`Save Memory Upkeep`}
+                tone="secondary"
+                loading={busy === "save-tidy"}
+                disabled={disabled || !tidyUpDirty}
+                onPress={() => void saveTidyUp()}
+              />
+            </View>
+          </View>
+        ) : null}
         {tidyUpError === null ? null : <Notice tone="danger" message={tidyUpError} />}
         <View className="flex-row flex-wrap gap-2">
-          <Button
-            label={gt`Save`}
-            accessibilityLabel={gt`Save Memory Upkeep`}
-            tone="secondary"
-            loading={busy === "save-tidy"}
-            disabled={disabled || !tidyUpDirty}
-            onPress={() => void saveTidyUp()}
-          />
           <Button
             label={gt`Tidy now`}
             tone="primary"
@@ -319,7 +432,7 @@ export function ProactiveSettingsContent(props: {
             />
           )}
         </View>
-      </View>
+      </ProactiveSummaryCard>
       {notice === null ? null : <Notice message={notice} onDismiss={() => setNotice(null)} />}
     </BotCard>
   );
