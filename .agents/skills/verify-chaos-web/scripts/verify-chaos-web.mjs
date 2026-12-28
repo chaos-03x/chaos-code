@@ -3044,7 +3044,28 @@ async function runAutomationsGroupsConnectorsFlow({
     (await groupRow.getAttribute("aria-pressed")) === "true",
     (await groupRow.innerText()).replace(/\s+/gu, " ").slice(0, 180),
   );
+  const emptyRoomText = await groupsPanel.innerText();
+  const emptyRoomMessagePanels = await groupsPanel.getByTestId("bot-group-messages").count();
+  check(
+    checks,
+    `${prefix}new group shows an empty room with no threads yet`,
+    emptyRoomText.includes("No threads yet.") && emptyRoomMessagePanels === 0,
+    `${emptyRoomText.replace(/\s+/gu, " ").slice(0, 180)} messagePanels=${emptyRoomMessagePanels}`,
+  );
+  await groupsPanel.getByTestId("bot-group-members").locator("summary").click();
+  const memberRows = await groupsPanel
+    .locator('li[data-testid^="bot-group-member-"]')
+    .allInnerTexts();
+  check(
+    checks,
+    `${prefix}room member list shows readable Bot names instead of raw bot IDs`,
+    memberRows.length === 2 &&
+      memberRows.some((text) => text.includes(botName)) &&
+      memberRows.some((text) => text.includes(secondBotName)),
+    memberRows.map((text) => text.replace(/\s+/gu, " ").slice(0, 120)).join(" | "),
+  );
   await captureState(page, artifactsDir, "workspace-10-group-created", shots, checks);
+  await captureState(page, artifactsDir, "workspace-10b-group-members", shots, checks);
 
   const groupThreadTitle = `Room ${runSuffix}`;
   await fillInputWithReadback({
@@ -3080,11 +3101,48 @@ async function runAutomationsGroupsConnectorsFlow({
     .getByRole("button", { name: groupThreadTitle, exact: true })
     .waitFor({ state: "visible", timeout: 30_000 });
   await page.getByTestId("bot-group-messages").waitFor({ state: "visible", timeout: 30_000 });
+  const emptyTopicText = await groupsPanel.getByTestId("bot-group-messages").innerText();
+  const botMentionChip = groupsPanel.getByRole("button", {
+    name: `@${botName}`,
+    exact: true,
+  });
+  const secondMentionChip = groupsPanel.getByRole("button", {
+    name: `@${secondBotName}`,
+    exact: true,
+  });
+  await botMentionChip.waitFor({ state: "visible", timeout: 15_000 });
+  const mentionChipLabels = await groupsPanel
+    .locator('[data-testid="bot-group-chat-panel"] button[title^="@"]')
+    .allInnerTexts();
+  check(
+    checks,
+    `${prefix}empty room topic shows its empty state and readable mention chips for both members`,
+    emptyTopicText.includes("No messages yet.") &&
+      (await botMentionChip.isVisible()) &&
+      (await secondMentionChip.isVisible()) &&
+      mentionChipLabels.includes(`@${botName}`) &&
+      mentionChipLabels.includes(`@${secondBotName}`),
+    JSON.stringify({
+      empty: emptyTopicText.replace(/\s+/gu, " ").slice(0, 120),
+      chips: mentionChipLabels,
+    }),
+  );
   await captureState(page, artifactsDir, "workspace-11-group-thread", shots, checks);
 
-  const groupMessage = `Hello room ${runSuffix}`;
+  const groupMessageInput = groupsPanel.getByPlaceholder(
+    "Message text (use @ to mention a member)",
+  );
+  await botMentionChip.click();
+  const mentionDraft = await groupMessageInput.inputValue();
+  check(
+    checks,
+    `${prefix}mention chip inserts the authoritative bot mention key into the room draft`,
+    mentionDraft === `@${botId} `,
+    JSON.stringify(mentionDraft),
+  );
+  const groupMessage = `${mentionDraft.trim()} Hello room ${runSuffix}`;
   await fillInputWithReadback({
-    locator: groupsPanel.getByPlaceholder("Message text (use @ to mention a member)"),
+    locator: groupMessageInput,
     value: groupMessage,
     label: `${prefix}group message`,
     checks,
@@ -3120,6 +3178,8 @@ async function runAutomationsGroupsConnectorsFlow({
     )
     .catch(() => {});
   const messagePanelText = await groupsPanel.innerText();
+  const messageTargets =
+    messageRow === null ? [] : JSON.parse(String(messageRow.targets_json ?? "[]"));
   check(
     checks,
     `${prefix}group message persisted as an owner room message and rendered`,
@@ -3134,6 +3194,12 @@ async function runAutomationsGroupsConnectorsFlow({
       panelHasMessage: messagePanelText.includes(groupMessage),
       panelTail: messagePanelText.replace(/\s+/gu, " ").slice(-160),
     }),
+  );
+  check(
+    checks,
+    `${prefix}targeted room message mentions only the selected Bot`,
+    Array.isArray(messageTargets) && messageTargets.length === 1 && messageTargets[0] === botId,
+    JSON.stringify({ targets: messageTargets, expectedBotId: botId }),
   );
   await captureState(page, artifactsDir, "workspace-12-group-message", shots, checks);
 
