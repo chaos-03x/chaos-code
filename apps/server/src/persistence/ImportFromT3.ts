@@ -334,8 +334,8 @@ const backupSignatureOf = async (sourceDatabasePath: string): Promise<string> =>
   return parts.join("|");
 };
 
-// A same-filesystem clone plus checkpoint keeps the backup to one file without rewriting the
-// database pages. Filesystems without reflinks, or a source changing mid-copy, use VACUUM INTO.
+// A clone plus checkpoint keeps the backup to one file without rewriting the database pages.
+// Filesystems without reflinks use a byte copy, and a source changing mid-copy uses VACUUM INTO.
 const cloneAndCheckpointDatabaseBackup = async (
   sourceDatabasePath: string,
   destinationPath: string,
@@ -349,11 +349,7 @@ const cloneAndCheckpointDatabaseBackup = async (
     for (const suffix of ["", "-wal", "-shm"] as const) {
       const sourcePath = `${sourceDatabasePath}${suffix}`;
       if (await pathExists(sourcePath)) {
-        try {
-          await cloneFileSameFilesystem(sourcePath, `${clonedDatabasePath}${suffix}`);
-        } catch {
-          return false;
-        }
+        await copySnapshotFile(sourcePath, `${clonedDatabasePath}${suffix}`);
       } else {
         await NodeFSP.rm(`${clonedDatabasePath}${suffix}`, { force: true });
       }
@@ -420,7 +416,7 @@ const vacuumSourceDatabase = async (sourceDir: string, destinationPath: string):
 };
 
 // Node's COPYFILE_FICLONE silently falls back to a full copy on macOS; /bin/cp -c fails instead
-// of copying so callers can decide between a consistent SQLite snapshot and a regular copy.
+// so an unsupported filesystem falls back to an explicit byte copy.
 const cloneFileSameFilesystem = async (source: string, destination: string): Promise<void> => {
   if (NodeOS.type() === "Darwin") {
     await new Promise<void>((resolve, reject) => {
@@ -439,9 +435,16 @@ const cloneFileSameFilesystem = async (source: string, destination: string): Pro
   await NodeFSP.copyFile(source, destination, NodeFS.constants.COPYFILE_FICLONE_FORCE);
 };
 
-// Clone the database and WAL sidecars into a private directory when the filesystem supports
-// copy-on-write clones; a live writer keeps changing the WAL, so fall back to SQLite's online
-// read-only snapshot instead of failing when the signatures never settle.
+const copySnapshotFile = async (source: string, destination: string): Promise<void> => {
+  try {
+    await cloneFileSameFilesystem(source, destination);
+  } catch {
+    await NodeFSP.copyFile(source, destination);
+  }
+};
+
+// Snapshot files are cloned when the filesystem supports copy-on-write, then byte-copied, and
+// only a live writer whose signatures never settle uses SQLite's online read-only snapshot.
 const copySourceDatabaseSnapshot = async (
   sourceDir: string,
   workDirectory?: string,
@@ -450,7 +453,7 @@ const copySourceDatabaseSnapshot = async (
   await NodeFSP.mkdir(root, { recursive: true });
   const directory = await NodeFSP.mkdtemp(NodePath.join(root, ".chaos-code-t3-source-"));
   try {
-    let cloned = false;
+    let copied = false;
     for (let attempt = 0; attempt < FICLONE_MAX_ATTEMPTS; attempt += 1) {
       const before = await signatureOf(sourceDir);
       let copyFailed = false;
@@ -459,7 +462,7 @@ const copySourceDatabaseSnapshot = async (
           const sourcePath = NodePath.join(sourceDir, name);
           const destinationPath = NodePath.join(directory, name);
           if (await pathExists(sourcePath)) {
-            await cloneFileSameFilesystem(sourcePath, destinationPath);
+            await copySnapshotFile(sourcePath, destinationPath);
           } else {
             await NodeFSP.rm(destinationPath, { force: true });
           }
@@ -470,14 +473,22 @@ const copySourceDatabaseSnapshot = async (
       if (copyFailed) break;
       const after = await signatureOf(sourceDir);
       if (before === after) {
-        cloned = true;
+        copied = true;
         break;
       }
       if (attempt < FICLONE_MAX_ATTEMPTS - 1) await delay(FICLONE_RETRY_DELAY_MS);
     }
-    if (!cloned) {
+    if (!copied) {
       await removeSnapshotFiles(directory);
-      await vacuumSourceDatabase(sourceDir, NodePath.join(directory, DATABASE_FILE_NAME));
+      const databasePath = NodePath.join(sourceDir, DATABASE_FILE_NAME);
+      try {
+        await vacuumSourceDatabase(sourceDir, NodePath.join(directory, DATABASE_FILE_NAME));
+      } catch (error) {
+        throw new T3ImportUnsupportedMigrationError({
+          databasePath,
+          reason: `The T3 Code database at ${databasePath} could not be read to confirm this build supports it${error instanceof Error && error.message.length > 0 ? `: ${error.message}` : ""}.`,
+        });
+      }
     }
     return { directory, databasePath: NodePath.join(directory, DATABASE_FILE_NAME) };
   } catch (error) {
