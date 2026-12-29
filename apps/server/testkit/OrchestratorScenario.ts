@@ -345,6 +345,42 @@ export function runOrchestratorV2Scenario(
           return yield* waitForPendingRuntimeRequest(threadId, attemptsRemaining - 1, deadlineAt);
         });
 
+      const waitForUserInputQuestionIds = (
+        threadId: ThreadId,
+        requestId: OrchestrationV2RuntimeRequest["id"],
+        attemptsRemaining = SCENARIO_WAIT_ATTEMPTS,
+        deadlineAt = scenarioWaitDeadline(),
+      ): Effect.Effect<
+        ReadonlySet<string>,
+        Orchestrator.OrchestratorV2Error | OrchestratorV2ScenarioStepError,
+        never
+      > =>
+        Effect.gen(function* () {
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          const item = projection.turnItems.find(
+            (
+              candidate,
+            ): candidate is Extract<OrchestrationV2TurnItem, { type: "user_input_request" }> =>
+              candidate.type === "user_input_request" && candidate.requestId === requestId,
+          );
+          if (item !== undefined) {
+            return new Set(item.questions.map((question) => question.id));
+          }
+          if (scenarioWaitExhausted(attemptsRemaining, deadlineAt)) {
+            return yield* new OrchestratorV2ScenarioStepError({
+              scenario: scenario.name,
+              step: `respond_to_next_runtime_request:${threadId}:no_user_input_request_item:${requestId}`,
+            });
+          }
+          yield* yieldToRuntime;
+          return yield* waitForUserInputQuestionIds(
+            threadId,
+            requestId,
+            attemptsRemaining - 1,
+            deadlineAt,
+          );
+        });
+
       const waitForThreadIdle = (
         threadId: ThreadId,
         attemptsRemaining = SCENARIO_WAIT_ATTEMPTS,
@@ -734,16 +770,14 @@ export function runOrchestratorV2Scenario(
             break;
           case "respond_to_next_runtime_request": {
             const request = yield* waitForPendingRuntimeRequest(step.threadId);
-            // Fixture inputs are shared across providers, so they carry every provider's question ids.
-            const questionIds = new Set(
-              (yield* orchestrator.getThreadProjection(step.threadId)).turnItems.flatMap((item) =>
-                item.type === "user_input_request" && item.requestId === request.id
-                  ? item.questions.map((question) => question.id)
-                  : [],
-              ),
-            );
+            // Adapters emit the runtime request before its question item; wait for the item so
+            // shared provider answers filter against the actual question ids.
+            const questionIds =
+              step.answers === undefined
+                ? undefined
+                : yield* waitForUserInputQuestionIds(step.threadId, request.id);
             const answers =
-              step.answers === undefined || questionIds.size === 0
+              step.answers === undefined || questionIds === undefined
                 ? step.answers
                 : Object.fromEntries(
                     Object.entries(step.answers).filter(([questionId]) =>
