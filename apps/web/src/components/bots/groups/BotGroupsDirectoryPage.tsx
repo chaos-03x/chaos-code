@@ -401,9 +401,9 @@ function NewGroupChatForm(props: {
                 {referenceMembers.map((reference) => (
                   <li
                     key={`${reference.botId}:${reference.machineId ?? "local"}`}
-                    className="flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs"
+                    className="flex min-w-0 max-w-full items-center gap-1 rounded-md border border-border px-2 py-1 text-xs"
                   >
-                    <span className="font-mono text-2xs">
+                    <span className="min-w-0 break-all font-mono text-2xs">
                       {reference.handle ?? reference.botId}
                       {reference.machineId === undefined ? "" : ` @ ${reference.machineId}`}
                     </span>
@@ -547,9 +547,15 @@ export function BotGroupsDirectoryPage(props: {
             {gt`Rooms and topics across your environments`}
           </span>
         </div>
-        <Button size="sm" data-testid="bot-groups-new" onClick={openCreate}>
+        <Button
+          size="sm"
+          aria-label={gt`New group chat`}
+          title={gt`New group chat`}
+          data-testid="bot-groups-new"
+          onClick={openCreate}
+        >
           <PlusIcon aria-hidden />
-          {gt`New group chat`}
+          <span className="max-sm:hidden">{gt`New group chat`}</span>
         </Button>
       </WorkspacePageHeader>
       <ScrollArea className="min-h-0 flex-1" hideScrollbars={false}>
@@ -578,12 +584,6 @@ export function BotGroupsDirectoryPage(props: {
               <p className="max-w-sm text-muted-foreground text-xs">
                 {gt`Create a group chat with a few Bots, then start a topic to get going.`}
               </p>
-              {showCreate ? null : (
-                <Button size="sm" variant="outline" onClick={openCreate}>
-                  <PlusIcon aria-hidden />
-                  {gt`New group chat`}
-                </Button>
-              )}
             </div>
           ) : null}
           {directory.machines.length === 0 ? (
@@ -633,75 +633,79 @@ export function BotGroupsDirectoryPage(props: {
                 ) : null}
                 {rooms.length === 0 ? null : (
                   <ul className="flex flex-col gap-1.5">
-                    {rooms.map(({ group }) => (
-                      <li key={`${environmentKey}:${group.id}`}>
-                        <button
-                          type="button"
-                          data-testid={`bot-group-room-${group.id}`}
-                          aria-label={gt`Open group chat ${{ name: group.name }}`}
-                          onClick={() =>
-                            props.onOpenRoom({
-                              environmentId: environmentKey,
-                              groupId: group.id,
-                            })
-                          }
-                          className="flex min-h-14 w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl border border-border bg-card px-3 py-2.5 text-left outline-none transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                        >
-                          <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-muted/60 text-muted-foreground">
-                            <UsersIcon aria-hidden className="size-4" />
-                          </span>
-                          {group.members !== undefined && group.members.length > 0 ? (
-                            <span className="flex shrink-0 items-center">
-                              {group.members.slice(0, 3).map((member, index) => {
-                                const bot = directory.accessibleBots.find(
-                                  (candidate) =>
-                                    candidate.botId === member.botId &&
-                                    (member.machineId === "local" ||
-                                    member.machineId === environmentKey
-                                      ? candidate.environmentId === environmentKey
-                                      : candidate.environmentId === member.machineId),
-                                );
-                                return (
-                                  <span
-                                    key={`${member.botId}:${member.machineId}`}
-                                    className={
-                                      index === 0
-                                        ? "flex size-7 items-center justify-center rounded-full border-2 border-card bg-muted"
-                                        : "-ml-2 flex size-7 items-center justify-center rounded-full border-2 border-card bg-muted"
-                                    }
-                                  >
-                                    <BotMascot
-                                      botId={String(member.botId)}
-                                      name={bot?.name ?? member.handle}
-                                      mascot={bot?.mascot ?? null}
-                                      status={bot?.status ?? "active"}
-                                      size={24}
-                                    />
-                                  </span>
-                                );
-                              })}
+                    {rooms.map(({ group }) => {
+                      const members = group.members?.slice(0, 3) ?? [];
+                      return (
+                        <li key={`${environmentKey}:${group.id}`}>
+                          <button
+                            type="button"
+                            data-testid={`bot-group-room-${group.id}`}
+                            aria-label={gt`Open group chat ${{ name: group.name }}`}
+                            onClick={() =>
+                              props.onOpenRoom({
+                                environmentId: environmentKey,
+                                groupId: group.id,
+                              })
+                            }
+                            className="flex min-h-14 w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl border border-border bg-card px-3 py-2.5 text-left outline-none transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                          >
+                            {members.length > 0 ? (
+                              <span className="flex shrink-0 items-center">
+                                {members.map((member, index) => {
+                                  const bot = directory.accessibleBots.find(
+                                    (candidate) =>
+                                      candidate.botId === member.botId &&
+                                      (member.machineId === "local" ||
+                                      member.machineId === environmentKey
+                                        ? candidate.environmentId === environmentKey
+                                        : candidate.environmentId === member.machineId),
+                                  );
+                                  return (
+                                    <span
+                                      key={`${member.botId}:${member.machineId}`}
+                                      className={
+                                        index === 0
+                                          ? "flex size-7 items-center justify-center rounded-full border-2 border-card bg-muted"
+                                          : "-ml-2 flex size-7 items-center justify-center rounded-full border-2 border-card bg-muted"
+                                      }
+                                    >
+                                      <BotMascot
+                                        botId={String(member.botId)}
+                                        name={bot?.name ?? member.handle}
+                                        mascot={bot?.mascot ?? null}
+                                        status={bot?.status ?? "active"}
+                                        size={24}
+                                      />
+                                    </span>
+                                  );
+                                })}
+                              </span>
+                            ) : (
+                              <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-muted/60 text-muted-foreground">
+                                <UsersIcon aria-hidden className="size-4" />
+                              </span>
+                            )}
+                            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                              <span
+                                className="truncate font-medium text-foreground text-sm"
+                                dir="auto"
+                              >
+                                {group.name}
+                              </span>
+                              <span className="truncate text-muted-foreground text-xs">
+                                {replyModeLabel(gt, group, directory.accessibleBots)}
+                                {" · "}
+                                {gt`${{ count: String(group.members?.length ?? group.memberBotIds?.length ?? 0) }} members`}
+                              </span>
                             </span>
-                          ) : null}
-                          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                            <span
-                              className="truncate font-medium text-foreground text-sm"
-                              dir="auto"
-                            >
-                              {group.name}
-                            </span>
-                            <span className="truncate text-muted-foreground text-xs">
-                              {replyModeLabel(gt, group, directory.accessibleBots)}
-                              {" · "}
-                              {gt`${{ count: String(group.members?.length ?? group.memberBotIds?.length ?? 0) }} members`}
-                            </span>
-                          </span>
-                          <ChevronRightIcon
-                            aria-hidden
-                            className="size-4 shrink-0 text-muted-foreground/60"
-                          />
-                        </button>
-                      </li>
-                    ))}
+                            <ChevronRightIcon
+                              aria-hidden
+                              className="size-4 shrink-0 text-muted-foreground/60"
+                            />
+                          </button>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </section>

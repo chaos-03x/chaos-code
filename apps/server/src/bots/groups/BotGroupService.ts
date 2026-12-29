@@ -16,6 +16,11 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import {
+  BOT_GROUP_MENTION_END,
+  BOT_GROUP_MENTION_GLUED_END,
+  BOT_GROUP_MENTION_SKIPPED_PREFIX,
+  BOT_GROUP_MENTION_START,
+  BOT_GROUP_REPLY_MENTION_END,
   botGroupMemberIdentity,
   resolveBotGroupMemberLabels,
 } from "@t3tools/shared/botGroupMentions";
@@ -62,12 +67,7 @@ export interface BotGroupNamedMember {
   readonly name: string;
 }
 
-const MENTION_START = /(^|[^\p{L}\p{N}_.@])@/gu;
-const MENTION_END = /^(?:$|[\s,:;!?)]|\.(?:\s|$))/u;
 const LEADING_GAP = /^[\s,:!?\uFF0C\u3001\uFF1A\uFF01\uFF1F]*$/u;
-const GLUED_END =
-  /^[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}\uFF0C\u3001\u3002\uFF1A\uFF1B\uFF01\uFF1F\uFF09]/u;
-const REPLY_MENTION_END = /^(?![\p{L}\p{N}_])/u;
 const QUOTED_ROOM_HISTORY = /<quoted_room_history>[\s\S]*?(?:<\/quoted_room_history>|(?![\s\S]))/gu;
 const QUOTED_STRINGS = /\u201c[^\u201d]*\u201d|"[^"\n]*"/gu;
 // Code, block quotes and quoted prose are data, never addresses; blanked to keep offsets.
@@ -97,15 +97,18 @@ export function botGroupMentions(
   text: string,
   members: readonly BotGroupNamedMember[],
   everyone: readonly string[],
-  nameEnd = MENTION_END,
+  nameEnd = BOT_GROUP_MENTION_END,
 ): BotGroupMention[] {
   const mentions: BotGroupMention[] = [];
   let leadingEnd: number | null = 0;
-  for (const found of text.matchAll(MENTION_START)) {
+  for (const found of text.matchAll(BOT_GROUP_MENTION_START)) {
     const prefix = found[1] ?? "";
     const start = found.index + prefix.length;
     const previousEnd = mentions.at(-1)?.end ?? -1;
-    if (start < previousEnd || (/[/=#]/u.test(prefix) && found.index > previousEnd)) {
+    if (
+      start < previousEnd ||
+      (BOT_GROUP_MENTION_SKIPPED_PREFIX.test(prefix) && found.index > previousEnd)
+    ) {
       continue;
     }
     const rest = text.slice(start);
@@ -125,7 +128,7 @@ export function botGroupMentions(
       if (nameEnd.test(after) && length >= strongLength) {
         strong = putCandidate(strong, bot.id, length > strongLength);
         strongLength = length;
-      } else if (length >= longestSpelled && GLUED_END.test(after)) {
+      } else if (length >= longestSpelled && BOT_GROUP_MENTION_GLUED_END.test(after)) {
         glued = putCandidate(glued, bot.id, length > gluedLength);
         gluedLength = length;
       }
@@ -135,7 +138,8 @@ export function botGroupMentions(
     const broadcast =
       /^@everyone/iu.test(rest) &&
       (nameEnd.test(rest.slice(EVERYONE.length)) ||
-        (EVERYONE.length - 1 >= longestSpelled && GLUED_END.test(rest.slice(EVERYONE.length))));
+        (EVERYONE.length - 1 >= longestSpelled &&
+          BOT_GROUP_MENTION_GLUED_END.test(rest.slice(EVERYONE.length))));
     const clash = broadcast && longest === EVERYONE.length - 1;
     const mention: BotGroupMention =
       broadcast && best === undefined
@@ -170,7 +174,7 @@ export function botGroupReplyMentions(
   const unquoted = prose.replace(QUOTED_ROOM_HISTORY, blank);
   const masked = unquoted.replace(QUOTED_FILE_REFERENCES, blank).replace(UNADDRESSED_REPLY, blank);
   const named = new Map<string, number>();
-  for (const mention of botGroupMentions(masked, members, [], REPLY_MENTION_END)) {
+  for (const mention of botGroupMentions(masked, members, [], BOT_GROUP_REPLY_MENTION_END)) {
     const [id] = mention.ids;
     if (mention.match === "member" && id !== undefined && id !== speakerId && !named.has(id)) {
       named.set(id, mention.start);

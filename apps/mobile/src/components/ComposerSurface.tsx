@@ -49,8 +49,9 @@ const EXPANDED_EDITOR_BOTTOM = 52;
 export function useCompactComposerEditor(
   text: ScaledTextRole,
   hasContent: boolean,
-  animate: boolean,
+  focused: boolean,
 ) {
+  const shouldAnimate = Platform.OS === "ios" && focused;
   const [contentSize, setContentSize] = useState({ width: 0, height: 0 });
   const [compactWidth, setCompactWidth] = useState(0);
   const contentHeight = contentSize.height;
@@ -85,7 +86,7 @@ export function useCompactComposerEditor(
       if (next === expansionTarget.get()) return;
       expansionTarget.set(next);
       expansion.set(
-        animate
+        shouldAnimate
           ? withTiming(next, {
               duration: COMPOSER_TRANSITION_DURATION_MS,
               reduceMotion: ReduceMotion.System,
@@ -93,7 +94,7 @@ export function useCompactComposerEditor(
           : next,
       );
     },
-    [target, animate],
+    [target, shouldAnimate],
   );
   const editorStyle = useAnimatedStyle(() => {
     const compactInsets = compactEditorInsets({
@@ -129,7 +130,7 @@ export function useCompactComposerEditor(
     // The expanded toolbar takes the row the text is leaving; reveal it once the text has lifted.
     // An entering animation hides it from its first frame, which a shared-value opacity cannot.
     toolbarControlsEntering:
-      animate && isExpanded
+      shouldAnimate && isExpanded
         ? FadeIn.delay(COMPOSER_TRANSITION_DURATION_MS / 2)
             .duration(COMPOSER_TRANSITION_DURATION_MS / 2)
             .reduceMotion(ReduceMotion.System)

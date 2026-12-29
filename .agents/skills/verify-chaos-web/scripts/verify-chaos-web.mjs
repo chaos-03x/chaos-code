@@ -998,6 +998,161 @@ async function assertNoHorizontalOverflow(page, checks, label) {
   return ok;
 }
 
+async function measureGroupRoomLayout(page) {
+  return page.evaluate(() => {
+    const rect = (element) => {
+      if (element === null) return null;
+      const box = element.getBoundingClientRect();
+      return {
+        top: box.top,
+        bottom: box.bottom,
+        left: box.left,
+        right: box.right,
+        width: box.width,
+        height: box.height,
+      };
+    };
+    const room = document.querySelector('[data-testid="bot-group-room-page"]');
+    const header = room?.querySelector("header") ?? null;
+    const messages = document.querySelector('[data-testid="bot-group-messages"]');
+    const viewport = messages?.closest('[data-slot="scroll-area-viewport"]') ?? null;
+    const composer = document.querySelector('[data-testid="bot-group-composer"]');
+    const input = document.querySelector('[data-testid="bot-group-message-input"]');
+    const articles = messages ? [...messages.querySelectorAll("article")] : [];
+    const picker = document.querySelector('[data-testid="bot-group-mention-picker"]');
+    return {
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      document: {
+        width: document.documentElement.scrollWidth,
+        height: document.documentElement.scrollHeight,
+      },
+      bodyWidth: document.body ? document.body.scrollWidth : 0,
+      header: rect(header),
+      transcript: rect(viewport),
+      messages: rect(messages),
+      firstMessage: rect(articles[0] ?? null),
+      lastMessage: rect(articles.at(-1) ?? null),
+      composer: rect(composer),
+      picker: rect(picker),
+      pickerVisible: picker !== null,
+      pickerOptionCount: picker ? picker.querySelectorAll('[role="option"]').length : 0,
+      inputPlaceholder: input instanceof HTMLTextAreaElement ? input.placeholder : null,
+      inputValue: input instanceof HTMLTextAreaElement ? input.value : null,
+      inputSelectionStart: input instanceof HTMLTextAreaElement ? input.selectionStart : null,
+      composerText: composer?.innerText ?? "",
+      sendAction:
+        composer
+          ?.querySelector('[data-composer-action="send"]')
+          ?.getAttribute("data-composer-action") ?? null,
+      stopAction:
+        composer
+          ?.querySelector('[data-composer-action="stop"]')
+          ?.getAttribute("data-composer-action") ?? null,
+      standaloneMentionButtons: composer
+        ? composer.querySelectorAll('button[title^="@"]').length
+        : 0,
+      mentionOptionButtons: composer
+        ? composer.querySelectorAll('button[aria-label^="Mention "]').length
+        : 0,
+      stopVisible: document.querySelector('[data-testid="bot-group-stop"]') !== null,
+      topicsCount: document.querySelectorAll('[data-testid="bot-group-topics"]').length,
+      topicSubtitle:
+        document.querySelector('[data-testid="bot-group-room-topic"]')?.textContent ?? "",
+      scrollTop: viewport instanceof HTMLElement ? viewport.scrollTop : 0,
+      scrollHeight: viewport instanceof HTMLElement ? viewport.scrollHeight : 0,
+      clientHeight: viewport instanceof HTMLElement ? viewport.clientHeight : 0,
+      transcriptOverflowX:
+        viewport instanceof HTMLElement ? viewport.scrollWidth > viewport.clientWidth + 1 : false,
+    };
+  });
+}
+
+function checkGroupRoomLayout(
+  checks,
+  label,
+  layout,
+  { singleTopic = false, shortHistory = true } = {},
+) {
+  const boundsOk =
+    layout.header !== null &&
+    layout.transcript !== null &&
+    layout.composer !== null &&
+    layout.transcript.top >= layout.header.bottom - 1 &&
+    layout.transcript.bottom <= layout.composer.top + 1 &&
+    layout.composer.bottom <= layout.viewport.height + 1 &&
+    layout.transcript.bottom <= layout.viewport.height + 1 &&
+    layout.transcript.height >= layout.viewport.height * 0.55;
+  const firstNearTop =
+    !shortHistory ||
+    (layout.firstMessage !== null &&
+      layout.firstMessage.top >= layout.transcript.top - 1 &&
+      layout.firstMessage.top - layout.header.bottom <= 72);
+  check(
+    checks,
+    `${label}: transcript fills the room below the header with the first short message near the top`,
+    boundsOk && firstNearTop,
+    JSON.stringify({
+      boundsOk,
+      firstNearTop,
+      viewport: layout.viewport,
+      header: layout.header,
+      transcript: layout.transcript,
+      firstMessage: layout.firstMessage,
+      firstMessageOffset:
+        layout.firstMessage !== null && layout.header !== null
+          ? layout.firstMessage.top - layout.header.bottom
+          : null,
+      composer: layout.composer,
+    }),
+  );
+  const composerCompact =
+    layout.composer !== null &&
+    layout.composer.height <= 84 &&
+    layout.composer.left >= -1 &&
+    layout.composer.right <= layout.viewport.width + 1 &&
+    layout.inputPlaceholder === "Message the group chat" &&
+    layout.sendAction === "send" &&
+    layout.stopAction === null &&
+    layout.standaloneMentionButtons === 0 &&
+    layout.mentionOptionButtons === 0 &&
+    !layout.pickerVisible &&
+    !layout.stopVisible &&
+    !layout.composerText.includes("@ selects who answers") &&
+    !layout.composerText.includes("All members can answer") &&
+    layout.document.width <= layout.viewport.width + 1 &&
+    layout.bodyWidth <= layout.viewport.width + 1 &&
+    !layout.transcriptOverflowX;
+  check(
+    checks,
+    `${label}: compact one-row composer has no permanent chips, @ buttons, instructions, or idle Stop`,
+    composerCompact,
+    JSON.stringify({
+      composer: layout.composer,
+      placeholder: layout.inputPlaceholder,
+      sendAction: layout.sendAction,
+      stopAction: layout.stopAction,
+      standaloneMentionButtons: layout.standaloneMentionButtons,
+      mentionOptionButtons: layout.mentionOptionButtons,
+      pickerVisible: layout.pickerVisible,
+      stopVisible: layout.stopVisible,
+      composerText: layout.composerText.replace(/\s+/gu, " ").slice(0, 120),
+      documentWidth: layout.document.width,
+      bodyWidth: layout.bodyWidth,
+      transcriptOverflowX: layout.transcriptOverflowX,
+    }),
+  );
+  if (singleTopic) {
+    check(
+      checks,
+      `${label}: single-topic room keeps the topic title once in the header and hides the repeated topic row`,
+      layout.topicsCount === 0 &&
+        layout.topicSubtitle.includes("General") &&
+        layout.topicSubtitle.split("General").length - 1 === 1,
+      JSON.stringify({ topicsCount: layout.topicsCount, topicSubtitle: layout.topicSubtitle }),
+    );
+  }
+}
+
 async function assertNoDeveloperJargon(page, checks, label) {
   const text = await page.locator("body").innerText();
   const jargon = ["From bots.now.get", "Operation → action", "waiting_chat"];
@@ -3148,41 +3303,80 @@ async function runAutomationsGroupsConnectorsFlow({
     .waitFor({ state: "visible", timeout: 30_000 });
   await page.getByTestId("bot-group-messages").waitFor({ state: "visible", timeout: 30_000 });
   const emptyTopicText = await roomPage.getByTestId("bot-group-messages").innerText();
-  const botMentionChip = roomPage.getByRole("button", {
-    name: `Mention ${botName}`,
-    exact: true,
-  });
-  const secondMentionChip = roomPage.getByRole("button", {
-    name: `Mention ${secondBotName}`,
-    exact: true,
-  });
-  await botMentionChip.waitFor({ state: "visible", timeout: 15_000 });
-  const mentionChipLabels = await roomPage
-    .locator('[data-testid="bot-group-composer"] button[title^="@"]')
-    .allInnerTexts();
+  const emptyComposer = roomPage.getByTestId("bot-group-composer");
+  const emptyInput = roomPage.getByTestId("bot-group-message-input");
+  const emptyComposerText = (await emptyComposer.innerText()).replace(/\s+/gu, " ");
+  const mentionChipCount = await emptyComposer.locator('button[title^="@"]').count();
+  const pickerCountInitially = await roomPage.getByTestId("bot-group-mention-picker").count();
   check(
     checks,
-    `${prefix}empty room topic shows its empty state and readable mention chips for both members`,
+    `${prefix}empty room topic shows its empty state and opens member suggestions only after typing @`,
     emptyTopicText.includes("No messages yet.") &&
-      (await botMentionChip.isVisible()) &&
-      (await secondMentionChip.isVisible()) &&
-      mentionChipLabels.includes(`@${botName}`) &&
-      mentionChipLabels.includes(`@${secondBotName}`),
+      mentionChipCount === 0 &&
+      pickerCountInitially === 0 &&
+      !emptyComposerText.includes("@ selects who answers") &&
+      !emptyComposerText.includes("All members can answer") &&
+      (await emptyInput.getAttribute("placeholder")) === "Message the group chat" &&
+      (await emptyInput.getAttribute("aria-expanded")) === "false",
     JSON.stringify({
       empty: emptyTopicText.replace(/\s+/gu, " ").slice(0, 120),
-      chips: mentionChipLabels,
+      mentionChipCount,
+      pickerCountInitially,
+      composer: emptyComposerText.slice(0, 120),
     }),
   );
   await captureState(page, artifactsDir, "workspace-11-group-thread", shots, checks);
 
   const groupMessageInput = roomPage.getByTestId("bot-group-message-input");
-  await botMentionChip.click();
+  const mentionQueryPrefix = botName.split(/\s+/u)[0] ?? botName;
+  await fillInputWithReadback({
+    locator: groupMessageInput,
+    value: "@",
+    label: `${prefix}@ mention trigger`,
+    checks,
+  });
+  const mentionPicker = roomPage.getByTestId("bot-group-mention-picker");
+  await mentionPicker.waitFor({ state: "visible", timeout: 15_000 });
+  await page.keyboard.type(mentionQueryPrefix);
+  await page
+    .waitForFunction(
+      (expectedName) => {
+        const options = [
+          ...document.querySelectorAll('[data-testid="bot-group-mention-picker"] [role="option"]'),
+        ];
+        return (
+          options.length === 1 &&
+          (options[0]?.textContent ?? "").toLowerCase().includes(expectedName.toLowerCase())
+        );
+      },
+      botName,
+      { timeout: 5_000 },
+    )
+    .catch(() => {});
+  const mentionOptionTexts = (await mentionPicker.getByRole("option").allInnerTexts()).map((text) =>
+    text.replace(/\s+/gu, " ").trim(),
+  );
+  await page.keyboard.press("Enter");
+  await page
+    .waitForFunction(
+      (expected) =>
+        document.querySelector('[data-testid="bot-group-message-input"]')?.value === expected,
+      `@${botName} `,
+      { timeout: 5_000 },
+    )
+    .catch(() => {});
   const mentionDraft = await groupMessageInput.inputValue();
   check(
     checks,
-    `${prefix}mention chip inserts the readable Bot handle mention into the room draft`,
-    mentionDraft === `@${botName} `,
-    JSON.stringify({ draft: mentionDraft, expected: `@${botName} ` }),
+    `${prefix}typing @ filters to a member and keyboard selection inserts the readable Bot handle mention`,
+    mentionOptionTexts.length === 1 &&
+      mentionOptionTexts[0].includes(botName) &&
+      mentionDraft === `@${botName} `,
+    JSON.stringify({
+      draft: mentionDraft,
+      expected: `@${botName} `,
+      options: mentionOptionTexts,
+    }),
   );
   const groupMessage = `${mentionDraft.trim()} Hello room ${runSuffix}`;
   await fillInputWithReadback({
@@ -5342,6 +5536,35 @@ async function runBotsRc8Flow({
     page.url(),
   );
   await capture("rc8-group-04-directory-desktop");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await directory.waitFor({ state: "visible", timeout: 30_000 });
+  const narrowDirectoryOverflow = await page.evaluate(() => ({
+    viewport: window.innerWidth,
+    document: document.documentElement.scrollWidth,
+    body: document.body ? document.body.scrollWidth : 0,
+  }));
+  const newGroupChatButtons = await directory
+    .getByRole("button", { name: "New group chat", exact: true })
+    .count();
+  const narrowNewGroupBox = await directory.getByTestId("bot-groups-new").boundingBox();
+  check(
+    checks,
+    `${prefix}group: narrow directory stays within 390px and keeps a single New group chat action`,
+    narrowDirectoryOverflow.viewport === 390 &&
+      narrowDirectoryOverflow.document <= 391 &&
+      narrowDirectoryOverflow.body <= 391 &&
+      newGroupChatButtons === 1 &&
+      narrowNewGroupBox !== null &&
+      narrowNewGroupBox.x >= -1 &&
+      narrowNewGroupBox.x + narrowNewGroupBox.width <= 391,
+    JSON.stringify({
+      overflow: narrowDirectoryOverflow,
+      newGroupChatButtons,
+      newGroupChatBox: narrowNewGroupBox,
+    }),
+  );
+  await capture("rc8-group-04a-directory-narrow");
+  await page.setViewportSize({ width: 1440, height: 900 });
 
   await directory.getByTestId("bot-groups-new").click();
   const groupForm = page.getByTestId("bot-group-new-room-form");
@@ -5426,6 +5649,8 @@ async function runBotsRc8Flow({
   await roomPage.waitFor({ state: "visible", timeout: 60_000 });
   await roomPage.getByTestId("bot-group-messages").waitFor({ state: "visible", timeout: 30_000 });
   const roomUrl = new URL(page.url());
+  const roomTopicSubtitle = await roomPage.getByTestId("bot-group-room-topic").innerText();
+  const singleTopicRowCount = await roomPage.getByTestId("bot-group-topics").count();
   check(
     checks,
     `${prefix}group: room route identifies the environment, group and General topic`,
@@ -5434,35 +5659,291 @@ async function runBotsRc8Flow({
       roomUrl.searchParams.get("groupId") === groupId &&
       roomUrl.searchParams.get("topicId") === generalTopic.thread_id &&
       (await roomPage.getByTestId("bot-group-room-name").innerText()).includes(groupName) &&
-      (await roomPage
-        .getByTestId("bot-group-topics")
-        .getByRole("button", { name: "General", exact: true })
-        .getAttribute("aria-pressed")) === "true",
-    roomUrl.pathname + roomUrl.search,
+      roomTopicSubtitle.includes("General") &&
+      roomTopicSubtitle.split("General").length - 1 === 1 &&
+      singleTopicRowCount === 0,
+    JSON.stringify({
+      url: roomUrl.pathname + roomUrl.search,
+      topicSubtitle: roomTopicSubtitle,
+      singleTopicRowCount,
+    }),
   );
+  const initialGroupLayout = await measureGroupRoomLayout(page);
+  checkGroupRoomLayout(checks, `${prefix}group: desktop room`, initialGroupLayout, {
+    singleTopic: true,
+    shortHistory: false,
+  });
   await capture("rc8-group-06-general-topic-room");
 
-  const mentionChip = roomPage.getByRole("button", {
-    name: `Mention ${botName}`,
-    exact: true,
-  });
-  await mentionChip.waitFor({ state: "visible", timeout: 15_000 });
-  await mentionChip.click();
   const messageInput = roomPage.getByTestId("bot-group-message-input");
-  const mentionDraft = await messageInput.inputValue();
-  const groupMessage = `${mentionDraft.trim()} rc8 shared transcript marker ${runSuffix}`;
+  const beforeMentionLayout = await measureGroupRoomLayout(page);
+  const mentionPicker = roomPage.getByTestId("bot-group-mention-picker");
   check(
     checks,
-    `${prefix}group: mention chip inserts the readable known-Bot handle mention into the room draft`,
-    mentionDraft === `@${botName} `,
-    JSON.stringify({ draft: mentionDraft, expected: `@${botName} ` }),
+    `${prefix}group: @ mention picker stays hidden and no standalone @ buttons or permanent chips render before typing`,
+    !beforeMentionLayout.pickerVisible &&
+      beforeMentionLayout.standaloneMentionButtons === 0 &&
+      beforeMentionLayout.mentionOptionButtons === 0 &&
+      beforeMentionLayout.inputPlaceholder === "Message the group chat" &&
+      !beforeMentionLayout.composerText.includes("@ selects who answers") &&
+      !beforeMentionLayout.composerText.includes("All members can answer"),
+    JSON.stringify({
+      pickerVisible: beforeMentionLayout.pickerVisible,
+      standaloneMentionButtons: beforeMentionLayout.standaloneMentionButtons,
+      mentionOptionButtons: beforeMentionLayout.mentionOptionButtons,
+      placeholder: beforeMentionLayout.inputPlaceholder,
+      composerText: beforeMentionLayout.composerText.replace(/\s+/gu, " ").slice(0, 120),
+    }),
+  );
+  const mentionPrefix = `rc8 shared transcript marker ${runSuffix}`;
+  const mentionSuffix = "after the mention";
+  const mentionDraftWithGap = `${mentionPrefix}  ${mentionSuffix}`;
+  const mentionCaret = mentionPrefix.length + 1;
+  await fillInputWithReadback({
+    locator: messageInput,
+    value: mentionDraftWithGap,
+    label: `${prefix}group: draft with caret gap`,
+    checks,
+  });
+  await messageInput.evaluate((element, caret) => {
+    element.focus();
+    element.setSelectionRange(caret, caret);
+  }, mentionCaret);
+  await page.keyboard.type("@");
+  await mentionPicker.waitFor({ state: "visible", timeout: 10_000 });
+  const pickerOpenLayout = await measureGroupRoomLayout(page);
+  check(
+    checks,
+    `${prefix}group: typing @ opens the contextual member picker on demand with both active members`,
+    pickerOpenLayout.pickerVisible &&
+      pickerOpenLayout.pickerOptionCount === 2 &&
+      pickerOpenLayout.picker !== null &&
+      pickerOpenLayout.picker.left >= -1 &&
+      pickerOpenLayout.picker.right <= pickerOpenLayout.viewport.width + 1 &&
+      pickerOpenLayout.picker.top >= -1 &&
+      pickerOpenLayout.picker.bottom <= pickerOpenLayout.viewport.height + 1 &&
+      pickerOpenLayout.document.width <= pickerOpenLayout.viewport.width + 1 &&
+      pickerOpenLayout.bodyWidth <= pickerOpenLayout.viewport.width + 1,
+    JSON.stringify({
+      pickerVisible: pickerOpenLayout.pickerVisible,
+      pickerOptionCount: pickerOpenLayout.pickerOptionCount,
+      picker: pickerOpenLayout.picker,
+      viewport: pickerOpenLayout.viewport,
+    }),
+  );
+  const mentionQuery = botName.slice(0, 5);
+  await page.keyboard.type(mentionQuery);
+  await page
+    .waitForFunction(
+      (expectedName) => {
+        const options = [
+          ...document.querySelectorAll('[data-testid="bot-group-mention-picker"] [role="option"]'),
+        ];
+        return (
+          options.length === 1 &&
+          (options[0]?.textContent ?? "").toLowerCase().includes(expectedName.toLowerCase())
+        );
+      },
+      botName,
+      { timeout: 5_000 },
+    )
+    .catch(() => {});
+  const filteredLayout = await measureGroupRoomLayout(page);
+  const filteredOptionTexts = (await mentionPicker.getByRole("option").allInnerTexts()).map(
+    (text) => text.replace(/\s+/gu, " ").trim(),
+  );
+  check(
+    checks,
+    `${prefix}group: text typed after @ filters the picker to the matching member`,
+    filteredLayout.pickerOptionCount === 1 &&
+      filteredOptionTexts.some((text) => text.toLowerCase().includes(botName.toLowerCase())) &&
+      !filteredOptionTexts.some((text) => text.toLowerCase().includes(secondBotName.toLowerCase())),
+    JSON.stringify({ query: mentionQuery, options: filteredOptionTexts }),
+  );
+  await capture("rc8-group-06a-mention-picker");
+  await page.keyboard.press("Escape");
+  await mentionPicker.waitFor({ state: "hidden", timeout: 5_000 }).catch(() => {});
+  const escapedLayout = await measureGroupRoomLayout(page);
+  const expectedEscapedDraft = `${mentionPrefix} @${mentionQuery} ${mentionSuffix}`;
+  check(
+    checks,
+    `${prefix}group: Escape dismisses the member picker without altering the surrounding draft`,
+    !escapedLayout.pickerVisible &&
+      escapedLayout.inputValue === expectedEscapedDraft &&
+      (await messageInput.getAttribute("aria-expanded")) === "false",
+    JSON.stringify({
+      pickerVisible: escapedLayout.pickerVisible,
+      draft: escapedLayout.inputValue,
+      expected: expectedEscapedDraft,
+    }),
   );
   await fillInputWithReadback({
     locator: messageInput,
-    value: groupMessage,
-    label: `${prefix}group: @known Bot message`,
+    value: mentionDraftWithGap,
+    label: `${prefix}group: reset mention draft`,
     checks,
   });
+  await messageInput.evaluate((element, caret) => {
+    element.focus();
+    element.setSelectionRange(caret, caret);
+  }, mentionCaret);
+  await page.keyboard.type(`@${mentionQuery}`);
+  await page
+    .waitForFunction(
+      (expectedName) => {
+        const options = [
+          ...document.querySelectorAll('[data-testid="bot-group-mention-picker"] [role="option"]'),
+        ];
+        return (
+          options.length === 1 &&
+          (options[0]?.textContent ?? "").toLowerCase().includes(expectedName.toLowerCase())
+        );
+      },
+      botName,
+      { timeout: 5_000 },
+    )
+    .catch(() => {});
+  await page.keyboard.press("Enter");
+  const expectedMentionDraft = `${mentionPrefix} @${botName} ${mentionSuffix}`;
+  await page
+    .waitForFunction(
+      (expected) =>
+        document.querySelector('[data-testid="bot-group-message-input"]')?.value === expected,
+      expectedMentionDraft,
+      { timeout: 5_000 },
+    )
+    .catch(() => {});
+  const mentionDraft = await messageInput.inputValue();
+  const selectedLayout = await measureGroupRoomLayout(page);
+  const expectedMentionCaret = expectedMentionDraft.length - mentionSuffix.length;
+  check(
+    checks,
+    `${prefix}group: keyboard selection inserts the routable member at the typed token, preserves surrounding draft, and restores the caret`,
+    mentionDraft === expectedMentionDraft &&
+      !selectedLayout.pickerVisible &&
+      selectedLayout.inputSelectionStart === expectedMentionCaret,
+    JSON.stringify({
+      draft: mentionDraft,
+      expected: expectedMentionDraft,
+      selectionStart: selectedLayout.inputSelectionStart,
+      expectedCaret: expectedMentionCaret,
+      pickerVisible: selectedLayout.pickerVisible,
+    }),
+  );
+  await fillInputWithReadback({
+    locator: messageInput,
+    value: "",
+    label: `${prefix}group: clear draft before punctuation checks`,
+    checks,
+  });
+  const punctuationPrefix = `Ping @${mentionQuery}`;
+  const punctuationLayouts = [];
+  for (const suffix of ["(ops)", '"quoted"']) {
+    const draftWithPunctuation = `${punctuationPrefix}${suffix}`;
+    await fillInputWithReadback({
+      locator: messageInput,
+      value: draftWithPunctuation,
+      label: `${prefix}group: punctuation draft ${suffix}`,
+      checks,
+    });
+    await messageInput.evaluate((element, caret) => {
+      element.focus();
+      element.setSelectionRange(caret, caret);
+      element.dispatchEvent(new KeyboardEvent("keyup", { key: "End", bubbles: true }));
+    }, punctuationPrefix.length);
+    await mentionPicker.waitFor({ state: "visible", timeout: 10_000 });
+    await page.keyboard.press("Enter");
+    const expectedPunctuationDraft = `Ping @${botName} ${suffix}`;
+    await page
+      .waitForFunction(
+        (expected) =>
+          document.querySelector('[data-testid="bot-group-message-input"]')?.value === expected,
+        expectedPunctuationDraft,
+        { timeout: 5_000 },
+      )
+      .catch(() => {});
+    const punctuationDraftValue = await messageInput.inputValue();
+    const punctuationLayout = await measureGroupRoomLayout(page);
+    const expectedPunctuationCaret = expectedPunctuationDraft.length - suffix.length;
+    punctuationLayouts.push({
+      suffix,
+      draft: punctuationDraftValue,
+      expected: expectedPunctuationDraft,
+      selectionStart: punctuationLayout.inputSelectionStart,
+      expectedCaret: expectedPunctuationCaret,
+      pickerVisible: punctuationLayout.pickerVisible,
+    });
+  }
+  check(
+    checks,
+    `${prefix}group: mid-draft mention insertion separates punctuation suffixes, preserves them, and keeps the caret before them`,
+    punctuationLayouts.every(
+      (entry) =>
+        entry.draft === entry.expected &&
+        !entry.pickerVisible &&
+        entry.selectionStart === entry.expectedCaret,
+    ),
+    JSON.stringify(punctuationLayouts),
+  );
+
+  await fillInputWithReadback({
+    locator: messageInput,
+    value: "@",
+    label: `${prefix}group: mention trigger for prose draft`,
+    checks,
+  });
+  await mentionPicker.waitFor({ state: "visible", timeout: 10_000 });
+  await page.keyboard.type(mentionQuery);
+  await page
+    .waitForFunction(
+      (expectedName) => {
+        const options = [
+          ...document.querySelectorAll('[data-testid="bot-group-mention-picker"] [role="option"]'),
+        ];
+        return (
+          options.length === 1 &&
+          (options[0]?.textContent ?? "").toLowerCase().includes(expectedName.toLowerCase())
+        );
+      },
+      botName,
+      { timeout: 5_000 },
+    )
+    .catch(() => {});
+  await page.keyboard.press("Enter");
+  const selectedMentionDraft = `@${botName} `;
+  await page
+    .waitForFunction(
+      (expected) =>
+        document.querySelector('[data-testid="bot-group-message-input"]')?.value === expected,
+      selectedMentionDraft,
+      { timeout: 5_000 },
+    )
+    .catch(() => {});
+  await page.keyboard.type(botId);
+  const proseDraft = `@${botName} ${botId}`;
+  await page
+    .waitForFunction(
+      (expected) =>
+        document.querySelector('[data-testid="bot-group-message-input"]')?.value === expected,
+      proseDraft,
+      { timeout: 5_000 },
+    )
+    .catch(() => {});
+  const proseLayout = await measureGroupRoomLayout(page);
+  check(
+    checks,
+    `${prefix}group: prose typed after a selected mention keeps the picker closed`,
+    proseLayout.inputValue === proseDraft &&
+      !proseLayout.pickerVisible &&
+      (await messageInput.getAttribute("aria-expanded")) === "false",
+    JSON.stringify({
+      draft: proseLayout.inputValue,
+      expected: proseDraft,
+      pickerVisible: proseLayout.pickerVisible,
+    }),
+  );
+  await page.keyboard.type(` Hello room ${runSuffix}`);
+  const groupMessage = (await messageInput.inputValue()).trim();
   await roomPage.getByTestId("bot-group-send").click();
   const userMessageWait = await waitForValue(
     () =>
@@ -5568,7 +6049,107 @@ async function runBotsRc8Flow({
     secondBotReply === null,
     JSON.stringify(secondBotReply),
   );
+  const desktopShortLayout = await measureGroupRoomLayout(page);
+  checkGroupRoomLayout(checks, `${prefix}group: desktop short transcript`, desktopShortLayout, {
+    singleTopic: true,
+  });
   await capture("rc8-group-08-bot-reply");
+
+  const markdownMessage = `**rc8 markdown** \`inline\` [Chaos docs](mailto:room@example.com)\n\n\`\`\`ts\nconst rc8 = "${runSuffix}";\n\`\`\`\n\n![room resource](./room-resource.png)`;
+  await fillInputWithReadback({
+    locator: messageInput,
+    value: markdownMessage,
+    label: `${prefix}group: markdown message`,
+    checks,
+  });
+  await roomPage.getByTestId("bot-group-send").click();
+  const markdownMessageWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT message_id, group_id, thread_id, sequence, sender_kind, sender_bot_id,
+                  text, scope, targets_json, turn_generation
+             FROM bot_group_messages
+            WHERE group_id = ? AND thread_id = ? AND text = ?
+            ORDER BY sequence DESC LIMIT 1`,
+          groupId,
+          generalTopic.thread_id,
+          markdownMessage,
+        ),
+      ),
+    (row) => row !== null,
+    30_000,
+  );
+  await page
+    .waitForFunction(
+      () => {
+        const panel = document.querySelector('[data-testid="bot-group-messages"]');
+        return (
+          panel !== null &&
+          [...panel.querySelectorAll("article")].some((article) =>
+            article.innerText.includes("rc8 markdown"),
+          )
+        );
+      },
+      undefined,
+      { timeout: 30_000 },
+    )
+    .catch(() => {});
+  const markdownRender = await page.evaluate((suffix) => {
+    const panel = document.querySelector('[data-testid="bot-group-messages"]');
+    if (panel === null) return null;
+    const article = [...panel.querySelectorAll("article")].find((entry) =>
+      entry.innerText.includes("rc8 markdown"),
+    );
+    if (article === undefined) return null;
+    const link = article.querySelector("a");
+    const codes = [...article.querySelectorAll("code")];
+    const pre = article.querySelector("pre");
+    const strong = article.querySelector("strong");
+    return {
+      hasStrong: strong?.textContent === "rc8 markdown",
+      hasInlineCode: codes.some((code) => code.textContent?.trim() === "inline"),
+      hasCodeBlock: pre?.textContent?.includes(`const rc8 = "${suffix}";`) === true,
+      linkHref: link?.getAttribute("href") ?? null,
+      linkTarget: link?.getAttribute("target") ?? null,
+      linkRel: link?.getAttribute("rel") ?? null,
+      resourceFallback: article.innerText.includes("Image unavailable"),
+      rawMarkdownLeaked:
+        article.innerText.includes("**rc8 markdown**") ||
+        article.innerText.includes("[Chaos docs]("),
+      text: article.innerText.replace(/\s+/gu, " ").slice(0, 240),
+    };
+  }, runSuffix);
+  const markdownTargets =
+    markdownMessageWait.value === null
+      ? []
+      : JSON.parse(String(markdownMessageWait.value.targets_json ?? "[]"));
+  check(
+    checks,
+    `${prefix}group: room messages render through the shared ChatMarkdown renderer with room-scoped links and resources`,
+    !markdownMessageWait.timedOut &&
+      markdownMessageWait.value !== null &&
+      markdownMessageWait.value.sender_kind === "user" &&
+      markdownMessageWait.value.scope === "group_room" &&
+      Array.isArray(markdownTargets) &&
+      markdownTargets.length === 0 &&
+      markdownRender !== null &&
+      markdownRender.hasStrong &&
+      markdownRender.hasInlineCode &&
+      markdownRender.hasCodeBlock &&
+      markdownRender.linkHref === "mailto:room@example.com" &&
+      markdownRender.linkTarget === "_blank" &&
+      markdownRender.linkRel === "noopener noreferrer" &&
+      markdownRender.resourceFallback &&
+      !markdownRender.rawMarkdownLeaked,
+    JSON.stringify({
+      row: markdownMessageWait.value,
+      targets: markdownTargets,
+      rendered: markdownRender,
+    }),
+  );
+  await capture("rc8-group-08a-markdown-message");
 
   const backing = await queryBots(home, (db) => {
     const mapping = queryOne(
@@ -5851,8 +6432,363 @@ async function runBotsRc8Flow({
       transcript: narrowTranscript.replace(/\s+/gu, " ").slice(0, 160),
     }),
   );
+  const narrowShortLayout = await measureGroupRoomLayout(page);
+  checkGroupRoomLayout(checks, `${prefix}group: narrow short transcript`, narrowShortLayout, {
+    singleTopic: true,
+  });
   await capture("rc8-group-12-narrow-room");
+
+  const narrowInput = roomPage.getByTestId("bot-group-message-input");
+  const narrowMentionPicker = roomPage.getByTestId("bot-group-mention-picker");
+  await fillInputWithReadback({
+    locator: narrowInput,
+    value: "@",
+    label: `${prefix}group: narrow @ trigger`,
+    checks,
+  });
+  await narrowMentionPicker.waitFor({ state: "visible", timeout: 10_000 });
+  const narrowPickerLayout = await measureGroupRoomLayout(page);
+  check(
+    checks,
+    `${prefix}group: narrow 390x844 @ picker opens above the compact composer within the viewport`,
+    narrowPickerLayout.pickerVisible &&
+      narrowPickerLayout.pickerOptionCount === 2 &&
+      narrowPickerLayout.picker !== null &&
+      narrowPickerLayout.picker.left >= -1 &&
+      narrowPickerLayout.picker.right <= narrowPickerLayout.viewport.width + 1 &&
+      narrowPickerLayout.picker.top >= -1 &&
+      narrowPickerLayout.picker.bottom <= narrowPickerLayout.viewport.height + 1 &&
+      narrowPickerLayout.document.width <= 391 &&
+      narrowPickerLayout.bodyWidth <= 391,
+    JSON.stringify({
+      pickerVisible: narrowPickerLayout.pickerVisible,
+      pickerOptionCount: narrowPickerLayout.pickerOptionCount,
+      picker: narrowPickerLayout.picker,
+      viewport: narrowPickerLayout.viewport,
+      documentWidth: narrowPickerLayout.document.width,
+      bodyWidth: narrowPickerLayout.bodyWidth,
+    }),
+  );
+  await capture("rc8-group-13-narrow-mention-picker");
+  await page.keyboard.press("Escape");
+  await narrowMentionPicker.waitFor({ state: "hidden", timeout: 5_000 }).catch(() => {});
+  await fillInputWithReadback({
+    locator: narrowInput,
+    value: "",
+    label: `${prefix}group: clear narrow draft`,
+    checks,
+  });
+
+  await fillInputWithReadback({
+    locator: narrowInput,
+    value: "@",
+    label: `${prefix}group: narrow mention trigger for restoration draft`,
+    checks,
+  });
+  await narrowMentionPicker.waitFor({ state: "visible", timeout: 10_000 });
+  await page.keyboard.type(mentionQuery);
+  await page
+    .waitForFunction(
+      (expectedName) => {
+        const options = [
+          ...document.querySelectorAll('[data-testid="bot-group-mention-picker"] [role="option"]'),
+        ];
+        return (
+          options.length === 1 &&
+          (options[0]?.textContent ?? "").toLowerCase().includes(expectedName.toLowerCase())
+        );
+      },
+      botName,
+      { timeout: 5_000 },
+    )
+    .catch(() => {});
+  await page.keyboard.press("Enter");
+  await page
+    .waitForFunction(
+      (expected) =>
+        document.querySelector('[data-testid="bot-group-message-input"]')?.value === expected,
+      `@${botName} `,
+      { timeout: 5_000 },
+    )
+    .catch(() => {});
+  await page.keyboard.type(botId);
+  const restoredMentionDraft = `@${botName} ${botId}`;
+  await page
+    .waitForFunction(
+      (expected) =>
+        document.querySelector('[data-testid="bot-group-message-input"]')?.value === expected,
+      restoredMentionDraft,
+      { timeout: 5_000 },
+    )
+    .catch(() => {});
+  await roomPage.getByTestId("bot-group-manage-room").click();
+  const restoreManageSheet = page.getByTestId("bot-group-manage-sheet");
+  await restoreManageSheet.waitFor({ state: "visible", timeout: 15_000 });
+  const restoreTopicTitle = `Restore ${runSuffix}`;
+  await fillInputWithReadback({
+    locator: restoreManageSheet.getByTestId("bot-group-new-topic-title"),
+    value: restoreTopicTitle,
+    label: `${prefix}group: restoration topic title`,
+    checks,
+  });
+  await restoreManageSheet.getByTestId("bot-group-create-topic").click();
+  const restoreTopicWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT group_id, thread_id, title FROM bot_group_threads
+            WHERE group_id = ? AND title = ? LIMIT 1`,
+          groupId,
+          restoreTopicTitle,
+        ),
+      ),
+    (row) => row !== null,
+    30_000,
+  );
+  const restoreTopic = restoreTopicWait.value;
+  check(
+    checks,
+    `${prefix}group: second topic created for draft restoration`,
+    !restoreTopicWait.timedOut && restoreTopic !== null,
+    JSON.stringify(restoreTopic),
+  );
+  if (restoreTopic === null) throw new Error(`Restore topic ${restoreTopicTitle} was not created.`);
+  await page.waitForFunction(
+    ({ expectedGroupId, expectedTopicId }) => {
+      const current = new URL(location.href);
+      return (
+        current.pathname === "/bot-group" &&
+        current.searchParams.get("groupId") === expectedGroupId &&
+        current.searchParams.get("topicId") === expectedTopicId
+      );
+    },
+    { expectedGroupId: groupId, expectedTopicId: restoreTopic.thread_id },
+    { timeout: 30_000 },
+  );
+  await roomPage.getByTestId("bot-group-messages").waitFor({ state: "visible", timeout: 30_000 });
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="bot-group-message-input"]')?.value === "",
+    undefined,
+    { timeout: 5_000 },
+  );
+  const restoreTopicLayout = await measureGroupRoomLayout(page);
+  await roomPage
+    .getByTestId("bot-group-topics")
+    .getByRole("button", { name: "General", exact: true })
+    .click();
+  await page.waitForFunction(
+    ({ expectedGroupId, expectedTopicId }) => {
+      const current = new URL(location.href);
+      return (
+        current.pathname === "/bot-group" &&
+        current.searchParams.get("groupId") === expectedGroupId &&
+        current.searchParams.get("topicId") === expectedTopicId
+      );
+    },
+    { expectedGroupId: groupId, expectedTopicId: generalTopic.thread_id },
+    { timeout: 30_000 },
+  );
+  await roomPage.getByTestId("bot-group-messages").waitFor({ state: "visible", timeout: 30_000 });
+  await page
+    .waitForFunction(
+      (expected) =>
+        document.querySelector('[data-testid="bot-group-message-input"]')?.value === expected,
+      restoredMentionDraft,
+      { timeout: 5_000 },
+    )
+    .catch(() => {});
+  const restoredRoomInput = roomPage.getByTestId("bot-group-message-input");
+  await restoredRoomInput.evaluate((element) => {
+    element.focus();
+    element.setSelectionRange(element.value.length, element.value.length);
+    element.dispatchEvent(new KeyboardEvent("keyup", { key: "End", bubbles: true }));
+  });
+  const restoredTopicLayoutBeforeFreshMention = await measureGroupRoomLayout(page);
+  await page.keyboard.type(" @");
+  await narrowMentionPicker.waitFor({ state: "visible", timeout: 5_000 });
+  const freshMentionOptions = await narrowMentionPicker.getByRole("option").allInnerTexts();
+  check(
+    checks,
+    `${prefix}group: topic switch restores committed mention draft without reopening picker and a fresh @ opens suggestions`,
+    restoreTopicLayout.inputValue === "" &&
+      restoredTopicLayoutBeforeFreshMention.inputValue === restoredMentionDraft &&
+      !restoredTopicLayoutBeforeFreshMention.pickerVisible &&
+      freshMentionOptions.length === 2,
+    JSON.stringify({
+      newTopicDraft: restoreTopicLayout.inputValue,
+      restoredDraft: restoredTopicLayoutBeforeFreshMention.inputValue,
+      restoredPickerVisible: restoredTopicLayoutBeforeFreshMention.pickerVisible,
+      freshMentionOptions: freshMentionOptions.map((text) => text.replace(/\s+/gu, " ").trim()),
+    }),
+  );
+  await capture("rc8-group-13a-topic-restored-mention");
+  await page.keyboard.press("Escape");
+  await narrowMentionPicker.waitFor({ state: "hidden", timeout: 5_000 }).catch(() => {});
+  await fillInputWithReadback({
+    locator: roomPage.getByTestId("bot-group-message-input"),
+    value: "",
+    label: `${prefix}group: clear restored draft before long message`,
+    checks,
+  });
+
+  const longMessageLines = Array.from(
+    { length: 80 },
+    (_, index) => `rc8 long transcript line ${index + 1} ${runSuffix}`,
+  );
+  longMessageLines.splice(40, 0, `rc8 long token ${"x".repeat(180)} ${runSuffix}`);
+  const longMessage = longMessageLines.join("\n");
+  await fillInputWithReadback({
+    locator: narrowInput,
+    value: longMessage,
+    label: `${prefix}group: long transcript message`,
+    checks,
+  });
+  await roomPage.getByTestId("bot-group-send").click();
+  const longMessageWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          `SELECT message_id, group_id, thread_id, sequence, sender_kind, sender_bot_id,
+                  text, scope, targets_json, turn_generation
+             FROM bot_group_messages
+            WHERE group_id = ? AND thread_id = ? AND text = ?
+            ORDER BY sequence DESC LIMIT 1`,
+          groupId,
+          generalTopic.thread_id,
+          longMessage,
+        ),
+      ),
+    (row) => row !== null,
+    30_000,
+  );
+  await page
+    .waitForFunction(
+      (expected) => {
+        const panel = document.querySelector('[data-testid="bot-group-messages"]');
+        return panel !== null && panel.innerText.includes(expected);
+      },
+      `rc8 long transcript line 80 ${runSuffix}`,
+      { timeout: 30_000 },
+    )
+    .catch(() => {});
+  const narrowLongLayout = await measureGroupRoomLayout(page);
+  check(
+    checks,
+    `${prefix}group: narrow long transcript overflows vertically inside the room while the composer stays pinned`,
+    !longMessageWait.timedOut &&
+      narrowLongLayout.scrollHeight > narrowLongLayout.clientHeight + 120 &&
+      narrowLongLayout.composer !== null &&
+      narrowLongLayout.transcript !== null &&
+      narrowLongLayout.composer.bottom <= narrowLongLayout.viewport.height + 1 &&
+      narrowLongLayout.transcript.bottom <= narrowLongLayout.composer.top + 1 &&
+      narrowLongLayout.transcript.height >= narrowLongLayout.viewport.height * 0.55 &&
+      narrowLongLayout.document.width <= 391 &&
+      narrowLongLayout.bodyWidth <= 391 &&
+      !narrowLongLayout.transcriptOverflowX,
+    JSON.stringify({
+      persisted: longMessageWait.value?.message_id ?? null,
+      scrollHeight: narrowLongLayout.scrollHeight,
+      clientHeight: narrowLongLayout.clientHeight,
+      scrollTop: narrowLongLayout.scrollTop,
+      composer: narrowLongLayout.composer,
+      transcript: narrowLongLayout.transcript,
+      documentWidth: narrowLongLayout.document.width,
+      bodyWidth: narrowLongLayout.bodyWidth,
+      transcriptOverflowX: narrowLongLayout.transcriptOverflowX,
+    }),
+  );
+  await page.evaluate(() => {
+    const panel = document.querySelector('[data-testid="bot-group-messages"]');
+    const viewport = panel?.closest('[data-slot="scroll-area-viewport"]');
+    if (viewport instanceof HTMLElement) viewport.scrollTop = viewport.scrollHeight;
+  });
+  const narrowLongScrolled = await measureGroupRoomLayout(page);
+  const narrowLongLastVisible =
+    narrowLongScrolled.lastMessage !== null &&
+    narrowLongScrolled.transcript !== null &&
+    narrowLongScrolled.lastMessage.bottom <= narrowLongScrolled.transcript.bottom + 1 &&
+    narrowLongScrolled.lastMessage.bottom >= narrowLongScrolled.transcript.top;
+  check(
+    checks,
+    `${prefix}group: narrow long transcript scrolls to its last lines without moving the composer`,
+    narrowLongScrolled.scrollTop > 0 &&
+      narrowLongScrolled.scrollHeight > narrowLongScrolled.clientHeight &&
+      narrowLongLastVisible &&
+      narrowLongScrolled.composer !== null &&
+      narrowLongScrolled.composer.bottom <= narrowLongScrolled.viewport.height + 1 &&
+      narrowLongScrolled.document.width <= 391 &&
+      narrowLongScrolled.bodyWidth <= 391 &&
+      !narrowLongScrolled.transcriptOverflowX,
+    JSON.stringify({
+      scrollTop: narrowLongScrolled.scrollTop,
+      scrollHeight: narrowLongScrolled.scrollHeight,
+      clientHeight: narrowLongScrolled.clientHeight,
+      lastMessage: narrowLongScrolled.lastMessage,
+      transcript: narrowLongScrolled.transcript,
+      composer: narrowLongScrolled.composer,
+      lastVisible: narrowLongLastVisible,
+    }),
+  );
+  await capture("rc8-group-14-narrow-long-transcript-scrolled");
+
   await page.setViewportSize({ width: 1440, height: 900 });
+  await roomPage.waitFor({ state: "visible", timeout: 30_000 });
+  await roomPage.getByTestId("bot-group-messages").waitFor({ state: "visible", timeout: 30_000 });
+  const desktopLongBottom = await measureGroupRoomLayout(page);
+  check(
+    checks,
+    `${prefix}group: desktop long transcript keeps its own scroll area and pinned compact composer at 1440x900`,
+    desktopLongBottom.scrollHeight > desktopLongBottom.clientHeight + 120 &&
+      desktopLongBottom.composer !== null &&
+      desktopLongBottom.transcript !== null &&
+      desktopLongBottom.transcript.bottom <= desktopLongBottom.composer.top + 1 &&
+      desktopLongBottom.composer.bottom <= desktopLongBottom.viewport.height + 1 &&
+      desktopLongBottom.document.width <= 1441 &&
+      desktopLongBottom.bodyWidth <= 1441 &&
+      !desktopLongBottom.transcriptOverflowX &&
+      desktopLongBottom.composer.height <= 84 &&
+      desktopLongBottom.standaloneMentionButtons === 0 &&
+      !desktopLongBottom.pickerVisible &&
+      !desktopLongBottom.stopVisible,
+    JSON.stringify({
+      scrollTop: desktopLongBottom.scrollTop,
+      scrollHeight: desktopLongBottom.scrollHeight,
+      clientHeight: desktopLongBottom.clientHeight,
+      transcript: desktopLongBottom.transcript,
+      composer: desktopLongBottom.composer,
+      documentWidth: desktopLongBottom.document.width,
+      bodyWidth: desktopLongBottom.bodyWidth,
+      transcriptOverflowX: desktopLongBottom.transcriptOverflowX,
+    }),
+  );
+  await capture("rc8-group-15-desktop-long-transcript-scrolled");
+  await page.evaluate(() => {
+    const panel = document.querySelector('[data-testid="bot-group-messages"]');
+    const viewport = panel?.closest('[data-slot="scroll-area-viewport"]');
+    if (viewport instanceof HTMLElement) viewport.scrollTop = 0;
+  });
+  const desktopLongTop = await measureGroupRoomLayout(page);
+  check(
+    checks,
+    `${prefix}group: desktop long transcript scrolls back so the first short message stays just below the header`,
+    desktopLongTop.scrollTop === 0 &&
+      desktopLongTop.firstMessage !== null &&
+      desktopLongTop.transcript !== null &&
+      desktopLongTop.header !== null &&
+      desktopLongTop.firstMessage.top >= desktopLongTop.transcript.top - 1 &&
+      desktopLongTop.firstMessage.top - desktopLongTop.header.bottom <= 72 &&
+      desktopLongTop.composer !== null &&
+      desktopLongTop.composer.bottom <= desktopLongTop.viewport.height + 1,
+    JSON.stringify({
+      scrollTop: desktopLongTop.scrollTop,
+      header: desktopLongTop.header,
+      transcript: desktopLongTop.transcript,
+      firstMessage: desktopLongTop.firstMessage,
+      composer: desktopLongTop.composer,
+    }),
+  );
 
   const groupScenario = {
     ...scenarioSummary(groupStart, "rc8-group-"),
@@ -5862,8 +6798,17 @@ async function runBotsRc8Flow({
       generalTopic,
       userMessage,
       botReply,
+      markdownMessage: { row: markdownMessageWait.value, rendered: markdownRender },
       backing: { ...backing, threadId: backingThreadId, persisted: backingPersisted },
       roomUrl: sameRoomUrl,
+      longTranscript: {
+        messageId: longMessageWait.value?.message_id ?? null,
+        textLength: longMessage.length,
+        narrowScrollHeight: narrowLongScrolled.scrollHeight,
+        narrowClientHeight: narrowLongScrolled.clientHeight,
+        desktopScrollHeight: desktopLongBottom.scrollHeight,
+        desktopClientHeight: desktopLongBottom.clientHeight,
+      },
     },
   };
 

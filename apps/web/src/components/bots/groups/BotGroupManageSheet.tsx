@@ -145,7 +145,7 @@ export function BotGroupManageSheet(props: {
           </SheetDescription>
         </SheetHeader>
         <ScrollArea className="min-h-0 flex-1">
-          <div className="flex flex-col gap-5 px-6 pb-6">
+          <div className="flex flex-col gap-5 px-4 pb-6 sm:px-6">
             <section className="flex flex-col gap-2" data-testid="bot-group-members">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="font-medium text-xs">
@@ -260,9 +260,10 @@ export function BotGroupManageSheet(props: {
                       type="button"
                       size="xs-pill"
                       variant={thread.id === workspace.activeThreadId ? "default" : "outline"}
+                      className="max-w-full"
                       onClick={() => props.onSelectTopic(thread.id)}
                     >
-                      {thread.title}
+                      <span className="block truncate">{thread.title}</span>
                     </Button>
                   ))}
                 </div>

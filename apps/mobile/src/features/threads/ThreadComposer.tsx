@@ -30,7 +30,7 @@ import {
 import { isForkComposerCommand } from "@t3tools/shared/composerTrigger";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { StackActions, useFocusEffect, useNavigation } from "@react-navigation/native";
-import { msg, T, useGT, useMessages } from "gt-react-native";
+import { T, useGT, useMessages } from "gt-react-native";
 import type { ComponentProps, ReactNode } from "react";
 import {
   use,
@@ -109,6 +109,7 @@ import {
   useCompactComposerEditor,
 } from "../../components/ComposerSurface";
 import { fileRoutePathSegments } from "../files/filePath";
+import { FOLLOW_UP_ACTION_LABEL, SendActionButton } from "../../components/ComposerSendButton";
 import { ComposerActionButton, ComposerInlineControl } from "../../components/ComposerToolbar";
 import { formatTokens } from "@t3tools/shared/usageFormat";
 import { ComposerModelControl } from "../../components/ComposerModelControl";
@@ -126,7 +127,6 @@ import {
 } from "../../lib/modelOptions";
 import { useComposerTextRole } from "../settings/appearance/useScaledTextRole";
 import type { RemoteClientConnectionState } from "../../lib/connection";
-import { Menu } from "../../components/ui/Menu";
 import {
   composerRunsDraftLocally,
   FORK_UNAVAILABLE,
@@ -134,10 +134,7 @@ import {
   type ForkLatest,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import type { FollowUpBehavior } from "../../lib/followUpBehavior";
-import {
-  resolveComposerSendPresentation,
-  type ComposerSendPresentation,
-} from "./composerSendPresentation";
+import { resolveComposerSendPresentation } from "./composerSendPresentation";
 import { useSubmitAfterNativeImages } from "./useSubmitAfterNativeImages";
 import { ComposerCommandPopover } from "./ComposerCommandPopover";
 import { ComposerPopoverAnchor } from "./ComposerPopoverAnchor";
@@ -241,63 +238,6 @@ const COMPOSER_ATTACHMENT_ENTERING =
   Platform.OS === "android"
     ? FadeIn.duration(160)
     : FadeIn.delay(COMPOSER_TRANSITION_DURATION_MS).duration(160).reduceMotion(ReduceMotion.System);
-
-const FOLLOW_UP_ACTION_LABEL = {
-  queue: msg({ context: "verb, send after the current turn" })`Queue`,
-  steer: msg("Steer now"),
-  restart: msg("Restart turn"),
-} as const;
-
-const FOLLOW_UP_ACTION_SUBTITLE = {
-  queue: msg("Run after the current turn"),
-  steer: msg("Interrupt what the agent is doing"),
-  restart: msg("Start the turn over with this message"),
-} as const;
-
-function SendActionButton(props: {
-  readonly size?: "regular" | "large";
-  readonly accessibilityLabel: string;
-  readonly presentation: ComposerSendPresentation;
-  readonly disabled: boolean;
-  readonly onSend: (followUp?: ActiveTurnComposerAction) => void;
-}) {
-  const { presentation } = props;
-  const gt = useGT();
-  const m = useMessages();
-  const button = (
-    <ComposerActionButton
-      accessibilityLabel={props.accessibilityLabel}
-      size={props.size}
-      icon={presentation.icon}
-      variant="primary"
-      disabled={props.disabled}
-      onPress={() => props.onSend()}
-    />
-  );
-  if (!presentation.offersFollowUpChoice || presentation.action === null || props.disabled) {
-    return button;
-  }
-  const actions = [presentation.action, presentation.alternate].filter(
-    (action): action is ActiveTurnComposerAction => action !== null,
-  );
-  return (
-    <Menu
-      accessibilityLabel={gt`Choose how to send this message`}
-      shouldOpenOnLongPress
-      actions={actions.map((action) => ({
-        id: action,
-        title: m(FOLLOW_UP_ACTION_LABEL[action]),
-        subtitle: m(FOLLOW_UP_ACTION_SUBTITLE[action]),
-        state: action === presentation.action ? ("on" as const) : ("off" as const),
-      }))}
-      onPressAction={({ nativeEvent }) =>
-        props.onSend(nativeEvent.event as ActiveTurnComposerAction)
-      }
-    >
-      {button}
-    </Menu>
-  );
-}
 
 export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps) {
   const gt = useGT();
@@ -676,7 +616,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const compactEditor = useCompactComposerEditor(
     bodyText,
     draftMessage.length > 0 || offeredPromptSuggestion !== null,
-    Platform.OS === "ios" && isFocused,
+    isFocused,
   );
   useAnimatedReaction(
     () => compactEditor.rowHeight.get(),

@@ -150,15 +150,6 @@ export function BotGroupManageSheet(props: {
           paddingBottom: Math.max(insets.bottom, 24),
         }}
       >
-        <View className="gap-1">
-          <Text className="text-base font-t3-bold text-foreground">
-            {workspace.room?.name ?? gt`Group chat`}
-          </Text>
-          <Text className="text-xs text-foreground-muted">
-            {gt`Members and topics for this group chat.`}
-          </Text>
-        </View>
-
         <View className="gap-2">
           <View className="flex-row items-center justify-between gap-2">
             <Text className="text-xs font-t3-bold uppercase text-foreground-muted">

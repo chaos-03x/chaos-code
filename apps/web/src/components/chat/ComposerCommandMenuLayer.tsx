@@ -33,8 +33,10 @@ export function ComposerCommandMenuLayer(props: {
   children: ReactNode;
   /** Keeps the 96px floor past the window top: the stash then loses its header, not its entries. */
   canOverflowTop?: boolean;
+  /** Gap above an anchor that is not a ChatComposer surface; omit to keep the attached-composer overlap. */
+  verticalGap?: number;
 }) {
-  const { anchor, canOverflowTop = false } = props;
+  const { anchor, canOverflowTop = false, verticalGap } = props;
   const [position, setPosition] = useState<ComposerCommandMenuPosition | null>(null);
   const portalContainer = usePortalContainer();
 
@@ -55,14 +57,17 @@ export function ComposerCommandMenuLayer(props: {
       const drawerInsetRem = Number.parseFloat(
         view.getComputedStyle(form ?? anchor).getPropertyValue("--chat-composer-drawer-inset"),
       );
-      const drawerInset = drawerInsetRem * rootFontSizePx;
+      const drawerInset = Number.isFinite(drawerInsetRem) ? drawerInsetRem * rootFontSizePx : 0;
       const width = rect.width - drawerInset * 2;
       if (width <= 0) {
         setPosition(null);
         return;
       }
       const composerOverlap = rootFontSizePx + 1;
-      const spaceAbove = rect.top + composerOverlap;
+      const spaceAbove =
+        verticalGap === undefined
+          ? rect.top + composerOverlap
+          : Math.max(0, rect.top - verticalGap);
       const bottom = view.innerHeight - spaceAbove;
       const floorHeight = Math.max(96, spaceAbove - 24);
       const maxHeight = canOverflowTop ? floorHeight : Math.min(floorHeight, view.innerHeight);
@@ -93,7 +98,7 @@ export function ComposerCommandMenuLayer(props: {
       view.removeEventListener("resize", updatePosition);
       view.removeEventListener("scroll", updatePosition, true);
     };
-  }, [anchor, canOverflowTop]);
+  }, [anchor, canOverflowTop, verticalGap]);
 
   if (!anchor || !position) return null;
 

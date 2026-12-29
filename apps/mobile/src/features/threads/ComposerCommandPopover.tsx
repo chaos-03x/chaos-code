@@ -81,6 +81,13 @@ export type ComposerCommandItem =
       readonly option: ModelOption;
       readonly label: string;
       readonly description: string;
+    }
+  | {
+      readonly id: string;
+      readonly type: "bot-member";
+      readonly label: string;
+      readonly description: string;
+      readonly accessibilityLabel?: string | undefined;
     };
 
 interface ComposerCommandPopoverProps {
@@ -135,6 +142,8 @@ function itemIcon(item: ComposerCommandItem, m: M): AppSymbolName | null {
       return "text.bubble";
     case "environment":
       return ENVIRONMENT_MACHINE_SYMBOLS[item.machine];
+    case "bot-member":
+      return "robot";
   }
 }
 
@@ -151,7 +160,7 @@ function groupLabel(
     case "skill":
       return resolve(msg("Skills"));
     case "path":
-      return items.every((item) => item.type === "path")
+      return items.length > 0 && items.every((item) => item.type === "path")
         ? resolve(msg("Files"))
         : resolve(msg("Mentions"));
     default:
@@ -193,6 +202,11 @@ const CommandRow = memo(function CommandRow(props: {
   return (
     <Pressable
       accessibilityRole="button"
+      accessibilityLabel={
+        props.item.type === "bot-member"
+          ? (props.item.accessibilityLabel ?? props.item.label)
+          : undefined
+      }
       onPress={props.onPress}
       className="flex-row items-center gap-2.5 border-border px-3.5 py-2.5 active:opacity-60"
       style={{ borderBottomWidth: props.isLast ? 0 : StyleSheet.hairlineWidth }}

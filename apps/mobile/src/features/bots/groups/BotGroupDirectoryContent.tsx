@@ -237,10 +237,7 @@ export function BotGroupDirectoryContent(props: {
 
   return (
     <View className="gap-4" testID="bot-groups-directory">
-      <View className="flex-row items-center justify-between gap-2">
-        <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-          {gt`Group chats`}
-        </Text>
+      <View className="flex-row items-center justify-end gap-2">
         <Button
           label={gt`New group chat`}
           icon="plus"

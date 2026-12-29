@@ -14,6 +14,7 @@ import {
   configureKnownBotThreadStorage,
   createBotEnvironmentController,
   createBotGroupDrafts,
+  detectBotGroupMentionTrigger,
   filterKnownBotThreads,
   forgetKnownBotThreads,
   getKnownBotThreadsSnapshot,
@@ -186,34 +187,101 @@ describe("bot group drafts", () => {
   it("keeps a typed draft in its own room", () => {
     const drafts = createBotGroupDrafts();
     const roomA = room("group-a", "thread-1");
-    drafts.set(roomA, "draft for A");
-    expect(drafts.get(roomA)).toBe("draft for A");
-    expect(drafts.get(room("group-b", "thread-2"))).toBe("");
+    drafts.setText(roomA, "draft for A");
+    expect(drafts.getDraft(roomA).text).toBe("draft for A");
+    expect(drafts.getDraft(room("group-b", "thread-2")).text).toBe("");
     // The same thread id under another room or environment is a different draft.
-    expect(drafts.get(room("group-b", "thread-1"))).toBe("");
-    expect(drafts.get(room("group-a", "thread-1", "env-2"))).toBe("");
-    expect(drafts.get(null)).toBe("");
+    expect(drafts.getDraft(room("group-b", "thread-1")).text).toBe("");
+    expect(drafts.getDraft(room("group-a", "thread-1", "env-2")).text).toBe("");
+    expect(drafts.getDraft(null).text).toBe("");
   });
 
   it("clears only the room a message was sent from", () => {
     const drafts = createBotGroupDrafts();
     const roomA = room("group-a", "thread-1");
     const roomB = room("group-b", "thread-2");
-    drafts.set(roomA, "sent from A");
-    drafts.set(roomB, "still typing in B");
+    drafts.setText(roomA, "sent from A");
+    drafts.setText(roomB, "still typing in B");
     let notified = 0;
     drafts.subscribe(() => {
       notified += 1;
     });
     drafts.clear(roomA);
-    expect(drafts.get(roomA)).toBe("");
-    expect(drafts.get(roomB)).toBe("still typing in B");
+    expect(drafts.getDraft(roomA).text).toBe("");
+    expect(drafts.getDraft(roomB).text).toBe("still typing in B");
     expect(notified).toBe(1);
     // An empty write or a second clear is not a change.
-    drafts.set(roomB, "");
+    drafts.setText(roomB, "");
     drafts.clear(roomA);
-    expect(drafts.get(roomB)).toBe("");
+    expect(drafts.getDraft(roomB).text).toBe("");
     expect(notified).toBe(2);
+  });
+
+  it("keeps scoped text and committed ranges together, tracks edits, and clears metadata with text", () => {
+    const store = createBotGroupDrafts();
+    const scope = room("group-a", "thread-1");
+    const otherScope = room("group-a", "thread-2");
+    const empty = store.getDraft(null);
+    expect(store.getDraft(null)).toBe(empty);
+    expect(store.getDraft(scope)).toBe(empty);
+
+    store.setText(scope, "Please @Be");
+    const trigger = detectBotGroupMentionTrigger(
+      store.getDraft(scope).text,
+      store.getDraft(scope).text.length,
+      store.getDraft(scope).commits,
+    );
+    expect(trigger).not.toBeNull();
+    const selected = store.selectMention(scope, trigger!, "@Beta");
+    expect(selected).not.toBeNull();
+    expect(store.getDraft(scope).text).toBe("Please @Beta ");
+    expect(store.getDraft(scope)).toBe(selected!.draft);
+    expect(store.getDraft(scope).commits).toEqual([{ start: 7, end: 12 }]);
+
+    store.setText(otherScope, "Other @Gamma");
+    expect(store.getDraft(otherScope)).toEqual({ text: "Other @Gamma", commits: [] });
+
+    store.setText(scope, "Hi Please @Beta ");
+    expect(store.getDraft(scope)).toEqual({
+      text: "Hi Please @Beta ",
+      commits: [{ start: 10, end: 15 }],
+    });
+    store.setText(scope, "Hi Please @Bet ");
+    expect(store.getDraft(scope)).toEqual({ text: "Hi Please @Bet ", commits: [] });
+
+    expect(
+      store.selectMention(scope, { query: "x", rangeStart: 0, rangeEnd: 1 }, "@Beta"),
+    ).toBeNull();
+    expect(store.getDraft(scope)).toEqual({ text: "Hi Please @Bet ", commits: [] });
+
+    store.setText(scope, "");
+    expect(store.getDraft(scope)).toBe(empty);
+    store.setText(scope, "Hi Please @Beta bot-2");
+    expect(store.getDraft(scope).commits).toEqual([]);
+    expect(
+      detectBotGroupMentionTrigger(
+        store.getDraft(scope).text,
+        store.getDraft(scope).text.length,
+        store.getDraft(scope).commits,
+      ),
+    ).toEqual({
+      query: "Beta bot-2",
+      rangeStart: 10,
+      rangeEnd: store.getDraft(scope).text.length,
+    });
+    expect(store.getDraft(otherScope)).toEqual({ text: "Other @Gamma", commits: [] });
+  });
+
+  it("treats an edit that returns to the same text as a new draft revision", () => {
+    const drafts = createBotGroupDrafts();
+    const scope = room("group-a", "thread-1");
+    const original = drafts.setText(scope, "Check @Beta ");
+    drafts.setText(scope, "Check @Bet ");
+    const retyped = drafts.setText(scope, "Check @Beta ");
+    expect(retyped).toEqual(original);
+    expect(retyped).not.toBe(original);
+    expect(drafts.getDraft(scope)).toBe(retyped);
+    expect(drafts.setText(scope, "Check @Beta ")).toBe(retyped);
   });
 });
 

@@ -35,6 +35,45 @@ import type { Dispatch, RefObject, SetStateAction } from "react";
 const continueListForEnter = (value: string, start: number, end: number) =>
   start === end ? listContinuationForEnter(value, start) : null;
 
+export type ComposerMenuKeyAction<T> =
+  | { readonly kind: "none" }
+  | { readonly kind: "dismiss" }
+  | { readonly kind: "highlight"; readonly key: "ArrowDown" | "ArrowUp" }
+  | { readonly kind: "select"; readonly item: T };
+
+/** Keys the shared composer menu owns while one of its rows is active. */
+export function resolveComposerMenuKeyAction<T>(input: {
+  readonly key: string;
+  readonly shiftKey: boolean;
+  readonly altKey: boolean;
+  readonly metaKey: boolean;
+  readonly ctrlKey: boolean;
+  readonly menuIsActive: boolean;
+  readonly items: ReadonlyArray<T>;
+  readonly activeItem: T | null;
+  readonly allowMenuSelection: boolean;
+}): ComposerMenuKeyAction<T> {
+  if (!input.menuIsActive) return { kind: "none" };
+  if (input.key === "Escape") return { kind: "dismiss" };
+  if (!input.allowMenuSelection || input.shiftKey) return { kind: "none" };
+  if (
+    (input.key === "ArrowDown" || input.key === "ArrowUp") &&
+    input.items.length > 0 &&
+    !input.altKey &&
+    !input.metaKey &&
+    !input.ctrlKey
+  ) {
+    return { kind: "highlight", key: input.key };
+  }
+  if (input.key === "Enter" || input.key === "Tab") {
+    const selectedItem = input.activeItem ?? input.items[0];
+    if (selectedItem !== undefined && selectedItem !== null) {
+      return { kind: "select", item: selectedItem };
+    }
+  }
+  return { kind: "none" };
+}
+
 /**
  * The composer's key handling inside the editor: send shortcuts, the slash/mention menu,
  * prompt history on ArrowUp/ArrowDown, plan-mode toggle, accepting prompt suggestions, and list continuation.
@@ -277,32 +316,31 @@ export function composerCommandKeyHandler(input: {
         dismissPromptSuggestion();
         return true;
       }
-      if (!menuIsActive) return false;
+    }
+    const menuAction = resolveComposerMenuKeyAction({
+      key,
+      shiftKey: event.shiftKey,
+      altKey: event.altKey,
+      metaKey: event.metaKey,
+      ctrlKey: event.ctrlKey,
+      menuIsActive,
+      items: composerMenuItemsRef.current,
+      activeItem: activeComposerMenuItemRef.current,
+      allowMenuSelection:
+        submissionIntent === null ||
+        (submissionIntent === "foreground" && !event.metaKey && !event.ctrlKey),
+    });
+    if (menuAction.kind === "dismiss") {
       dismissComposerTrigger(trigger);
       return true;
     }
-    if (
-      menuIsActive &&
-      !event.shiftKey &&
-      (submissionIntent === null ||
-        (submissionIntent === "foreground" && !event.metaKey && !event.ctrlKey))
-    ) {
-      const currentItems = composerMenuItemsRef.current;
-      const selectedItem = activeComposerMenuItemRef.current ?? currentItems[0];
-      if (
-        (key === "ArrowDown" || key === "ArrowUp") &&
-        currentItems.length > 0 &&
-        !event.altKey &&
-        !event.metaKey &&
-        !event.ctrlKey
-      ) {
-        nudgeComposerMenuHighlight(key);
-        return true;
-      }
-      if ((key === "Enter" || key === "Tab") && selectedItem) {
-        onSelectComposerItem(selectedItem);
-        return true;
-      }
+    if (menuAction.kind === "highlight") {
+      nudgeComposerMenuHighlight(menuAction.key);
+      return true;
+    }
+    if (menuAction.kind === "select") {
+      onSelectComposerItem(menuAction.item);
+      return true;
     }
     const acceptedSuggestion = promptSuggestionToAccept(promptSuggestion, promptRef.current);
     if (

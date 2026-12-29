@@ -196,11 +196,11 @@ export function BotGroupMemberRow(props: {
       />
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="truncate font-medium text-xs">{props.displayName}</span>
-        <span className="flex min-w-0 flex-wrap items-center gap-1">
+        <span className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
           <Badge size="sm" variant="outline">
             {props.machineLabel}
           </Badge>
-          <span className="truncate font-mono text-2xs text-muted-foreground">
+          <span className="max-w-full truncate font-mono text-2xs text-muted-foreground">
             {props.mentionLabel}
           </span>
         </span>

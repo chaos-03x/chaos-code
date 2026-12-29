@@ -40,6 +40,7 @@ import {
   botMascotAvatarKey,
   brandStarCMascotAppearance,
   buildBotCreateDraft,
+  botGroupDrafts,
   botGroupMessageIntentKey,
   botGroupMessageSendPayload,
   computeGlobalNeedsYouBadge,
@@ -109,6 +110,7 @@ import { BotMemoryEditorStatusText, botMemoryEditorStatus } from "./settings/Bot
 import { buildBotCustomTemplateDefinition } from "./settings/BotBackupImportPanel";
 import { BotWorkerList } from "./BotWorkerList";
 import { botGroupRouteSearch, validateBotGroupRouteSearch } from "./groups/botGroupNavigation";
+import { BotGroupRoomPage } from "./groups/BotGroupRoomPage";
 import { BotGroupsDirectoryPage } from "./groups/BotGroupsDirectoryPage";
 import {
   type BotActionTraceView,
@@ -13281,6 +13283,648 @@ describe("desktop Bot batch 2 UX flows", () => {
       groupId: "legacy-room",
       topicId: "thread-general",
     });
+  });
+});
+
+describe("group room composer and member mentions", () => {
+  const roots: Array<ReturnType<typeof createRoot>> = [];
+  const containers: HTMLElement[] = [];
+  const originalScrollIntoView = (
+    Element.prototype as { scrollIntoView?: Element["scrollIntoView"] }
+  ).scrollIntoView;
+
+  const mount = async (element: ReturnType<typeof createElement>): Promise<HTMLElement> => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(element);
+    });
+    return container;
+  };
+
+  const groupMembers = () => [
+    {
+      groupId: "group-1",
+      botId: String(BOT_ID),
+      machineId: "local",
+      handle: "Alpha",
+      sessionId: null,
+      mentionKey: String(BOT_ID),
+      active: true,
+      joinedAt: T0,
+      leftAt: null,
+    },
+    {
+      groupId: "group-1",
+      botId: String(OTHER_BOT_ID),
+      machineId: "local",
+      handle: "Beta",
+      sessionId: null,
+      mentionKey: String(OTHER_BOT_ID),
+      active: true,
+      joinedAt: T0,
+      leftAt: null,
+    },
+    {
+      groupId: "group-1",
+      botId: String(BotId.make("bot-3")),
+      machineId: "local",
+      handle: "Release Bot",
+      sessionId: null,
+      mentionKey: "@release-bot",
+      active: true,
+      joinedAt: T0,
+      leftAt: null,
+    },
+  ];
+
+  const seedGroupStore = () => {
+    seedBotsTestEnvironment();
+    useBotsStore.setState({
+      machines: [
+        {
+          environmentId: ENVIRONMENT_ID,
+          label: "Studio Mac",
+          connected: true,
+          machine: "server",
+        },
+      ],
+      aggregatedBots: [
+        {
+          environmentId: ENVIRONMENT_ID,
+          machineLabel: "Studio Mac",
+          connected: true,
+          bot: botSummary({ id: BOT_ID, name: "Alpha" }),
+        },
+        {
+          environmentId: ENVIRONMENT_ID,
+          machineLabel: "Studio Mac",
+          connected: true,
+          bot: botSummary({ id: OTHER_BOT_ID, name: "Beta" }),
+        },
+        {
+          environmentId: ENVIRONMENT_ID,
+          machineLabel: "Studio Mac",
+          connected: true,
+          bot: botSummary({ id: BotId.make("bot-3"), name: "Release Bot" }),
+        },
+      ],
+    });
+  };
+
+  const emptyMessagesPage = (afterSequence: number) => ({
+    ok: true as const,
+    value: {
+      messages: [],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: afterSequence,
+      latestSequence: afterSequence,
+    },
+  });
+
+  const typeInto = async (
+    textarea: HTMLTextAreaElement,
+    value: string,
+    cursor = value.length,
+  ): Promise<void> => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(textarea, value);
+      textarea.setSelectionRange(cursor, cursor);
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+
+  const pressKey = async (textarea: HTMLTextAreaElement, key: string): Promise<void> => {
+    await act(async () => {
+      textarea.dispatchEvent(
+        new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }),
+      );
+      await drain();
+    });
+  };
+
+  const mentionPicker = () => document.querySelector('[data-testid="bot-group-mention-picker"]');
+  const mentionOptions = () => [
+    ...document.querySelectorAll<HTMLElement>(
+      '[data-testid="bot-group-mention-picker"] [role="option"]',
+    ),
+  ];
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    for (const container of containers.splice(0)) container.remove();
+    if (originalScrollIntoView === undefined) {
+      delete (Element.prototype as { scrollIntoView?: Element["scrollIntoView"] }).scrollIntoView;
+    } else {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
+    botGroupDrafts.clear({
+      environmentId: String(ENVIRONMENT_ID),
+      groupId: "group-1",
+      threadId: "group-thread-1",
+    });
+    botGroupDrafts.clear({
+      environmentId: String(ENVIRONMENT_ID),
+      groupId: "group-1",
+      threadId: "group-thread-2",
+    });
+  });
+
+  it("keeps the topic selector for multiple topics and shows Stop only while replies are pending", async () => {
+    const group = groupFixture({ name: "Ops Room" });
+    const threads = [
+      groupThreadFixture({ id: "group-thread-1", title: "General" }),
+      groupThreadFixture({ id: "group-thread-2", title: "Release" }),
+    ];
+    const pendingMessage = groupMessageFixture({
+      id: "m1",
+      sequence: 1,
+      senderKind: "user",
+      senderBotId: null,
+      text: "Waiting for Beta",
+      targets: [String(OTHER_BOT_ID)],
+      turnGeneration: 0,
+    });
+    let stopCalls = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [group] } }),
+        groupsThreadsList: async () => ({
+          ok: true,
+          value: { threads, nextCursor: null },
+        }),
+        groupsMembersList: async () => ({ ok: true, value: { members: groupMembers() } }),
+        groupsMessagesList: async (input) =>
+          input.afterSequence === undefined
+            ? {
+                ok: true,
+                value: {
+                  messages: [pendingMessage],
+                  hasMore: false,
+                  hasMoreOlder: false,
+                  hasMoreNewer: false,
+                  nextAfterSequence: 1,
+                  latestSequence: 1,
+                },
+              }
+            : emptyMessagesPage(input.afterSequence),
+        groupsRunStop: async () => {
+          stopCalls += 1;
+          return { ok: true, value: groupRunStopFixture({ turnGeneration: 1 }) };
+        },
+      }),
+    );
+    seedGroupStore();
+    const onSelectTopic = vi.fn();
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotGroupRoomPage, {
+          environmentId: String(ENVIRONMENT_ID),
+          groupId: group.id,
+          topicId: "group-thread-1",
+          onBack: () => {},
+          onSelectTopic,
+        }),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+
+    const selector = document.querySelector('[data-testid="bot-group-topics"]');
+    const topicButtons = [...(selector?.querySelectorAll("button") ?? [])];
+    await act(async () => {
+      topicButtons[1]?.click();
+    });
+    expect(onSelectTopic).toHaveBeenCalledWith("group-thread-2");
+
+    const stopButton = document.querySelector<HTMLButtonElement>('[data-testid="bot-group-stop"]');
+    await act(async () => {
+      stopButton?.click();
+      await drain();
+    });
+    expect(stopCalls).toBe(1);
+    expect(document.querySelector('[data-testid="bot-group-stop"]')).toBeNull();
+  });
+
+  it("keyboard-selects a filtered @mention at the caret, preserves surrounding draft, and retries a failed send with the same draft", async () => {
+    const group = groupFixture({ name: "Ops Room" });
+    const thread = groupThreadFixture({ title: "General" });
+    const sendInputs: Array<{ readonly text: string; readonly clientRequestId?: string }> = [];
+    let sendAttempts = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [group] } }),
+        groupsThreadsList: async () => ({
+          ok: true,
+          value: { threads: [thread], nextCursor: null },
+        }),
+        groupsMembersList: async () => ({ ok: true, value: { members: groupMembers() } }),
+        groupsMessagesList: async (input) =>
+          input.afterSequence === undefined
+            ? {
+                ok: true,
+                value: {
+                  messages: [],
+                  hasMore: false,
+                  hasMoreOlder: false,
+                  hasMoreNewer: false,
+                  nextAfterSequence: 0,
+                  latestSequence: 0,
+                },
+              }
+            : emptyMessagesPage(input.afterSequence),
+        groupsMessageSend: async (input) => {
+          sendInputs.push({
+            text: input.text,
+            ...(input.clientRequestId === undefined
+              ? {}
+              : { clientRequestId: input.clientRequestId }),
+          });
+          sendAttempts += 1;
+          if (sendAttempts === 1) {
+            return { ok: false, error: { kind: "unavailable", message: "offline" } };
+          }
+          return {
+            ok: true,
+            value: groupRouteFixture({
+              message: groupMessageFixture({
+                id: "m-sent",
+                sequence: 1,
+                text: input.text,
+                clientRequestId: input.clientRequestId ?? "request-1",
+              }),
+            }),
+          };
+        },
+      }),
+    );
+    seedGroupStore();
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotGroupRoomPage, {
+          environmentId: String(ENVIRONMENT_ID),
+          groupId: group.id,
+          topicId: thread.id,
+          onBack: () => {},
+          onSelectTopic: () => {},
+        }),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    (Element.prototype as { scrollIntoView?: Element["scrollIntoView"] }).scrollIntoView = () => {};
+    const composerElement = document.querySelector<HTMLElement>(
+      '[data-testid="bot-group-composer"]',
+    )!;
+    composerElement.getBoundingClientRect = () =>
+      ({
+        x: 100,
+        y: 700,
+        top: 700,
+        left: 100,
+        right: 700,
+        bottom: 740,
+        width: 600,
+        height: 40,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const input = document.querySelector<HTMLTextAreaElement>(
+      '[data-testid="bot-group-message-input"]',
+    )!;
+
+    await typeInto(input, "Check  then", 6);
+    await typeInto(input, "Check @ then", 7);
+    await act(async () => {
+      await drain();
+    });
+    expect(mentionOptions()).toHaveLength(3);
+    await act(async () => {
+      const composingEnter = new KeyboardEvent("keydown", {
+        key: "Enter",
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(composingEnter, "isComposing", { value: true });
+      input.dispatchEvent(composingEnter);
+      await drain();
+    });
+    expect(input.value).toBe("Check @ then");
+    expect(mentionPicker()).not.toBeNull();
+    await typeInto(input, "Check @Be then", 9);
+    await act(async () => {
+      await drain();
+    });
+    expect(mentionOptions()).toHaveLength(1);
+    expect(mentionOptions()[0]?.getAttribute("aria-label")).toBe("Mention Beta");
+
+    await pressKey(input, "Escape");
+    expect(mentionPicker()).toBeNull();
+    await typeInto(input, "Check  then", 6);
+    await typeInto(input, "Check @Release B", 16);
+    await act(async () => {
+      await drain();
+    });
+    expect(mentionOptions()).toHaveLength(1);
+    expect(mentionOptions()[0]?.getAttribute("aria-label")).toBe("Mention Release Bot");
+    await pressKey(input, "Enter");
+    expect(input.value).toBe("Check @release-bot ");
+    expect(mentionPicker()).toBeNull();
+
+    await typeInto(input, "Check @Al", 9);
+    await act(async () => {
+      await drain();
+    });
+    expect(mentionOptions()).toHaveLength(1);
+    await pressKey(input, "Enter");
+    expect(input.value).toBe("Check @Alpha ");
+    expect(input.selectionStart).toBe("Check @Alpha ".length);
+    expect(mentionPicker()).toBeNull();
+    // "Alpha bot-1" would match the selected member's name and id without commit protection.
+    await typeInto(input, "Check @Alpha bot-1", "Check @Alpha bot-1".length);
+    await act(async () => {
+      await drain();
+    });
+    expect(mentionPicker()).toBeNull();
+    await pressKey(input, "Enter");
+    expect(input.value).toBe("Check @Alpha bot-1");
+    expect(input.selectionStart).toBe("Check @Alpha bot-1".length);
+    await typeInto(input, "Check @Alpha bot-1 @Be", "Check @Alpha bot-1 @Be".length);
+    await act(async () => {
+      await drain();
+    });
+    expect(mentionOptions()).toHaveLength(1);
+    expect(mentionOptions()[0]?.getAttribute("aria-label")).toBe("Mention Beta");
+    await pressKey(input, "Escape");
+    expect(mentionPicker()).toBeNull();
+
+    await typeInto(input, "Check  then", 6);
+    await typeInto(input, "Check @ then", 7);
+    await act(async () => {
+      await drain();
+    });
+    expect(mentionOptions()).toHaveLength(3);
+    await pressKey(input, "ArrowDown");
+    expect(mentionOptions()[1]?.getAttribute("aria-selected")).toBe("true");
+    await pressKey(input, "Enter");
+    expect(input.value).toBe("Check @Beta then");
+    expect(input.selectionStart).toBe(12);
+    expect(mentionPicker()).toBeNull();
+
+    const sendButton = document.querySelector<HTMLButtonElement>('[data-testid="bot-group-send"]')!;
+    await act(async () => {
+      sendButton.click();
+      await drain();
+    });
+    expect(document.querySelector('[data-testid="bot-group-send-error"]')).not.toBeNull();
+    expect(input.value).toBe("Check @Beta then");
+    expect(sendInputs).toHaveLength(1);
+    expect(sendInputs[0]?.text).toBe("Check @Beta then");
+    const retryButton = document.querySelector<HTMLButtonElement>(
+      '[data-testid="bot-group-retry-send"]',
+    )!;
+    expect(retryButton.disabled).toBe(false);
+    await act(async () => {
+      retryButton.click();
+      await drain();
+    });
+    expect(sendInputs).toHaveLength(2);
+    expect(sendInputs[1]?.text).toBe("Check @Beta then");
+    expect(sendInputs[1]?.clientRequestId).toBe(sendInputs[0]?.clientRequestId);
+    expect(input.value).toBe("");
+    expect(document.querySelector('[data-testid="bot-group-send-error"]')).toBeNull();
+  });
+
+  it("restores committed mentions across topic switches and separates mid-draft punctuation while allowing fresh @", async () => {
+    const group = groupFixture({ name: "Ops Room" });
+    const threads = [
+      groupThreadFixture({ id: "group-thread-1", title: "General" }),
+      groupThreadFixture({ id: "group-thread-2", title: "Release" }),
+    ];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [group] } }),
+        groupsThreadsList: async () => ({ ok: true, value: { threads, nextCursor: null } }),
+        groupsMembersList: async () => ({ ok: true, value: { members: groupMembers() } }),
+        groupsMessagesList: async () => ({
+          ok: true,
+          value: {
+            messages: [],
+            hasMore: false,
+            hasMoreOlder: false,
+            hasMoreNewer: false,
+            nextAfterSequence: 0,
+            latestSequence: 0,
+          },
+        }),
+      }),
+    );
+    seedGroupStore();
+    const room = (topicId: string) =>
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotGroupRoomPage, {
+          environmentId: String(ENVIRONMENT_ID),
+          groupId: group.id,
+          topicId,
+          onBack: () => {},
+          onSelectTopic: () => {},
+        }),
+      );
+    await mount(room("group-thread-1"));
+    await act(async () => {
+      await drain();
+    });
+    const root = roots.at(-1)!;
+    (Element.prototype as { scrollIntoView?: Element["scrollIntoView"] }).scrollIntoView = () => {};
+    const patchComposerRect = () => {
+      const composerElement = document.querySelector<HTMLElement>(
+        '[data-testid="bot-group-composer"]',
+      )!;
+      composerElement.getBoundingClientRect = () =>
+        ({
+          x: 100,
+          y: 700,
+          top: 700,
+          left: 100,
+          right: 700,
+          bottom: 740,
+          width: 600,
+          height: 40,
+          toJSON: () => ({}),
+        }) as DOMRect;
+    };
+    patchComposerRect();
+    const currentInput = () =>
+      document.querySelector<HTMLTextAreaElement>('[data-testid="bot-group-message-input"]')!;
+    const input = currentInput();
+    await typeInto(input, "@Al");
+    await act(async () => {
+      await drain();
+    });
+    expect(mentionOptions()).toHaveLength(1);
+    await pressKey(input, "Enter");
+    expect(input.value).toBe("@Alpha ");
+    await typeInto(input, "@Alpha bot-1");
+    await act(async () => {
+      await drain();
+    });
+    expect(input.value).toBe("@Alpha bot-1");
+    expect(mentionPicker()).toBeNull();
+
+    await act(async () => {
+      root.render(room("group-thread-2"));
+      await drain();
+    });
+    patchComposerRect();
+    const secondTopicInput = currentInput();
+    expect(secondTopicInput.value).toBe("");
+    await typeInto(secondTopicInput, "Other topic draft");
+    await act(async () => {
+      await drain();
+    });
+
+    await act(async () => {
+      root.render(room("group-thread-1"));
+      await drain();
+    });
+    patchComposerRect();
+    const restoredInput = currentInput();
+    expect(restoredInput.value).toBe("@Alpha bot-1");
+    expect(mentionPicker()).toBeNull();
+    await typeInto(restoredInput, "@Alpha bot-1 @");
+    await act(async () => {
+      await drain();
+    });
+    expect(mentionOptions()).toHaveLength(3);
+
+    await typeInto(restoredInput, "Ping @Be(ops)", 8);
+    await act(async () => {
+      await drain();
+    });
+    expect(mentionOptions()).toHaveLength(1);
+    expect(mentionOptions()[0]?.getAttribute("aria-label")).toBe("Mention Beta");
+    await pressKey(restoredInput, "Enter");
+    expect(restoredInput.value).toBe("Ping @Beta (ops)");
+    expect(restoredInput.selectionStart).toBe("Ping @Beta ".length);
+    expect(mentionPicker()).toBeNull();
+
+    await typeInto(restoredInput, 'Ping @Al"quoted"', 8);
+    await act(async () => {
+      await drain();
+    });
+    expect(mentionOptions()[0]?.getAttribute("aria-label")).toBe("Mention Alpha");
+    await pressKey(restoredInput, "Enter");
+    expect(restoredInput.value).toBe('Ping @Alpha "quoted"');
+    expect(restoredInput.selectionStart).toBe("Ping @Alpha ".length);
+
+    await typeInto(restoredInput, "请@Be(ops)", 4);
+    await act(async () => {
+      await drain();
+    });
+    expect(mentionOptions()).toHaveLength(1);
+    expect(mentionOptions()[0]?.getAttribute("aria-label")).toBe("Mention Beta");
+    await pressKey(restoredInput, "Enter");
+    expect(restoredInput.value).toBe("请 @Beta (ops)");
+    expect(restoredInput.selectionStart).toBe("请 @Beta ".length);
+
+    await typeInto(restoredInput, "é@Al then", 4);
+    await act(async () => {
+      await drain();
+    });
+    expect(mentionOptions()).toHaveLength(1);
+    expect(mentionOptions()[0]?.getAttribute("aria-label")).toBe("Mention Alpha");
+    await pressKey(restoredInput, "Enter");
+    expect(restoredInput.value).toBe("é @Alpha then");
+    expect(restoredInput.selectionStart).toBe("é @Alpha ".length);
+  });
+
+  it("keeps a later draft edit when the sent text clears and joins a double send", async () => {
+    const group = groupFixture({ name: "Ops Room" });
+    const thread = groupThreadFixture({ title: "General" });
+    const deferred = Promise.withResolvers<BotGroupRouteView>();
+    let sendCalls = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [group] } }),
+        groupsThreadsList: async () => ({
+          ok: true,
+          value: { threads: [thread], nextCursor: null },
+        }),
+        groupsMembersList: async () => ({ ok: true, value: { members: groupMembers() } }),
+        groupsMessagesList: async () => ({
+          ok: true,
+          value: {
+            messages: [],
+            hasMore: false,
+            hasMoreOlder: false,
+            hasMoreNewer: false,
+            nextAfterSequence: 0,
+            latestSequence: 0,
+          },
+        }),
+        groupsMessageSend: async () => {
+          sendCalls += 1;
+          return { ok: true, value: await deferred.promise };
+        },
+      }),
+    );
+    seedGroupStore();
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotGroupRoomPage, {
+          environmentId: String(ENVIRONMENT_ID),
+          groupId: group.id,
+          topicId: thread.id,
+          onBack: () => {},
+          onSelectTopic: () => {},
+        }),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    const input = document.querySelector<HTMLTextAreaElement>(
+      '[data-testid="bot-group-message-input"]',
+    )!;
+    await typeInto(input, "Initial draft");
+    const sendButton = document.querySelector<HTMLButtonElement>('[data-testid="bot-group-send"]')!;
+    await act(async () => {
+      sendButton.click();
+      sendButton.click();
+    });
+    expect(sendCalls).toBe(1);
+    botGroupDrafts.setText(
+      { environmentId: String(ENVIRONMENT_ID), groupId: "group-1", threadId: "group-thread-1" },
+      "Later edit",
+    );
+    await act(async () => {
+      deferred.resolve(
+        groupRouteFixture({
+          message: groupMessageFixture({ text: "Initial draft", clientRequestId: "group-msg-1" }),
+        }),
+      );
+      await drain();
+    });
+    expect(input.value).toBe("Later edit");
   });
 });
 

@@ -21,6 +21,7 @@ export * from "./botHomeWriteIntents.ts";
 export * from "./botOffers.ts";
 export * from "./botGroups.ts";
 export * from "./botGroupDrafts.ts";
+export * from "./botGroupMentionComposer.ts";
 export * from "./botSchedulePresets.ts";
 export * from "./larkQrSetup.ts";
 export {

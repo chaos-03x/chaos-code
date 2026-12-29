@@ -43,6 +43,35 @@ export interface BotGroupResolvedMemberLabel<TMember extends BotGroupIdentityMem
 const LOCAL_GROUP_MACHINE_ID = "local";
 const UUID_HANDLE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** Server-recognized start of an `@` token: text start or a character outside word, dot and `@`. */
+export const BOT_GROUP_MENTION_START = /(^|[^\p{L}\p{N}_.@])@/gu;
+// The server also skips `@` after slash-like prefixes even though the start regex matches them.
+export const BOT_GROUP_MENTION_SKIPPED_PREFIX = /[/=#]/u;
+const BOT_GROUP_MENTION_START_TEST = new RegExp(BOT_GROUP_MENTION_START.source, "u");
+
+/**
+ * Server-accepted boundary after an `@member` token: whitespace, sentence punctuation (a period
+ * only before whitespace or end), and glued CJK script.
+ */
+export const BOT_GROUP_MENTION_END = /^(?:$|[\s,:;!?)]|\.(?:\s|$))/u;
+export const BOT_GROUP_MENTION_GLUED_END =
+  /^[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}\uFF0C\u3001\u3002\uFF1A\uFF1B\uFF01\uFF1F\uFF09]/u;
+/** Reply handoff ends a mention before anything that is not a word character. */
+export const BOT_GROUP_REPLY_MENTION_END = /^(?![\p{L}\p{N}_])/u;
+
+/** Whether the character before `@` (`""` at text start) passes the server's start guard. */
+export function keepsBotGroupMentionStartBoundary(prefixCharacter: string): boolean {
+  if (prefixCharacter.length === 0) return true;
+  if (BOT_GROUP_MENTION_SKIPPED_PREFIX.test(prefixCharacter)) return false;
+  const match = BOT_GROUP_MENTION_START_TEST.exec(`${prefixCharacter}@`);
+  return match !== null && match[1] === prefixCharacter;
+}
+
+/** Whether text immediately after an inserted mention keeps the server token boundary intact. */
+export function keepsBotGroupMentionBoundary(suffix: string): boolean {
+  return BOT_GROUP_MENTION_END.test(suffix) || BOT_GROUP_MENTION_GLUED_END.test(suffix);
+}
+
 const trimMentionToken = (value: string): string => value.trim().replace(/^@+/u, "").trim();
 
 /**

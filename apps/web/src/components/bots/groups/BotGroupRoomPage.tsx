@@ -3,25 +3,55 @@ import {
   botGroupMemberDisplay,
   botGroupMemberMentionKey,
   botGroupMemberMentionLabel,
+  detectBotGroupMentionTrigger,
+  filterAndRankBotGroupMentionCandidates,
+  type BotGroupMentionDraft,
+  type BotGroupMentionTrigger,
 } from "@t3tools/client-runtime/bots";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useGT } from "gt-react";
 import {
   ArrowLeftIcon,
   CircleAlertIcon,
   MessagesSquareIcon,
   RefreshCwIcon,
-  SendIcon,
-  SquareIcon,
   UsersIcon,
 } from "lucide-react";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from "react";
 
 import { isElectron } from "~/env";
+import { useRenderedAppearance } from "~/hooks/useTheme";
 import { workspaceAreaProps } from "~/lib/workspaceFocus";
+import ChatMarkdown from "../../ChatMarkdown";
 import { WorkspacePageHeader } from "../../WorkspacePageHeader";
+import {
+  ComposerSendActionButton,
+  ComposerStopActionButton,
+} from "../../chat/ComposerActionButtons";
+import {
+  ComposerCommandMenu,
+  composerSuggestionOptionId,
+  type ComposerCommandItem,
+} from "../../chat/ComposerCommandMenu";
+import { ComposerCommandMenuLayer } from "../../chat/ComposerCommandMenuLayer";
+import { resolveComposerMenuKeyAction } from "../../chat/composerCommandKey";
+import {
+  nextComposerMenuHighlightedItemId,
+  resolveComposerMenuActiveItemId,
+} from "../../chat/composerMenuHighlight";
+import { MESSAGE_HEADING_LEVEL } from "../../chat/TimelineRowParts";
 import { Alert, AlertAction, AlertDescription } from "../../ui/alert";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
+import { PortalContainerContext } from "../../ui/portal-container";
 import { ScrollArea } from "../../ui/scroll-area";
 import { SidebarInset } from "../../ui/sidebar";
 import { Spinner } from "../../ui/spinner";
@@ -31,39 +61,305 @@ import { BotGroupManageSheet } from "./BotGroupManageSheet";
 import { useBotGroupAccessibleResources } from "./useBotGroupDirectory";
 import { useBotGroupWorkspace } from "./useBotGroupWorkspace";
 
-function escapeMention(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+interface BotGroupMentionMember {
+  readonly key: string;
+  readonly botId: string;
+  readonly name: string;
+  readonly mentionLabel: string;
+  readonly machineLabel: string;
+  readonly handle: string;
+  readonly mentionKey: string;
 }
 
-function renderMentionText(
-  text: string,
-  members: ReadonlyArray<{ readonly handle: string; readonly mentionKey?: string | undefined }>,
-): ReadonlyArray<import("react").ReactNode> {
-  const handles = [
-    ...new Set(
-      members.flatMap((member) => {
-        const mentionKey = member.mentionKey?.trim() ?? "";
-        const strippedMentionKey = mentionKey.startsWith("@") ? mentionKey.slice(1) : mentionKey;
-        return [member.handle.trim(), strippedMentionKey].filter((handle) => handle.length > 0);
-      }),
-    ),
-  ];
-  if (handles.length === 0) return [text];
-  const regex = new RegExp(`(@(?:${handles.map(escapeMention).join("|")}))`, "gi");
-  const nodes: Array<import("react").ReactNode> = [];
-  let cursor = 0;
-  for (const match of text.matchAll(regex)) {
-    const start = match.index ?? 0;
-    if (start > cursor) nodes.push(text.slice(cursor, start));
-    nodes.push(
-      <span key={`${start}:${match[0]}`} className="font-medium text-foreground">
-        {match[0]}
-      </span>,
-    );
-    cursor = start + match[0].length;
+const CARET_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]);
+
+function BotGroupRoomComposer(props: {
+  readonly draft: BotGroupMentionDraft;
+  readonly members: ReadonlyArray<BotGroupMentionMember>;
+  readonly sending: boolean;
+  readonly stopping: boolean;
+  readonly repliesActive: boolean;
+  readonly sendError: string | null;
+  readonly onChangeText: (text: string) => BotGroupMentionDraft;
+  readonly onSelectMention: (
+    trigger: BotGroupMentionTrigger,
+    token: string,
+  ) => { readonly draft: BotGroupMentionDraft; readonly cursor: number } | null;
+  readonly onSend: () => void;
+  readonly onStop: () => void;
+}) {
+  const gt = useGT();
+  const resolvedTheme = useRenderedAppearance();
+  const listId = `${useId()}-group-mentions`;
+  const composerRef = useRef<HTMLDivElement>(null);
+  const [composerMenuAnchor, setComposerMenuAnchor] = useState<HTMLDivElement | null>(null);
+  const [menuPortalHost, setMenuPortalHost] = useState<HTMLDivElement | null>(null);
+  const attachComposerRoot = (node: HTMLDivElement | null) => {
+    composerRef.current = node;
+    setComposerMenuAnchor(node);
+  };
+  const lastLocalDraftRef = useRef(props.draft);
+  const [caret, setCaret] = useState<number | null>(() => props.draft.text.length);
+  const [dismissedRangeStart, setDismissedRangeStart] = useState<number | null>(null);
+  const [highlightedItemId, setHighlightedItemId] = useState<string | null>(null);
+  const [highlightedSearchKey, setHighlightedSearchKey] = useState<string | null>(null);
+
+  const activeMentionDraft = props.draft;
+  const detected =
+    caret === null
+      ? null
+      : detectBotGroupMentionTrigger(props.draft.text, caret, activeMentionDraft.commits);
+  const trigger =
+    detected !== null && dismissedRangeStart === detected.rangeStart ? null : detected;
+  const suggestions =
+    trigger === null ? [] : filterAndRankBotGroupMentionCandidates(props.members, trigger.query);
+  const suggestionsOpen = !props.sending && trigger !== null && suggestions.length > 0;
+  const menuItems: ComposerCommandItem[] = suggestions.map((member) => ({
+    id: member.key,
+    type: "bot-member",
+    label: member.name,
+    description: member.machineLabel,
+    accessibilityLabel: gt`Mention ${{ name: member.name }}`,
+  }));
+  const menuSearchKey = trigger === null ? null : `${listId}:${trigger.query.trim().toLowerCase()}`;
+  const activeItemId = resolveComposerMenuActiveItemId({
+    items: menuItems,
+    highlightedItemId,
+    currentSearchKey: menuSearchKey,
+    highlightedSearchKey,
+  });
+  const activeItem = menuItems.find((item) => item.id === activeItemId) ?? null;
+  const keepComposerHighlight =
+    highlightedItemId !== null &&
+    highlightedSearchKey === menuSearchKey &&
+    activeItemId === highlightedItemId;
+  if (!keepComposerHighlight && (highlightedItemId !== null || highlightedSearchKey !== null)) {
+    setHighlightedItemId(null);
+    setHighlightedSearchKey(null);
   }
-  if (cursor < text.length) nodes.push(text.slice(cursor));
-  return nodes;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a cleared or externally replaced draft closes the active @ token
+  useEffect(() => {
+    if (props.draft === lastLocalDraftRef.current) return;
+    lastLocalDraftRef.current = props.draft;
+    setCaret(props.draft.text.length);
+    setDismissedRangeStart(null);
+    setHighlightedItemId(null);
+    setHighlightedSearchKey(null);
+  }, [props.draft]);
+
+  const syncTriggerFor = (draft: BotGroupMentionDraft, cursor: number | null) => {
+    setCaret(cursor);
+    const candidate =
+      cursor === null ? null : detectBotGroupMentionTrigger(draft.text, cursor, draft.commits);
+    if (
+      dismissedRangeStart !== null &&
+      (candidate === null || candidate.rangeStart !== dismissedRangeStart)
+    ) {
+      setDismissedRangeStart(null);
+    }
+  };
+
+  const syncCaretTrigger = () => {
+    const textarea =
+      composerRef.current?.querySelector<HTMLTextAreaElement>(
+        '[data-testid="bot-group-message-input"]',
+      ) ?? null;
+    if (textarea === null) return;
+    if (textarea.selectionStart !== textarea.selectionEnd) {
+      syncTriggerFor(activeMentionDraft, null);
+      return;
+    }
+    const cursor = textarea.selectionStart ?? textarea.value.length;
+    syncTriggerFor(activeMentionDraft, cursor);
+  };
+
+  const applyMemberMention = (member: BotGroupMentionMember) => {
+    if (trigger === null) return;
+    const selected = props.onSelectMention(trigger, member.mentionKey);
+    if (selected === null) return;
+    lastLocalDraftRef.current = selected.draft;
+    setCaret(selected.cursor);
+    setDismissedRangeStart(null);
+    setHighlightedItemId(null);
+    setHighlightedSearchKey(null);
+    const restoreCaret = () => {
+      const textarea =
+        composerRef.current?.querySelector<HTMLTextAreaElement>(
+          '[data-testid="bot-group-message-input"]',
+        ) ?? null;
+      if (textarea === null || textarea.value !== selected.draft.text) return false;
+      textarea.focus();
+      textarea.setSelectionRange(selected.cursor, selected.cursor);
+      return true;
+    };
+    queueMicrotask(() => {
+      if (restoreCaret()) return;
+      if (typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(() => {
+          restoreCaret();
+        });
+      }
+    });
+  };
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    const action = resolveComposerMenuKeyAction({
+      key: event.key,
+      shiftKey: event.shiftKey,
+      altKey: event.altKey,
+      metaKey: event.metaKey,
+      ctrlKey: event.ctrlKey,
+      menuIsActive: trigger !== null,
+      items: menuItems,
+      activeItem,
+      allowMenuSelection: true,
+    });
+    if (action.kind === "dismiss") {
+      if (trigger === null) return;
+      event.preventDefault();
+      setDismissedRangeStart(trigger.rangeStart);
+      setHighlightedItemId(null);
+      setHighlightedSearchKey(null);
+      return;
+    }
+    if (action.kind === "highlight") {
+      event.preventDefault();
+      setHighlightedItemId(
+        nextComposerMenuHighlightedItemId({
+          items: menuItems,
+          activeItemId,
+          key: action.key,
+        }),
+      );
+      setHighlightedSearchKey(menuSearchKey);
+      return;
+    }
+    if (action.kind === "select") {
+      event.preventDefault();
+      const member = props.members.find((candidate) => candidate.key === action.item.id);
+      if (member !== undefined) applyMemberMention(member);
+    }
+  };
+
+  return (
+    <div
+      className="mx-auto flex w-full max-w-3xl flex-col gap-2"
+      ref={attachComposerRoot}
+      data-testid="bot-group-composer"
+    >
+      {props.sendError === null ? null : (
+        <Alert variant="error" size="compact" data-testid="bot-group-send-error">
+          <CircleAlertIcon aria-hidden />
+          <AlertDescription>{props.sendError}</AlertDescription>
+          <AlertAction>
+            <Button
+              size="micro"
+              variant="outline"
+              disabled={props.sending || props.draft.text.trim().length === 0}
+              data-testid="bot-group-retry-send"
+              onClick={props.onSend}
+            >
+              {gt`Retry sending`}
+            </Button>
+          </AlertAction>
+        </Alert>
+      )}
+      <div className="contents" ref={setMenuPortalHost} />
+      {suggestionsOpen ? (
+        <PortalContainerContext.Provider value={menuPortalHost ?? undefined}>
+          <ComposerCommandMenuLayer anchor={composerMenuAnchor} verticalGap={8}>
+            <div data-testid="bot-group-mention-picker">
+              <ComposerCommandMenu
+                listId={listId}
+                composerFormRef={composerRef}
+                items={menuItems}
+                resolvedTheme={resolvedTheme}
+                isLoading={false}
+                triggerKind="path"
+                listboxLabel={gt`Mention a member`}
+                activeItemId={activeItemId}
+                onHighlightedItemChange={(itemId) => {
+                  setHighlightedItemId(itemId);
+                  setHighlightedSearchKey(menuSearchKey);
+                }}
+                onSelect={(item) => {
+                  const member = props.members.find((candidate) => candidate.key === item.id);
+                  if (member !== undefined) applyMemberMention(member);
+                }}
+                onDismiss={() => {
+                  if (trigger === null) return;
+                  setDismissedRangeStart(trigger.rangeStart);
+                  setHighlightedItemId(null);
+                  setHighlightedSearchKey(null);
+                }}
+              />
+            </div>
+          </ComposerCommandMenuLayer>
+        </PortalContainerContext.Provider>
+      ) : null}
+      <div className="relative flex items-end gap-2">
+        <Textarea
+          rows={1}
+          value={props.draft.text}
+          disabled={props.sending}
+          aria-label={gt`Group message`}
+          aria-autocomplete="list"
+          aria-expanded={suggestionsOpen}
+          aria-controls={suggestionsOpen ? listId : undefined}
+          aria-activedescendant={
+            suggestionsOpen && activeItemId !== null
+              ? composerSuggestionOptionId(listId, activeItemId)
+              : undefined
+          }
+          data-testid="bot-group-message-input"
+          className="min-w-0 flex-1 [&_textarea]:max-h-32 [&_textarea]:resize-none"
+          placeholder={gt`Message the group chat`}
+          onChange={(event) => {
+            const target = event.currentTarget;
+            const value = target.value;
+            const cursor =
+              target.selectionStart === target.selectionEnd
+                ? (target.selectionStart ?? value.length)
+                : null;
+            const nextMentionDraft = props.onChangeText(value);
+            lastLocalDraftRef.current = nextMentionDraft;
+            syncTriggerFor(nextMentionDraft, cursor);
+            setHighlightedItemId(null);
+            setHighlightedSearchKey(null);
+          }}
+          onKeyDown={onKeyDown}
+          onKeyUp={(event) => {
+            if (event.key === "Escape" || event.key === "Enter" || event.key === "Tab") return;
+            if (suggestionsOpen && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+              return;
+            }
+            if (CARET_KEYS.has(event.key)) syncCaretTrigger();
+          }}
+          onClick={syncCaretTrigger}
+          onFocus={syncCaretTrigger}
+        />
+        {props.repliesActive ? (
+          <ComposerStopActionButton
+            disabled={props.stopping}
+            aria-label={props.stopping ? gt`Stopping…` : gt`Stop replies`}
+            title={props.stopping ? gt`Stopping…` : gt`Stop replies`}
+            data-testid="bot-group-stop"
+            onClick={props.onStop}
+          />
+        ) : null}
+        <ComposerSendActionButton
+          busy={props.sending}
+          disabled={props.sending || props.draft.text.trim().length === 0}
+          aria-label={props.sending ? gt`Sending…` : gt`Send`}
+          title={props.sending ? gt`Sending…` : gt`Send`}
+          data-testid="bot-group-send"
+          onClick={props.onSend}
+        />
+      </div>
+    </div>
+  );
 }
 
 export function BotGroupRoomPage(props: {
@@ -88,6 +384,7 @@ export function BotGroupRoomPage(props: {
   const [olderError, setOlderError] = useState<string | null>(null);
   const [topicBusy, setTopicBusy] = useState(false);
   const [topicError, setTopicError] = useState<string | null>(null);
+  const sendInFlightRef = useRef(false);
   const draftScope =
     workspace.activeThreadId === null || workspace.groupId === null
       ? null
@@ -98,11 +395,20 @@ export function BotGroupRoomPage(props: {
         };
   const draft = useSyncExternalStore(
     botGroupDrafts.subscribe,
-    () => botGroupDrafts.get(draftScope),
-    () => "",
+    () => botGroupDrafts.getDraft(draftScope),
+    () => botGroupDrafts.getDraft(null),
   );
-  const setDraft = (text: string) => {
-    if (draftScope !== null) botGroupDrafts.set(draftScope, text);
+  const changeDraftText = (text: string): BotGroupMentionDraft => {
+    if (draftScope === null) return draft;
+    const next = botGroupDrafts.setText(draftScope, text);
+    if (sendError !== null) setSendError(null);
+    return next;
+  };
+  const selectDraftMention = (trigger: BotGroupMentionTrigger, token: string) => {
+    if (draftScope === null) return null;
+    const selected = botGroupDrafts.selectMention(draftScope, trigger, token);
+    if (selected !== null && sendError !== null) setSendError(null);
+    return selected;
   };
   const hostLabel =
     resources.machines.find((machine) => String(machine.environmentId) === workspace.environmentKey)
@@ -112,7 +418,7 @@ export function BotGroupRoomPage(props: {
     workspace.activeThread?.title ??
     (workspace.topicMissing ? gt`Topic not found` : gt`No topic yet`);
   const subtitle = gt`${{ host: hostLabel }} · ${{ topic: topicTitle }}`;
-  const mentionsOnly = workspace.room?.replyMode.kind === "mentions";
+  const roomEnvironmentId = workspace.environmentKey as EnvironmentId;
   const activeMembers = workspace.members.filter((member) => member.active);
   const areaProps = workspaceAreaProps("bot", 1, gt`Group chat`);
 
@@ -147,24 +453,46 @@ export function BotGroupRoomPage(props: {
     return {
       displayName: display.displayName,
       machineLabel: display.machineLabel,
-      mentionKey: botGroupMemberMentionKey(member),
       mentionLabel: botGroupMemberMentionLabel(display, member),
       mascot: memberBot?.mascot ?? null,
     };
   };
 
+  const mentionMembers: BotGroupMentionMember[] = activeMembers.map((member) => {
+    const display = displayForMember(member);
+    return {
+      key: `${String(member.botId)}:${member.machineId}`,
+      botId: String(member.botId),
+      name: display.displayName,
+      mentionLabel: display.mentionLabel,
+      machineLabel: display.machineLabel,
+      handle: member.handle,
+      mentionKey: botGroupMemberMentionKey(member),
+    };
+  });
+
   const send = async () => {
-    if (draftScope === null || sending) return;
-    const text = draft.trim();
-    if (text.length === 0) return;
+    if (draftScope === null || sendInFlightRef.current) return;
     const scope = draftScope;
+    const submittedDraft = botGroupDrafts.getDraft(scope);
+    const text = submittedDraft.text.trim();
+    if (text.length === 0) return;
+    sendInFlightRef.current = true;
     setSending(true);
     setSendError(null);
-    const result = await workspace.sendGroupMessage({
-      groupId: scope.groupId,
-      threadId: scope.threadId,
-      text,
-    });
+    let result: Awaited<ReturnType<typeof workspace.sendGroupMessage>>;
+    try {
+      result = await workspace.sendGroupMessage({
+        groupId: scope.groupId,
+        threadId: scope.threadId,
+        text,
+      });
+    } catch (error) {
+      sendInFlightRef.current = false;
+      setSending(false);
+      throw error;
+    }
+    sendInFlightRef.current = false;
     setSending(false);
     if (result === null) {
       setSendError(gt`Could not send the message.`);
@@ -174,7 +502,7 @@ export function BotGroupRoomPage(props: {
       setSendError(result.error.message);
       return;
     }
-    botGroupDrafts.clear(scope);
+    if (botGroupDrafts.getDraft(scope) === submittedDraft) botGroupDrafts.clear(scope);
   };
 
   const stop = async () => {
@@ -219,25 +547,18 @@ export function BotGroupRoomPage(props: {
     props.onSelectTopic(result.value.thread.id);
   };
 
-  const appendMention = (member: BotGroupWorkspaceMember) => {
-    if (draftScope === null) return;
-    const key = botGroupMemberMentionKey(member);
-    if (draft.includes(key)) return;
-    const trimmed = draft.trimEnd();
-    botGroupDrafts.set(draftScope, trimmed.length === 0 ? `${key} ` : `${trimmed} ${key} `);
-  };
-
   const header = (
     <WorkspacePageHeader electron={isElectron} className="gap-2">
       <Button
         size="sm"
         variant="ghost-muted"
         aria-label={gt`Back to group chats`}
+        title={gt`Back`}
         data-testid="bot-group-back"
         onClick={props.onBack}
       >
         <ArrowLeftIcon aria-hidden />
-        {gt`Back`}
+        <span className="hidden sm:inline">{gt`Back`}</span>
       </Button>
       <div className="flex min-w-0 flex-1 flex-col">
         <h1 className="truncate font-semibold text-sm" dir="auto" data-testid="bot-group-room-name">
@@ -254,12 +575,14 @@ export function BotGroupRoomPage(props: {
       <Button
         size="sm"
         variant="outline"
+        aria-label={gt`Manage room`}
+        title={gt`Manage room`}
         disabled={workspace.room === null}
         data-testid="bot-group-manage-room"
         onClick={() => setManageOpen(true)}
       >
         <UsersIcon aria-hidden />
-        {gt`Manage room`}
+        <span className="hidden sm:inline">{gt`Manage room`}</span>
       </Button>
     </WorkspacePageHeader>
   );
@@ -279,7 +602,7 @@ export function BotGroupRoomPage(props: {
       />
     );
 
-  const shell = (content: import("react").ReactNode) => (
+  const shell = (content: ReactNode) => (
     <SidebarInset
       {...areaProps}
       data-testid="bot-group-room-page"
@@ -390,38 +713,52 @@ export function BotGroupRoomPage(props: {
     );
   }
 
+  const showTopicSelector = workspace.threads.length > 1 || workspace.threadsNextCursor !== null;
+  const composerKey =
+    draftScope === null
+      ? ""
+      : `${draftScope.environmentId}\u0000${draftScope.groupId}\u0000${draftScope.threadId}`;
+
   return shell(
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-border border-b px-4 py-2">
-        <span className="font-medium text-muted-foreground text-xs">{gt`Topics`}</span>
-        <div className="flex min-w-0 flex-1 flex-wrap gap-1.5" data-testid="bot-group-topics">
-          {workspace.threads.map((thread) => (
-            <Button
-              key={thread.id}
-              type="button"
-              size="xs-pill"
-              variant={thread.id === workspace.activeThreadId ? "default" : "outline"}
-              aria-pressed={thread.id === workspace.activeThreadId}
-              onClick={() => props.onSelectTopic(thread.id)}
-            >
-              {thread.title}
-            </Button>
-          ))}
-        </div>
-        {workspace.threadsNextCursor === null ? null : (
-          <Button
-            type="button"
-            size="micro"
-            variant="ghost-muted"
-            onClick={() => void workspace.loadMoreThreads()}
+      {showTopicSelector ? (
+        <div className="flex shrink-0 items-center gap-2 border-border border-b px-3 py-1.5">
+          <div
+            className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            data-testid="bot-group-topics"
+            role="group"
+            aria-label={gt`Topics`}
           >
-            {gt`More topics`}
-          </Button>
-        )}
-      </div>
+            {workspace.threads.map((thread) => (
+              <Button
+                key={thread.id}
+                type="button"
+                size="xs-pill"
+                variant={thread.id === workspace.activeThreadId ? "default" : "outline"}
+                aria-pressed={thread.id === workspace.activeThreadId}
+                className="max-w-48 shrink-0"
+                onClick={() => props.onSelectTopic(thread.id)}
+              >
+                <span className="block truncate">{thread.title}</span>
+              </Button>
+            ))}
+          </div>
+          {workspace.threadsNextCursor === null ? null : (
+            <Button
+              type="button"
+              size="micro"
+              variant="ghost-muted"
+              className="shrink-0"
+              onClick={() => void workspace.loadMoreThreads()}
+            >
+              {gt`More topics`}
+            </Button>
+          )}
+        </div>
+      ) : null}
       <ScrollArea className="min-h-0 flex-1" hideScrollbars={false}>
         <div
-          className="mx-auto flex w-full max-w-3xl flex-col gap-3 px-4 py-4"
+          className="mx-auto flex w-full max-w-3xl flex-col gap-3 px-3 py-3"
           data-testid="bot-group-messages"
         >
           {workspace.messagesHasMoreOlder && workspace.messages.length > 0 ? (
@@ -465,7 +802,7 @@ export function BotGroupRoomPage(props: {
             </Alert>
           ) : null}
           {workspace.messagesLoaded && workspace.messages.length === 0 ? (
-            <p className="py-6 text-center text-muted-foreground text-sm">
+            <p className="py-4 text-center text-muted-foreground text-sm">
               {gt`No messages yet. Start the conversation or @mention a Bot.`}
             </p>
           ) : null}
@@ -512,101 +849,37 @@ export function BotGroupRoomPage(props: {
                       </Badge>
                     ) : null}
                   </span>
-                  <span className="whitespace-pre-wrap break-words text-muted-foreground">
-                    {renderMentionText(message.text, workspace.members)}
-                  </span>
+                  <ChatMarkdown
+                    text={message.text}
+                    cwd={undefined}
+                    environmentId={roomEnvironmentId}
+                    headingLevelOffset={MESSAGE_HEADING_LEVEL}
+                    lineBreaks
+                    parseRawHtml={message.senderKind === "bot"}
+                    {...(message.senderKind === "user"
+                      ? { className: "user-message-markdown" }
+                      : {})}
+                  />
                 </div>
               </article>
             );
           })}
         </div>
       </ScrollArea>
-      <div
-        className="shrink-0 border-border border-t bg-card/30 px-4 py-3"
-        data-testid="bot-group-composer"
-      >
-        <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
-          {activeMembers.length === 0 ? null : (
-            <div className="flex flex-wrap gap-1">
-              {activeMembers.map((member) => {
-                const display = displayForMember(member);
-                return (
-                  <Button
-                    key={`${member.botId}:${member.machineId}:mention`}
-                    type="button"
-                    size="micro"
-                    variant="outline"
-                    title={display.mentionKey}
-                    aria-label={gt`Mention ${{ name: display.displayName }}`}
-                    onClick={() => appendMention(member)}
-                  >
-                    {display.mentionLabel}
-                  </Button>
-                );
-              })}
-            </div>
-          )}
-          {sendError !== null ? (
-            <Alert variant="error" size="compact" data-testid="bot-group-send-error">
-              <CircleAlertIcon aria-hidden />
-              <AlertDescription>{sendError}</AlertDescription>
-              <AlertAction>
-                <Button
-                  size="micro"
-                  variant="outline"
-                  disabled={sending || draft.trim().length === 0 || draftScope === null}
-                  onClick={() => void send()}
-                >
-                  {gt`Retry sending`}
-                </Button>
-              </AlertAction>
-            </Alert>
-          ) : null}
-          <Textarea
-            rows={2}
-            value={draft}
-            disabled={sending}
-            aria-label={gt`Group message`}
-            data-testid="bot-group-message-input"
-            placeholder={
-              mentionsOnly
-                ? gt`Message the group chat. Use @ to choose who answers`
-                : gt`Message the group chat`
-            }
-            onChange={(event) => {
-              setDraft(event.currentTarget.value);
-              if (sendError !== null) setSendError(null);
-            }}
-          />
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              size="sm"
-              disabled={sending || draft.trim().length === 0}
-              data-testid="bot-group-send"
-              onClick={() => void send()}
-            >
-              {sending ? <Spinner size="xs" /> : <SendIcon aria-hidden />}
-              {sending ? gt`Sending…` : gt`Send`}
-            </Button>
-            {workspace.repliesActive ? (
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={stopping}
-                data-testid="bot-group-stop"
-                onClick={() => void stop()}
-              >
-                {stopping ? <Spinner size="xs" tone="muted" /> : <SquareIcon aria-hidden />}
-                {stopping ? gt`Stopping…` : gt`Stop replies`}
-              </Button>
-            ) : null}
-            <span className="min-w-0 text-muted-foreground text-2xs">
-              {mentionsOnly
-                ? gt`@ selects who answers in this group chat.`
-                : gt`All members can answer in this group chat.`}
-            </span>
-          </div>
-        </div>
+      <div className="shrink-0 border-border border-t bg-card/30 px-3 py-2">
+        <BotGroupRoomComposer
+          key={composerKey}
+          draft={draft}
+          members={mentionMembers}
+          sending={sending}
+          stopping={stopping}
+          repliesActive={workspace.repliesActive}
+          sendError={sendError}
+          onChangeText={changeDraftText}
+          onSelectMention={selectDraftMention}
+          onSend={() => void send()}
+          onStop={() => void stop()}
+        />
       </div>
     </div>,
   );

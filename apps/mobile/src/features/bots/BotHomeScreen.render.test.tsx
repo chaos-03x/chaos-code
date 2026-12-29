@@ -581,6 +581,8 @@ vi.mock("../settings/components/SettingsScreen", async () => {
   };
 });
 
+vi.mock("./groups/BotGroupRoomView", () => ({ BotGroupRoomView: () => null }));
+
 vi.mock("./useMobileBots", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./useMobileBots")>();
   const emptyTemplates = {

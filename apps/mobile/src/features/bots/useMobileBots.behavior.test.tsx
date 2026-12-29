@@ -109,6 +109,11 @@ const mocks = vi.hoisted(() => {
     catalogOptions: null as unknown,
     catalogPrefills: [] as Array<unknown>,
     customUrlOpens: 0,
+    scrollCalls: [] as Array<{
+      readonly type: "end" | "to";
+      readonly animated: boolean;
+      readonly y?: number;
+    }>,
     threadShells: [] as ReadonlyArray<unknown>,
     calls: [] as Array<{
       readonly method: string;
@@ -116,6 +121,12 @@ const mocks = vi.hoisted(() => {
       readonly environmentId: string;
     }>,
     handlers: new Map<string, Handler>(),
+    flushEditorInput: null as
+      | null
+      | ((input: {
+          readonly value?: string;
+          readonly onChangeText?: (value: string) => void;
+        }) => boolean | Promise<boolean>),
     turnItemsByThreadKey: {} as Record<string, ReadonlyArray<unknown>>,
     openThread: (target: unknown) => {
       state.threadOpens.push(target);
@@ -145,14 +156,87 @@ vi.mock("react-native", async () => {
         readonly children?: ReactNode;
         readonly className?: string;
         readonly testID?: string;
+        readonly style?: unknown;
       },
       ref: React.Ref<unknown>,
     ) =>
       React.createElement(
         "div",
-        { ref, "data-class": props.className, "data-testid": props.testID },
+        {
+          ref,
+          "data-class": props.className,
+          "data-testid": props.testID,
+          "data-style": props.style === undefined ? undefined : JSON.stringify(props.style),
+        },
         props.children,
       ),
+  );
+  type ScrollNode = HTMLDivElement & {
+    __emitContentSizeChange?: (width: number, height: number) => void;
+    __emitScroll?: (event: {
+      readonly nativeEvent: {
+        readonly contentOffset: { readonly x: number; readonly y: number };
+        readonly contentSize: { readonly width: number; readonly height: number };
+        readonly layoutMeasurement: { readonly width: number; readonly height: number };
+      };
+    }) => void;
+  };
+  const ScrollView = React.forwardRef(
+    (
+      props: {
+        readonly children?: ReactNode;
+        readonly className?: string;
+        readonly testID?: string;
+        readonly horizontal?: boolean;
+        readonly contentContainerStyle?: unknown;
+        readonly keyboardDismissMode?: string;
+        readonly maintainVisibleContentPosition?: unknown;
+        readonly onContentSizeChange?: (width: number, height: number) => void;
+        readonly onScroll?: (event: {
+          readonly nativeEvent: {
+            readonly contentOffset: { readonly x: number; readonly y: number };
+            readonly contentSize: { readonly width: number; readonly height: number };
+            readonly layoutMeasurement: { readonly width: number; readonly height: number };
+          };
+        }) => void;
+      },
+      ref: React.Ref<unknown>,
+    ) => {
+      React.useImperativeHandle(ref, () => ({
+        scrollToEnd: (options?: { readonly animated?: boolean }) => {
+          mocks.scrollCalls.push({ type: "end", animated: options?.animated === true });
+        },
+        scrollTo: (options?: { readonly animated?: boolean; readonly y?: number }) => {
+          mocks.scrollCalls.push({
+            type: "to",
+            animated: options?.animated === true,
+            ...(options?.y === undefined ? {} : { y: options.y }),
+          });
+        },
+      }));
+      return React.createElement(
+        "div",
+        {
+          ref: (node: HTMLDivElement | null) => {
+            if (node === null) return;
+            const scrollNode = node as ScrollNode;
+            scrollNode.__emitContentSizeChange = props.onContentSizeChange;
+            scrollNode.__emitScroll = props.onScroll;
+          },
+          "data-testid": props.testID,
+          "data-class": props.className,
+          "data-horizontal": props.horizontal === true ? "true" : undefined,
+          "data-content-style":
+            props.contentContainerStyle === undefined
+              ? undefined
+              : JSON.stringify(props.contentContainerStyle),
+          "data-keyboard-dismiss-mode": props.keyboardDismissMode,
+          "data-maintain-visible":
+            props.maintainVisibleContentPosition === undefined ? undefined : "true",
+        },
+        props.children,
+      );
+    },
   );
   const Pressable = ({
     children,
@@ -232,7 +316,7 @@ vi.mock("react-native", async () => {
         "data-source": JSON.stringify(props.source),
       }),
     View: Slot,
-    ScrollView: Slot,
+    ScrollView,
     Text: ({ children }: { readonly children?: ReactNode }) =>
       React.createElement("span", null, children),
     Pressable,
@@ -244,6 +328,7 @@ vi.mock("react-native", async () => {
       },
     },
     Platform: { OS: "ios" },
+    useWindowDimensions: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }),
     Alert: { alert() {}, prompt() {} },
     StyleSheet: {
       create: <T,>(styles: T) => styles,
@@ -283,6 +368,242 @@ vi.mock("react-native-svg", async () => {
 
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ bottom: 0, top: 0, left: 0, right: 0 }),
+}));
+
+vi.mock("react-native-keyboard-controller", async () => {
+  const React = await import("react");
+  return {
+    KeyboardAvoidingView: (props: {
+      readonly children?: ReactNode;
+      readonly testID?: string;
+      readonly className?: string;
+      readonly behavior?: string;
+      readonly automaticOffset?: boolean;
+    }) =>
+      React.createElement(
+        "div",
+        {
+          "data-testid": props.testID,
+          "data-class": props.className,
+          "data-behavior": props.behavior,
+          "data-automatic-offset": props.automaticOffset === true ? "true" : undefined,
+        },
+        props.children,
+      ),
+    useKeyboardState: (selector: (state: { isVisible: boolean; height: number }) => unknown) =>
+      selector({ isVisible: false, height: 0 }),
+  };
+});
+
+vi.mock("../../components/ui/GlassSurface", async () => {
+  const React = await import("react");
+  return {
+    GlassSurface: (props: { readonly children?: ReactNode }) =>
+      React.createElement("div", { "data-testid": "glass-surface" }, props.children),
+  };
+});
+
+vi.mock("../../components/ui/useBarInset", () => ({
+  usePreventHeaderMinimization: () => {},
+}));
+
+vi.mock("../../components/ProviderIcon", () => ({ ProviderIcon: () => null }));
+vi.mock("../../components/PierreEntryIcon", () => ({ PierreEntryIcon: () => null }));
+
+vi.mock("../settings/appearance/AppearancePreferencesProvider", () => ({
+  useAppearancePreferences: () => ({
+    appearance: { baseFontSize: 16 },
+    fontFamilies: { regular: "System", medium: "System", semibold: "System", bold: "System" },
+    monoFontFamily: "monospace",
+    themeAppearance: "light",
+    themeVariables: {},
+  }),
+}));
+
+vi.mock("react-native-reanimated", async () => {
+  const React = await import("react");
+  const AnimatedView = React.forwardRef(
+    (
+      props: {
+        readonly children?: ReactNode;
+        readonly testID?: string;
+        readonly className?: string;
+        readonly style?: unknown;
+      },
+      ref: React.Ref<unknown>,
+    ) =>
+      React.createElement(
+        "div",
+        {
+          ref,
+          "data-testid": props.testID,
+          "data-class": props.className,
+          "data-style": props.style === undefined ? undefined : JSON.stringify(props.style),
+        },
+        props.children,
+      ),
+  );
+  return {
+    __esModule: true,
+    default: { View: AnimatedView, createAnimatedComponent: (component: unknown) => component },
+    View: AnimatedView,
+    createAnimatedComponent: (component: unknown) => component,
+    useReducedMotion: () => false,
+    useSharedValue: (value: unknown) => ({
+      value,
+      get: () => value,
+      set: () => {},
+    }),
+    useAnimatedStyle: (factory: () => unknown) => factory(),
+    useAnimatedReaction: () => {},
+    useDerivedValue: (factory: () => unknown) => ({ value: factory() }),
+    withTiming: (value: unknown) => value,
+    ReduceMotion: { System: "system" },
+    FadeIn: {
+      duration: () => ({
+        duration: () => ({ reduceMotion: () => ({}) }),
+        reduceMotion: () => ({}),
+      }),
+    },
+  };
+});
+
+vi.mock("../../components/ComposerSurface", async () => {
+  const React = await import("react");
+  return {
+    COMPOSER_BOTTOM_GUTTER: 6,
+    COMPOSER_TRANSITION_DURATION_MS: 220,
+    INLINE_EDITOR_MIN_WIDTH: "40%",
+    ComposerSurface: (props: { readonly children?: ReactNode; readonly style?: unknown }) =>
+      React.createElement(
+        "div",
+        {
+          "data-testid": "composer-surface",
+          "data-style": props.style === undefined ? undefined : JSON.stringify(props.style),
+        },
+        props.children,
+      ),
+    useComposerChrome: () => ({
+      usesLargeControls: false,
+      controlSize: "regular",
+      borderRadius: 27,
+      paddingVertical: 2,
+    }),
+    useCompactComposerEditor: () => ({
+      isExpanded: false,
+      rowHeight: { get: () => 44, set: () => {} },
+      containerStyle: { height: 44 },
+      editorStyle: { flex: 1 },
+      toolbarControlsEntering: undefined,
+      onRowLayout: () => {},
+      onEditorLayout: () => {},
+      editorProps: {
+        singleLineCentered: false,
+        scrollEnabled: true,
+        contentInsetVertical: 6,
+        onContentSizeChange: () => {},
+        style: { flex: 1 },
+      },
+    }),
+    useComposerBottomInset: () => 0,
+    useComposerTextStyle: (text: { readonly fontSize: number; readonly lineHeight: number }) => ({
+      ...text,
+      color: "#000000",
+    }),
+  };
+});
+
+vi.mock("../../components/ComposerEditor", async () => {
+  const React = await import("react");
+  const ComposerEditorMock = React.forwardRef(
+    (
+      props: {
+        readonly value?: string;
+        readonly placeholder?: string;
+        readonly selection?: { readonly start: number; readonly end: number };
+        readonly readOnly?: boolean;
+        readonly editable?: boolean;
+        readonly onChangeText?: (value: string) => void;
+        readonly onSelectionChange?: (selection: {
+          readonly start: number;
+          readonly end: number;
+        }) => void;
+        readonly onFocus?: () => void;
+        readonly onBlur?: () => void;
+      },
+      ref: React.Ref<unknown>,
+    ) => {
+      const [input, setInput] = React.useState<HTMLInputElement | null>(null);
+      React.useImperativeHandle(
+        ref,
+        () => ({
+          focus: () => input?.focus(),
+          blur: () => input?.blur(),
+          setSelection: (selection: { readonly start: number; readonly end: number }) =>
+            input?.setSelectionRange(selection.start, selection.end),
+          flushPendingInput: async () =>
+            mocks.flushEditorInput === null ? true : await mocks.flushEditorInput(props),
+        }),
+        [input, props],
+      );
+      React.useEffect(() => {
+        if (input !== null && props.selection !== undefined) {
+          input.setSelectionRange(props.selection.start, props.selection.end);
+        }
+      }, [input, props.selection]);
+      return React.createElement("input", {
+        ref: (node: HTMLInputElement | null) => {
+          setInput(node);
+          if (node === null) return;
+          const next = node as HTMLInputElement & {
+            __emitSelectionChange?: typeof props.onSelectionChange;
+          };
+          next.__emitSelectionChange = props.onSelectionChange;
+        },
+        "data-composer-editor": "true",
+        placeholder: props.placeholder,
+        value: props.value ?? "",
+        readOnly: props.readOnly === true || props.editable === false,
+        onFocus: props.onFocus,
+        onBlur: props.onBlur,
+        onChange: (event: { readonly currentTarget: { readonly value: string } }) =>
+          props.onChangeText?.(event.currentTarget.value),
+      });
+    },
+  );
+  return { ComposerEditor: ComposerEditorMock };
+});
+
+vi.mock("../../native/SelectableMarkdownText", async () => {
+  const React = await import("react");
+  return {
+    SelectableMarkdownText: (props: { readonly markdown: string }) =>
+      React.createElement("span", { "data-selectable-markdown": "true" }, props.markdown),
+  };
+});
+
+vi.mock("../files/FileMarkdownPreview", () => ({
+  useMarkdownPreviewStyles: () => ({
+    nativeTextStyle: {
+      color: "#000000",
+      strongColor: "#000000",
+      mutedColor: "#555555",
+      linkColor: "#0000ff",
+      inlineCodeColor: "#000000",
+      codeColor: "#000000",
+      codeBackgroundColor: "#eeeeee",
+      codeBlockBackgroundColor: "#eeeeee",
+      fileTextColor: "#000000",
+      quoteMarkerColor: "#999999",
+      dividerColor: "#dddddd",
+      fontSize: 16,
+      lineHeight: 23,
+      fontFamily: "System",
+      headingFontFamily: "System",
+      boldFontFamily: "System",
+      monoFontFamily: "monospace",
+    },
+  }),
 }));
 
 vi.mock("expo-clipboard", () => ({
@@ -1325,6 +1646,92 @@ async function changeInput(target: Element | null | undefined, value: string) {
   await flushMicrotasks();
 }
 
+async function emitContentSize(target: Element | null | undefined, width: number, height: number) {
+  expect(target).toBeDefined();
+  const emit = (
+    target as Element & {
+      readonly __emitContentSizeChange?: (width: number, height: number) => void;
+    }
+  ).__emitContentSizeChange;
+  expect(emit).toBeDefined();
+  await act(async () => {
+    emit?.(width, height);
+  });
+  await flushMicrotasks();
+}
+
+async function emitScroll(
+  target: Element | null | undefined,
+  input: {
+    readonly y: number;
+    readonly contentHeight: number;
+    readonly viewportHeight: number;
+  },
+) {
+  expect(target).toBeDefined();
+  const emit = (
+    target as Element & {
+      readonly __emitScroll?: (event: {
+        readonly nativeEvent: {
+          readonly contentOffset: { readonly x: number; readonly y: number };
+          readonly contentSize: { readonly width: number; readonly height: number };
+          readonly layoutMeasurement: { readonly width: number; readonly height: number };
+        };
+      }) => void;
+    }
+  ).__emitScroll;
+  expect(emit).toBeDefined();
+  await act(async () => {
+    emit?.({
+      nativeEvent: {
+        contentOffset: { x: 0, y: input.y },
+        contentSize: { width: 320, height: input.contentHeight },
+        layoutMeasurement: { width: 320, height: input.viewportHeight },
+      },
+    });
+  });
+  await flushMicrotasks();
+}
+
+async function focusEditor(target: Element | null | undefined) {
+  expect(target).toBeDefined();
+  await act(async () => {
+    (target as HTMLElement).focus();
+  });
+  await flushMicrotasks();
+}
+
+async function blurEditor(target: Element | null | undefined) {
+  expect(target).toBeDefined();
+  await act(async () => {
+    (target as HTMLElement).blur();
+  });
+  await flushMicrotasks();
+}
+
+async function selectInputRange(target: Element | null | undefined, start: number, end: number) {
+  expect(target).toBeDefined();
+  const emit = (
+    target as Element & {
+      readonly __emitSelectionChange?: (selection: {
+        readonly start: number;
+        readonly end: number;
+      }) => void;
+    }
+  ).__emitSelectionChange;
+  expect(emit).toBeDefined();
+  await act(async () => {
+    emit?.({ start, end });
+  });
+  await flushMicrotasks();
+}
+
+function groupMessageInput(root: ParentNode): HTMLInputElement | null {
+  return root.querySelector(
+    'input[placeholder="Message the group chat"]',
+  ) as HTMLInputElement | null;
+}
+
 function allInteractive(root: ParentNode): HTMLElement[] {
   return [
     ...root.querySelectorAll(
@@ -1386,6 +1793,8 @@ afterEach(async () => {
   mocks.catalogOptions = null;
   mocks.catalogPrefills = [];
   mocks.customUrlOpens = 0;
+  mocks.flushEditorInput = null;
+  mocks.scrollCalls = [];
   mocks.threadShells = [];
   mocks.environments = [];
   mocks.projects = [];
@@ -1398,6 +1807,7 @@ afterEach(async () => {
   getThreadBotOfferStore().reset();
   resetRpc();
   for (const scope of [
+    { environmentId: String(ENVIRONMENT_ID), groupId: "group-1", threadId: "thread-1" },
     { environmentId: String(ENVIRONMENT_ID), groupId: "group-room-a", threadId: "thread-a1" },
     { environmentId: String(ENVIRONMENT_ID), groupId: "group-room-a", threadId: "thread-a2" },
     { environmentId: String(ENVIRONMENT_ID), groupId: "group-room-b", threadId: "thread-b1" },
@@ -6010,6 +6420,7 @@ describe("BotHomeScreen render behavior", () => {
     );
     expect(mounted.host.textContent).toContain("Release room");
     expect(mounted.host.textContent).not.toContain("As bot");
+    expect(mounted.host.textContent).not.toContain("Group chats");
     await click(byText(mounted.host, "New group chat"));
     expect(inputByLabel(mounted.host, "Group chat name")).not.toBeNull();
     expect(byLabel(mounted.host, "Alpha, Studio Mac")).toBeDefined();
@@ -6265,13 +6676,15 @@ describe("BotHomeScreen render behavior", () => {
     expect(mounted.host.textContent).toContain("Message 5");
     expect(mounted.host.textContent).not.toContain("Group messages always come from you.");
     expect(mounted.host.textContent).not.toContain("As bot");
-    expect(buttonsByText(mounted.host, "Stop replies")).toHaveLength(0);
-    expect(inputByLabel(mounted.host, "Group message")?.placeholder).toBe(
-      "Message the group chat. Use @ to choose who answers",
-    );
-    expect(mounted.host.textContent).toContain("@ selects who answers in this group chat.");
+    expect(mounted.host.querySelector('[aria-label="Stop replies"]')).toBeNull();
+
+    await focusEditor(groupMessageInput(mounted.host));
+    await changeInput(groupMessageInput(mounted.host), "Hi @");
+    expect(byLabel(mounted.host, "Mention Alpha")).toBeDefined();
     await click(byLabel(mounted.host, "Mention Alpha"));
-    expect(inputByLabel(mounted.host, "Group message")?.value).toBe("@ops-alpha ");
+    expect(groupMessageInput(mounted.host)?.value).toBe("Hi @ops-alpha ");
+    expect(groupMessageInput(mounted.host)?.selectionStart).toBe("Hi @ops-alpha ".length);
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
 
     await click(byText(mounted.host, "More topics"));
     expect(callsFor("bots.groups.threads.list").at(-1)?.payload).toEqual({
@@ -6302,25 +6715,657 @@ describe("BotHomeScreen render behavior", () => {
     expect(topicInputs).toEqual([{ groupId: "group-1", title: "Next" }]);
     expect(onSelectTopic).toHaveBeenLastCalledWith("thread-next");
 
-    await click(byLabel(mounted.host, "Mention Alpha"));
-    await changeInput(inputByLabel(mounted.host, "Group message"), "Hi all");
-    await click(byText(mounted.host, "Send"));
+    await changeInput(groupMessageInput(mounted.host), "Hi @ops-alpha please");
+    await click(byLabel(mounted.host, "Send"));
     expect(sendInputs).toEqual([
       {
         groupId: "group-1",
         threadId: "thread-1",
         senderKind: "user",
         senderId: "user",
-        text: "Hi all",
+        text: "Hi @ops-alpha please",
         clientRequestId: expect.any(String),
       },
     ]);
     expect(sendInputs[0]).not.toHaveProperty("senderBotId");
-    expect(inputByLabel(mounted.host, "Group message")?.value).toBe("");
-    expect(byText(mounted.host, "Stop replies")).toBeDefined();
-    await click(byText(mounted.host, "Stop replies"));
+    expect(groupMessageInput(mounted.host)?.value).toBe("");
+    expect(mounted.host.querySelector('[aria-label="Stop replies"]')).not.toBeNull();
+    await click(byLabel(mounted.host, "Stop replies"));
     expect(stopInputs).toEqual([{ groupId: "group-1", threadId: "thread-1" }]);
-    expect(buttonsByText(mounted.host, "Stop replies")).toHaveLength(0);
+    expect(mounted.host.querySelector('[aria-label="Stop replies"]')).toBeNull();
+  });
+
+  it("types @ to filter named members, inserts routable mentions at the caret, and dismisses naturally", async () => {
+    const memberFor = (botId: string, handle: string, mentionKey: string) => ({
+      groupId: "group-room-a",
+      botId,
+      handle,
+      machineId: "local",
+      sessionId: null,
+      mentionKey,
+      active: true,
+      joinedAt: SNAPSHOT_TIMESTAMP,
+      leftAt: null,
+    });
+    configureComponentMocks({
+      botList: {
+        bots: [
+          makeBotSummary({ name: "Alpha" }),
+          makeBotSummary({ id: BotId.make("bot-2"), name: "Beta" }),
+          makeBotSummary({ id: BotId.make("bot-3"), name: "Release Bot" }),
+          makeBotSummary({ id: BotId.make("bot-4"), name: "Gamma" }),
+        ],
+      },
+    });
+    setHandler("bots.groups.list", () => ({
+      groups: [
+        groupView({
+          id: "group-room-a",
+          name: "Room A",
+          members: [
+            memberFor(String(BOT_ID), "Alpha", "@ops-alpha"),
+            memberFor("bot-2", "Beta", "@ops-beta"),
+            memberFor("bot-3", "Release Bot", "@release-bot"),
+            memberFor("bot-4", "Gamma", "@Gamma"),
+          ],
+        }),
+      ],
+    }));
+    setHandler("bots.groups.threads.list", () => ({
+      threads: [groupThreadView({ id: "thread-a1", groupId: "group-room-a", title: "Planning" })],
+      nextCursor: null,
+    }));
+    setHandler("bots.groups.members.list", () => ({
+      members: [
+        memberFor(String(BOT_ID), "Alpha", "@ops-alpha"),
+        memberFor("bot-2", "Beta", "@ops-beta"),
+        memberFor("bot-3", "Release Bot", "@release-bot"),
+        memberFor("bot-4", "Gamma", "@Gamma"),
+      ],
+    }));
+    setHandler("bots.groups.messages.list", () => ({
+      messages: [
+        groupMessageView(5, {
+          id: "m-5",
+          groupId: "group-room-a",
+          threadId: "thread-a1",
+          text: "Message 5",
+          targets: [],
+        }),
+      ],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: 5,
+      latestSequence: 5,
+    }));
+    const sendInputs: unknown[] = [];
+    setHandler("bots.groups.message.send", (payload) => {
+      sendInputs.push(payload);
+      return {
+        message: groupMessageView(6, {
+          id: "m-6",
+          groupId: "group-room-a",
+          threadId: "thread-a1",
+          text: "Hi @ops-alpha there",
+          targets: [],
+        }),
+        replayed: false,
+        targets: [],
+        hopDepth: 0,
+        nextHopDepth: 0,
+        loopStopped: false,
+        turnGeneration: 0,
+      };
+    });
+    setHandler("bots.chats.list", () => ({ chats: [] }));
+    const mounted = await mount(
+      createElement(BotGroupRoomView, {
+        environmentId: ENVIRONMENT_ID,
+        groupId: "group-room-a",
+        requestedThreadId: "thread-a1",
+        active: true,
+        onBack: () => {},
+        onSelectTopic: () => {},
+      }),
+    );
+    await mounted.flush();
+    expect(mounted.host.textContent).toContain("Studio Mac · Planning");
+    const messageInput = () => groupMessageInput(mounted.host);
+    await focusEditor(messageInput());
+
+    await changeInput(messageInput(), "Please @");
+    expect(byLabel(mounted.host, "Mention Alpha")).toBeDefined();
+    expect(byLabel(mounted.host, "Mention Beta")).toBeDefined();
+    expect(mounted.host.textContent).toContain("@Alpha");
+    expect(mounted.host.textContent).toContain("@Beta");
+    await changeInput(messageInput(), "Please @be");
+    expect(mounted.host.querySelector('[aria-label="Mention Alpha"]')).toBeNull();
+    expect(byLabel(mounted.host, "Mention Beta")).toBeDefined();
+    await click(byLabel(mounted.host, "Mention Beta"));
+    expect(messageInput()?.value).toBe("Please @ops-beta ");
+    expect(messageInput()?.selectionStart).toBe("Please @ops-beta ".length);
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+    await changeInput(messageInput(), "Please @ops-beta hello");
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+    await changeInput(messageInput(), "Please @ops-beta hello @Ga");
+    expect(byLabel(mounted.host, "Mention Gamma")).toBeDefined();
+    await click(byLabel(mounted.host, "Mention Gamma"));
+    expect(messageInput()?.value).toBe("Please @ops-beta hello @Gamma ");
+    expect(messageInput()?.selectionStart).toBe("Please @ops-beta hello @Gamma ".length);
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+    // "Gamma bot-4" would match the selected member's handle and id without commit protection.
+    await changeInput(messageInput(), "Please @ops-beta hello @Gamma bot-4");
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+    await changeInput(messageInput(), "Please @ops-beta hello @Gamma bot-4 @");
+    expect(byLabel(mounted.host, "Mention Alpha")).toBeDefined();
+
+    await changeInput(messageInput(), "Please @Release B");
+    expect(byLabel(mounted.host, "Mention Release Bot")).toBeDefined();
+    expect(mounted.host.querySelector('[aria-label="Mention Alpha"]')).toBeNull();
+    await click(byLabel(mounted.host, "Mention Release Bot"));
+    expect(messageInput()?.value).toBe("Please @release-bot ");
+    expect(messageInput()?.selectionStart).toBe("Please @release-bot ".length);
+
+    await changeInput(messageInput(), "Please @zzz");
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).not.toBeNull();
+
+    await changeInput(messageInput(), "Hello @");
+    expect(byLabel(mounted.host, "Mention Alpha")).toBeDefined();
+    await changeInput(messageInput(), "Hello @ ");
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+
+    await changeInput(messageInput(), "Hello @Al");
+    expect(byLabel(mounted.host, "Mention Alpha")).toBeDefined();
+    await selectInputRange(messageInput(), 0, 0);
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+    await selectInputRange(messageInput(), "Hello @Al".length, "Hello @Al".length);
+    expect(byLabel(mounted.host, "Mention Alpha")).toBeDefined();
+    await changeInput(messageInput(), "Hello @Alp");
+    expect(byLabel(mounted.host, "Mention Alpha")).toBeDefined();
+
+    await changeInput(messageInput(), "Hi @Al there");
+    await selectInputRange(messageInput(), 6, 6);
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).not.toBeNull();
+    expect(mounted.host.querySelector('[aria-label="Mention Beta"]')).toBeNull();
+    await click(byLabel(mounted.host, "Mention Alpha"));
+    expect(messageInput()?.value).toBe("Hi @ops-alpha there");
+    expect(messageInput()?.selectionStart).toBe("Hi @ops-alpha ".length);
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+    await changeInput(messageInput(), "Hi @ops-alpha friend there");
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+    await changeInput(messageInput(), "Hi @ops-alpha there");
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+    await click(byLabel(mounted.host, "Send"));
+    expect(sendInputs).toEqual([
+      {
+        groupId: "group-room-a",
+        threadId: "thread-a1",
+        senderKind: "user",
+        senderId: "user",
+        text: "Hi @ops-alpha there",
+        clientRequestId: expect.any(String),
+      },
+    ]);
+    expect(messageInput()?.value).toBe("");
+  });
+
+  it("closes the native picker on editor blur and still selects a tapped candidate", async () => {
+    const memberFor = (botId: string, handle: string, mentionKey: string) => ({
+      groupId: "group-room-a",
+      botId,
+      handle,
+      machineId: "local",
+      sessionId: null,
+      mentionKey,
+      active: true,
+      joinedAt: SNAPSHOT_TIMESTAMP,
+      leftAt: null,
+    });
+    configureComponentMocks({
+      botList: { bots: [makeBotSummary({ name: "Alpha" })] },
+    });
+    setHandler("bots.groups.list", () => ({
+      groups: [
+        groupView({
+          id: "group-room-a",
+          name: "Room A",
+          members: [memberFor(String(BOT_ID), "Alpha", "@ops-alpha")],
+        }),
+      ],
+    }));
+    setHandler("bots.groups.threads.list", () => ({
+      threads: [groupThreadView({ id: "thread-a1", groupId: "group-room-a", title: "Planning" })],
+      nextCursor: null,
+    }));
+    setHandler("bots.groups.members.list", () => ({
+      members: [memberFor(String(BOT_ID), "Alpha", "@ops-alpha")],
+    }));
+    setHandler("bots.groups.messages.list", () => ({
+      messages: [],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: 0,
+      latestSequence: 0,
+    }));
+    setHandler("bots.chats.list", () => ({ chats: [] }));
+    const mounted = await mount(
+      createElement(BotGroupRoomView, {
+        environmentId: ENVIRONMENT_ID,
+        groupId: "group-room-a",
+        requestedThreadId: "thread-a1",
+        active: true,
+        onBack: () => {},
+        onSelectTopic: () => {},
+      }),
+    );
+    await mounted.flush();
+    const input = groupMessageInput(mounted.host)!;
+    await focusEditor(input);
+    await changeInput(input, "Hi @Al");
+    expect(byLabel(mounted.host, "Mention Alpha")).toBeDefined();
+    await click(byLabel(mounted.host, "Mention Alpha"));
+    expect(input.value).toBe("Hi @ops-alpha ");
+    expect(input.selectionStart).toBe("Hi @ops-alpha ".length);
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+
+    await changeInput(input, "Again @Al");
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).not.toBeNull();
+    await blurEditor(input);
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+    expect(input.value).toBe("Again @Al");
+
+    await focusEditor(input);
+    expect(byLabel(mounted.host, "Mention Alpha")).toBeDefined();
+    await click(byLabel(mounted.host, "Mention Alpha"));
+    expect(input.value).toBe("Again @ops-alpha ");
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+    await blurEditor(input);
+  });
+
+  it("restores committed mentions across topic switches, separates punctuation, and opens fresh @ mentions", async () => {
+    const memberFor = (botId: string, handle: string, mentionKey: string) => ({
+      groupId: "group-room-a",
+      botId,
+      handle,
+      machineId: "local",
+      sessionId: null,
+      mentionKey,
+      active: true,
+      joinedAt: SNAPSHOT_TIMESTAMP,
+      leftAt: null,
+    });
+    configureComponentMocks({
+      botList: {
+        bots: [
+          makeBotSummary({ name: "Alpha" }),
+          makeBotSummary({ id: BotId.make("bot-2"), name: "Beta" }),
+        ],
+      },
+    });
+    setHandler("bots.groups.list", () => ({
+      groups: [
+        groupView({
+          id: "group-room-a",
+          name: "Room A",
+          members: [
+            memberFor(String(BOT_ID), "Alpha", "@Alpha"),
+            memberFor("bot-2", "Beta", "@Beta"),
+          ],
+        }),
+      ],
+    }));
+    setHandler("bots.groups.threads.list", () => ({
+      threads: [
+        groupThreadView({ id: "thread-a1", groupId: "group-room-a", title: "Planning" }),
+        groupThreadView({ id: "thread-a2", groupId: "group-room-a", title: "Next" }),
+      ],
+      nextCursor: null,
+    }));
+    setHandler("bots.groups.members.list", () => ({
+      members: [memberFor(String(BOT_ID), "Alpha", "@Alpha"), memberFor("bot-2", "Beta", "@Beta")],
+    }));
+    setHandler("bots.groups.messages.list", () => ({
+      messages: [],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: 0,
+      latestSequence: 0,
+    }));
+    setHandler("bots.chats.list", () => ({ chats: [] }));
+    const props = {
+      environmentId: ENVIRONMENT_ID,
+      groupId: "group-room-a",
+      active: true,
+      onBack: () => {},
+      onSelectTopic: () => {},
+    };
+    const mounted = await mount(
+      createElement(BotGroupRoomView, { ...props, requestedThreadId: "thread-a1" }),
+    );
+    await mounted.flush();
+    const input = () => groupMessageInput(mounted.host)!;
+    await focusEditor(input());
+    await changeInput(input(), "@");
+    await click(byLabel(mounted.host, "Mention Alpha"));
+    expect(input().value).toBe("@Alpha ");
+    await changeInput(input(), `@Alpha ${String(BOT_ID)}`);
+    expect(input().value).toBe(`@Alpha ${String(BOT_ID)}`);
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+
+    await mounted.rerender(
+      createElement(BotGroupRoomView, { ...props, requestedThreadId: "thread-a2" }),
+    );
+    await mounted.flush();
+    expect(input().value).toBe("");
+    await focusEditor(input());
+    await changeInput(input(), "Second topic draft");
+    expect(input().value).toBe("Second topic draft");
+
+    await mounted.rerender(
+      createElement(BotGroupRoomView, { ...props, requestedThreadId: "thread-a1" }),
+    );
+    await mounted.flush();
+    expect(input().value).toBe(`@Alpha ${String(BOT_ID)}`);
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+    await focusEditor(input());
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+
+    await changeInput(input(), `${input().value} @`);
+    expect(byLabel(mounted.host, "Mention Beta")).toBeDefined();
+    await changeInput(input(), "Ping @Be(ops)");
+    await selectInputRange(input(), 8, 8);
+    expect(byLabel(mounted.host, "Mention Beta")).toBeDefined();
+    await click(byLabel(mounted.host, "Mention Beta"));
+    expect(input().value).toBe("Ping @Beta (ops)");
+    expect(input().selectionStart).toBe("Ping @Beta ".length);
+    expect(mounted.host.querySelector('[data-testid="bot-group-mentions"]')).toBeNull();
+
+    await changeInput(input(), 'Ping @Al"quoted"');
+    await selectInputRange(input(), 8, 8);
+    await click(byLabel(mounted.host, "Mention Alpha"));
+    expect(input().value).toBe('Ping @Alpha "quoted"');
+    expect(input().selectionStart).toBe("Ping @Alpha ".length);
+
+    await mounted.rerender(
+      createElement(BotGroupRoomView, { ...props, requestedThreadId: "thread-a2" }),
+    );
+    await mounted.flush();
+    expect(input().value).toBe("Second topic draft");
+    await mounted.rerender(
+      createElement(BotGroupRoomView, { ...props, requestedThreadId: "thread-a1" }),
+    );
+    await mounted.flush();
+    expect(input().value).toBe('Ping @Alpha "quoted"');
+
+    await focusEditor(input());
+    await changeInput(input(), "请@Be(ops)");
+    await selectInputRange(input(), 4, 4);
+    expect(byLabel(mounted.host, "Mention Beta")).toBeDefined();
+    await click(byLabel(mounted.host, "Mention Beta"));
+    expect(input().value).toBe("请 @Beta (ops)");
+    expect(input().selectionStart).toBe("请 @Beta ".length);
+  });
+
+  it("sends the native draft committed by flushPendingInput before the next render", async () => {
+    setHandler("bots.groups.list", () => ({ groups: [groupView()] }));
+    setHandler("bots.groups.threads.list", () => ({
+      threads: [groupThreadView()],
+      nextCursor: null,
+    }));
+    setHandler("bots.groups.members.list", () => ({ members: [] }));
+    setHandler("bots.groups.messages.list", () => ({
+      messages: [groupMessageView(5, { text: "Message 5", targets: [] })],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: 5,
+      latestSequence: 5,
+    }));
+    const sendTexts: string[] = [];
+    setHandler("bots.groups.message.send", (payload) => {
+      const input = payload as { readonly text: string };
+      sendTexts.push(input.text);
+      return {
+        message: groupMessageView(6, { text: input.text, targets: [] }),
+        replayed: false,
+        targets: [],
+        hopDepth: 0,
+        nextHopDepth: 0,
+        loopStopped: false,
+        turnGeneration: 0,
+      };
+    });
+    setHandler("bots.chats.list", () => ({ chats: [] }));
+    configureComponentMocks({ botList: { bots: [makeBotSummary()] } });
+    const originalSubscribe = botGroupDrafts.subscribe;
+    let holdStoreNotifications = false;
+    const heldListeners = new Set<() => void>();
+    botGroupDrafts.subscribe = (listener) => {
+      const gated = () => {
+        if (holdStoreNotifications) {
+          heldListeners.add(listener);
+          return;
+        }
+        listener();
+      };
+      return originalSubscribe(gated);
+    };
+    try {
+      const mounted = await mount(
+        createElement(BotGroupRoomView, {
+          environmentId: ENVIRONMENT_ID,
+          groupId: "group-1",
+          requestedThreadId: "thread-1",
+          active: true,
+          onBack: () => {},
+          onSelectTopic: () => {},
+        }),
+      );
+      await mounted.flush();
+      await changeInput(groupMessageInput(mounted.host), "Rendered draft");
+      holdStoreNotifications = true;
+      mocks.flushEditorInput = ({ onChangeText }) => {
+        onChangeText?.("Final native draft");
+        return Promise.resolve(true);
+      };
+      await act(async () => {
+        byLabel(mounted.host, "Send").click();
+      });
+      await mounted.flush();
+      holdStoreNotifications = false;
+      await act(async () => {
+        for (const listener of heldListeners) listener();
+        heldListeners.clear();
+      });
+      await mounted.flush();
+      expect(sendTexts).toEqual(["Final native draft"]);
+      expect(groupMessageInput(mounted.host)?.value).toBe("");
+    } finally {
+      botGroupDrafts.subscribe = originalSubscribe;
+    }
+  });
+
+  it("keeps a later draft edit when the sent text clears and joins a double tap", async () => {
+    setHandler("bots.groups.list", () => ({ groups: [groupView()] }));
+    setHandler("bots.groups.threads.list", () => ({
+      threads: [groupThreadView()],
+      nextCursor: null,
+    }));
+    setHandler("bots.groups.members.list", () => ({ members: [] }));
+    setHandler("bots.groups.messages.list", () => ({
+      messages: [groupMessageView(5, { text: "Message 5", targets: [] })],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: 5,
+      latestSequence: 5,
+    }));
+    const sendDeferred = deferred<Record<string, unknown>>();
+    let sendCalls = 0;
+    setHandler("bots.groups.message.send", (payload) => {
+      sendCalls += 1;
+      void payload;
+      return sendDeferred.promise;
+    });
+    setHandler("bots.chats.list", () => ({ chats: [] }));
+    configureComponentMocks({ botList: { bots: [makeBotSummary()] } });
+    const mounted = await mount(
+      createElement(BotGroupRoomView, {
+        environmentId: ENVIRONMENT_ID,
+        groupId: "group-1",
+        requestedThreadId: "thread-1",
+        active: true,
+        onBack: () => {},
+        onSelectTopic: () => {},
+      }),
+    );
+    await mounted.flush();
+    await changeInput(groupMessageInput(mounted.host), "Initial draft");
+    await act(async () => {
+      const send = byLabel(mounted.host, "Send");
+      send.click();
+      send.click();
+    });
+    await mounted.flush();
+    expect(sendCalls).toBe(1);
+    botGroupDrafts.setText(
+      { environmentId: ENVIRONMENT_ID, groupId: "group-1", threadId: "thread-1" },
+      "Later edit",
+    );
+    sendDeferred.resolve({
+      message: groupMessageView(6, { text: "Initial draft", targets: [] }),
+      replayed: false,
+      targets: [],
+      hopDepth: 0,
+      nextHopDepth: 0,
+      loopStopped: false,
+      turnGeneration: 0,
+    });
+    await mounted.flush();
+    expect(groupMessageInput(mounted.host)?.value).toBe("Later edit");
+  });
+
+  it("follows the latest messages initially, holds position while reading earlier, preserves paging, and resets on topic switch", async () => {
+    setHandler("bots.groups.list", () => ({ groups: [groupView()] }));
+    setHandler("bots.groups.threads.list", () => ({
+      threads: [groupThreadView(), groupThreadView({ id: "thread-2", title: "Next topic" })],
+      nextCursor: null,
+    }));
+    setHandler("bots.groups.members.list", () => ({
+      members: [
+        {
+          groupId: "group-1",
+          botId: String(BOT_ID),
+          machineId: "local",
+          handle: "Alpha",
+          sessionId: null,
+          mentionKey: "@alpha",
+          active: true,
+          joinedAt: SNAPSHOT_TIMESTAMP,
+          leftAt: null,
+        },
+      ],
+    }));
+    setHandler("bots.groups.messages.list", (payload) => {
+      const input = payload as { readonly threadId: string; readonly beforeSequence?: number };
+      if (input.threadId === "thread-2") {
+        return {
+          messages: [
+            groupMessageView(1, {
+              id: "m-t2",
+              groupId: "group-1",
+              threadId: "thread-2",
+              text: "Other topic message",
+              targets: [],
+            }),
+          ],
+          hasMore: false,
+          hasMoreOlder: false,
+          hasMoreNewer: false,
+          nextAfterSequence: 1,
+          latestSequence: 1,
+        };
+      }
+      if (input.beforeSequence !== undefined) {
+        return {
+          messages: [
+            groupMessageView(3, {
+              id: "m-3",
+              groupId: "group-1",
+              threadId: "thread-1",
+              text: "Older message",
+            }),
+          ],
+          hasMore: false,
+          hasMoreOlder: false,
+          hasMoreNewer: false,
+          nextAfterSequence: 5,
+          latestSequence: 5,
+        };
+      }
+      return {
+        messages: [
+          groupMessageView(5, {
+            id: "m-5",
+            groupId: "group-1",
+            threadId: "thread-1",
+            text: "Message 5",
+          }),
+        ],
+        hasMore: true,
+        hasMoreOlder: true,
+        hasMoreNewer: false,
+        nextAfterSequence: 5,
+        latestSequence: 5,
+      };
+    });
+    setHandler("bots.chats.list", () => ({ chats: [] }));
+    configureComponentMocks({ botList: { bots: [makeBotSummary()] } });
+    const onSelectTopic = vi.fn();
+    const props = {
+      environmentId: ENVIRONMENT_ID,
+      groupId: "group-1",
+      active: true,
+      onBack: () => {},
+      onSelectTopic,
+    };
+    const mounted = await mount(
+      createElement(BotGroupRoomView, { ...props, requestedThreadId: null }),
+    );
+    await mounted.flush();
+    expect(mounted.host.textContent).toContain("Message 5");
+    const messageFeed = () => mounted.host.querySelector('[data-testid="bot-group-messages"]');
+    expect(mocks.scrollCalls).toEqual([]);
+    await emitContentSize(messageFeed(), 320, 1200);
+    expect(mocks.scrollCalls).toEqual([{ type: "end", animated: false }]);
+
+    mocks.scrollCalls = [];
+    await emitScroll(messageFeed(), { y: 0, contentHeight: 1200, viewportHeight: 500 });
+    await emitContentSize(messageFeed(), 320, 1360);
+    expect(mocks.scrollCalls).toEqual([]);
+
+    await click(byText(mounted.host, "Load earlier"));
+    expect(mounted.host.textContent).toContain("Older message");
+    await emitContentSize(messageFeed(), 320, 1760);
+    expect(mocks.scrollCalls).toEqual([]);
+
+    await emitScroll(messageFeed(), { y: 1260, contentHeight: 1760, viewportHeight: 500 });
+    await emitContentSize(messageFeed(), 320, 1900);
+    expect(mocks.scrollCalls).toEqual([{ type: "end", animated: false }]);
+
+    mocks.scrollCalls = [];
+    await click(byText(mounted.host, "Next topic"));
+    expect(onSelectTopic).toHaveBeenLastCalledWith("thread-2");
+    await mounted.rerender(
+      createElement(BotGroupRoomView, { ...props, requestedThreadId: "thread-2" }),
+    );
+    await mounted.flush();
+    expect(mounted.host.textContent).toContain("Other topic message");
+    await emitContentSize(messageFeed(), 320, 600);
+    expect(mocks.scrollCalls).toEqual([{ type: "end", animated: false }]);
   });
 
   it("leaves an existing empty room unchanged until Start topic is pressed", async () => {
@@ -6360,7 +7405,7 @@ describe("BotHomeScreen render behavior", () => {
     expect(mounted.host.textContent).toContain(
       "Existing rooms stay unchanged until you start one.",
     );
-    expect(inputByLabel(mounted.host, "Group message")).toBeNull();
+    expect(groupMessageInput(mounted.host)).toBeNull();
     await click(byText(mounted.host, "Start topic"));
     expect(topicInputs).toEqual([{ groupId: "group-1", title: "General" }]);
     expect(mounted.host.textContent).toContain("offline");
@@ -6370,7 +7415,7 @@ describe("BotHomeScreen render behavior", () => {
       { groupId: "group-1", title: "General" },
     ]);
     expect(onSelectTopic).toHaveBeenCalledWith("thread-general");
-    expect(inputByLabel(mounted.host, "Group message")).not.toBeNull();
+    expect(groupMessageInput(mounted.host)).not.toBeNull();
   });
 
   it("inserts authoritative mention keys only into the selected environment, room and topic draft", async () => {
@@ -6453,11 +7498,11 @@ describe("BotHomeScreen render behavior", () => {
       groupId: "group-room-a",
       threadId: "thread-a1",
     });
-    expect(inputByLabel(roomATopicOne.host, "Group message")?.value).toBe("");
+    expect(groupMessageInput(roomATopicOne.host)?.value).toBe("");
+    await focusEditor(groupMessageInput(roomATopicOne.host));
+    await changeInput(groupMessageInput(roomATopicOne.host), "@");
     await click(byLabel(roomATopicOne.host, "Mention Alpha"));
-    expect(inputByLabel(roomATopicOne.host, "Group message")?.value).toBe("@ops-alpha ");
-    await click(byLabel(roomATopicOne.host, "Mention Alpha"));
-    expect(inputByLabel(roomATopicOne.host, "Group message")?.value).toBe("@ops-alpha ");
+    expect(groupMessageInput(roomATopicOne.host)?.value).toBe("@ops-alpha ");
     await roomATopicOne.unmount();
 
     const roomATopicTwo = await mountRoom({
@@ -6465,9 +7510,11 @@ describe("BotHomeScreen render behavior", () => {
       groupId: "group-room-a",
       threadId: "thread-a2",
     });
-    expect(inputByLabel(roomATopicTwo.host, "Group message")?.value).toBe("");
+    expect(groupMessageInput(roomATopicTwo.host)?.value).toBe("");
+    await focusEditor(groupMessageInput(roomATopicTwo.host));
+    await changeInput(groupMessageInput(roomATopicTwo.host), "@");
     await click(byLabel(roomATopicTwo.host, "Mention Alpha"));
-    expect(inputByLabel(roomATopicTwo.host, "Group message")?.value).toBe("@ops-alpha ");
+    expect(groupMessageInput(roomATopicTwo.host)?.value).toBe("@ops-alpha ");
     await roomATopicTwo.unmount();
 
     const roomB = await mountRoom({
@@ -6475,9 +7522,11 @@ describe("BotHomeScreen render behavior", () => {
       groupId: "group-room-b",
       threadId: "thread-b1",
     });
-    expect(inputByLabel(roomB.host, "Group message")?.value).toBe("");
+    expect(groupMessageInput(roomB.host)?.value).toBe("");
+    await focusEditor(groupMessageInput(roomB.host));
+    await changeInput(groupMessageInput(roomB.host), "@");
     await click(byLabel(roomB.host, "Mention Alpha"));
-    expect(inputByLabel(roomB.host, "Group message")?.value).toBe("@ops-beta ");
+    expect(groupMessageInput(roomB.host)?.value).toBe("@ops-beta ");
     await roomB.unmount();
 
     const otherEnvironment = await mountRoom({
@@ -6485,9 +7534,11 @@ describe("BotHomeScreen render behavior", () => {
       groupId: "group-room-a",
       threadId: "thread-a1",
     });
-    expect(inputByLabel(otherEnvironment.host, "Group message")?.value).toBe("");
+    expect(groupMessageInput(otherEnvironment.host)?.value).toBe("");
+    await focusEditor(groupMessageInput(otherEnvironment.host));
+    await changeInput(groupMessageInput(otherEnvironment.host), "@");
     await click(byLabel(otherEnvironment.host, "Mention Alpha"));
-    expect(inputByLabel(otherEnvironment.host, "Group message")?.value).toBe("@ops-alpha ");
+    expect(groupMessageInput(otherEnvironment.host)?.value).toBe("@ops-alpha ");
     await otherEnvironment.unmount();
 
     const restored = await mountRoom({
@@ -6495,7 +7546,7 @@ describe("BotHomeScreen render behavior", () => {
       groupId: "group-room-a",
       threadId: "thread-a1",
     });
-    expect(inputByLabel(restored.host, "Group message")?.value).toBe("@ops-alpha ");
+    expect(groupMessageInput(restored.host)?.value).toBe("@ops-alpha ");
   });
 
   it("hides Stop without pending replies and preserves a failed draft for idempotent retry", async () => {
@@ -6554,12 +7605,12 @@ describe("BotHomeScreen render behavior", () => {
       }),
     );
     await mounted.flush();
-    expect(buttonsByText(mounted.host, "Stop replies")).toHaveLength(0);
-    await changeInput(inputByLabel(mounted.host, "Group message"), "Retry me");
-    await click(byText(mounted.host, "Send"));
+    expect(mounted.host.querySelector('[aria-label="Stop replies"]')).toBeNull();
+    await changeInput(groupMessageInput(mounted.host), "Retry me");
+    await click(byLabel(mounted.host, "Send"));
     await mounted.flush();
     expect(attempts).toBe(1);
-    expect(inputByLabel(mounted.host, "Group message")?.value).toBe("Retry me");
+    expect(groupMessageInput(mounted.host)?.value).toBe("Retry me");
     expect(mounted.host.textContent).toContain("offline");
     await click(byText(mounted.host, "Retry sending"));
     await mounted.flush();
@@ -6569,7 +7620,7 @@ describe("BotHomeScreen render behavior", () => {
     );
     expect(sent).toHaveLength(2);
     expect(sent[0]?.clientRequestId).toBe(sent[1]?.clientRequestId);
-    expect(inputByLabel(mounted.host, "Group message")?.value).toBe("");
+    expect(groupMessageInput(mounted.host)?.value).toBe("");
   });
 
   it("offers a compact Threads and Group chats control without project or worker tabs", async () => {
@@ -7104,7 +8155,8 @@ describe("BotHomeScreen render behavior", () => {
     }));
     const management = await mountBotSection("groups");
     await management.flush();
-    expect(management.host.textContent).toContain("Group chats");
+    expect(management.host.querySelector('[data-screen-title="Group chats"]')).not.toBeNull();
+    expect(management.host.textContent).not.toContain("Group chats");
     expect(management.host.textContent).toContain("Legacy member room");
     expect(management.host.textContent).toContain("Other bots room");
     expect(management.host.textContent).toContain("Local active room");

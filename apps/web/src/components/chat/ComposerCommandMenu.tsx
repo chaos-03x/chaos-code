@@ -12,6 +12,7 @@ import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/
 import type { ServerProviderSkill, ServerProviderSlashCommand } from "@t3tools/contracts/server";
 import {
   BlocksIcon,
+  BotIcon,
   FolderIcon,
   MessagesSquareIcon,
   PackageIcon,
@@ -108,6 +109,13 @@ export type ComposerCommandItem =
       acpRegistryIconUrl: string | undefined;
       label: string;
       description: string;
+    }
+  | {
+      id: string;
+      type: "bot-member";
+      label: string;
+      description: string;
+      accessibilityLabel?: string | undefined;
     };
 
 const HIDDEN_BY_MODAL = '[aria-hidden="true"], [inert]';
@@ -121,11 +129,12 @@ function isOwnFocusTarget(list: HTMLElement, listId: string, node: EventTarget |
 
 export const ComposerCommandMenu = memo(function ComposerCommandMenu(props: {
   listId: string;
-  composerFormRef: RefObject<HTMLFormElement | null>;
+  composerFormRef: RefObject<HTMLElement | null>;
   items: ComposerCommandItem[];
   resolvedTheme: "light" | "dark";
   isLoading: boolean;
   triggerKind: ComposerTriggerKind | null;
+  listboxLabel?: string | undefined;
   emptyStateText?: string;
   activeItemId: string | null;
   onHighlightedItemChange: (itemId: string | null) => void;
@@ -255,7 +264,8 @@ export const ComposerCommandMenu = memo(function ComposerCommandMenu(props: {
           <CommandList
             id={props.listId}
             aria-label={
-              props.triggerKind ? m(LISTBOX_LABEL_BY_TRIGGER[props.triggerKind]) : undefined
+              props.listboxLabel ??
+              (props.triggerKind ? m(LISTBOX_LABEL_BY_TRIGGER[props.triggerKind]) : undefined)
             }
             className="min-h-0 scroll-pb-6"
             scrollAreaClassName="max-h-72"
@@ -336,6 +346,7 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
   return (
     <CommandItem
       render={<div id={props.optionId} />}
+      aria-label={props.item.type === "bot-member" ? props.item.accessibilityLabel : undefined}
       aria-selected={props.isActive}
       value={props.item.id}
       data-composer-item-id={props.item.id}
@@ -382,6 +393,9 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
           className="size-4 shrink-0"
           iconClassName="size-4"
         />
+      ) : null}
+      {props.item.type === "bot-member" ? (
+        <BotIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
       ) : null}
       {pullRequestPresentation ? (
         <pullRequestPresentation.Icon

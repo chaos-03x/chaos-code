@@ -201,6 +201,40 @@ describe("BotGroupService", () => {
       ),
   );
 
+  it.effect("routes a CJK-prefixed mention only after the shared start boundary separator", () =>
+    withTempDir((stateDir) =>
+      withBotGroups(
+        stateDir,
+        Effect.gen(function* () {
+          const service = yield* BotGroups.BotGroupService;
+          yield* service.createGroup({
+            id: "cjk-prefix",
+            name: "CJK prefix",
+            members: [{ botId: "bot-alice", handle: "Alice" }],
+          });
+
+          const glued = yield* service.sendMessage({
+            groupId: "cjk-prefix",
+            senderKind: "user",
+            text: "请@Alice 你好",
+            clientRequestId: "cjk-glued",
+          });
+          assert.deepEqual(glued.targets, []);
+          assert.deepEqual(glued.message.mentions, []);
+
+          const separated = yield* service.sendMessage({
+            groupId: "cjk-prefix",
+            senderKind: "user",
+            text: "请 @Alice 你好",
+            clientRequestId: "cjk-separated",
+          });
+          assert.deepEqual(separated.targets, ["bot-alice"]);
+          assert.deepEqual(separated.message.mentions, ["bot-alice"]);
+        }),
+      ),
+    ),
+  );
+
   it.effect("stops bot-to-bot mention ping-pong cleanly at the hop depth cap", () =>
     withTempDir((stateDir) =>
       withBotGroups(

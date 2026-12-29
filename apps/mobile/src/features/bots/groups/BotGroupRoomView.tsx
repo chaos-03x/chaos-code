@@ -3,52 +3,38 @@ import {
   botGroupMemberDisplay,
   botGroupMemberMentionKey,
   botGroupMemberMentionLabel,
+  type BotGroupMentionDraft,
+  type BotGroupMentionTrigger,
 } from "@t3tools/client-runtime/bots";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useGT } from "gt-react-native";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
-  useEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type ComponentType,
-  type ReactNode,
-} from "react";
-// oxlint-disable-next-line no-restricted-imports -- KeyboardAvoidingView is resolved at runtime so lightweight RN test mocks can omit it
-import * as ReactNative from "react-native";
-import type { ScrollViewInstance } from "react-native";
+  ScrollView,
+  View,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+  type ScrollViewInstance,
+} from "react-native";
+import { KeyboardAvoidingView, useKeyboardState } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../../components/ui/AppActivityIndicator";
 import { AppBar } from "../../../components/ui/AppBar";
-import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
+import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { Chip } from "../../../components/ui/Chip";
 import { EmptyState } from "../../../components/ui/EmptyState";
+import { KeyboardDismissScrollView } from "../../../components/ui/KeyboardDismissScrollView";
 import { Notice } from "../../../components/ui/Notice";
+import { SelectableMarkdownText } from "../../../native/SelectableMarkdownText";
+import { useMarkdownPreviewStyles } from "../../files/FileMarkdownPreview";
 import { BotMascot } from "../BotMascot";
 import { useBotGroupAccessibleBots, useBotGroupWorkspace } from "../useMobileBots";
+import { BotGroupComposer, type BotGroupMentionCandidate } from "./BotGroupComposer";
 import { BotGroupManageSheet } from "./BotGroupManageSheet";
 
-const { Platform, ScrollView, View } = ReactNative;
-const RNKeyboard = ReactNative as unknown as {
-  readonly KeyboardAvoidingView?: ComponentType<{
-    readonly behavior?: string;
-    readonly className?: string;
-    readonly testID?: string;
-    readonly children?: ReactNode;
-  }>;
-};
-const KeyboardContainer = (
-  "KeyboardAvoidingView" in ReactNative && RNKeyboard.KeyboardAvoidingView !== undefined
-    ? RNKeyboard.KeyboardAvoidingView
-    : View
-) as ComponentType<{
-  readonly behavior?: string;
-  readonly className?: string;
-  readonly testID?: string;
-  readonly children?: ReactNode;
-}>;
+const FOLLOW_LATEST_THRESHOLD = 24;
 
 export function BotGroupRoomView(props: {
   readonly environmentId: EnvironmentId;
@@ -60,6 +46,8 @@ export function BotGroupRoomView(props: {
 }) {
   const gt = useGT();
   const insets = useSafeAreaInsets();
+  const markdownStyles = useMarkdownPreviewStyles();
+  const keyboardVisible = useKeyboardState((state) => state.isVisible);
   const workspace = useBotGroupWorkspace({
     environmentId: props.environmentId,
     groupId: props.groupId,
@@ -76,6 +64,9 @@ export function BotGroupRoomView(props: {
   const [topicBusy, setTopicBusy] = useState(false);
   const [topicError, setTopicError] = useState<string | null>(null);
   const scrollRef = useRef<ScrollViewInstance>(null);
+  const followLatestRef = useRef(true);
+  const paginationAnchorRef = useRef<{ readonly earliestId: string | null } | null>(null);
+  const sendInFlightRef = useRef(false);
 
   const activeGroupId = workspace.groupId;
   const activeThreadId = workspace.activeThreadId;
@@ -87,13 +78,26 @@ export function BotGroupRoomView(props: {
           groupId: activeGroupId,
           threadId: activeThreadId,
         };
+  const draftScopeKey =
+    draftScope === null
+      ? null
+      : `${draftScope.environmentId}\u0000${draftScope.groupId}\u0000${draftScope.threadId}`;
   const draft = useSyncExternalStore(
     botGroupDrafts.subscribe,
-    () => botGroupDrafts.get(draftScope),
-    () => "",
+    () => botGroupDrafts.getDraft(draftScope),
+    () => botGroupDrafts.getDraft(null),
   );
-  const setDraft = (text: string) => {
-    if (draftScope !== null) botGroupDrafts.set(draftScope, text);
+  const changeDraftText = (text: string): BotGroupMentionDraft => {
+    if (draftScope === null) return draft;
+    const next = botGroupDrafts.setText(draftScope, text);
+    if (sendError !== null) setSendError(null);
+    return next;
+  };
+  const selectDraftMention = (trigger: BotGroupMentionTrigger, token: string) => {
+    if (draftScope === null) return null;
+    const selected = botGroupDrafts.selectMention(draftScope, trigger, token);
+    if (selected !== null && sendError !== null) setSendError(null);
+    return selected;
   };
 
   const hostLabel =
@@ -104,7 +108,6 @@ export function BotGroupRoomView(props: {
     workspace.activeThread?.title ??
     (workspace.topicMissing ? gt`Topic not found` : gt`No topic yet`);
   const subtitle = gt`${{ host: hostLabel }} · ${{ topic: topicTitle }}`;
-  const mentionsOnly = workspace.room?.replyMode.kind === "mentions";
 
   const displayForMember = (member: BotGroupWorkspaceReturnMember) => {
     const display = botGroupMemberDisplay({
@@ -132,8 +135,23 @@ export function BotGroupRoomView(props: {
     return { display, mascot: memberBot?.mascot ?? null };
   };
   const activeMembers = workspace.members.filter((member) => member.active);
+  const activeMemberCandidates: ReadonlyArray<BotGroupMentionCandidate> = activeMembers.map(
+    (member) => {
+      const { display, mascot } = displayForMember(member);
+      return {
+        key: `${member.groupId}:${member.botId}:${member.machineId}`,
+        botId: String(member.botId),
+        mentionKey: botGroupMemberMentionKey(member),
+        mentionLabel: botGroupMemberMentionLabel(display, member),
+        name: display.displayName,
+        machineLabel: display.machineLabel,
+        mascot,
+        handle: member.handle,
+      };
+    },
+  );
 
-  /* oxlint-disable react/exhaustive-effect-dependencies -- route sync follows the loaded topic and auto-scroll follows message updates */
+  /* oxlint-disable react/exhaustive-effect-dependencies -- route sync follows the loaded topic and transcript refs reset with the active topic */
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records the selected default topic in the route for stable room and topic identity
   useEffect(() => {
     if (!workspace.threadsLoaded || workspace.requestedThreadId !== null) return;
@@ -141,29 +159,67 @@ export function BotGroupRoomView(props: {
     if (thread !== null) props.onSelectTopic(thread.id);
   }, [workspace.threadsLoaded, workspace.requestedThreadId, workspace.activeThread]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the latest messages in view after a send or reply
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a new topic starts at its latest messages and drops any pending pagination anchor
   useEffect(() => {
-    const node = scrollRef.current;
-    if (node !== null && typeof (node as { scrollToEnd?: unknown }).scrollToEnd === "function") {
-      (node as unknown as { scrollToEnd: (options: { animated: boolean }) => void }).scrollToEnd({
-        animated: false,
-      });
-    }
-  }, [workspace.messages.length, workspace.activeThreadId]);
+    followLatestRef.current = true;
+    paginationAnchorRef.current = null;
+  }, [workspace.activeThreadId]);
   /* oxlint-enable react/exhaustive-effect-dependencies */
 
+  const scrollToLatest = () => {
+    const node = scrollRef.current as unknown as {
+      readonly scrollToEnd?: (options: { readonly animated: boolean }) => void;
+    } | null;
+    if (node !== null && typeof node?.scrollToEnd === "function") {
+      node.scrollToEnd({ animated: false });
+    }
+  };
+
+  const handleContentSizeChange = (_contentWidth: number, _contentHeight: number) => {
+    const earliestId = workspace.messages[0]?.id ?? null;
+    // Loading earlier prepends history; keep the visible messages anchored instead of snapping to the end.
+    if (
+      paginationAnchorRef.current !== null &&
+      paginationAnchorRef.current.earliestId !== earliestId
+    ) {
+      paginationAnchorRef.current = null;
+      return;
+    }
+    if (followLatestRef.current) scrollToLatest();
+  };
+
+  const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
+    const distanceFromEnd = contentSize.height - layoutMeasurement.height - contentOffset.y;
+    followLatestRef.current = distanceFromEnd <= FOLLOW_LATEST_THRESHOLD;
+  };
+
+  const handleMessagesLayout = () => {
+    if (followLatestRef.current) scrollToLatest();
+  };
+
   const send = async () => {
-    if (draftScope === null || sending) return;
-    const text = draft.trim();
-    if (text.length === 0) return;
+    if (draftScope === null || sendInFlightRef.current) return;
     const scope = draftScope;
+    const submittedDraft = botGroupDrafts.getDraft(scope);
+    const text = submittedDraft.text.trim();
+    if (text.length === 0) return;
+    sendInFlightRef.current = true;
     setSending(true);
     setSendError(null);
-    const result = await workspace.sendGroupMessage({
-      groupId: scope.groupId,
-      threadId: scope.threadId,
-      text,
-    });
+    let result: Awaited<ReturnType<typeof workspace.sendGroupMessage>>;
+    try {
+      result = await workspace.sendGroupMessage({
+        groupId: scope.groupId,
+        threadId: scope.threadId,
+        text,
+      });
+    } catch (error) {
+      sendInFlightRef.current = false;
+      setSending(false);
+      throw error;
+    }
+    sendInFlightRef.current = false;
     setSending(false);
     if (result === null) {
       setSendError(gt`Could not send the message.`);
@@ -173,7 +229,8 @@ export function BotGroupRoomView(props: {
       setSendError(result.error.message);
       return;
     }
-    botGroupDrafts.clear(scope);
+    followLatestRef.current = true;
+    if (botGroupDrafts.getDraft(scope) === submittedDraft) botGroupDrafts.clear(scope);
   };
 
   const stop = async () => {
@@ -196,9 +253,13 @@ export function BotGroupRoomView(props: {
     if (olderBusy) return;
     setOlderBusy(true);
     setOlderError(null);
+    paginationAnchorRef.current = { earliestId: workspace.messages[0]?.id ?? null };
     const result = await workspace.loadEarlierGroupMessages();
     setOlderBusy(false);
-    if (result !== null && !result.ok) setOlderError(result.error.message);
+    if (result === null || !result.ok) {
+      paginationAnchorRef.current = null;
+      if (result !== null) setOlderError(result.error.message);
+    }
   };
 
   const startGeneralTopic = async () => {
@@ -216,14 +277,6 @@ export function BotGroupRoomView(props: {
       return;
     }
     props.onSelectTopic(result.value.thread.id);
-  };
-
-  const appendMention = (member: BotGroupWorkspaceReturnMember) => {
-    if (draftScope === null) return;
-    const key = botGroupMemberMentionKey(member);
-    if (draft.includes(key)) return;
-    const trimmed = draft.trimEnd();
-    botGroupDrafts.set(draftScope, trimmed.length === 0 ? `${key} ` : `${trimmed} ${key} `);
   };
 
   const header = (
@@ -365,7 +418,6 @@ export function BotGroupRoomView(props: {
   if (workspace.room === null || activeThread === null) {
     return (
       <View className="flex-1 bg-screen" testID="bot-group-room">
-        {header}
         <View className="flex-1 items-center justify-center gap-2">
           <AppActivityIndicator colorClassName="accent-icon-muted" />
         </View>
@@ -373,40 +425,66 @@ export function BotGroupRoomView(props: {
     );
   }
 
+  const showTopicSwitcher = workspace.threads.length > 1 || workspace.threadsNextCursor !== null;
+  const composerBottomInset = keyboardVisible ? 8 : Math.max(insets.bottom, 10);
+
   return (
-    <KeyboardContainer behavior="height" className="flex-1 bg-screen" testID="bot-group-room">
+    <KeyboardAvoidingView
+      automaticOffset
+      behavior="height"
+      className="flex-1 bg-screen"
+      testID="bot-group-room"
+    >
       {header}
       <View className="min-h-0 flex-1">
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 8, gap: 8 }}
-          className="shrink-0"
-          testID="bot-group-topics"
-        >
-          {workspace.threads.map((thread) => (
-            <Chip
-              key={thread.id}
-              size="small"
-              label={thread.title}
-              selected={thread.id === workspace.activeThreadId}
-              onPress={() => props.onSelectTopic(thread.id)}
-            />
-          ))}
-          {workspace.threadsNextCursor === null ? null : (
-            <Chip
-              size="small"
-              label={gt`More topics`}
-              onPress={() => void workspace.loadMoreThreads()}
-            />
-          )}
-        </ScrollView>
-        <ScrollView
+        {showTopicSwitcher ? (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            keyboardShouldPersistTaps="always"
+            contentContainerStyle={{
+              alignItems: "center",
+              paddingHorizontal: 12,
+              paddingVertical: 6,
+              gap: 8,
+            }}
+            className="shrink-0 grow-0"
+            style={{ flexGrow: 0, flexShrink: 0 }}
+            testID="bot-group-topics"
+          >
+            {workspace.threads.map((thread) => (
+              <Chip
+                key={thread.id}
+                size="small"
+                label={thread.title}
+                selected={thread.id === workspace.activeThreadId}
+                onPress={() => props.onSelectTopic(thread.id)}
+              />
+            ))}
+            {workspace.threadsNextCursor === null ? null : (
+              <Chip
+                size="small"
+                label={gt`More topics`}
+                onPress={() => void workspace.loadMoreThreads()}
+              />
+            )}
+          </ScrollView>
+        ) : null}
+        <KeyboardDismissScrollView
           ref={scrollRef}
           className="min-h-0 flex-1"
-          automaticallyAdjustKeyboardInsets={Platform.OS === "ios"}
           keyboardShouldPersistTaps="handled"
-          contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 20, gap: 10 }}
+          maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+          onLayout={handleMessagesLayout}
+          onScroll={handleScroll}
+          onContentSizeChange={handleContentSizeChange}
+          scrollEventThrottle={16}
+          contentContainerStyle={{
+            paddingHorizontal: 16,
+            paddingTop: 12,
+            paddingBottom: 16,
+            gap: 10,
+          }}
           testID="bot-group-messages"
         >
           {workspace.messagesHasMoreOlder && workspace.messages.length > 0 ? (
@@ -471,98 +549,33 @@ export function BotGroupRoomView(props: {
                     {entry.senderKind === "user" ? gt`You` : senderLabel}
                     {memberDisplay === null ? "" : ` · ${memberDisplay.display.machineLabel}`}
                   </Text>
-                  <Text selectable className="text-sm text-foreground">
-                    {entry.text}
-                  </Text>
+                  <SelectableMarkdownText
+                    markdown={entry.text}
+                    preserveSoftBreaks
+                    textStyle={markdownStyles.nativeTextStyle}
+                  />
                 </View>
               </View>
             );
           })}
-        </ScrollView>
-        <View
-          className="shrink-0 gap-2 border-t border-border-subtle bg-sheet px-4 pt-2"
-          style={{ paddingBottom: Math.max(insets.bottom, 10) }}
-          testID="bot-group-composer"
-        >
-          {activeMembers.length > 0 ? (
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={{ gap: 8 }}
-              keyboardShouldPersistTaps="always"
-            >
-              {activeMembers.map((member) => {
-                const { display } = displayForMember(member);
-                return (
-                  <Chip
-                    key={`${member.groupId}:${member.botId}:${member.machineId}:mention`}
-                    size="small"
-                    label={botGroupMemberMentionLabel(display, member)}
-                    accessibilityLabel={gt`Mention ${{ name: display.displayName }}`}
-                    disabled={sending}
-                    onPress={() => appendMention(member)}
-                  />
-                );
-              })}
-            </ScrollView>
-          ) : null}
-          {sendError !== null ? (
-            <View className="gap-1">
-              <Notice tone="danger" message={sendError} />
-              <Button
-                label={gt`Retry sending`}
-                tone="secondary"
-                size="compact"
-                disabled={sending || draft.trim().length === 0 || draftScope === null}
-                onPress={() => void send()}
-              />
-            </View>
-          ) : null}
-          <View className="flex-row items-end gap-2">
-            <AppTextInput
-              accessibilityLabel={gt`Group message`}
-              placeholder={
-                mentionsOnly
-                  ? gt`Message the group chat. Use @ to choose who answers`
-                  : gt`Message the group chat`
-              }
-              multiline
-              value={draft}
-              editable={!sending}
-              onChangeText={(text) => {
-                setDraft(text);
-                if (sendError !== null) setSendError(null);
-              }}
-              className="min-h-11 max-h-32 min-w-0 flex-1 rounded-2xl border border-input bg-background px-3 py-2 text-sm text-foreground"
-            />
-            <Button
-              label={sending ? gt`Sending…` : gt`Send`}
-              loading={sending}
-              disabled={sending || draft.trim().length === 0}
-              onPress={() => void send()}
-            />
-          </View>
-          <View className="flex-row flex-wrap items-center gap-2">
-            {workspace.repliesActive ? (
-              <Button
-                label={stopping ? gt`Stopping…` : gt`Stop replies`}
-                tone="secondary"
-                size="compact"
-                loading={stopping}
-                disabled={stopping}
-                onPress={() => void stop()}
-              />
-            ) : null}
-            <Text className="min-w-0 flex-1 text-xs text-foreground-muted">
-              {mentionsOnly
-                ? gt`@ selects who answers in this group chat.`
-                : gt`All members can answer in this group chat.`}
-            </Text>
-          </View>
-        </View>
+        </KeyboardDismissScrollView>
+        <BotGroupComposer
+          key={draftScopeKey ?? "no-topic"}
+          draft={draft}
+          onChangeText={changeDraftText}
+          onSelectMention={selectDraftMention}
+          onSend={() => void send()}
+          sending={sending}
+          onStop={() => void stop()}
+          stopping={stopping}
+          repliesActive={workspace.repliesActive}
+          sendError={sendError}
+          members={activeMemberCandidates}
+          bottomInset={composerBottomInset}
+        />
       </View>
       {managementSheet}
-    </KeyboardContainer>
+    </KeyboardAvoidingView>
   );
 }
 
