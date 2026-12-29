@@ -82,6 +82,10 @@ import {
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
+import {
+  decodePersistedTurnItemPayload as decodeTurnItemPayload,
+  decodePersistedTurnItemPayloadSync as decodeTurnItemPayloadSync,
+} from "./PersistedTurnItem.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
 import * as Digest from "effect/crypto/Digest";
 import * as Stream from "effect/Stream";
@@ -2172,12 +2176,6 @@ const decodeMessagePayload = Schema.decodeUnknownEffect(
 );
 const decodePlanJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2PlanArtifactSchema),
-);
-const decodeTurnItemPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2TurnItemJsonSchema),
-);
-const decodeTurnItemPayloadSync = Schema.decodeUnknownSync(
-  Schema.fromJsonString(OrchestrationV2TurnItemJsonSchema),
 );
 const decodeCheckpointScopePayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2CheckpointScopeJsonSchema),

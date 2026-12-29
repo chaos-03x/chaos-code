@@ -33,6 +33,7 @@ import {
   type OrchestrationV2ThreadShellSnapshot,
   isLiveSubagentShell,
   isListedThreadLineage,
+  OrchestrationV2TurnItemJson,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -55,6 +56,7 @@ import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { STREAMING_TURN_ITEM_TYPES } from "./TurnItemStreaming.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import {
   buildBoundedThreadProjection,
@@ -15667,3 +15669,253 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }),
   );
 });
+
+const decodeStrictTurnItem = Schema.decodeUnknownSync(
+  Schema.fromJsonString(OrchestrationV2TurnItemJson),
+);
+
+it.effect(
+  "reads settled legacy streaming turn items on sync and effect paths without weakening the schema",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:legacy-streaming-reads");
+      const itemId = (suffix: string) => TurnItemId.make(`item:legacy-streaming-reads:${suffix}`);
+      type StreamingTurnItemType = (typeof STREAMING_TURN_ITEM_TYPES)[number];
+      const buildItem = (
+        itemThreadId: ThreadId,
+        id: TurnItemId,
+        ordinal: number,
+        type: StreamingTurnItemType,
+        status: OrchestrationV2TurnItem["status"],
+        streaming: boolean,
+      ): OrchestrationV2TurnItem =>
+        type === "assistant_message"
+          ? makeTurnItem(itemThreadId, id, now, {
+              type,
+              ordinal,
+              status,
+              messageId: MessageId.make(`message:${id}`),
+              text: "Synthetic legacy assistant",
+              streaming,
+            })
+          : type === "reasoning"
+            ? makeTurnItem(itemThreadId, id, now, {
+                type,
+                ordinal,
+                status,
+                text: "Synthetic legacy reasoning",
+                streaming,
+              })
+            : makeTurnItem(itemThreadId, id, now, {
+                type,
+                ordinal,
+                status,
+                planId: PlanId.make(`plan:${id}`),
+                markdown: "Synthetic legacy plan",
+                streaming,
+              });
+
+      yield* store.apply(
+        threadCreatedEvent("event:legacy-streaming-reads:create", makeThread(threadId, now)),
+      );
+      const legacySettledStatuses: Readonly<
+        Record<StreamingTurnItemType, ReadonlyArray<OrchestrationV2TurnItem["status"]>>
+      > = {
+        assistant_message: ["completed", "failed", "interrupted"],
+        reasoning: ["completed", "failed", "interrupted"],
+        proposed_plan: ["cancelled", "failed", "interrupted"],
+      };
+      const legacyMissingStreaming = STREAMING_TURN_ITEM_TYPES.flatMap((type) =>
+        legacySettledStatuses[type].map((status) => ({
+          suffix: `${type}-${status}`,
+          type,
+          status,
+        })),
+      );
+      const rows: ReadonlyArray<OrchestrationV2TurnItem> = [
+        ...legacyMissingStreaming.map((entry, index) =>
+          buildItem(threadId, itemId(entry.suffix), index + 1, entry.type, entry.status, false),
+        ),
+        buildItem(
+          threadId,
+          itemId("assistant-explicit-true"),
+          legacyMissingStreaming.length + 1,
+          "assistant_message",
+          "completed",
+          true,
+        ),
+        buildItem(
+          threadId,
+          itemId("reasoning-explicit-false"),
+          legacyMissingStreaming.length + 2,
+          "reasoning",
+          "completed",
+          false,
+        ),
+        makeTurnItem(threadId, itemId("command"), now, {
+          type: "command_execution",
+          ordinal: legacyMissingStreaming.length + 3,
+          status: "completed",
+          input: "synthetic-command",
+        }),
+      ];
+      for (const item of rows) {
+        yield* store.apply(
+          turnItemUpdatedEvent(`event:legacy-streaming-reads:${item.id}`, item, now),
+        );
+      }
+      for (const entry of legacyMissingStreaming) {
+        yield* sql`UPDATE orchestration_v2_projection_turn_items
+          SET payload_json = json_remove(payload_json, '$.streaming')
+          WHERE thread_id = ${threadId} AND turn_item_id = ${itemId(entry.suffix)}`;
+      }
+      const streamingTypeFragments = STREAMING_TURN_ITEM_TYPES.map((type) => sql`${type}`);
+      const missingPayloads = yield* sql<{
+        readonly turn_item_id: string;
+        readonly payload_json: string;
+      }>`
+        SELECT turn_item_id, payload_json FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId}
+          AND type IN (${sql.join(", ", false)(streamingTypeFragments)})
+          AND json_type(payload_json, '$.streaming') IS NULL`;
+      assert.equal(missingPayloads.length, legacyMissingStreaming.length);
+      for (const row of missingPayloads) {
+        assert.throws(() => decodeStrictTurnItem(row.payload_json));
+      }
+
+      const snapshot = yield* store.getThreadSnapshotWindow(threadId, {
+        rowLimit: 50,
+        userTurnLimit: 50,
+      });
+      const items = new Map(snapshot.projection.turnItems.map((item) => [item.id, item]));
+      for (const entry of legacyMissingStreaming) {
+        assert.include(items.get(itemId(entry.suffix)), {
+          streaming: false,
+          status: entry.status,
+        });
+      }
+      assert.include(items.get(itemId("assistant-explicit-true")), { streaming: true });
+      assert.include(items.get(itemId("reasoning-explicit-false")), { streaming: false });
+      assert.include(items.get(itemId("command")), { type: "command_execution" });
+      assert.isFalse("streaming" in (items.get(itemId("command")) ?? {}));
+      assert.include(
+        yield* store.getTurnItem({ threadId, itemId: itemId("assistant_message-interrupted") }),
+        { streaming: false, status: "interrupted" },
+      );
+
+      const historyPage = yield* store.getThreadHistoryPage(
+        threadId,
+        encodeThreadHistoryCursor({
+          snapshotSequence: snapshot.snapshotSequence,
+          sourceThreadId: threadId,
+          sourceItemId: itemId("command"),
+          position: rows.length - 1,
+          ordinal: legacyMissingStreaming.length + 3,
+          inclusive: true,
+        }),
+      );
+      const historyItems = new Map(historyPage.items.map((row) => [row.item.id, row.item]));
+      for (const entry of legacyMissingStreaming) {
+        assert.include(historyItems.get(itemId(entry.suffix)), {
+          streaming: false,
+          status: entry.status,
+        });
+      }
+      assert.include(historyItems.get(itemId("assistant-explicit-true")), { streaming: true });
+      assert.include(historyItems.get(itemId("reasoning-explicit-false")), { streaming: false });
+      assert.include(historyItems.get(itemId("command")), { type: "command_execution" });
+      assert.isFalse("streaming" in (historyItems.get(itemId("command")) ?? {}));
+
+      for (const negative of [
+        {
+          suffix: "running-missing",
+          type: "assistant_message" as const,
+          status: "running" as const,
+          corrupt: "remove" as const,
+        },
+        {
+          suffix: "pending-missing",
+          type: "reasoning" as const,
+          status: "pending" as const,
+          corrupt: "remove" as const,
+        },
+        {
+          suffix: "waiting-missing",
+          type: "proposed_plan" as const,
+          status: "waiting" as const,
+          corrupt: "remove" as const,
+        },
+        {
+          suffix: "invalid-streaming",
+          type: "proposed_plan" as const,
+          status: "completed" as const,
+          corrupt: "string" as const,
+        },
+        {
+          suffix: "null-streaming",
+          type: "assistant_message" as const,
+          status: "completed" as const,
+          corrupt: "null" as const,
+        },
+      ]) {
+        const negativeThreadId = ThreadId.make(`thread:legacy-streaming-strict:${negative.suffix}`);
+        yield* store.apply(
+          threadCreatedEvent(
+            `event:legacy-streaming-strict:${negative.suffix}:create`,
+            makeThread(negativeThreadId, now),
+          ),
+        );
+        const negativeItemId = TurnItemId.make(`item:legacy-streaming-strict:${negative.suffix}`);
+        const item = buildItem(
+          negativeThreadId,
+          negativeItemId,
+          1,
+          negative.type,
+          negative.status,
+          false,
+        );
+        yield* store.apply(
+          turnItemUpdatedEvent(`event:legacy-streaming-strict:${negative.suffix}:item`, item, now),
+        );
+        if (negative.corrupt === "remove") {
+          yield* sql`UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = json_remove(payload_json, '$.streaming')
+            WHERE thread_id = ${negativeThreadId} AND turn_item_id = ${negativeItemId}`;
+        } else if (negative.corrupt === "string") {
+          yield* sql`UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = json_set(payload_json, '$.streaming', 'false')
+            WHERE thread_id = ${negativeThreadId} AND turn_item_id = ${negativeItemId}`;
+        } else {
+          yield* sql`UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = json_set(payload_json, '$.streaming', json('null'))
+            WHERE thread_id = ${negativeThreadId} AND turn_item_id = ${negativeItemId}`;
+        }
+        const [corruptPayload] = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${negativeThreadId} AND turn_item_id = ${negativeItemId}`;
+        assert.isDefined(corruptPayload);
+        assert.throws(() => decodeStrictTurnItem(corruptPayload.payload_json));
+        const failure = yield* store
+          .getThreadSnapshotWindow(negativeThreadId, { rowLimit: 10 })
+          .pipe(Effect.flip);
+        assert.equal(failure._tag, "ProjectionStoreReadError");
+        const historyFailure = yield* store
+          .getThreadHistoryPage(
+            negativeThreadId,
+            encodeThreadHistoryCursor({
+              snapshotSequence: 0,
+              sourceThreadId: negativeThreadId,
+              sourceItemId: negativeItemId,
+              position: 0,
+              ordinal: 1,
+              inclusive: true,
+            }),
+          )
+          .pipe(Effect.flip);
+        assert.equal(historyFailure._tag, "ProjectionStoreReadError");
+      }
+    }).pipe(Effect.provide(layerTest)),
+);

@@ -29,6 +29,7 @@ import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import * as Tracer from "effect/Tracer";
 
@@ -709,6 +710,55 @@ describe("V2 thread find", () => {
       yield* commit([{ ...updated, type: "run.updated" }]);
       assert.equal((yield* projection.searchThread({ threadId, query: "needle" })).totalMatches, 0);
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "finds settled prior-import assistant messages whose stored payload lacks streaming",
+    () =>
+      Effect.gen(function* () {
+        const projection = yield* setup;
+        const sql = yield* SqlClient.SqlClient;
+        const legacy = [
+          {
+            id: "legacy-completed",
+            ordinal: 1,
+            status: "completed" as const,
+            text: "legacy completed needle",
+          },
+          {
+            id: "legacy-interrupted",
+            ordinal: 2,
+            status: "interrupted" as const,
+            text: "legacy interrupted needle",
+          },
+        ];
+        yield* putItems(
+          legacy.map(({ id, ordinal, status, text }) => ({
+            ...item(id, ordinal, text),
+            status,
+          })),
+        );
+        for (const entry of legacy) {
+          yield* sql`UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = json_remove(payload_json, '$.streaming')
+            WHERE thread_id = ${threadId} AND turn_item_id = ${TurnItemId.make(entry.id)}`;
+        }
+        const all = yield* projection.searchThread({ threadId, query: "needle" });
+        assert.equal(all.totalMatches, 2);
+        assert.deepEqual(
+          all.navigation?.map((entry) => entry.entryId),
+          ["legacy-completed", "legacy-interrupted"],
+        );
+        for (const entry of legacy) {
+          const found = yield* projection.searchThread({ threadId, query: entry.text });
+          assert.equal(found.totalMatches, 1);
+          assert.deepEqual(found.match, {
+            entryId: entry.id,
+            runId,
+            occurrence: 0,
+          });
+        }
+      }).pipe(Effect.provide(layerTest)),
   );
 
   it.effect(

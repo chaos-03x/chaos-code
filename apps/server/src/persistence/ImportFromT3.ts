@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date -- The snapshot importer copies live SQLite files and sidecars directly outside Effect services and stamps backup names with the wall clock.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
@@ -273,17 +274,7 @@ const readDatabaseQuickCheck = (databasePath: string): string | null => {
   }
 };
 
-export function assertT3ImportDatabaseSupported(databasePath: string): void {
-  const quickCheck = readDatabaseQuickCheck(databasePath);
-  if (quickCheck !== "ok") {
-    throw new T3ImportUnsupportedMigrationError({
-      databasePath,
-      reason:
-        quickCheck === null
-          ? `The T3 Code database at ${databasePath} could not be read to confirm this build supports it.`
-          : `The T3 Code database at ${databasePath} failed SQLite quick_check: ${quickCheck}`,
-    });
-  }
+export function assertT3ImportMigrationSupported(databasePath: string): void {
   const recorded = recordedMigrations(databasePath);
   if (recorded === null) {
     throw new T3ImportUnsupportedMigrationError({
@@ -306,17 +297,105 @@ export function assertT3ImportDatabaseSupported(databasePath: string): void {
   }
 }
 
+export function assertT3ImportDatabaseSupported(databasePath: string): void {
+  const quickCheck = readDatabaseQuickCheck(databasePath);
+  if (quickCheck !== "ok") {
+    throw new T3ImportUnsupportedMigrationError({
+      databasePath,
+      reason:
+        quickCheck === null
+          ? `The T3 Code database at ${databasePath} could not be read to confirm this build supports it.`
+          : `The T3 Code database at ${databasePath} failed SQLite quick_check: ${quickCheck}`,
+    });
+  }
+  assertT3ImportMigrationSupported(databasePath);
+}
+
+const removeDatabaseSidecars = async (databasePath: string): Promise<void> => {
+  await Promise.all(
+    ["-wal", "-shm", "-journal"].map((suffix) =>
+      NodeFSP.rm(`${databasePath}${suffix}`, { force: true }),
+    ),
+  );
+};
+
+const backupSignatureOf = async (sourceDatabasePath: string): Promise<string> => {
+  const parts: Array<string> = [];
+  for (const suffix of ["", "-wal", "-shm"] as const) {
+    const path = `${sourceDatabasePath}${suffix}`;
+    try {
+      const stat = await NodeFSP.stat(path, { bigint: true });
+      parts.push(`${suffix}:${String(stat.size)}:${String(stat.mtimeNs)}`);
+    } catch (error) {
+      if (!isNotFoundError(error)) throw error;
+      parts.push(`${suffix}:missing`);
+    }
+  }
+  return parts.join("|");
+};
+
+// A same-filesystem clone plus checkpoint keeps the backup to one file without rewriting the
+// database pages. Filesystems without reflinks, or a source changing mid-copy, use VACUUM INTO.
+const cloneAndCheckpointDatabaseBackup = async (
+  sourceDatabasePath: string,
+  destinationPath: string,
+): Promise<boolean> => {
+  const workDir = await NodeFSP.mkdtemp(
+    NodePath.join(NodePath.dirname(destinationPath), ".chaos-code-t3-backup-"),
+  );
+  const clonedDatabasePath = NodePath.join(workDir, "backup.sqlite");
+  try {
+    const before = await backupSignatureOf(sourceDatabasePath);
+    for (const suffix of ["", "-wal", "-shm"] as const) {
+      const sourcePath = `${sourceDatabasePath}${suffix}`;
+      if (await pathExists(sourcePath)) {
+        try {
+          await cloneFileSameFilesystem(sourcePath, `${clonedDatabasePath}${suffix}`);
+        } catch {
+          return false;
+        }
+      } else {
+        await NodeFSP.rm(`${clonedDatabasePath}${suffix}`, { force: true });
+      }
+    }
+    if ((await backupSignatureOf(sourceDatabasePath)) !== before) return false;
+    const database = new NodeSqlite.DatabaseSync(clonedDatabasePath);
+    try {
+      database.exec("PRAGMA busy_timeout = 5000;");
+      database.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      database.exec("PRAGMA journal_mode = DELETE;");
+    } finally {
+      database.close();
+    }
+    await removeDatabaseSidecars(clonedDatabasePath);
+    await NodeFSP.rm(destinationPath, { force: true });
+    await removeDatabaseSidecars(destinationPath);
+    await NodeFSP.rename(clonedDatabasePath, destinationPath);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await NodeFSP.rm(workDir, { recursive: true, force: true });
+  }
+};
+
 export async function backupDatabaseWithVacuumInto(
   sourceDatabasePath: string,
   destinationPath: string,
 ): Promise<void> {
   await NodeFSP.rm(destinationPath, { force: true });
-  const database = new NodeSqlite.DatabaseSync(sourceDatabasePath, { readOnly: true });
-  try {
-    database.exec("PRAGMA busy_timeout = 5000;");
-    database.prepare("VACUUM INTO ?").run(destinationPath);
-  } finally {
-    database.close();
+  await removeDatabaseSidecars(destinationPath);
+  const cloned = await cloneAndCheckpointDatabaseBackup(sourceDatabasePath, destinationPath);
+  if (!cloned) {
+    await NodeFSP.rm(destinationPath, { force: true });
+    await removeDatabaseSidecars(destinationPath);
+    const database = new NodeSqlite.DatabaseSync(sourceDatabasePath, { readOnly: true });
+    try {
+      database.exec("PRAGMA busy_timeout = 5000;");
+      database.prepare("VACUUM INTO ?").run(destinationPath);
+    } finally {
+      database.close();
+    }
   }
   const quickCheck = readDatabaseQuickCheck(destinationPath);
   if (quickCheck !== "ok") {
@@ -340,6 +419,26 @@ const vacuumSourceDatabase = async (sourceDir: string, destinationPath: string):
   }
 };
 
+// Node's COPYFILE_FICLONE silently falls back to a full copy on macOS; /bin/cp -c fails instead
+// of copying so callers can decide between a consistent SQLite snapshot and a regular copy.
+const cloneFileSameFilesystem = async (source: string, destination: string): Promise<void> => {
+  if (NodeOS.type() === "Darwin") {
+    await new Promise<void>((resolve, reject) => {
+      NodeChildProcess.execFile(
+        "/bin/cp",
+        ["-c", source, destination],
+        { encoding: "utf8" },
+        (error) => {
+          if (error !== null) reject(error);
+          else resolve();
+        },
+      );
+    });
+    return;
+  }
+  await NodeFSP.copyFile(source, destination, NodeFS.constants.COPYFILE_FICLONE_FORCE);
+};
+
 // Clone the database and WAL sidecars into a private directory when the filesystem supports
 // copy-on-write clones; a live writer keeps changing the WAL, so fall back to SQLite's online
 // read-only snapshot instead of failing when the signatures never settle.
@@ -360,7 +459,7 @@ const copySourceDatabaseSnapshot = async (
           const sourcePath = NodePath.join(sourceDir, name);
           const destinationPath = NodePath.join(directory, name);
           if (await pathExists(sourcePath)) {
-            await NodeFSP.copyFile(sourcePath, destinationPath, NodeFS.constants.COPYFILE_FICLONE);
+            await cloneFileSameFilesystem(sourcePath, destinationPath);
           } else {
             await NodeFSP.rm(destinationPath, { force: true });
           }
@@ -688,7 +787,7 @@ export async function importT3UserDataConfigOnly(
     await NodeFSP.rm(targetThemesDir, { recursive: true, force: true });
     await NodeFSP.rename(temporaryThemesDir, targetThemesDir);
     copiedFiles.push("themes");
-    skippedNested.push(...skipped.map((entry) => NodePath.join("themes", entry)));
+    for (const entry of skipped) skippedNested.push(NodePath.join("themes", entry));
   }
 
   const skippedFiles = [...skippedEntriesOf(entries)];
@@ -810,7 +909,7 @@ export async function stageT3UserDataFullSnapshotInProcess(
     await NodeFSP.rm(snapshot.directory, { recursive: true, force: true });
     snapshotDirectory = undefined;
 
-    assertT3ImportDatabaseSupported(stagedDatabasePath);
+    assertT3ImportMigrationSupported(stagedDatabasePath);
 
     options.onProgress?.("sanitizing_database");
     const strippedTokenTables = sanitizeImportedDatabase(stagedDatabasePath);
@@ -838,9 +937,9 @@ export async function stageT3UserDataFullSnapshotInProcess(
       NodePath.join(pendingDir, "attachments"),
     );
     if (attachmentsResult.created) copiedFiles.push("attachments");
-    skippedNested.push(
-      ...attachmentsResult.skipped.map((entry) => NodePath.join("attachments", entry)),
-    );
+    for (const entry of attachmentsResult.skipped) {
+      skippedNested.push(NodePath.join("attachments", entry));
+    }
 
     options.onProgress?.("copying_config");
     const themesResult = await copyRegularDirectory(
@@ -848,7 +947,9 @@ export async function stageT3UserDataFullSnapshotInProcess(
       NodePath.join(pendingDir, "themes"),
     );
     if (themesResult.created) copiedFiles.push("themes");
-    skippedNested.push(...themesResult.skipped.map((entry) => NodePath.join("themes", entry)));
+    for (const entry of themesResult.skipped) {
+      skippedNested.push(NodePath.join("themes", entry));
+    }
     for (const fileName of ["settings.json", "keybindings.json"]) {
       if (
         await copyFileIfExists(
@@ -943,6 +1044,7 @@ export async function importT3UserDataSnapshot(
 
   const staged = await stageT3UserDataFullSnapshot({ sourceDir, targetDir });
   try {
+    assertT3ImportDatabaseSupported(staged.databasePath);
     for (const name of ["attachments", "themes", "settings.json", "keybindings.json"] as const) {
       const stagedPath = NodePath.join(staged.pendingDir, name);
       if (!(await pathExists(stagedPath))) continue;

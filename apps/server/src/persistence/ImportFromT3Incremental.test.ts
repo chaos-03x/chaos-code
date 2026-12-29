@@ -5,11 +5,26 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
+import { MessageId, PlanId, ProjectId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, describe, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 
-import { T3ImportInvalidPathError, T3ImportSourceMissingError } from "./ImportFromT3.ts";
+import {
+  makeThread,
+  makeTurnItem,
+  threadCreatedEvent,
+  turnItemUpdatedEvent,
+} from "../../testkit/PersistenceFixtures.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import {
+  T3ImportInvalidPathError,
+  T3ImportSourceMissingError,
+  T3ImportUnsupportedMigrationError,
+} from "./ImportFromT3.ts";
 import {
   applyPendingT3UserDataIncremental,
   importT3UserDataIncremental,
@@ -2176,4 +2191,233 @@ describe("ImportFromT3Incremental", () => {
       await NodeFSP.rm(root, { recursive: true, force: true });
     }
   });
+
+  it("streams more than 125k selected events without overflowing the call stack", async () => {
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "chaos-incremental-events-"));
+    const sourceDir = NodePath.join(root, "source");
+    const targetDir = NodePath.join(root, "target");
+    const eventCount = 130_000;
+    try {
+      await NodeFSP.mkdir(sourceDir, { recursive: true });
+      await NodeFSP.mkdir(targetDir, { recursive: true });
+      const sourceDbPath = NodePath.join(sourceDir, "statev2.sqlite");
+      const targetDbPath = NodePath.join(targetDir, "statev2.sqlite");
+      createSchema(sourceDbPath);
+      createSchema(targetDbPath);
+      const targetDb = new NodeSqlite.DatabaseSync(targetDbPath);
+      try {
+        insertProject(targetDb, "existing", "Existing", "/existing");
+        insertThread(targetDb, "existing-thread", "existing", "Existing thread");
+        insertEvent(targetDb, {
+          sequence: 7,
+          eventId: "existing-event",
+          streamId: "existing-thread",
+          streamVersion: 0,
+          eventType: "thread.created",
+          payload: { id: "existing-thread" },
+        });
+        targetDb.exec("PRAGMA journal_mode = WAL;");
+      } finally {
+        targetDb.close();
+      }
+      const sourceDb = new NodeSqlite.DatabaseSync(sourceDbPath);
+      try {
+        insertProject(sourceDb, "new", "New", "/new");
+        insertThread(sourceDb, "new-thread", "new", "New thread");
+        const eventStatement = sourceDb.prepare(
+          `INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json, application_event_version)
+           VALUES (?, 'thread', 'new-thread', ?, 'thread.created', ?, 'server', ?, '{}', 2)`,
+        );
+        sourceDb.exec("BEGIN");
+        for (let index = 0; index < eventCount; index += 1) {
+          eventStatement.run(`event-${index}`, index, iso, JSON.stringify({ id: "new-thread" }));
+        }
+        sourceDb.exec("COMMIT");
+      } finally {
+        sourceDb.close();
+      }
+
+      const staged = await stageT3UserDataIncremental({ sourceDir, targetDir });
+      assert.equal(staged.summary.threadsImported, 1);
+      assert.equal(staged.summary.eventsImported, eventCount);
+      const applied = await applyPendingT3UserDataIncremental({ targetDir });
+      assert.equal(applied.summary.eventsImported, eventCount);
+
+      const appliedDb = new NodeSqlite.DatabaseSync(targetDbPath, { readOnly: true });
+      try {
+        const count = appliedDb
+          .prepare(
+            "SELECT COUNT(*) AS count FROM orchestration_events WHERE stream_id = 'new-thread'",
+          )
+          .get() as { readonly count?: number };
+        assert.equal(Number(count.count), eventCount);
+        assert.equal(
+          Number(
+            selectAll(appliedDb, "orchestration_events", "event_id = ?", ["event-0"])[0]?.sequence,
+          ),
+          8,
+        );
+        assert.equal(
+          Number(
+            selectAll(appliedDb, "orchestration_events", "event_id = ?", [
+              `event-${eventCount - 1}`,
+            ])[0]?.sequence,
+          ),
+          7 + eventCount,
+        );
+      } finally {
+        appliedDb.close();
+      }
+    } finally {
+      await NodeFSP.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects unsupported source migrations before staging without touching the target", async () => {
+    const root = await NodeFSP.mkdtemp(
+      NodePath.join(NodeOS.tmpdir(), "chaos-incremental-migrations-"),
+    );
+    const sourceDir = NodePath.join(root, "source");
+    const targetDir = NodePath.join(root, "target");
+    try {
+      await NodeFSP.mkdir(sourceDir, { recursive: true });
+      await NodeFSP.mkdir(targetDir, { recursive: true });
+      createSchema(NodePath.join(sourceDir, "statev2.sqlite"));
+      const targetDbPath = NodePath.join(targetDir, "statev2.sqlite");
+      createSchema(targetDbPath);
+      const sourceDb = new NodeSqlite.DatabaseSync(NodePath.join(sourceDir, "statev2.sqlite"));
+      try {
+        insert(sourceDb, "effect_sql_migrations", {
+          migration_id: 189,
+          name: "FutureMigration",
+        });
+      } finally {
+        sourceDb.close();
+      }
+      const targetBefore = await fingerprint(targetDbPath);
+      const error = await expectRejection(
+        stageT3UserDataIncremental({ sourceDir, targetDir }),
+        T3ImportUnsupportedMigrationError,
+      );
+      assert.include(error.message, "189_FutureMigration");
+      assert.equal(await fingerprint(targetDbPath), targetBefore);
+      assert.isFalse(await exists(NodePath.join(targetDir, ".pending-t3-import")));
+    } finally {
+      await NodeFSP.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.effect("imports streaming turn items that still decode through the projection store", () =>
+    Effect.gen(function* () {
+      const root = yield* Effect.promise(() =>
+        NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "chaos-incremental-streaming-")),
+      );
+      const sourceDir = NodePath.join(root, "source");
+      const targetDir = NodePath.join(root, "target");
+      const sourceDatabasePath = NodePath.join(sourceDir, "statev2.sqlite");
+      const targetDatabasePath = NodePath.join(targetDir, "statev2.sqlite");
+      const threadId = ThreadId.make("thread-imported-streaming");
+      const assistantId = TurnItemId.make("item-imported-assistant");
+      const reasoningId = TurnItemId.make("item-imported-reasoning");
+      const planId = TurnItemId.make("item-imported-plan");
+      const storeLayer = (filename: string) =>
+        ProjectionStore.layer.pipe(
+          Layer.provide(PlatformNodeCrypto.layerDigest),
+          Layer.provide(NodeSqliteClient.layer({ filename })),
+        );
+      yield* Effect.ensuring(
+        Effect.gen(function* () {
+          yield* Effect.promise(async () => {
+            await NodeFSP.mkdir(sourceDir, { recursive: true });
+            await NodeFSP.mkdir(targetDir, { recursive: true });
+          });
+          yield* migrateRealDatabase(sourceDatabasePath);
+          yield* migrateRealDatabase(targetDatabasePath);
+          yield* Effect.sync(() => {
+            const sourceDb = new NodeSqlite.DatabaseSync(sourceDatabasePath);
+            try {
+              insertProject(sourceDb, "project-imported", "Imported project", "/imported");
+            } finally {
+              sourceDb.close();
+            }
+            const targetDb = new NodeSqlite.DatabaseSync(targetDatabasePath);
+            try {
+              insertProject(targetDb, "project-existing", "Existing project", "/existing");
+            } finally {
+              targetDb.close();
+            }
+          });
+
+          const now = DateTime.makeUnsafe(iso);
+          yield* Effect.gen(function* () {
+            const store = yield* ProjectionStore.ProjectionStoreV2;
+            const thread = makeThread(threadId, now, {
+              projectId: ProjectId.make("project-imported"),
+              title: "Imported thread",
+            });
+            yield* store.apply(threadCreatedEvent("event:import:thread", thread));
+            yield* store.apply(
+              turnItemUpdatedEvent(
+                "event:import:assistant",
+                makeTurnItem(threadId, assistantId, now, {
+                  type: "assistant_message",
+                  status: "completed",
+                  messageId: MessageId.make("message-imported-assistant"),
+                  text: "Synthetic assistant",
+                  streaming: false,
+                }),
+              ),
+            );
+            yield* store.apply(
+              turnItemUpdatedEvent(
+                "event:import:reasoning",
+                makeTurnItem(threadId, reasoningId, now, {
+                  type: "reasoning",
+                  status: "completed",
+                  text: "Synthetic reasoning",
+                  streaming: true,
+                }),
+              ),
+            );
+            yield* store.apply(
+              turnItemUpdatedEvent(
+                "event:import:plan",
+                makeTurnItem(threadId, planId, now, {
+                  type: "proposed_plan",
+                  status: "completed",
+                  planId: PlanId.make("plan-imported"),
+                  markdown: "Synthetic plan",
+                  streaming: true,
+                }),
+              ),
+            );
+          }).pipe(Effect.provide(storeLayer(sourceDatabasePath)));
+
+          const result = yield* Effect.promise(() =>
+            importT3UserDataIncremental({ sourceDir, targetDir }),
+          );
+          assert.equal(result.summary.threadsImported, 1);
+          assert.equal(result.summary.threadsSkipped, 0);
+
+          const snapshot = yield* Effect.gen(function* () {
+            const store = yield* ProjectionStore.ProjectionStoreV2;
+            return yield* store.getThreadSnapshotWindow(threadId, { rowLimit: 20 });
+          }).pipe(Effect.provide(storeLayer(targetDatabasePath)));
+          const items = new Map(
+            snapshot.projection.turnItems.map((item) => [String(item.id), item]),
+          );
+          const assistant = items.get(String(assistantId));
+          const reasoning = items.get(String(reasoningId));
+          const plan = items.get(String(planId));
+          assert.isDefined(assistant);
+          assert.isDefined(reasoning);
+          assert.isDefined(plan);
+          assert.include(assistant, { streaming: false });
+          assert.include(reasoning, { streaming: false });
+          assert.include(plan, { streaming: false });
+        }),
+        Effect.promise(() => NodeFSP.rm(root, { recursive: true, force: true })),
+      );
+    }),
+  );
 });

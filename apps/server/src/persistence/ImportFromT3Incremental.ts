@@ -8,8 +8,10 @@ import type { DesktopT3ImportPhase } from "@t3tools/contracts/ipc";
 import { isKnownOrchestrationV2EventType } from "@t3tools/contracts/orchestrationV2";
 import * as Schema from "effect/Schema";
 
+import { turnItemRequiresStreaming } from "../orchestration-v2/TurnItemStreaming.ts";
 import {
   assertT3ImportDatabaseSupported,
+  assertT3ImportMigrationSupported,
   copyFileWithCloneFallback,
   isSameOrNestedPath,
   T3ImportInvalidPathError,
@@ -64,7 +66,6 @@ const INCREMENTAL_SOURCE_TABLES = [
   "orchestration_v2_command_receipts",
   "orchestration_v2_projection_metadata",
 ] as const;
-const INCREMENTAL_SOURCE_TABLE_SET = new Set<string>(INCREMENTAL_SOURCE_TABLES);
 const THREAD_SCOPED_TABLES = [
   "orchestration_v2_projection_threads",
   "orchestration_v2_projection_runs",
@@ -312,6 +313,33 @@ const chunksOf = <T>(values: ReadonlyArray<T>, size = 400): Array<ReadonlyArray<
   return chunks;
 };
 
+function* iterateSelectedRows(
+  database: NodeSqlite.DatabaseSync,
+  tableName: string,
+  columnName: string,
+  values: ReadonlyArray<string>,
+  extraWhere?: string,
+  orderBy?: string,
+  columns = "*",
+): Generator<Row> {
+  if (
+    values.length === 0 ||
+    !tableExists(database, tableName) ||
+    !hasColumn(database, tableName, columnName)
+  ) {
+    return;
+  }
+  const unique = [...new Set(values)];
+  for (const chunk of chunksOf(unique)) {
+    const placeholders = chunk.map(() => "?").join(", ");
+    const sql = `SELECT ${columns} FROM ${quoteIdentifier(tableName)} WHERE ${quoteIdentifier(columnName)} IN (${placeholders})${extraWhere === undefined ? "" : ` AND (${extraWhere})`}${orderBy === undefined ? "" : ` ORDER BY ${orderBy}`}`;
+    const statement = database.prepare(sql);
+    for (const row of statement.iterate(...chunk)) {
+      yield row as Row;
+    }
+  }
+}
+
 const selectIn = (
   database: NodeSqlite.DatabaseSync,
   tableName: string,
@@ -320,19 +348,16 @@ const selectIn = (
   extraWhere?: string,
   orderBy?: string,
 ): Row[] => {
-  if (
-    values.length === 0 ||
-    !tableExists(database, tableName) ||
-    !hasColumn(database, tableName, columnName)
-  ) {
-    return [];
-  }
-  const unique = [...new Set(values)];
   const rows: Row[] = [];
-  for (const chunk of chunksOf(unique)) {
-    const placeholders = chunk.map(() => "?").join(", ");
-    const sql = `SELECT * FROM ${quoteIdentifier(tableName)} WHERE ${quoteIdentifier(columnName)} IN (${placeholders})${extraWhere === undefined ? "" : ` AND (${extraWhere})`}${orderBy === undefined ? "" : ` ORDER BY ${orderBy}`}`;
-    rows.push(...(database.prepare(sql).all(...chunk) as Row[]));
+  for (const row of iterateSelectedRows(
+    database,
+    tableName,
+    columnName,
+    values,
+    extraWhere,
+    orderBy,
+  )) {
+    rows.push(row);
   }
   return rows;
 };
@@ -508,22 +533,60 @@ const readTargetV2EventBase = (database: NodeSqlite.DatabaseSync): number => {
   return base;
 };
 
+const hasOwn = (record: Record<string, unknown>, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(record, key);
+
+const deletePayloadKey = (record: Record<string, unknown>, key: string): boolean => {
+  if (!hasOwn(record, key)) return false;
+  delete record[key];
+  return true;
+};
+
+const collectSanitizedPayloadAttachments = (
+  tableName: string,
+  payload: Record<string, unknown>,
+  attachmentIds: Set<string> | undefined,
+): void => {
+  if (attachmentIds === undefined) return;
+  if (
+    tableName === "orchestration_v2_projection_threads" ||
+    tableName === "orchestration_v2_projection_messages" ||
+    tableName === "orchestration_v2_projection_turn_items"
+  ) {
+    collectAttachmentIdsFromValue(payload, attachmentIds, `${tableName} row`);
+  }
+};
+
+const withPayloadChange = (row: Row, payload: Record<string, unknown>): Row => ({
+  ...row,
+  payload_json: JSON.stringify(payload),
+});
+
 const sanitizeV2Row = (
   targetDb: NodeSqlite.DatabaseSync,
   tableName: string,
   row: Row,
   context: string,
+  attachmentIds?: Set<string>,
 ): Row => {
   const payload = parseOptionalJsonObject(row, "payload_json", context);
-  if (payload === undefined) return { ...row };
+  if (payload === undefined) return row;
+  let payloadChanged = false;
+  const deletePayload = (key: string): void => {
+    if (deletePayloadKey(payload, key)) payloadChanged = true;
+  };
+  const finish = (resultRow: Row): Row => {
+    collectSanitizedPayloadAttachments(tableName, payload, attachmentIds);
+    return resultRow;
+  };
   switch (tableName) {
     case "orchestration_v2_projection_threads": {
-      delete payload.guestShare;
-      delete payload.limitRecovery;
-      delete payload.titleRegeneration;
-      delete payload.rollbackRequestId;
-      delete payload.rollbackFailure;
-      delete payload.rollbackUnrestored;
+      deletePayload("guestShare");
+      deletePayload("limitRecovery");
+      deletePayload("titleRegeneration");
+      deletePayload("rollbackRequestId");
+      deletePayload("rollbackFailure");
+      deletePayload("rollbackUnrestored");
       if (
         typeof payload.handoff === "object" &&
         payload.handoff !== null &&
@@ -531,7 +594,7 @@ const sanitizeV2Row = (
         ((payload.handoff as Record<string, unknown>).state === "pending" ||
           (payload.handoff as Record<string, unknown>).state === "departing")
       ) {
-        delete payload.handoff;
+        deletePayload("handoff");
       }
       if (
         typeof payload.lineage === "object" &&
@@ -545,130 +608,221 @@ const sanitizeV2Row = (
       ) {
         // A synthesized terminal state must not let startup recovery finalize an imported child task.
         payload.forkedFrom = null;
+        payloadChanged = true;
       }
-      return { ...row, payload_json: JSON.stringify(payload) };
+      return finish(payloadChanged ? withPayloadChange(row, payload) : row);
     }
     case "orchestration_v2_projection_runs": {
-      delete payload.delegatedCompletion;
-      delete payload.queueHeld;
-      delete payload.queuePosition;
-      delete payload.restartContinuationOfRunId;
-      delete payload.delegatedTaskId;
+      deletePayload("delegatedCompletion");
+      deletePayload("queueHeld");
+      deletePayload("queuePosition");
+      deletePayload("restartContinuationOfRunId");
+      deletePayload("delegatedTaskId");
       const status = row.status ?? payload.status;
       if (typeof status === "string" && ACTIVE_RUN_STATUSES.has(status)) {
-        if (typeof payload.status === "string") payload.status = "interrupted";
-        return { ...row, status: "interrupted", payload_json: JSON.stringify(payload) };
+        if (typeof payload.status === "string" && payload.status !== "interrupted") {
+          payload.status = "interrupted";
+          payloadChanged = true;
+        }
+        return finish({
+          ...row,
+          status: "interrupted",
+          ...(payloadChanged ? { payload_json: JSON.stringify(payload) } : {}),
+        });
       }
-      return { ...row, payload_json: JSON.stringify(payload) };
+      return finish(payloadChanged ? withPayloadChange(row, payload) : row);
     }
     case "orchestration_v2_projection_run_attempts": {
       const status = row.status ?? payload.status;
       if (typeof status === "string" && (status === "pending" || status === "running")) {
-        if (typeof payload.status === "string") payload.status = "interrupted";
-        return { ...row, status: "interrupted", payload_json: JSON.stringify(payload) };
+        if (typeof payload.status === "string" && payload.status !== "interrupted") {
+          payload.status = "interrupted";
+          payloadChanged = true;
+        }
+        return finish({
+          ...row,
+          status: "interrupted",
+          ...(payloadChanged ? { payload_json: JSON.stringify(payload) } : {}),
+        });
       }
-      return { ...row, payload_json: JSON.stringify(payload) };
+      return finish(payloadChanged ? withPayloadChange(row, payload) : row);
     }
     case "orchestration_v2_projection_nodes": {
       const status = row.status ?? payload.status;
       if (typeof status === "string" && ACTIVE_NODE_STATUSES.has(status)) {
-        if (typeof payload.status === "string") payload.status = "interrupted";
-        return { ...row, status: "interrupted", payload_json: JSON.stringify(payload) };
+        if (typeof payload.status === "string" && payload.status !== "interrupted") {
+          payload.status = "interrupted";
+          payloadChanged = true;
+        }
+        return finish({
+          ...row,
+          status: "interrupted",
+          ...(payloadChanged ? { payload_json: JSON.stringify(payload) } : {}),
+        });
       }
-      return { ...row, payload_json: JSON.stringify(payload) };
+      return finish(payloadChanged ? withPayloadChange(row, payload) : row);
     }
     case "orchestration_v2_projection_turn_items": {
-      delete payload.streaming;
-      if (typeof payload.secretStatus === "string" && payload.secretStatus === "pending") {
+      const itemType = typeof payload.type === "string" ? payload.type : row.type;
+      if (typeof itemType === "string" && turnItemRequiresStreaming(itemType)) {
+        if (payload.streaming !== false) {
+          payload.streaming = false;
+          payloadChanged = true;
+        }
+      } else {
+        deletePayload("streaming");
+      }
+      if (payload.secretStatus === "pending") {
         payload.secretStatus = "cancelled";
+        payloadChanged = true;
       }
       const status = row.status ?? payload.status;
       if (typeof status === "string" && ACTIVE_TURN_ITEM_STATUSES.has(status)) {
-        if (typeof payload.status === "string") payload.status = "interrupted";
-        return { ...row, status: "interrupted", payload_json: JSON.stringify(payload) };
+        if (typeof payload.status === "string" && payload.status !== "interrupted") {
+          payload.status = "interrupted";
+          payloadChanged = true;
+        }
+        return finish({
+          ...row,
+          status: "interrupted",
+          ...(payloadChanged ? { payload_json: JSON.stringify(payload) } : {}),
+        });
       }
-      return { ...row, payload_json: JSON.stringify(payload) };
+      return finish(payloadChanged ? withPayloadChange(row, payload) : row);
     }
     case "orchestration_v2_projection_messages": {
-      if (payload.streaming === true) payload.streaming = false;
-      delete payload.delegatedCompletion;
-      const streaming = row.streaming;
-      if (streaming === 1 || streaming === 1n || streaming === true) {
-        return { ...row, streaming: 0, payload_json: JSON.stringify(payload) };
+      if (payload.streaming === true) {
+        payload.streaming = false;
+        payloadChanged = true;
       }
-      return { ...row, payload_json: JSON.stringify(payload) };
+      deletePayload("delegatedCompletion");
+      const streaming = row.streaming;
+      const rowChanged = streaming === 1 || streaming === 1n || streaming === true;
+      if (rowChanged) {
+        return finish({
+          ...row,
+          streaming: 0,
+          ...(payloadChanged ? { payload_json: JSON.stringify(payload) } : {}),
+        });
+      }
+      return finish(payloadChanged ? withPayloadChange(row, payload) : row);
     }
     case "orchestration_v2_projection_provider_sessions": {
       const status = row.status ?? payload.status;
       if (typeof status === "string" && ACTIVE_PROVIDER_SESSION_STATUSES.has(status)) {
-        if (typeof payload.status === "string") payload.status = "stopped";
-        delete payload.startupPhase;
-        delete payload.startupPhaseThreadId;
-        return { ...row, status: "stopped", payload_json: JSON.stringify(payload) };
+        if (typeof payload.status === "string" && payload.status !== "stopped") {
+          payload.status = "stopped";
+          payloadChanged = true;
+        }
+        deletePayload("startupPhase");
+        deletePayload("startupPhaseThreadId");
+        return finish({
+          ...row,
+          status: "stopped",
+          ...(payloadChanged ? { payload_json: JSON.stringify(payload) } : {}),
+        });
       }
-      delete payload.startupPhase;
-      delete payload.startupPhaseThreadId;
-      return { ...row, payload_json: JSON.stringify(payload) };
+      deletePayload("startupPhase");
+      deletePayload("startupPhaseThreadId");
+      return finish(payloadChanged ? withPayloadChange(row, payload) : row);
     }
     case "orchestration_v2_projection_provider_threads": {
-      delete payload.pendingBackgroundTasks;
-      delete payload.rollbackKeptBackgroundWork;
+      deletePayload("pendingBackgroundTasks");
+      deletePayload("rollbackKeptBackgroundWork");
       const status = row.status ?? payload.status;
       if (status === "active") {
-        if (typeof payload.status === "string") payload.status = "idle";
-        return { ...row, status: "idle", payload_json: JSON.stringify(payload) };
+        if (typeof payload.status === "string" && payload.status !== "idle") {
+          payload.status = "idle";
+          payloadChanged = true;
+        }
+        return finish({
+          ...row,
+          status: "idle",
+          ...(payloadChanged ? { payload_json: JSON.stringify(payload) } : {}),
+        });
       }
-      return { ...row, payload_json: JSON.stringify(payload) };
+      return finish(payloadChanged ? withPayloadChange(row, payload) : row);
     }
     case "orchestration_v2_projection_provider_turns": {
       const status = row.status ?? payload.status;
       if (status === "pending" || status === "running") {
-        if (typeof payload.status === "string") payload.status = "interrupted";
-        return { ...row, status: "interrupted", payload_json: JSON.stringify(payload) };
+        if (typeof payload.status === "string" && payload.status !== "interrupted") {
+          payload.status = "interrupted";
+          payloadChanged = true;
+        }
+        return finish({
+          ...row,
+          status: "interrupted",
+          ...(payloadChanged ? { payload_json: JSON.stringify(payload) } : {}),
+        });
       }
-      return { ...row, payload_json: JSON.stringify(payload) };
+      return finish(payloadChanged ? withPayloadChange(row, payload) : row);
     }
     case "orchestration_v2_projection_runtime_requests": {
       const status = row.status ?? payload.status;
       if (status === "pending") {
-        if (typeof payload.status === "string") payload.status = "cancelled";
-        return { ...row, status: "cancelled", payload_json: JSON.stringify(payload) };
+        if (typeof payload.status === "string" && payload.status !== "cancelled") {
+          payload.status = "cancelled";
+          payloadChanged = true;
+        }
+        return finish({
+          ...row,
+          status: "cancelled",
+          ...(payloadChanged ? { payload_json: JSON.stringify(payload) } : {}),
+        });
       }
-      return { ...row, payload_json: JSON.stringify(payload) };
+      return finish(payloadChanged ? withPayloadChange(row, payload) : row);
     }
     case "orchestration_v2_projection_context_handoffs": {
-      if (payload.status === "pending") payload.status = "failed";
+      if (payload.status === "pending") {
+        payload.status = "failed";
+        payloadChanged = true;
+      }
       if (
         typeof payload.delivery === "object" &&
         payload.delivery !== null &&
         !Array.isArray(payload.delivery) &&
         (payload.delivery as Record<string, unknown>).status === "pending"
       ) {
-        delete payload.delivery;
+        deletePayload("delivery");
       }
       const status = row.status ?? payload.status;
       if (status === "pending") {
-        return { ...row, status: "failed", payload_json: JSON.stringify(payload) };
+        return finish({
+          ...row,
+          status: "failed",
+          ...(payloadChanged ? { payload_json: JSON.stringify(payload) } : {}),
+        });
       }
-      return { ...row, payload_json: JSON.stringify(payload) };
+      return finish(payloadChanged ? withPayloadChange(row, payload) : row);
     }
     case "orchestration_v2_projection_context_transfers": {
-      if (payload.status === "pending") payload.status = "failed";
+      if (payload.status === "pending") {
+        payload.status = "failed";
+        payloadChanged = true;
+      }
       const status = row.status ?? payload.status;
       if (status === "pending") {
-        return { ...row, status: "failed", payload_json: JSON.stringify(payload) };
+        return finish({
+          ...row,
+          status: "failed",
+          ...(payloadChanged ? { payload_json: JSON.stringify(payload) } : {}),
+        });
       }
-      return { ...row, payload_json: JSON.stringify(payload) };
+      return finish(payloadChanged ? withPayloadChange(row, payload) : row);
     }
     case "orchestration_v2_projection_subagents": {
-      delete payload.completionDelivery;
+      deletePayload("completionDelivery");
       const status = row.status ?? payload.status;
       if (typeof status === "string" && ACTIVE_SUBAGENT_STATUSES.has(status)) {
-        if (typeof payload.status === "string") payload.status = "interrupted";
-        return {
+        if (typeof payload.status === "string" && payload.status !== "interrupted") {
+          payload.status = "interrupted";
+          payloadChanged = true;
+        }
+        return finish({
           ...row,
           status: "interrupted",
-          payload_json: JSON.stringify(payload),
+          ...(payloadChanged ? { payload_json: JSON.stringify(payload) } : {}),
           ...(hasColumn(
             targetDb,
             "orchestration_v2_projection_subagents",
@@ -676,12 +830,12 @@ const sanitizeV2Row = (
           )
             ? { completion_delivery_state: null }
             : {}),
-        };
+        });
       }
-      return { ...row, payload_json: JSON.stringify(payload) };
+      return finish(payloadChanged ? withPayloadChange(row, payload) : row);
     }
     default:
-      return { ...row, payload_json: JSON.stringify(payload) };
+      return finish(payloadChanged ? withPayloadChange(row, payload) : row);
   }
 };
 
@@ -832,21 +986,19 @@ const extractAttachmentIdsFromRow = (tableName: string, row: Row, ids: Set<strin
   }
 };
 
-interface PlannedTable {
-  readonly table: string;
-  readonly rows: ReadonlyArray<Row>;
-}
-
 interface IncrementalPlan {
   readonly importedThreadIds: ReadonlyArray<string>;
   readonly skippedThreadIds: ReadonlyArray<string>;
   readonly importedProjectIds: ReadonlyArray<string>;
   readonly reusedProjectIds: ReadonlyArray<string>;
-  readonly tables: ReadonlyArray<PlannedTable>;
   readonly attachmentIds: ReadonlyArray<string>;
   readonly maxImportedSequence: number;
   readonly maxImportedV2Sequence: number;
   readonly summary: T3IncrementalImportSummary;
+}
+
+interface IncrementalPlanSink {
+  emit(tableName: string, plannedRow: Row, originalRow: Row): void;
 }
 
 const rowKey = (row: Row, columns: ReadonlyArray<ColumnInfo>): string =>
@@ -898,76 +1050,137 @@ const fallbackColumnValue = (tableName: string, column: ColumnInfo, row: Row): S
   return "";
 };
 
-const buildInsertStatement = (
-  database: NodeSqlite.DatabaseSync,
-  tableName: string,
-  info: ReadonlyArray<ColumnInfo>,
-  row: Row,
-): { readonly sql: string; readonly params: ReadonlyArray<SqlValue> } => {
-  const columns: string[] = [];
-  const params: SqlValue[] = [];
-  for (const column of info) {
-    if (Object.prototype.hasOwnProperty.call(row, column.name) && row[column.name] !== undefined) {
-      columns.push(column.name);
-      params.push(normalizeSqlValue(row[column.name]));
-      continue;
-    }
-    if (column.notnull === 1 && column.dfltValue === null && column.pk === 0) {
-      columns.push(column.name);
-      params.push(fallbackColumnValue(tableName, column, row));
+interface CachedInsertPlan {
+  readonly entries: ReadonlyArray<{
+    readonly column: ColumnInfo;
+    readonly slot: number;
+  }>;
+  readonly statement: NodeSqlite.StatementSync;
+  readonly params: Array<SqlValue>;
+}
+
+const insertPlanCache = new WeakMap<
+  NodeSqlite.DatabaseSync,
+  Map<string, Map<bigint, CachedInsertPlan>>
+>();
+
+const getInsertMask = (info: ReadonlyArray<ColumnInfo>, row: Row): bigint => {
+  let mask = 0n;
+  for (let index = 0; index < info.length; index += 1) {
+    const column = info[index]!;
+    if (hasOwn(row, column.name) && row[column.name] !== undefined) {
+      mask |= 1n << BigInt(index);
+    } else if (column.notnull === 1 && column.dfltValue === null && column.pk === 0) {
+      mask |= 1n << BigInt(index);
     }
   }
-  const sql = `INSERT INTO ${quoteIdentifier(tableName)} (${columns.map(quoteIdentifier).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`;
-  void database;
-  return { sql, params };
+  return mask;
 };
 
-const insertRow = (
+const createInsertPlan = (
   database: NodeSqlite.DatabaseSync,
   tableName: string,
   info: ReadonlyArray<ColumnInfo>,
-  row: Row,
-  cache: Map<string, NodeSqlite.StatementSync>,
+  mask: bigint,
+): CachedInsertPlan => {
+  const entries: Array<{ readonly column: ColumnInfo; readonly slot: number }> = [];
+  const columnNames: Array<string> = [];
+  for (let index = 0; index < info.length; index += 1) {
+    if ((mask & (1n << BigInt(index))) === 0n) continue;
+    entries.push({ column: info[index]!, slot: entries.length });
+    columnNames.push(info[index]!.name);
+  }
+  const sql = `INSERT INTO ${quoteIdentifier(tableName)} (${columnNames.map(quoteIdentifier).join(", ")}) VALUES (${columnNames.map(() => "?").join(", ")})`;
+  return {
+    entries,
+    statement: database.prepare(sql),
+    params: new Array<SqlValue>(entries.length),
+  };
+};
+
+const getInsertPlan = (
+  database: NodeSqlite.DatabaseSync,
+  tableName: string,
+  info: ReadonlyArray<ColumnInfo>,
+  mask: bigint,
+): CachedInsertPlan => {
+  let byTable = insertPlanCache.get(database);
+  if (byTable === undefined) {
+    byTable = new Map();
+    insertPlanCache.set(database, byTable);
+  }
+  let byMask = byTable.get(tableName);
+  if (byMask === undefined) {
+    byMask = new Map();
+    byTable.set(tableName, byMask);
+  }
+  let plan = byMask.get(mask);
+  if (plan === undefined) {
+    plan = createInsertPlan(database, tableName, info, mask);
+    byMask.set(mask, plan);
+  }
+  return plan;
+};
+
+const insertRow = (database: NodeSqlite.DatabaseSync, tableName: string, row: Row): void => {
+  const info = readTableInfo(database, tableName);
+  const mask = getInsertMask(info, row);
+  const plan = getInsertPlan(database, tableName, info, mask);
+  for (const entry of plan.entries) {
+    const column = entry.column;
+    const value = row[column.name];
+    plan.params[entry.slot] =
+      hasOwn(row, column.name) && value !== undefined
+        ? normalizeSqlValue(value)
+        : fallbackColumnValue(tableName, column, row);
+  }
+  plan.statement.run(...plan.params);
+};
+
+const findFirstSelectedRow = (
+  database: NodeSqlite.DatabaseSync,
+  tableName: string,
+  columnName: string,
+  values: ReadonlyArray<string>,
+  extraWhere?: string,
+): Row | undefined => {
+  for (const row of iterateSelectedRows(database, tableName, columnName, values, extraWhere)) {
+    return row;
+  }
+  return undefined;
+};
+
+const verifyPlanPreconditions = (
+  targetDb: NodeSqlite.DatabaseSync,
+  importedThreadIds: ReadonlyArray<string>,
+  importedProjectIds: ReadonlyArray<string>,
 ): void => {
-  const { sql, params } = buildInsertStatement(database, tableName, info, row);
-  let statement = cache.get(sql);
-  if (statement === undefined) {
-    statement = database.prepare(sql);
-    cache.set(sql, statement);
-  }
-  statement.run(...params);
-};
-
-const verifyPlanCollisions = (targetDb: NodeSqlite.DatabaseSync, plan: IncrementalPlan): void => {
   for (const tableName of THREAD_SCOPED_TABLES) {
     if (!tableExists(targetDb, tableName) || !hasColumn(targetDb, tableName, "thread_id")) continue;
-    const rows = selectIn(targetDb, tableName, "thread_id", plan.importedThreadIds);
-    if (rows.length > 0) {
+    const row = findFirstSelectedRow(targetDb, tableName, "thread_id", importedThreadIds);
+    if (row !== undefined) {
       const info = readTableInfo(targetDb, tableName);
       const pkColumns = info.filter((column) => column.pk > 0);
       throw new T3ImportIncrementalCollisionError({
         table: tableName,
-        key:
-          pkColumns.length > 0
-            ? rowKey(rows[0]!, pkColumns)
-            : `thread_id=${String(rows[0]!.thread_id)}`,
+        key: pkColumns.length > 0 ? rowKey(row, pkColumns) : `thread_id=${String(row.thread_id)}`,
       });
     }
   }
   if (tableExists(targetDb, "orchestration_v2_projection_context_transfers")) {
-    const sourceRows = selectIn(
-      targetDb,
-      "orchestration_v2_projection_context_transfers",
-      "source_thread_id",
-      plan.importedThreadIds,
-    );
-    const targetRows = selectIn(
-      targetDb,
-      "orchestration_v2_projection_context_transfers",
-      "target_thread_id",
-      plan.importedThreadIds,
-    );
-    const collision = sourceRows[0] ?? targetRows[0];
+    const collision =
+      findFirstSelectedRow(
+        targetDb,
+        "orchestration_v2_projection_context_transfers",
+        "source_thread_id",
+        importedThreadIds,
+      ) ??
+      findFirstSelectedRow(
+        targetDb,
+        "orchestration_v2_projection_context_transfers",
+        "target_thread_id",
+        importedThreadIds,
+      );
     if (collision !== undefined) {
       throw new T3ImportIncrementalCollisionError({
         table: "orchestration_v2_projection_context_transfers",
@@ -976,21 +1189,21 @@ const verifyPlanCollisions = (targetDb: NodeSqlite.DatabaseSync, plan: Increment
     }
   }
   if (tableExists(targetDb, "orchestration_events")) {
-    const threadEvents = selectIn(
-      targetDb,
-      "orchestration_events",
-      "stream_id",
-      plan.importedThreadIds,
-      "aggregate_kind = 'thread'",
-    );
-    const projectEvents = selectIn(
-      targetDb,
-      "orchestration_events",
-      "stream_id",
-      plan.importedProjectIds,
-      "aggregate_kind = 'project'",
-    );
-    const collision = threadEvents[0] ?? projectEvents[0];
+    const collision =
+      findFirstSelectedRow(
+        targetDb,
+        "orchestration_events",
+        "stream_id",
+        importedThreadIds,
+        "aggregate_kind = 'thread'",
+      ) ??
+      findFirstSelectedRow(
+        targetDb,
+        "orchestration_events",
+        "stream_id",
+        importedProjectIds,
+        "aggregate_kind = 'project'",
+      );
     if (collision !== undefined) {
       throw new T3ImportIncrementalCollisionError({
         table: "orchestration_events",
@@ -998,77 +1211,163 @@ const verifyPlanCollisions = (targetDb: NodeSqlite.DatabaseSync, plan: Increment
       });
     }
   }
-  for (const table of plan.tables) {
-    if (table.rows.length === 0) continue;
-    if (!tableExists(targetDb, table.table)) {
-      throw new T3ImportIncrementalUnsupportedError({
-        reason: `The Chaos database is missing table ${table.table}.`,
-      });
+};
+
+interface UniqueConstraintState {
+  readonly columns: ReadonlyArray<string>;
+  readonly singleColumn: string | undefined;
+  readonly columnsLabel: string;
+  readonly isPrimaryKey: boolean;
+  readonly statement: NodeSqlite.StatementSync;
+  readonly seen: Set<string>;
+}
+
+interface TableRowValidationState {
+  readonly uniqueConstraints: ReadonlyArray<UniqueConstraintState>;
+}
+
+const compactKeyPart = (value: SqlValue): string => {
+  if (typeof value === "string") return `s${value.length}:${value}`;
+  if (typeof value === "number") return `n${String(value)};`;
+  if (typeof value === "bigint") return `i${String(value)};`;
+  if (value instanceof Uint8Array) return `u${value.byteLength}:${Array.from(value).join(",")};`;
+  return "null;";
+};
+
+const createTableRowValidationState = (
+  targetDb: NodeSqlite.DatabaseSync,
+  tableName: string,
+): TableRowValidationState => {
+  if (!tableExists(targetDb, tableName)) {
+    throw new T3ImportIncrementalUnsupportedError({
+      reason: `The Chaos database is missing table ${tableName}.`,
+    });
+  }
+  const info = readTableInfo(targetDb, tableName);
+  const pkColumns = info.filter((column) => column.pk > 0).sort((a, b) => a.pk - b.pk);
+  const pkNames = pkColumns.map((column) => column.name);
+  const uniqueSets: Array<ReadonlyArray<string>> = [];
+  const seenUniqueSets = new Set<string>();
+  const addUniqueSet = (columns: ReadonlyArray<string>) => {
+    const key = columns.join("\u0000");
+    if (seenUniqueSets.has(key)) return;
+    seenUniqueSets.add(key);
+    uniqueSets.push(columns);
+  };
+  if (pkNames.length > 0) addUniqueSet(pkNames);
+  for (const columns of UNIQUE_CONSTRAINTS[tableName] ?? []) addUniqueSet(columns);
+  const uniqueConstraints: Array<UniqueConstraintState> = [];
+  for (const columns of uniqueSets) {
+    if (!columns.every((column) => hasColumn(targetDb, tableName, column))) continue;
+    const isPrimaryKey =
+      pkNames.length === columns.length &&
+      columns.every((column, index) => column === pkNames[index]);
+    const where = columns.map((column) => `${quoteIdentifier(column)} = ?`).join(" AND ");
+    uniqueConstraints.push({
+      columns,
+      singleColumn: columns.length === 1 ? columns[0] : undefined,
+      columnsLabel: columns.join(", "),
+      isPrimaryKey,
+      statement: targetDb.prepare(
+        `SELECT 1 AS found FROM ${quoteIdentifier(tableName)} WHERE ${where} LIMIT 1`,
+      ),
+      seen: new Set(),
+    });
+  }
+  return { uniqueConstraints };
+};
+
+const createPlanRowValidator = (targetDb: NodeSqlite.DatabaseSync) => {
+  const states = new Map<string, TableRowValidationState>();
+  return (tableName: string, row: Row): void => {
+    let state = states.get(tableName);
+    if (state === undefined) {
+      state = createTableRowValidationState(targetDb, tableName);
+      states.set(tableName, state);
     }
-    const info = readTableInfo(targetDb, table.table);
-    const pkColumns = info.filter((column) => column.pk > 0).sort((a, b) => a.pk - b.pk);
-    const pkNames = pkColumns.map((column) => column.name);
-    const uniqueSets: Array<ReadonlyArray<string>> = [];
-    const seenUniqueSets = new Set<string>();
-    const addUniqueSet = (columns: ReadonlyArray<string>) => {
-      const key = columns.join("\u0000");
-      if (seenUniqueSets.has(key)) return;
-      seenUniqueSets.add(key);
-      uniqueSets.push(columns);
-    };
-    if (pkNames.length > 0) addUniqueSet(pkNames);
-    for (const columns of UNIQUE_CONSTRAINTS[table.table] ?? []) addUniqueSet(columns);
-    const seen = new Set<string>();
-    for (const row of table.rows) {
-      for (const columns of uniqueSets) {
-        if (!columns.every((column) => hasColumn(targetDb, table.table, column))) continue;
-        const values = columns.map((column) => row[column]);
-        if (values.some((value) => value === undefined)) {
+    for (const constraint of state.uniqueConstraints) {
+      const labels = constraint.columnsLabel;
+      const singleColumn = constraint.singleColumn;
+      if (singleColumn !== undefined) {
+        const value = row[singleColumn];
+        if (value === undefined) {
           throw new T3ImportIncrementalUnsupportedError({
-            reason: `${table.table} row is missing a key column (${columns.join(", ")}).`,
+            reason: `${tableName} row is missing a key column (${labels}).`,
           });
         }
-        const isPrimaryKey =
-          pkNames.length === columns.length &&
-          columns.every((column, index) => column === pkNames[index]);
-        if (values.some((value) => value === null)) {
-          if (isPrimaryKey) {
+        if (value === null) {
+          if (constraint.isPrimaryKey) {
             throw new T3ImportIncrementalUnsupportedError({
-              reason: `${table.table} row has a null primary key (${columns.join(", ")}).`,
+              reason: `${tableName} row has a null primary key (${labels}).`,
             });
           }
           continue;
         }
-        const key = JSON.stringify([columns, ...values.map((value) => normalizeSqlValue(value))]);
-        if (seen.has(key)) {
+        const normalized = normalizeSqlValue(value);
+        const key = compactKeyPart(normalized);
+        if (constraint.seen.has(key)) {
           throw new T3ImportIncrementalUnsupportedError({
-            reason: `The T3 Code snapshot contains duplicate ${table.table} key (${columns.join(", ")}).`,
+            reason: `The T3 Code snapshot contains duplicate ${tableName} key (${labels}).`,
           });
         }
-        seen.add(key);
-        const where = columns
-          .map((column, index) => {
-            const value = normalizeSqlValue(values[index]);
-            return value === null
-              ? `${quoteIdentifier(column)} IS NULL`
-              : `${quoteIdentifier(column)} = ?`;
-          })
-          .join(" AND ");
-        const params = values
-          .map(normalizeSqlValue)
-          .filter((value): value is string | number | bigint | Uint8Array => value !== null);
-        const existing = targetDb
-          .prepare(`SELECT 1 AS found FROM ${quoteIdentifier(table.table)} WHERE ${where} LIMIT 1`)
-          .get(...params);
+        constraint.seen.add(key);
+        const existing = constraint.statement.get(
+          normalized as string | number | bigint | Uint8Array,
+        );
         if (existing !== undefined) {
           throw new T3ImportIncrementalCollisionError({
-            table: table.table,
-            key: `${columns.join(", ")}=${values.map((value) => String(value)).join(",")}`,
+            table: tableName,
+            key: `${labels}=${String(value)}`,
           });
         }
+        continue;
+      }
+      const columns = constraint.columns;
+      const values: unknown[] = [];
+      let missing = false;
+      let hasNull = false;
+      for (const column of columns) {
+        const value = row[column];
+        if (value === undefined) missing = true;
+        if (value === null) hasNull = true;
+        values.push(value);
+      }
+      if (missing) {
+        throw new T3ImportIncrementalUnsupportedError({
+          reason: `${tableName} row is missing a key column (${labels}).`,
+        });
+      }
+      if (hasNull) {
+        if (constraint.isPrimaryKey) {
+          throw new T3ImportIncrementalUnsupportedError({
+            reason: `${tableName} row has a null primary key (${labels}).`,
+          });
+        }
+        continue;
+      }
+      const normalized: SqlValue[] = [];
+      let key = "";
+      for (const value of values) {
+        const sqlValue = normalizeSqlValue(value);
+        normalized.push(sqlValue);
+        key += compactKeyPart(sqlValue);
+      }
+      if (constraint.seen.has(key)) {
+        throw new T3ImportIncrementalUnsupportedError({
+          reason: `The T3 Code snapshot contains duplicate ${tableName} key (${labels}).`,
+        });
+      }
+      constraint.seen.add(key);
+      const params = normalized.filter((value): value is Exclude<SqlValue, null> => value !== null);
+      const existing = constraint.statement.get(...params);
+      if (existing !== undefined) {
+        throw new T3ImportIncrementalCollisionError({
+          table: tableName,
+          key: `${labels}=${values.map((value) => String(value)).join(",")}`,
+        });
       }
     }
-  }
+  };
 };
 
 const parseThreadProjectId = (row: Row, isV2: boolean, context: string): string => {
@@ -1107,7 +1406,8 @@ const parseThreadProjectId = (row: Row, isV2: boolean, context: string): string 
 const buildIncrementalPlan = (
   sourceDb: NodeSqlite.DatabaseSync,
   targetDb: NodeSqlite.DatabaseSync,
-  onSourceRow?: (tableName: string, row: Row) => void,
+  sink: IncrementalPlanSink,
+  validateTarget = true,
 ): IncrementalPlan => {
   assertSourceShape(sourceDb);
   assertTargetShape(targetDb);
@@ -1159,12 +1459,17 @@ const buildIncrementalPlan = (
   const importedProjectIds = [...neededProjectIds].filter((id) => !targetProjectIds.has(id)).sort();
   const reusedProjectIds = [...neededProjectIds].filter((id) => targetProjectIds.has(id)).sort();
 
-  const plannedTables: PlannedTable[] = [];
-  const addTable = (table: string, rows: ReadonlyArray<Row>): void => {
-    if (rows.length > 0) plannedTables.push({ table, rows });
+  if (validateTarget) {
+    verifyPlanPreconditions(targetDb, importedThreadIds, importedProjectIds);
+  }
+
+  const attachmentIds = new Set<string>();
+  const validateRow = validateTarget ? createPlanRowValidator(targetDb) : undefined;
+  const emitRow = (tableName: string, plannedRow: Row, originalRow: Row): void => {
+    validateRow?.(tableName, plannedRow);
+    sink.emit(tableName, plannedRow, originalRow);
   };
 
-  const projectRows: Row[] = [];
   for (const projectId of importedProjectIds) {
     const rows = selectIn(sourceDb, "projection_projects", "project_id", [projectId]);
     const row = rows[0];
@@ -1173,20 +1478,24 @@ const buildIncrementalPlan = (
         reason: `Thread references missing project ${projectId}, which is absent from both databases.`,
       });
     }
-    projectRows.push({ ...row });
-    onSourceRow?.("projection_projects", row);
+    emitRow("projection_projects", { ...row }, row);
   }
-  addTable("projection_projects", projectRows);
 
-  const v2ThreadRows = importedThreadIds.flatMap((threadId) => {
+  for (const threadId of importedThreadIds) {
     const row = sourceV2ThreadById.get(threadId);
-    if (row === undefined) return [];
-    onSourceRow?.("orchestration_v2_projection_threads", row);
-    return [
-      sanitizeV2Row(targetDb, "orchestration_v2_projection_threads", row, `Thread ${threadId}`),
-    ];
-  });
-  addTable("orchestration_v2_projection_threads", v2ThreadRows);
+    if (row === undefined) continue;
+    emitRow(
+      "orchestration_v2_projection_threads",
+      sanitizeV2Row(
+        targetDb,
+        "orchestration_v2_projection_threads",
+        row,
+        `Thread ${threadId}`,
+        attachmentIds,
+      ),
+      row,
+    );
+  }
 
   const childTables: ReadonlyArray<readonly [string, string]> = [
     ["orchestration_v2_projection_runs", "orchestration_v2_projection_runs"],
@@ -1211,28 +1520,36 @@ const buildIncrementalPlan = (
     ],
     ["orchestration_v2_projection_subagents", "orchestration_v2_projection_subagents"],
   ];
-  const rowsByTable = new Map<string, Row[]>();
-  const readThreadTable = (tableName: string): Row[] => {
-    if (rowsByTable.has(tableName)) return rowsByTable.get(tableName)!;
-    const rows = selectIn(sourceDb, tableName, "thread_id", importedThreadIds);
-    rowsByTable.set(tableName, rows);
-    return rows;
-  };
-  for (const [tableName, sanitizeTable] of childTables) {
-    const sourceRows = readThreadTable(tableName);
-    for (const row of sourceRows) onSourceRow?.(tableName, row);
-    const rows = sourceRows.map((row, index) =>
-      sanitizeV2Row(targetDb, sanitizeTable, row, `${tableName} row ${index}`),
-    );
-    addTable(tableName, rows);
-  }
+  const providerRefTables = new Set([
+    "orchestration_v2_projection_runs",
+    "orchestration_v2_projection_run_attempts",
+    "orchestration_v2_projection_provider_turns",
+    "orchestration_v2_projection_turn_items",
+    "orchestration_v2_projection_subagents",
+    "orchestration_v2_projection_nodes",
+  ]);
 
-  const providerSessionRows = readThreadTable("orchestration_v2_projection_provider_sessions");
-  const providerThreadRows = readThreadTable("orchestration_v2_projection_provider_threads");
-  const bindingRows = readThreadTable("orchestration_v2_projection_provider_session_bindings");
+  const providerSessionRows = selectIn(
+    sourceDb,
+    "orchestration_v2_projection_provider_sessions",
+    "thread_id",
+    importedThreadIds,
+  );
+  const providerThreadRows = selectIn(
+    sourceDb,
+    "orchestration_v2_projection_provider_threads",
+    "thread_id",
+    importedThreadIds,
+  );
+  const bindingRows = selectIn(
+    sourceDb,
+    "orchestration_v2_projection_provider_session_bindings",
+    "thread_id",
+    importedThreadIds,
+  );
   const referencedProviderSessionIds = new Set<string>();
   const referencedProviderThreadIds = new Set<string>();
-  const collectColumn = (rows: ReadonlyArray<Row>, column: string, target: Set<string>) => {
+  const collectColumn = (rows: ReadonlyArray<Row>, column: string, target: Set<string>): void => {
     for (const row of rows) {
       const value = row[column];
       if (typeof value === "string" && value.length > 0) target.add(value);
@@ -1242,16 +1559,36 @@ const buildIncrementalPlan = (
   collectColumn(providerThreadRows, "provider_session_id", referencedProviderSessionIds);
   collectColumn(bindingRows, "provider_session_id", referencedProviderSessionIds);
   collectColumn(providerThreadRows, "provider_thread_id", referencedProviderThreadIds);
-  for (const tableName of [
-    "orchestration_v2_projection_runs",
-    "orchestration_v2_projection_run_attempts",
-    "orchestration_v2_projection_provider_turns",
-    "orchestration_v2_projection_turn_items",
-    "orchestration_v2_projection_subagents",
-    "orchestration_v2_projection_nodes",
-  ]) {
-    collectColumn(readThreadTable(tableName), "provider_thread_id", referencedProviderThreadIds);
+
+  for (const [tableName, sanitizeTable] of childTables) {
+    for (const row of iterateSelectedRows(sourceDb, tableName, "thread_id", importedThreadIds)) {
+      if (providerRefTables.has(tableName)) {
+        const providerThreadId = row.provider_thread_id;
+        if (typeof providerThreadId === "string" && providerThreadId.length > 0) {
+          referencedProviderThreadIds.add(providerThreadId);
+        }
+      }
+      if (tableName === "orchestration_v2_projection_subagents") {
+        const childThreadId = row.child_thread_id;
+        if (
+          typeof childThreadId === "string" &&
+          childThreadId.length > 0 &&
+          !targetThreadIds.has(childThreadId) &&
+          !importedThreadSet.has(childThreadId)
+        ) {
+          throw new T3ImportIncrementalUnsupportedError({
+            reason: `Subagent ${String(row.subagent_id)} references missing child thread ${childThreadId}.`,
+          });
+        }
+      }
+      emitRow(
+        tableName,
+        sanitizeV2Row(targetDb, sanitizeTable, row, `${tableName} row`, attachmentIds),
+        row,
+      );
+    }
   }
+
   const knownSessionIds = new Set(
     providerSessionRows.map((row) => String(row.provider_session_id)),
   );
@@ -1295,14 +1632,17 @@ const buildIncrementalPlan = (
     }
   }
 
-  const filteredProviderSessions: Row[] = [];
   if (tableExists(targetDb, "orchestration_v2_projection_provider_sessions")) {
+    const lookup = targetDb.prepare(
+      "SELECT * FROM orchestration_v2_projection_provider_sessions WHERE provider_session_id = ?",
+    );
     for (const row of providerSessionRows) {
       const sanitized = sanitizeV2Row(
         targetDb,
         "orchestration_v2_projection_provider_sessions",
         row,
         "Provider session",
+        attachmentIds,
       );
       const id = sanitized.provider_session_id;
       if (typeof id !== "string") {
@@ -1310,14 +1650,9 @@ const buildIncrementalPlan = (
           reason: "Provider session row has no provider_session_id.",
         });
       }
-      const existing = targetDb
-        .prepare(
-          "SELECT * FROM orchestration_v2_projection_provider_sessions WHERE provider_session_id = ?",
-        )
-        .get(id) as Row | undefined;
+      const existing = lookup.get(id) as Row | undefined;
       if (existing === undefined) {
-        filteredProviderSessions.push(sanitized);
-        onSourceRow?.("orchestration_v2_projection_provider_sessions", row);
+        emitRow("orchestration_v2_projection_provider_sessions", sanitized, row);
         continue;
       }
       const sourceProvider = sanitized.provider;
@@ -1350,25 +1685,27 @@ const buildIncrementalPlan = (
       }
     }
   }
-  addTable("orchestration_v2_projection_provider_sessions", filteredProviderSessions);
 
-  const sanitizedProviderThreads: Row[] = [];
-  for (const row of providerThreadRows) {
-    if (!tableExists(sourceDb, "orchestration_v2_projection_provider_threads")) break;
-    sanitizedProviderThreads.push(
-      sanitizeV2Row(
-        targetDb,
+  if (tableExists(sourceDb, "orchestration_v2_projection_provider_threads")) {
+    for (const row of providerThreadRows) {
+      emitRow(
         "orchestration_v2_projection_provider_threads",
+        sanitizeV2Row(
+          targetDb,
+          "orchestration_v2_projection_provider_threads",
+          row,
+          "Provider thread",
+          attachmentIds,
+        ),
         row,
-        "Provider thread",
-      ),
-    );
-    onSourceRow?.("orchestration_v2_projection_provider_threads", row);
+      );
+    }
   }
-  addTable("orchestration_v2_projection_provider_threads", sanitizedProviderThreads);
 
-  const filteredBindings: Row[] = [];
   if (tableExists(targetDb, "orchestration_v2_projection_provider_session_bindings")) {
+    const lookup = targetDb.prepare(
+      "SELECT 1 AS found FROM orchestration_v2_projection_provider_session_bindings WHERE provider_session_id = ? AND thread_id = ?",
+    );
     for (const row of bindingRows) {
       const sessionId = row.provider_session_id;
       const threadId = row.thread_id;
@@ -1377,14 +1714,9 @@ const buildIncrementalPlan = (
           reason: "Provider session binding row is missing its key columns.",
         });
       }
-      const existing = targetDb
-        .prepare(
-          "SELECT 1 AS found FROM orchestration_v2_projection_provider_session_bindings WHERE provider_session_id = ? AND thread_id = ?",
-        )
-        .get(sessionId, threadId);
+      const existing = lookup.get(sessionId, threadId);
       if (existing === undefined) {
-        filteredBindings.push({ ...row });
-        onSourceRow?.("orchestration_v2_projection_provider_session_bindings", row);
+        emitRow("orchestration_v2_projection_provider_session_bindings", { ...row }, row);
       }
     }
   } else if (bindingRows.length > 0) {
@@ -1393,28 +1725,16 @@ const buildIncrementalPlan = (
         "The Chaos database is missing table orchestration_v2_projection_provider_session_bindings.",
     });
   }
-  addTable("orchestration_v2_projection_provider_session_bindings", filteredBindings);
 
-  const contextTransferRows: Row[] = [];
   if (tableExists(sourceDb, "orchestration_v2_projection_context_transfers")) {
-    const bySource = selectIn(
-      sourceDb,
-      "orchestration_v2_projection_context_transfers",
-      "source_thread_id",
-      importedThreadIds,
-    );
-    const byTarget = selectIn(
-      sourceDb,
-      "orchestration_v2_projection_context_transfers",
-      "target_thread_id",
-      importedThreadIds,
-    );
     const seenTransferIds = new Set<string>();
-    const availableThreadIds = new Set([...targetThreadIds, ...importedThreadSet]);
-    for (const row of [...bySource, ...byTarget]) {
+    const availableThreadIds = new Set<string>();
+    for (const id of targetThreadIds) availableThreadIds.add(id);
+    for (const id of importedThreadSet) availableThreadIds.add(id);
+    const consumeContextTransfer = (row: Row): void => {
       const transferId = row.context_transfer_id;
       if (typeof transferId === "string") {
-        if (seenTransferIds.has(transferId)) continue;
+        if (seenTransferIds.has(transferId)) return;
         seenTransferIds.add(transferId);
       }
       for (const column of ["source_thread_id", "target_thread_id"] as const) {
@@ -1425,36 +1745,44 @@ const buildIncrementalPlan = (
           });
         }
       }
-      contextTransferRows.push(
+      emitRow(
+        "orchestration_v2_projection_context_transfers",
         sanitizeV2Row(
           targetDb,
           "orchestration_v2_projection_context_transfers",
           row,
           `Context transfer ${String(transferId)}`,
+          attachmentIds,
         ),
+        row,
       );
-      onSourceRow?.("orchestration_v2_projection_context_transfers", row);
+    };
+    for (const row of iterateSelectedRows(
+      sourceDb,
+      "orchestration_v2_projection_context_transfers",
+      "source_thread_id",
+      importedThreadIds,
+    )) {
+      consumeContextTransfer(row);
+    }
+    for (const row of iterateSelectedRows(
+      sourceDb,
+      "orchestration_v2_projection_context_transfers",
+      "target_thread_id",
+      importedThreadIds,
+    )) {
+      consumeContextTransfer(row);
     }
   }
-  addTable("orchestration_v2_projection_context_transfers", contextTransferRows);
 
-  for (const row of readThreadTable("orchestration_v2_projection_subagents")) {
-    const childThreadId = row.child_thread_id;
-    if (
-      typeof childThreadId === "string" &&
-      childThreadId.length > 0 &&
-      !targetThreadIds.has(childThreadId) &&
-      !importedThreadSet.has(childThreadId)
-    ) {
-      throw new T3ImportIncrementalUnsupportedError({
-        reason: `Subagent ${String(row.subagent_id)} references missing child thread ${childThreadId}.`,
-      });
-    }
+  for (const row of iterateSelectedRows(
+    sourceDb,
+    "orchestration_v2_turn_item_positions",
+    "thread_id",
+    importedThreadIds,
+  )) {
+    emitRow("orchestration_v2_turn_item_positions", row, row);
   }
-
-  const positionRows = readThreadTable("orchestration_v2_turn_item_positions");
-  for (const row of positionRows) onSourceRow?.("orchestration_v2_turn_item_positions", row);
-  addTable("orchestration_v2_turn_item_positions", positionRows);
 
   const countTriggersPresent =
     hasTrigger(targetDb, "orchestration_v2_turn_item_counts_insert") &&
@@ -1466,46 +1794,56 @@ const buildIncrementalPlan = (
       "orchestration_v2_projection_thread_item_counts",
     ] as const) {
       if (!tableExists(targetDb, tableName)) continue;
-      const rows = readThreadTable(tableName);
-      for (const row of rows) onSourceRow?.(tableName, row);
-      addTable(tableName, rows);
+      for (const row of iterateSelectedRows(sourceDb, tableName, "thread_id", importedThreadIds)) {
+        emitRow(tableName, row, row);
+      }
     }
   }
   if (
     !hasTrigger(targetDb, "orchestration_v2_turn_item_ordinal_buckets_insert") &&
     tableExists(targetDb, "orchestration_v2_projection_turn_item_ordinal_buckets")
   ) {
-    const rows = readThreadTable("orchestration_v2_projection_turn_item_ordinal_buckets");
-    for (const row of rows) {
-      onSourceRow?.("orchestration_v2_projection_turn_item_ordinal_buckets", row);
+    for (const row of iterateSelectedRows(
+      sourceDb,
+      "orchestration_v2_projection_turn_item_ordinal_buckets",
+      "thread_id",
+      importedThreadIds,
+    )) {
+      emitRow("orchestration_v2_projection_turn_item_ordinal_buckets", row, row);
     }
-    addTable("orchestration_v2_projection_turn_item_ordinal_buckets", rows);
   }
 
-  const legacyImportRows = selectIn(sourceDb, "orchestration_v2_legacy_imports", "thread_id", [
-    ...sourceV2ThreadById.keys(),
-  ]);
-  for (const row of legacyImportRows) onSourceRow?.("orchestration_v2_legacy_imports", row);
-  addTable("orchestration_v2_legacy_imports", legacyImportRows);
+  const legacyImportThreadIds = [...sourceV2ThreadById.keys()];
+  for (const row of iterateSelectedRows(
+    sourceDb,
+    "orchestration_v2_legacy_imports",
+    "thread_id",
+    legacyImportThreadIds,
+  )) {
+    emitRow("orchestration_v2_legacy_imports", row, row);
+  }
 
-  const v1ThreadRows = importedThreadIds.flatMap((threadId) => {
+  for (const threadId of importedThreadIds) {
     const row = sourceV1ThreadById.get(threadId);
-    if (row === undefined) return [];
-    onSourceRow?.("projection_threads", row);
-    return [{ ...row }];
-  });
-  addTable("projection_threads", v1ThreadRows);
+    if (row === undefined) continue;
+    emitRow("projection_threads", { ...row }, row);
+  }
   for (const tableName of [
     "projection_thread_messages",
     "projection_thread_sessions",
     "projection_thread_pull_requests",
   ] as const) {
-    const rows = selectIn(sourceDb, tableName, "thread_id", importedThreadIds);
-    for (const row of rows) onSourceRow?.(tableName, row);
-    addTable(tableName, rows);
+    for (const row of iterateSelectedRows(sourceDb, tableName, "thread_id", importedThreadIds)) {
+      if (tableName === "projection_thread_messages") {
+        extractAttachmentIdsFromRow(tableName, row, attachmentIds);
+      }
+      emitRow(tableName, row, row);
+    }
   }
 
-  const events: Row[] = [];
+  let eventsImported = 0;
+  let maxImportedSequence = 0;
+  const eventSequenceMap = new Map<number, number>();
   if (tableExists(sourceDb, "orchestration_events")) {
     for (const column of [
       "sequence",
@@ -1524,142 +1862,167 @@ const buildIncrementalPlan = (
         });
       }
     }
-    const threadEvents = selectIn(
+    const selectedSequences: number[] = [];
+    for (const row of iterateSelectedRows(
       sourceDb,
       "orchestration_events",
       "stream_id",
       importedThreadIds,
       "aggregate_kind = 'thread'",
-    );
-    const projectEvents = selectIn(
+      undefined,
+      "sequence",
+    )) {
+      selectedSequences.push(toInteger(row.sequence, "orchestration_events.sequence"));
+    }
+    for (const row of iterateSelectedRows(
       sourceDb,
       "orchestration_events",
       "stream_id",
       importedProjectIds,
       "aggregate_kind = 'project'",
-    );
-    events.push(...threadEvents, ...projectEvents);
-  }
-  events.sort((left, right) => Number(left.sequence) - Number(right.sequence));
-  const eventSequenceMap = new Map<number, number>();
-  const seenEventIds = new Set<string>();
-  const seenStreamVersions = new Set<string>();
-  let nextSequence = readTargetOrchestrationBase(targetDb) + 1;
-  const preparedEvents: Array<{
-    readonly row: Row;
-    readonly newSequence: number;
-    readonly payload: unknown;
-    readonly context: string;
-  }> = [];
-  for (const row of events) {
-    const sourceSequence = toInteger(row.sequence, "orchestration_events.sequence");
-    const eventId = row.event_id;
-    if (typeof eventId !== "string" || eventId.length === 0) {
-      throw new T3ImportIncrementalUnsupportedError({
-        reason: "orchestration_events row has no event_id.",
-      });
+      undefined,
+      "sequence",
+    )) {
+      selectedSequences.push(toInteger(row.sequence, "orchestration_events.sequence"));
     }
-    if (seenEventIds.has(eventId)) {
-      throw new T3ImportIncrementalUnsupportedError({
-        reason: `The T3 Code snapshot contains duplicate event_id ${eventId}.`,
-      });
+    selectedSequences.sort((left, right) => left - right);
+    let nextSequence = readTargetOrchestrationBase(targetDb) + 1;
+    for (const sourceSequence of selectedSequences) {
+      eventSequenceMap.set(sourceSequence, nextSequence);
+      nextSequence += 1;
     }
-    seenEventIds.add(eventId);
-    const aggregateKind = row.aggregate_kind;
-    const streamId = row.stream_id;
-    if (
-      (aggregateKind !== "thread" && aggregateKind !== "project") ||
-      typeof streamId !== "string"
-    ) {
-      throw new T3ImportIncrementalUnsupportedError({
-        reason: `orchestration_events row ${eventId} has an unsupported aggregate.`,
-      });
+    if (selectedSequences.length > 0) {
+      maxImportedSequence = selectedSequences[selectedSequences.length - 1]!;
+      maxImportedSequence = eventSequenceMap.get(maxImportedSequence)!;
     }
-    const streamVersion = toInteger(row.stream_version, `Event ${eventId} stream_version`);
-    const streamVersionKey = `${aggregateKind}:${streamId}:${streamVersion}`;
-    if (seenStreamVersions.has(streamVersionKey)) {
-      throw new T3ImportIncrementalUnsupportedError({
-        reason: `The T3 Code snapshot contains duplicate stream version ${streamVersionKey}.`,
-      });
-    }
-    seenStreamVersions.add(streamVersionKey);
-    const eventVersion =
-      row.application_event_version === undefined
-        ? 1
-        : toInteger(row.application_event_version, `Event ${eventId} application_event_version`);
-    if (eventVersion !== 1 && eventVersion !== 2) {
-      throw new T3ImportIncrementalUnsupportedError({
-        reason: `Event ${eventId} uses unsupported application_event_version ${eventVersion}.`,
-      });
-    }
-    const eventType = row.event_type;
-    if (typeof eventType !== "string" || eventType.length === 0) {
-      throw new T3ImportIncrementalUnsupportedError({
-        reason: `Event ${eventId} has no event_type.`,
-      });
-    }
-    if (eventVersion === 2) {
-      if (
-        (aggregateKind === "thread" && !isKnownOrchestrationV2EventType(eventType)) ||
-        (aggregateKind === "project" && !PROJECT_EVENT_TYPES.has(eventType))
-      ) {
-        throw new T3ImportIncrementalUnsupportedError({
-          reason: `Event ${eventId} uses unsupported event_type ${eventType}.`,
-        });
+
+    const seenEventIds = new Set<string>();
+    const seenStreamVersions = new Set<string>();
+    const processEvents = (streamIds: ReadonlyArray<string>, aggregateKind: string): void => {
+      for (const row of iterateSelectedRows(
+        sourceDb,
+        "orchestration_events",
+        "stream_id",
+        streamIds,
+        `aggregate_kind = '${aggregateKind}'`,
+      )) {
+        const sourceSequence = toInteger(row.sequence, "orchestration_events.sequence");
+        const eventId = row.event_id;
+        if (typeof eventId !== "string" || eventId.length === 0) {
+          throw new T3ImportIncrementalUnsupportedError({
+            reason: "orchestration_events row has no event_id.",
+          });
+        }
+        if (seenEventIds.has(eventId)) {
+          throw new T3ImportIncrementalUnsupportedError({
+            reason: `The T3 Code snapshot contains duplicate event_id ${eventId}.`,
+          });
+        }
+        seenEventIds.add(eventId);
+        const declaredAggregateKind = row.aggregate_kind;
+        const streamId = row.stream_id;
+        if (
+          (declaredAggregateKind !== "thread" && declaredAggregateKind !== "project") ||
+          typeof streamId !== "string"
+        ) {
+          throw new T3ImportIncrementalUnsupportedError({
+            reason: `orchestration_events row ${eventId} has an unsupported aggregate.`,
+          });
+        }
+        const streamVersion = toInteger(row.stream_version, `Event ${eventId} stream_version`);
+        const streamVersionKey = `${declaredAggregateKind}:${streamId}:${streamVersion}`;
+        if (seenStreamVersions.has(streamVersionKey)) {
+          throw new T3ImportIncrementalUnsupportedError({
+            reason: `The T3 Code snapshot contains duplicate stream version ${streamVersionKey}.`,
+          });
+        }
+        seenStreamVersions.add(streamVersionKey);
+        const eventVersion =
+          row.application_event_version === undefined
+            ? 1
+            : toInteger(
+                row.application_event_version,
+                `Event ${eventId} application_event_version`,
+              );
+        if (eventVersion !== 1 && eventVersion !== 2) {
+          throw new T3ImportIncrementalUnsupportedError({
+            reason: `Event ${eventId} uses unsupported application_event_version ${eventVersion}.`,
+          });
+        }
+        const eventType = row.event_type;
+        if (typeof eventType !== "string" || eventType.length === 0) {
+          throw new T3ImportIncrementalUnsupportedError({
+            reason: `Event ${eventId} has no event_type.`,
+          });
+        }
+        if (eventVersion === 2) {
+          if (
+            (declaredAggregateKind === "thread" && !isKnownOrchestrationV2EventType(eventType)) ||
+            (declaredAggregateKind === "project" && !PROJECT_EVENT_TYPES.has(eventType))
+          ) {
+            throw new T3ImportIncrementalUnsupportedError({
+              reason: `Event ${eventId} uses unsupported event_type ${eventType}.`,
+            });
+          }
+        }
+        const newSequence = eventSequenceMap.get(sourceSequence);
+        if (newSequence === undefined) {
+          throw new T3ImportIncrementalUnsupportedError({
+            reason: `orchestration_events row ${eventId} is missing its sequence mapping.`,
+          });
+        }
+        const payload = parseJsonValue(row.payload_json, `Event ${eventId} payload_json`);
+        parseJsonObject(row.metadata_json, `Event ${eventId} metadata_json`);
+        collectAttachmentIdsFromValue(payload, attachmentIds, "orchestration_events row");
+        const rewritten = rewritePromptSequences(payload, eventSequenceMap, `Event ${eventId}`);
+        emitRow(
+          "orchestration_events",
+          {
+            ...row,
+            sequence: newSequence,
+            payload_json: rewritten.changed
+              ? JSON.stringify(rewritten.value)
+              : String(row.payload_json),
+          },
+          row,
+        );
+        eventsImported += 1;
       }
-    }
-    const payload = parseJsonValue(row.payload_json, `Event ${eventId} payload_json`);
-    parseJsonObject(row.metadata_json, `Event ${eventId} metadata_json`);
-    const newSequence = nextSequence;
-    nextSequence += 1;
-    eventSequenceMap.set(sourceSequence, newSequence);
-    preparedEvents.push({ row, newSequence, payload, context: `Event ${eventId}` });
-  }
-  const finalEventRows: Row[] = preparedEvents.map(({ row, newSequence, payload, context }) => {
-    const rewritten = rewritePromptSequences(payload, eventSequenceMap, context);
-    return {
-      ...row,
-      sequence: newSequence,
-      payload_json: rewritten.changed ? JSON.stringify(rewritten.value) : String(row.payload_json),
     };
-  });
-  for (const prepared of preparedEvents) onSourceRow?.("orchestration_events", prepared.row);
-  addTable("orchestration_events", finalEventRows);
-
-  const receiptRows: Row[] = [];
-  if (tableExists(sourceDb, "orchestration_command_receipts")) {
-    const threadReceipts = selectIn(
-      sourceDb,
-      "orchestration_command_receipts",
-      "aggregate_id",
-      importedThreadIds,
-      "aggregate_kind = 'thread'",
-    );
-    const projectReceipts = selectIn(
-      sourceDb,
-      "orchestration_command_receipts",
-      "aggregate_id",
-      importedProjectIds,
-      "aggregate_kind = 'project'",
-    );
-    for (const row of [...threadReceipts, ...projectReceipts]) {
-      const resultSequence =
-        row.result_sequence === undefined
-          ? 0
-          : toInteger(row.result_sequence, "orchestration_command_receipts.result_sequence");
-      if (resultSequence < 0) {
-        throw new T3ImportIncrementalUnsupportedError({
-          reason: "A command receipt has a negative result_sequence.",
-        });
-      }
-      const remapped = resultSequence === 0 ? 0 : (eventSequenceMap.get(resultSequence) ?? 0);
-      receiptRows.push({ ...row, result_sequence: remapped });
-      onSourceRow?.("orchestration_command_receipts", row);
-    }
+    processEvents(importedThreadIds, "thread");
+    processEvents(importedProjectIds, "project");
   }
-  addTable("orchestration_command_receipts", receiptRows);
 
-  const v2EventRows: Row[] = [];
+  if (tableExists(sourceDb, "orchestration_command_receipts")) {
+    const processReceipts = (
+      aggregateIds: ReadonlyArray<string>,
+      aggregateKind: "thread" | "project",
+    ): void => {
+      for (const row of iterateSelectedRows(
+        sourceDb,
+        "orchestration_command_receipts",
+        "aggregate_id",
+        aggregateIds,
+        `aggregate_kind = '${aggregateKind}'`,
+      )) {
+        const resultSequence =
+          row.result_sequence === undefined
+            ? 0
+            : toInteger(row.result_sequence, "orchestration_command_receipts.result_sequence");
+        if (resultSequence < 0) {
+          throw new T3ImportIncrementalUnsupportedError({
+            reason: "A command receipt has a negative result_sequence.",
+          });
+        }
+        const remapped = resultSequence === 0 ? 0 : (eventSequenceMap.get(resultSequence) ?? 0);
+        emitRow("orchestration_command_receipts", { ...row, result_sequence: remapped }, row);
+      }
+    };
+    processReceipts(importedThreadIds, "thread");
+    processReceipts(importedProjectIds, "project");
+  }
+
+  let maxImportedV2Sequence = 0;
   const v2EventSequenceMap = new Map<number, number>();
   if (
     tableExists(sourceDb, "orchestration_v2_events") &&
@@ -1679,17 +2042,35 @@ const buildIncrementalPlan = (
         });
       }
     }
-    const rows = selectIn(sourceDb, "orchestration_v2_events", "thread_id", importedThreadIds).sort(
-      (left, right) => Number(left.sequence) - Number(right.sequence),
-    );
+    const selectedSequences: number[] = [];
+    for (const row of iterateSelectedRows(
+      sourceDb,
+      "orchestration_v2_events",
+      "thread_id",
+      importedThreadIds,
+      undefined,
+      undefined,
+      "sequence",
+    )) {
+      selectedSequences.push(toInteger(row.sequence, "orchestration_v2_events.sequence"));
+    }
+    selectedSequences.sort((left, right) => left - right);
     let nextV2Sequence = readTargetV2EventBase(targetDb) + 1;
-    const preparedV2: Array<{
-      readonly row: Row;
-      readonly newSequence: number;
-      readonly payload: unknown;
-      readonly context: string;
-    }> = [];
-    for (const row of rows) {
+    for (const sourceSequence of selectedSequences) {
+      v2EventSequenceMap.set(sourceSequence, nextV2Sequence);
+      nextV2Sequence += 1;
+    }
+    if (selectedSequences.length > 0) {
+      maxImportedV2Sequence = v2EventSequenceMap.get(
+        selectedSequences[selectedSequences.length - 1]!,
+      )!;
+    }
+    for (const row of iterateSelectedRows(
+      sourceDb,
+      "orchestration_v2_events",
+      "thread_id",
+      importedThreadIds,
+    )) {
       const sourceSequence = toInteger(row.sequence, "orchestration_v2_events.sequence");
       const eventId = row.event_id;
       if (typeof eventId !== "string" || eventId.length === 0) {
@@ -1698,37 +2079,38 @@ const buildIncrementalPlan = (
         });
       }
       const payload = parseJsonValue(row.payload_json, `V2 event ${eventId} payload_json`);
-      const newSequence = nextV2Sequence;
-      nextV2Sequence += 1;
-      v2EventSequenceMap.set(sourceSequence, newSequence);
-      preparedV2.push({ row, newSequence, payload, context: `V2 event ${eventId}` });
+      collectAttachmentIdsFromValue(payload, attachmentIds, "orchestration_v2_events row");
+      const rewritten = rewritePromptSequences(payload, v2EventSequenceMap, `V2 event ${eventId}`);
+      const newSequence = v2EventSequenceMap.get(sourceSequence);
+      if (newSequence === undefined) {
+        throw new T3ImportIncrementalUnsupportedError({
+          reason: `V2 event ${eventId} is missing its sequence mapping.`,
+        });
+      }
+      emitRow(
+        "orchestration_v2_events",
+        {
+          ...row,
+          sequence: newSequence,
+          payload_json: rewritten.changed
+            ? JSON.stringify(rewritten.value)
+            : String(row.payload_json),
+        },
+        row,
+      );
     }
-    for (const { row, newSequence, payload, context } of preparedV2) {
-      const rewritten = rewritePromptSequences(payload, v2EventSequenceMap, context);
-      v2EventRows.push({
-        ...row,
-        sequence: newSequence,
-        payload_json: rewritten.changed
-          ? JSON.stringify(rewritten.value)
-          : String(row.payload_json),
-      });
-    }
-    for (const prepared of preparedV2) onSourceRow?.("orchestration_v2_events", prepared.row);
   }
-  addTable("orchestration_v2_events", v2EventRows);
 
-  const v2ReceiptRows: Row[] = [];
   if (
     tableExists(sourceDb, "orchestration_v2_command_receipts") &&
     tableExists(targetDb, "orchestration_v2_command_receipts")
   ) {
-    const rows = selectIn(
+    for (const row of iterateSelectedRows(
       sourceDb,
       "orchestration_v2_command_receipts",
       "thread_id",
       importedThreadIds,
-    );
-    for (const row of rows) {
+    )) {
       const resultSequence =
         row.result_sequence === undefined
           ? 0
@@ -1737,77 +2119,44 @@ const buildIncrementalPlan = (
         resultSequence === 0
           ? 0
           : (v2EventSequenceMap.get(resultSequence) ?? eventSequenceMap.get(resultSequence) ?? 0);
-      v2ReceiptRows.push({ ...row, result_sequence: mapped });
-      onSourceRow?.("orchestration_v2_command_receipts", row);
+      emitRow("orchestration_v2_command_receipts", { ...row, result_sequence: mapped }, row);
     }
   }
-  addTable("orchestration_v2_command_receipts", v2ReceiptRows);
 
-  const metadataRows: Row[] = [];
   if (
     tableExists(sourceDb, "orchestration_v2_projection_metadata") &&
     tableExists(targetDb, "orchestration_v2_projection_metadata")
   ) {
     const names = importedThreadIds.map((threadId) => `expired-output:${threadId}`);
-    const rows = selectIn(
+    for (const row of iterateSelectedRows(
       sourceDb,
       "orchestration_v2_projection_metadata",
       "projection_name",
       names,
-    );
-    for (const row of rows) {
-      metadataRows.push({ ...row });
-      onSourceRow?.("orchestration_v2_projection_metadata", row);
-    }
-  }
-  addTable("orchestration_v2_projection_metadata", metadataRows);
-
-  const attachmentIds = new Set<string>();
-  for (const table of plannedTables) {
-    for (const row of table.rows) {
-      extractAttachmentIdsFromRow(table.table, row, attachmentIds);
+    )) {
+      emitRow("orchestration_v2_projection_metadata", { ...row }, row);
     }
   }
 
-  const maxImportedSequence =
-    finalEventRows.length === 0 ? 0 : Number(finalEventRows[finalEventRows.length - 1]!.sequence);
-  const maxImportedV2Sequence =
-    v2EventRows.length === 0 ? 0 : Number(v2EventRows[v2EventRows.length - 1]!.sequence);
   const summary: T3IncrementalImportSummary = {
     threadsImported: importedThreadIds.length,
     threadsSkipped: skippedThreadIds.length,
     projectsImported: importedProjectIds.length,
     projectsReused: reusedProjectIds.length,
-    eventsImported: finalEventRows.length,
+    eventsImported,
     attachmentsCopied: 0,
   };
-  const plan: IncrementalPlan = {
+  return {
     importedThreadIds,
     skippedThreadIds,
     importedProjectIds,
     reusedProjectIds,
-    tables: plannedTables,
     attachmentIds: [...attachmentIds].sort(),
     maxImportedSequence,
     maxImportedV2Sequence,
     summary,
   };
-  verifyPlanCollisions(targetDb, plan);
-  return plan;
 };
-
-interface IncrementalStagedTableSchema {
-  readonly tableName: string;
-  readonly columns: ReadonlyArray<string>;
-}
-
-interface IncrementalSelectivePayload {
-  readonly plan: IncrementalPlan;
-  readonly rowsByTable: ReadonlyMap<string, ReadonlyArray<Row>>;
-  readonly tables: ReadonlyArray<IncrementalStagedTableSchema>;
-  readonly migrationRows: ReadonlyArray<Row>;
-  readonly strippedTokenTables: ReadonlyArray<string>;
-}
 
 const readSourceMigrationRows = (database: NodeSqlite.DatabaseSync): Row[] => {
   if (!tableExists(database, "effect_sql_migrations")) return [];
@@ -1831,140 +2180,173 @@ const readSourceTokenTableNames = (database: NodeSqlite.DatabaseSync): string[] 
       .all() as ReadonlyArray<{ readonly name?: unknown }>
   ).flatMap((row) => (typeof row.name === "string" ? [row.name] : []));
 
-const buildPlanAgainstTargetReadOnly = (
-  sourceDb: NodeSqlite.DatabaseSync,
-  targetDatabasePath: string,
-  onSourceRow: (tableName: string, row: Row) => void,
-): IncrementalPlan => {
-  const targetDb = new NodeSqlite.DatabaseSync(targetDatabasePath, { readOnly: true });
-  try {
-    targetDb.exec("PRAGMA busy_timeout = 5000;");
-    targetDb.exec("BEGIN");
-    return buildIncrementalPlan(sourceDb, targetDb, onSourceRow);
-  } finally {
-    try {
-      targetDb.exec("ROLLBACK");
-    } catch {
-      // A read-only transaction has nothing to roll back after close.
+const createStagedDatabaseSink = (
+  stagedDb: NodeSqlite.DatabaseSync,
+  stagedColumns: ReadonlyMap<string, ReadonlyArray<string>>,
+): IncrementalPlanSink => {
+  const plans = new Map<
+    string,
+    {
+      readonly columns: ReadonlyArray<string>;
+      readonly fallbackPlans: Map<
+        string,
+        {
+          readonly columns: ReadonlyArray<string>;
+          readonly statement: NodeSqlite.StatementSync;
+          readonly params: SqlValue[];
+        }
+      >;
+      readonly params: SqlValue[];
+      readonly statement: NodeSqlite.StatementSync;
     }
-    targetDb.close();
-  }
-};
-
-// SQLite holds a single read snapshot for the whole transaction, including committed WAL frames.
-// Any busy or unreadable WAL fails here instead of falling back to a full-file copy.
-const readIncrementalSelectivePayload = (
-  sourceDatabasePath: string,
-  targetDatabasePath: string,
-): IncrementalSelectivePayload => {
-  const rowsByTable = new Map<string, Row[]>();
-  const collectSourceRow = (tableName: string, row: Row): void => {
-    if (!INCREMENTAL_SOURCE_TABLE_SET.has(tableName)) {
+  >();
+  const getPlan = (tableName: string) => {
+    const existing = plans.get(tableName);
+    if (existing !== undefined) return existing;
+    const columns = stagedColumns.get(tableName);
+    if (columns === undefined) {
       throw new T3ImportIncrementalUnsupportedError({
-        reason: `Incremental import selected unsupported table ${tableName}.`,
+        reason: `The T3 Code database is missing staged table ${tableName}.`,
       });
     }
-    const rows = rowsByTable.get(tableName);
-    if (rows === undefined) rowsByTable.set(tableName, [row]);
-    else rows.push(row);
+    const sql = `INSERT INTO ${quoteIdentifier(tableName)} (${columns.map(quoteIdentifier).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`;
+    const plan = {
+      columns,
+      fallbackPlans: new Map(),
+      params: new Array<SqlValue>(columns.length),
+      statement: stagedDb.prepare(sql),
+    };
+    plans.set(tableName, plan);
+    return plan;
   };
-  const sourceDb = new NodeSqlite.DatabaseSync(sourceDatabasePath, { readOnly: true });
+  return {
+    emit(tableName, _plannedRow, originalRow) {
+      const plan = getPlan(tableName);
+      let allPresent = true;
+      for (let index = 0; index < plan.columns.length; index += 1) {
+        const column = plan.columns[index]!;
+        const value = originalRow[column];
+        if (hasOwn(originalRow, column) && value !== undefined) {
+          plan.params[index] = normalizeSqlValue(value);
+        } else {
+          allPresent = false;
+          break;
+        }
+      }
+      if (allPresent) {
+        plan.statement.run(...plan.params);
+        return;
+      }
+      const presentColumns = plan.columns.filter(
+        (column) => hasOwn(originalRow, column) && originalRow[column] !== undefined,
+      );
+      if (presentColumns.length === 0) return;
+      const key = presentColumns.join("\u0000");
+      let fallback = plan.fallbackPlans.get(key);
+      if (fallback === undefined) {
+        fallback = {
+          columns: presentColumns,
+          statement: stagedDb.prepare(
+            `INSERT INTO ${quoteIdentifier(tableName)} (${presentColumns.map(quoteIdentifier).join(", ")}) VALUES (${presentColumns.map(() => "?").join(", ")})`,
+          ),
+          params: new Array<SqlValue>(presentColumns.length),
+        };
+        plan.fallbackPlans.set(key, fallback);
+      }
+      for (let index = 0; index < presentColumns.length; index += 1) {
+        fallback.params[index] = normalizeSqlValue(originalRow[presentColumns[index]!]);
+      }
+      fallback.statement.run(...fallback.params);
+    },
+  };
+};
+
+const stageIncrementalSelectiveSnapshot = (input: {
+  readonly sourceDatabasePath: string;
+  readonly targetDatabasePath: string;
+  readonly stagedDatabasePath: string;
+}): { readonly plan: IncrementalPlan; readonly strippedTokenTables: ReadonlyArray<string> } => {
+  const sourceDb = new NodeSqlite.DatabaseSync(input.sourceDatabasePath, { readOnly: true });
+  let targetDb: NodeSqlite.DatabaseSync | undefined;
+  let stagedDb: NodeSqlite.DatabaseSync | undefined;
+  let stagedTransaction = false;
   try {
     sourceDb.exec("PRAGMA busy_timeout = 10000;");
     sourceDb.exec("PRAGMA query_only = ON;");
     sourceDb.exec("BEGIN");
-    try {
-      const plan = buildPlanAgainstTargetReadOnly(sourceDb, targetDatabasePath, collectSourceRow);
-      const tables: IncrementalStagedTableSchema[] = [];
-      for (const tableName of INCREMENTAL_SOURCE_TABLES) {
-        if (!tableExists(sourceDb, tableName)) continue;
-        tables.push({
-          tableName,
-          columns: readTableInfo(sourceDb, tableName).map((column) => column.name),
-        });
-      }
-      const migrationRows = readSourceMigrationRows(sourceDb);
-      const strippedTokenTables = readSourceTokenTableNames(sourceDb);
-      sourceDb.exec("COMMIT");
-      return { plan, rowsByTable, tables, migrationRows, strippedTokenTables };
-    } catch (error) {
-      try {
-        sourceDb.exec("ROLLBACK");
-      } catch {
-        // A failed read transaction has nothing to roll back after close.
-      }
-      throw error;
-    }
-  } finally {
-    sourceDb.close();
-  }
-};
+    targetDb = new NodeSqlite.DatabaseSync(input.targetDatabasePath, { readOnly: true });
+    targetDb.exec("PRAGMA busy_timeout = 5000;");
+    targetDb.exec("BEGIN");
+    stagedDb = new NodeSqlite.DatabaseSync(input.stagedDatabasePath);
+    stagedDb.exec("PRAGMA secure_delete = ON;");
+    stagedDb.exec("BEGIN");
+    stagedTransaction = true;
 
-const writeSelectiveStagingDatabase = (input: {
-  readonly databasePath: string;
-  readonly payload: IncrementalSelectivePayload;
-}): void => {
-  const database = new NodeSqlite.DatabaseSync(input.databasePath);
-  try {
-    database.exec("PRAGMA secure_delete = ON;");
-    database.exec("BEGIN");
-    try {
-      database.exec(
-        'CREATE TABLE "effect_sql_migrations" ("migration_id" INTEGER PRIMARY KEY, "name" TEXT NOT NULL)',
+    const migrationRows = readSourceMigrationRows(sourceDb);
+    const strippedTokenTables = readSourceTokenTableNames(sourceDb);
+    stagedDb.exec(
+      'CREATE TABLE "effect_sql_migrations" ("migration_id" INTEGER PRIMARY KEY, "name" TEXT NOT NULL)',
+    );
+    if (migrationRows.length > 0) {
+      const insertMigration = stagedDb.prepare(
+        'INSERT INTO "effect_sql_migrations" ("migration_id", "name") VALUES (?, ?)',
       );
-      if (input.payload.migrationRows.length > 0) {
-        const insertMigration = database.prepare(
-          'INSERT INTO "effect_sql_migrations" ("migration_id", "name") VALUES (?, ?)',
-        );
-        for (const row of input.payload.migrationRows) {
-          insertMigration.run(normalizeSqlValue(row.migration_id), normalizeSqlValue(row.name));
-        }
+      for (const row of migrationRows) {
+        insertMigration.run(normalizeSqlValue(row.migration_id), normalizeSqlValue(row.name));
       }
-      const tableColumns = new Map<string, ReadonlyArray<string>>();
-      for (const table of input.payload.tables) {
-        if (table.columns.length === 0) continue;
-        database.exec(
-          `CREATE TABLE ${quoteIdentifier(table.tableName)} (${table.columns.map(quoteIdentifier).join(", ")})`,
-        );
-        tableColumns.set(table.tableName, table.columns);
-      }
-      const statementCache = new Map<string, NodeSqlite.StatementSync>();
-      for (const tableName of INCREMENTAL_SOURCE_TABLES) {
-        const rows = input.payload.rowsByTable.get(tableName);
-        if (rows === undefined || rows.length === 0) continue;
-        const columns = tableColumns.get(tableName);
-        if (columns === undefined) {
-          throw new T3ImportIncrementalUnsupportedError({
-            reason: `The T3 Code database is missing staged table ${tableName}.`,
-          });
-        }
-        for (const row of rows) {
-          const presentColumns = columns.filter(
-            (column) =>
-              Object.prototype.hasOwnProperty.call(row, column) && row[column] !== undefined,
-          );
-          if (presentColumns.length === 0) continue;
-          const sql = `INSERT INTO ${quoteIdentifier(tableName)} (${presentColumns.map(quoteIdentifier).join(", ")}) VALUES (${presentColumns.map(() => "?").join(", ")})`;
-          let statement = statementCache.get(sql);
-          if (statement === undefined) {
-            statement = database.prepare(sql);
-            statementCache.set(sql, statement);
-          }
-          statement.run(...presentColumns.map((column) => normalizeSqlValue(row[column])));
-        }
-      }
-      database.exec("COMMIT");
-    } catch (error) {
+    }
+    const stagedColumns = new Map<string, ReadonlyArray<string>>();
+    for (const tableName of INCREMENTAL_SOURCE_TABLES) {
+      if (!tableExists(sourceDb, tableName)) continue;
+      const columns = readTableInfo(sourceDb, tableName).map((column) => column.name);
+      if (columns.length === 0) continue;
+      stagedDb.exec(
+        `CREATE TABLE ${quoteIdentifier(tableName)} (${columns.map(quoteIdentifier).join(", ")})`,
+      );
+      stagedColumns.set(tableName, columns);
+    }
+    const sink = createStagedDatabaseSink(stagedDb, stagedColumns);
+    const plan = buildIncrementalPlan(sourceDb, targetDb, sink);
+    stagedDb.exec("COMMIT");
+    stagedTransaction = false;
+    stagedDb.exec("PRAGMA journal_mode = DELETE;");
+    sourceDb.exec("COMMIT");
+    return { plan, strippedTokenTables };
+  } catch (error) {
+    if (stagedDb !== undefined && stagedTransaction) {
       try {
-        database.exec("ROLLBACK");
+        stagedDb.exec("ROLLBACK");
       } catch {
         // The staged database is removed with the pending directory on failure.
       }
-      throw error;
     }
-    database.exec("PRAGMA journal_mode = DELETE;");
+    try {
+      sourceDb.exec("ROLLBACK");
+    } catch {
+      // A failed read transaction has nothing to roll back after close.
+    }
+    throw error;
   } finally {
-    database.close();
+    if (targetDb !== undefined) {
+      try {
+        targetDb.exec("ROLLBACK");
+      } catch {
+        // A read-only transaction has nothing to roll back after close.
+      }
+      try {
+        targetDb.close();
+      } catch {
+        // Closing a read-only handle has nothing to flush.
+      }
+    }
+    if (stagedDb !== undefined) {
+      try {
+        stagedDb.close();
+      } catch {
+        // Closing after a failed staged transaction is best effort.
+      }
+    }
+    sourceDb.close();
   }
 };
 
@@ -2150,17 +2532,20 @@ export async function stageT3UserDataIncrementalInProcess(
     await NodeFSP.mkdir(targetDir, { recursive: true });
     await NodeFSP.rm(pendingDir, { recursive: true, force: true });
     await NodeFSP.mkdir(stagedDir, { recursive: true });
-    assertT3ImportDatabaseSupported(sourceDatabasePath);
+    assertT3ImportMigrationSupported(sourceDatabasePath);
 
     options.onProgress?.("copying_database");
-    const payload = readIncrementalSelectivePayload(sourceDatabasePath, targetDatabasePath);
     await NodeFSP.rm(stagedDatabasePath, { force: true });
     await removeSqliteSidecars(stagedDatabasePath);
-    writeSelectiveStagingDatabase({ databasePath: stagedDatabasePath, payload });
+    const stagedSnapshot = stageIncrementalSelectiveSnapshot({
+      sourceDatabasePath,
+      targetDatabasePath,
+      stagedDatabasePath,
+    });
     await removeSqliteSidecars(stagedDatabasePath);
 
     options.onProgress?.("sanitizing_database");
-    const { plan, strippedTokenTables } = payload;
+    const { plan, strippedTokenTables } = stagedSnapshot;
 
     options.onProgress?.("inspecting");
     assertT3ImportDatabaseSupported(stagedDatabasePath);
@@ -2558,16 +2943,11 @@ const bumpSqliteSequence = (
   }
 };
 
-const insertPlanRows = (targetDb: NodeSqlite.DatabaseSync, plan: IncrementalPlan): void => {
-  const statementCache = new Map<string, NodeSqlite.StatementSync>();
-  for (const table of plan.tables) {
-    if (table.rows.length === 0) continue;
-    const info = readTableInfo(targetDb, table.table);
-    for (const row of table.rows) {
-      insertRow(targetDb, table.table, info, row, statementCache);
-    }
-  }
-};
+const createTargetDatabaseSink = (targetDb: NodeSqlite.DatabaseSync): IncrementalPlanSink => ({
+  emit(tableName, plannedRow) {
+    insertRow(targetDb, tableName, plannedRow);
+  },
+});
 
 export async function applyPendingT3UserDataIncremental(
   options: ApplyT3UserDataIncrementalOptions,
@@ -2620,14 +3000,36 @@ export async function applyPendingT3UserDataIncremental(
   try {
     sourceDb.exec("PRAGMA busy_timeout = 5000;");
     const targetDb = new NodeSqlite.DatabaseSync(targetDatabasePath);
+    let validationDb: NodeSqlite.DatabaseSync | undefined;
     let committed = false;
     const createdFiles: string[] = [];
     const createdDirectories: string[] = [];
     try {
       targetDb.exec("PRAGMA busy_timeout = 5000;");
       targetDb.exec("PRAGMA foreign_keys = ON;");
+      const journalMode = String(
+        (
+          targetDb.prepare("PRAGMA journal_mode").get() as
+            | { readonly journal_mode?: unknown }
+            | undefined
+        )?.journal_mode ?? "",
+      ).toLowerCase();
       targetDb.exec("BEGIN IMMEDIATE;");
-      const plan = buildIncrementalPlan(sourceDb, targetDb);
+      let plan: IncrementalPlan;
+      if (journalMode === "wal") {
+        validationDb = new NodeSqlite.DatabaseSync(targetDatabasePath, { readOnly: true });
+        validationDb.exec("PRAGMA busy_timeout = 5000;");
+        plan = buildIncrementalPlan(sourceDb, validationDb, createTargetDatabaseSink(targetDb));
+        validationDb.close();
+        validationDb = undefined;
+      } else {
+        // A rollback-journal target can't open a second read snapshot under this write transaction;
+        // validate the untouched target first so lookups see the pre-import snapshot, then write
+        // without re-validating because the validated target stays unchanged until the write pass
+        // starts.
+        buildIncrementalPlan(sourceDb, targetDb, { emit: () => {} });
+        plan = buildIncrementalPlan(sourceDb, targetDb, createTargetDatabaseSink(targetDb), false);
+      }
       const planAttachmentIds = new Set(plan.attachmentIds);
       const entriesToApply = ready.incrementalAttachments.filter((entry) =>
         planAttachmentIds.has(entry.attachmentId),
@@ -2648,7 +3050,6 @@ export async function applyPendingT3UserDataIncremental(
         createdDirectories,
       });
       try {
-        insertPlanRows(targetDb, plan);
         updateProjectionWatermark(targetDb, plan);
         bumpSqliteSequence(targetDb, "orchestration_events", plan.maxImportedSequence);
         bumpSqliteSequence(targetDb, "orchestration_v2_events", plan.maxImportedV2Sequence);
@@ -2676,6 +3077,14 @@ export async function applyPendingT3UserDataIncremental(
       appliedResult = result;
       return result;
     } catch (error) {
+      if (validationDb !== undefined) {
+        try {
+          validationDb.close();
+        } catch {
+          // Closing the validation snapshot is best effort after a failure.
+        }
+        validationDb = undefined;
+      }
       if (!committed) {
         try {
           targetDb.exec("ROLLBACK;");
@@ -2686,6 +3095,13 @@ export async function applyPendingT3UserDataIncremental(
       }
       throw error;
     } finally {
+      if (validationDb !== undefined) {
+        try {
+          validationDb.close();
+        } catch {
+          // Closing the validation snapshot is best effort after a failure.
+        }
+      }
       try {
         targetDb.close();
       } catch {

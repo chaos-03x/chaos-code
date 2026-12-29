@@ -1,6 +1,5 @@
 import { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import {
-  OrchestrationV2TurnItemJson,
   OrchestrationV2SearchThreadInput,
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2SearchThreadResult,
@@ -30,6 +29,7 @@ import { extractedTextPath } from "../attachmentPaths.ts";
 import { resolveAttachmentPathById } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { JAVASCRIPT_TRIM_WHITESPACE } from "./deferredCommandMessage.ts";
+import { decodePersistedTurnItemPayload } from "./PersistedTurnItem.ts";
 import { opensWindowsDrivePaths } from "../workspace/hostDrivePath.ts";
 import {
   ProjectionStoreReadError,
@@ -333,7 +333,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
     Schema.fromJsonString(Schema.Array(Schema.Struct({ threadId: ThreadId, id: TurnItemId }))),
   );
   const decodeOutput = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
-  const decodeItem = Schema.decodeUnknownEffect(Schema.fromJsonString(OrchestrationV2TurnItemJson));
+  const decodeItem = decodePersistedTurnItemPayload;
   const isSnapshotError = Schema.is(
     Schema.Union([ProjectionStoreReadError, ProjectionStoreThreadNotFoundError]),
   );
