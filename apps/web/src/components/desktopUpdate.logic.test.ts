@@ -4,6 +4,7 @@ import type { DesktopUpdateState } from "@t3tools/contracts/ipc";
 import {
   getDesktopUpdateButtonTooltip,
   getDesktopUpdateActionError,
+  getDesktopUpdateManualOfferUrl,
   getDesktopUpdateReleaseHistoryUrl,
   getDesktopUpdateReleaseUrl,
   installDesktopUpdate,
@@ -37,6 +38,49 @@ describe("desktop update links", () => {
     expect(getDesktopUpdateReleaseUrl("1.2.0", undefined)).toBe(
       "https://github.com/chaos-03x/chaos-code/releases/tag/v1.2.0",
     );
+  });
+
+  it("only gives a manual offer a download URL for a newer confirmed version", () => {
+    expect(
+      getDesktopUpdateManualOfferUrl({
+        ...baseState,
+        currentVersion: "0.2.0-rc.7",
+        status: "manual",
+        availableVersion: "0.2.0-rc.8",
+      }),
+    ).toBe("https://github.com/chaos-03x/chaos-code/releases/tag/v0.2.0-rc.8");
+    expect(
+      getDesktopUpdateManualOfferUrl({
+        ...baseState,
+        currentVersion: "0.2.0-rc.8",
+        status: "manual",
+        availableVersion: "0.2.0-rc.8",
+      }),
+    ).toBeNull();
+    expect(
+      getDesktopUpdateManualOfferUrl({
+        ...baseState,
+        currentVersion: "0.2.0-rc.8",
+        status: "manual",
+        availableVersion: "0.2.0-rc.7",
+      }),
+    ).toBeNull();
+    expect(
+      getDesktopUpdateManualOfferUrl({
+        ...baseState,
+        currentVersion: "0.2.0-rc.8",
+        status: "up-to-date",
+        availableVersion: null,
+      }),
+    ).toBeNull();
+    expect(
+      getDesktopUpdateManualOfferUrl({
+        ...baseState,
+        currentVersion: "0.2.0-rc.8",
+        status: "error",
+        availableVersion: "0.2.0-rc.9",
+      }),
+    ).toBeNull();
   });
 });
 

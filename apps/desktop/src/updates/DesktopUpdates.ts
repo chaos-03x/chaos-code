@@ -105,6 +105,7 @@ const CHAOS_RELEASE_MAX_PAGES = 5;
 const CHAOS_RELEASE_LIST_MAX_CHARS = 4_000_000;
 const CHAOS_RELEASE_METADATA_MAX_CHARS = 512_000;
 const REQUEST_TIMEOUT_MS = 15_000;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
 
 const ChaosReleasePlatform = Schema.Struct({
   enabled: Schema.Boolean,
@@ -113,6 +114,12 @@ const ChaosReleasePlatform = Schema.Struct({
   manifest: Schema.NullOr(Schema.String),
   blockmaps: Schema.Array(Schema.String),
   reason: Schema.NullOr(Schema.String),
+});
+const ChaosReleaseFile = Schema.Struct({
+  name: Schema.String,
+  sha256: Schema.String,
+  role: Schema.String,
+  platform: Schema.optionalKey(Schema.String),
 });
 const ChaosReleaseMetadata = Schema.Struct({
   schemaVersion: Schema.Literal(1),
@@ -123,6 +130,7 @@ const ChaosReleaseMetadata = Schema.Struct({
   updater: Schema.Struct({
     platforms: Schema.Record(Schema.String, ChaosReleasePlatform),
   }),
+  files: Schema.Array(ChaosReleaseFile),
 });
 type ChaosReleaseMetadata = typeof ChaosReleaseMetadata.Type;
 
@@ -142,16 +150,24 @@ const GitHubRelease = Schema.Struct({
 const decodeGitHubReleases = Schema.decodeUnknownOption(Schema.Array(GitHubRelease));
 const decodeChaosReleaseMetadata = Schema.decodeUnknownOption(ChaosReleaseMetadata);
 
+type ChaosRcUnavailableReason =
+  | "release-details-missing"
+  | "installer-missing"
+  | "artifact-unverified";
+
 type ChaosRcRelease =
   | {
       readonly kind: "release";
       readonly version: string;
-      readonly metadata: ChaosReleaseMetadata | undefined;
+      readonly metadata: ChaosReleaseMetadata;
       readonly body: string | undefined;
-      readonly installerAvailable: boolean;
     }
-  | { readonly kind: "none" }
-  | { readonly kind: "failed" };
+  | {
+      readonly kind: "unavailable";
+      readonly version: string;
+      readonly reason: ChaosRcUnavailableReason;
+    }
+  | { readonly kind: "none" };
 
 function updateStreamOfVersion(version: string): VersionUpdateStream {
   if (STABLE_VERSION_PATTERN.test(version)) return "latest";
@@ -578,9 +594,7 @@ const fetchLatestChaosRcRelease: (
       const match = RC_RELEASE_TAG_PATTERN.exec(release.tag_name);
       if (!match?.[1]) continue;
       const version = match[1];
-      if (compareSemverVersions(version, currentVersion) <= 0) {
-        return { kind: "none" };
-      }
+      if (compareSemverVersions(version, currentVersion) <= 0) continue;
 
       const metadataName = `Chaos-${version}-metadata.json`;
       const hasMetadataAsset = release.assets.some(
@@ -588,9 +602,11 @@ const fetchLatestChaosRcRelease: (
           candidate.name === metadataName &&
           (candidate.state === undefined || candidate.state === "uploaded"),
       );
-      const metadata = hasMetadataAsset
-        ? yield* fetchChaosReleaseMetadata(httpClient, version).pipe(Effect.option)
-        : Option.none<ChaosReleaseMetadata>();
+      if (!hasMetadataAsset) {
+        return { kind: "unavailable", version, reason: "release-details-missing" };
+      }
+      const metadata = yield* fetchChaosReleaseMetadata(httpClient, version);
+
       const installerName = expectedManualInstallerName(platform, appArch, version);
       const installerAvailable =
         installerName !== undefined &&
@@ -599,33 +615,50 @@ const fetchLatestChaosRcRelease: (
             candidate.name === installerName &&
             (candidate.state === undefined || candidate.state === "uploaded"),
         );
+      if (!installerAvailable) {
+        return { kind: "unavailable", version, reason: "installer-missing" };
+      }
+      const platformKey = `${platform}-${appArch}`;
+      const installerVerified = metadata.files.some(
+        (file) =>
+          file.name === installerName &&
+          file.role === "installer" &&
+          file.platform === platformKey &&
+          SHA256_HEX_PATTERN.test(file.sha256),
+      );
+      if (!installerVerified) {
+        return { kind: "unavailable", version, reason: "artifact-unverified" };
+      }
+
       return {
         kind: "release",
         version,
-        metadata: Option.getOrUndefined(metadata),
+        metadata,
         body: release.body ?? undefined,
-        installerAvailable,
       };
     }
     if (releases.value.length < 100) return { kind: "none" };
   }
-  return { kind: "failed" };
+  return yield* releaseMetadataError("invalid-release-list");
 });
 
-function manualUpdateMessage(args: {
+function manualUpdateMessage(version: string): string {
+  return `Automatic installation isn't available for this build. Download Chaos ${version} from GitHub Releases.`;
+}
+
+function unavailableManualUpdateMessage(args: {
   readonly version: string;
-  readonly metadataAvailable: boolean;
-  readonly installerAvailable: boolean;
+  readonly reason: ChaosRcUnavailableReason;
   readonly platform: NodeJS.Platform;
 }): string {
-  if (!args.installerAvailable) {
+  if (args.reason === "release-details-missing") {
+    return `Release details for Chaos ${args.version} are not available yet. Try again later.`;
+  }
+  if (args.reason === "installer-missing") {
     const platformName = args.platform === "darwin" ? "macOS" : "Windows";
-    return `The ${platformName} installer for ${args.version} isn't available in this release yet. Download it from GitHub Releases.`;
+    return `The ${platformName} installer for Chaos ${args.version} isn't available yet. Try again later.`;
   }
-  if (!args.metadataAvailable) {
-    return `Release details for ${args.version} are not available yet. Download it from GitHub Releases.`;
-  }
-  return `Automatic installation isn't available for this build. Download Chaos ${args.version} from GitHub Releases.`;
+  return `Could not verify the Chaos ${args.version} installer. Try again later.`;
 }
 
 function createBaseUpdateState(
@@ -1011,6 +1044,24 @@ export const make = Effect.gen(function* () {
     if ((yield* Ref.get(updateStreamRef)) !== "rc" || !manualOnlyChaosCopy) {
       return "continue" as const;
     }
+
+    const failCheck = Effect.fn("desktop.updates.failChaosRcCheck")(function* (message: string) {
+      const current = yield* Ref.get(updateStateRef);
+      const checkedAt = yield* currentIsoTimestamp;
+      if (current.status === "manual" && current.availableVersion !== null) {
+        yield* setState({ ...current, checkedAt });
+        return "failed" as const;
+      }
+      yield* setState({
+        ...reduceDesktopUpdateStateOnCheckFailure(current, message, checkedAt),
+        availableVersion: null,
+        releaseNotes: [],
+        omittedReleaseCount: 0,
+      });
+      yield* Ref.set(lastLoggedDownloadMilestoneRef, -1);
+      return "failed" as const;
+    });
+
     const found = yield* fetchLatestChaosRcRelease(
       httpClient,
       environment.appVersion,
@@ -1018,16 +1069,17 @@ export const make = Effect.gen(function* () {
       environment.runtimeInfo.appArch,
     ).pipe(
       Effect.catch((error) =>
-        logUpdaterWarning(
-          "Could not read Chaos release metadata; falling back to the update feed.",
-          {
-            reason: error.reason,
-            ...(error.cause === undefined ? {} : { cause: describeUpdateErrorCause(error.cause) }),
-          },
-        ).pipe(Effect.as({ kind: "failed" as const })),
+        logUpdaterWarning("Could not check Chaos releases; keeping the device on manual updates.", {
+          reason: error.reason,
+          ...(error.cause === undefined ? {} : { cause: describeUpdateErrorCause(error.cause) }),
+        }).pipe(
+          Effect.andThen(
+            failCheck("Could not check for Chaos updates right now. Try again later."),
+          ),
+        ),
       ),
     );
-    if (found.kind === "failed") return "continue" as const;
+    if (found === "failed") return "failed" as const;
     if (found.kind === "none") {
       const current = yield* Ref.get(updateStateRef);
       const checkedAt = yield* currentIsoTimestamp;
@@ -1035,14 +1087,21 @@ export const make = Effect.gen(function* () {
       yield* Ref.set(lastLoggedDownloadMilestoneRef, -1);
       return "handled" as const;
     }
+    if (found.kind === "unavailable") {
+      const message = unavailableManualUpdateMessage({
+        version: found.version,
+        reason: found.reason,
+        platform: environment.platform,
+      });
+      yield* logUpdaterWarning("Chaos release is not offered without verified release details.", {
+        version: found.version,
+        reason: found.reason,
+      });
+      return yield* failCheck(message);
+    }
 
     const current = yield* Ref.get(updateStateRef);
-    const reason = manualUpdateMessage({
-      version: found.version,
-      metadataAvailable: found.metadata !== undefined,
-      installerAvailable: found.installerAvailable,
-      platform: environment.platform,
-    });
+    const reason = manualUpdateMessage(found.version);
     if (
       current.status === "manual" &&
       current.availableVersion === found.version &&
@@ -1103,8 +1162,9 @@ export const make = Effect.gen(function* () {
         yield* setState(reduceDesktopUpdateStateOnCheckStart(state, yield* currentIsoTimestamp));
       }
       yield* logUpdaterInfo("checking for updates", { reason });
-      if ((yield* checkChaosRcMetadata()) === "handled") {
-        yield* Ref.set(lastCheckFailedRef, false);
+      const chaosRcResult = yield* checkChaosRcMetadata();
+      if (chaosRcResult !== "continue") {
+        yield* Ref.set(lastCheckFailedRef, chaosRcResult === "failed");
         return true;
       }
 

@@ -2,8 +2,6 @@ import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
 import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts/ipc";
-import { CHAOS_UPDATE_REPOSITORY } from "@t3tools/shared/chaosIdentity";
-import { desktopDownloadPage } from "@t3tools/shared/cliRelease";
 import * as Schema from "effect/Schema";
 import { ArrowUpCircleIcon, TriangleAlertIcon } from "lucide-react";
 import { getMessages, msg, T, useGT, useMessages } from "gt-react";
@@ -28,10 +26,11 @@ import {
   getDesktopUpdateDownloadedVersion,
   getDesktopUpdateIdleTooltip,
   getDesktopUpdateInstallConfirmationMessage,
-  getDesktopUpdateReleaseUrl,
+  getDesktopUpdateManualGuidance,
+  getDesktopUpdateManualOfferUrl,
   installDesktopUpdate,
   isDesktopUpdateButtonDisabled,
-  manualUpdateGuidance,
+  isDesktopUpdateCheckFailed,
   resolveDesktopUpdateButtonAction,
   shouldShowArm64IntelBuildWarning,
 } from "../desktopUpdate.logic";
@@ -241,19 +240,20 @@ export async function confirmAndInstallLocalUpdate(
   await installLocalUpdate(bridge, version);
 }
 
-function ManualUpdateNotice({ state }: { readonly state: DesktopUpdateState }) {
+function ManualUpdateNotice({
+  state,
+  version,
+  downloadUrl,
+}: {
+  readonly state: DesktopUpdateState;
+  readonly version: string;
+  readonly downloadUrl: string;
+}) {
   const gt = useGT();
   const messages = useMessages();
-  const version = state.status === "manual" ? state.availableVersion : null;
   const [dismissed, dismiss] = useLocalStorage("t3code:dismissed-manual-update", "", Schema.String);
-  if (version !== null && dismissed === version) return null;
-  const title = version === null ? gt`Manual update required` : gt`Update ${{ version }} available`;
-  const guidance = state.message?.trim() || messages(manualUpdateGuidance);
-  const downloadUrl =
-    version === null
-      ? desktopDownloadPage(state.channel)
-      : (getDesktopUpdateReleaseUrl(version, CHAOS_UPDATE_REPOSITORY) ??
-        desktopDownloadPage(state.channel));
+  if (dismissed === version) return null;
+  const guidance = getDesktopUpdateManualGuidance(state, messages);
   return (
     <SidebarMenuItem data-sidebar-update="" className="ms-auto shrink-0">
       <Popover>
@@ -265,14 +265,12 @@ function ManualUpdateNotice({ state }: { readonly state: DesktopUpdateState }) {
           <ArrowUpCircleIcon />
         </PopoverTrigger>
         <PopoverPopup side="top" align="end" width="md">
-          <PopoverTitle>{title}</PopoverTitle>
+          <PopoverTitle>{gt`Update ${{ version }} available`}</PopoverTitle>
           <p className="mt-2 text-sm text-muted-foreground">{guidance}</p>
           <div className="mt-3 flex justify-end gap-2">
-            {version === null ? null : (
-              <Button size="sm" variant="ghost" onClick={() => dismiss(version)}>
-                <T>Dismiss</T>
-              </Button>
-            )}
+            <Button size="sm" variant="ghost" onClick={() => dismiss(version)}>
+              <T>Dismiss</T>
+            </Button>
             <Button size="sm" onClick={() => void ensureLocalApi().shell.openExternal(downloadUrl)}>
               <T>Download</T>
             </Button>
@@ -304,7 +302,10 @@ function SidebarUpdateControl() {
   const releaseNotesTriggerId = useId();
   const prefersReducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
 
-  const updateStatus = state?.enabled ? state.status : undefined;
+  const updateStatus =
+    state?.enabled || state?.status === "error" || state?.status === "checking"
+      ? state.status
+      : undefined;
   const [isCheckAnimationLatched, setIsCheckAnimationLatched] = useState(
     () => !prefersReducedMotion && updateStatus === "checking",
   );
@@ -437,7 +438,7 @@ function SidebarUpdateControl() {
     const appCheck = bridge
       .checkForUpdate()
       .then((result) => {
-        if (result.checked) return;
+        if (!isDesktopUpdateCheckFailed(result)) return;
         toastManager.add(
           stackedThreadToast({
             type: "error",
@@ -507,15 +508,10 @@ function SidebarUpdateControl() {
   };
 
   const manualVersion =
-    state?.status === "manual" && !updatesDenial ? state.availableVersion : null;
-  const manualNoticeState =
-    !updatesDenial && state
-      ? state.status === "manual"
-        ? state
-        : state.enabled === false && state.status !== "disabled" && state.status !== "checking"
-          ? state
-          : null
-      : null;
+    !updatesDenial && state?.status === "manual" ? state.availableVersion : null;
+  const manualOfferUrl =
+    manualVersion !== null && state ? getDesktopUpdateManualOfferUrl(state) : null;
+  const manualOfferVersion = manualOfferUrl === null ? null : manualVersion;
   const confirmDialog = (
     <UpdateEverythingDialog
       open={isConfirmingEverything}
@@ -731,7 +727,13 @@ function SidebarUpdateControl() {
 
   return (
     <>
-      {manualNoticeState && !run ? <ManualUpdateNotice state={manualNoticeState} /> : null}
+      {manualOfferVersion !== null && manualOfferUrl !== null && state && !run ? (
+        <ManualUpdateNotice
+          state={state}
+          version={manualOfferVersion}
+          downloadUrl={manualOfferUrl}
+        />
+      ) : null}
       {control}
       {confirmDialog}
     </>

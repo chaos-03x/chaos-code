@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as PlatformError from "effect/PlatformError";
@@ -57,6 +58,7 @@ export interface UpdatesHarnessOptions {
   readonly metered?: boolean;
   readonly alwaysOn?: boolean;
   readonly httpResponse?: (request: HttpClientRequest.HttpClientRequest) => Response;
+  readonly httpFailure?: (request: HttpClientRequest.HttpClientRequest) => unknown;
 }
 
 export function makeHarness(options: UpdatesHarnessOptions = {}) {
@@ -145,10 +147,22 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
   const layerHttpClient = Layer.succeed(
     HttpClient.HttpClient,
     HttpClient.make((request) =>
-      Effect.sync(() => {
+      Effect.suspend(() => {
         httpRequests.push(request);
+        if (options.httpFailure) {
+          const cause = options.httpFailure(request);
+          return Effect.fail(
+            new HttpClientError.HttpClientError({
+              reason: new HttpClientError.TransportError({
+                request,
+                cause,
+                description: cause instanceof Error ? cause.message : String(cause),
+              }),
+            }),
+          );
+        }
         const response = options.httpResponse?.(request) ?? new Response(null, { status: 500 });
-        return HttpClientResponse.fromWeb(request, response);
+        return Effect.succeed(HttpClientResponse.fromWeb(request, response));
       }),
     ),
   );

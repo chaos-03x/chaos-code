@@ -9,6 +9,7 @@ import { render, stubGlobal } from "../../../test/render";
 import { ConfirmDialogHost } from "../ConfirmDialogHost";
 import { Sidebar, SidebarProvider } from "../ui/sidebar";
 import { SidebarChromeFooter } from "./SidebarChrome";
+import { toastManager } from "../ui/toast";
 import { SidebarUpdatePill } from "./SidebarUpdatePill";
 import type { UpdateEverythingRow } from "./updateEverything.logic";
 
@@ -268,59 +269,56 @@ describe("SidebarUpdatePill manual fallback", () => {
     );
   });
 
-  it("keeps the official releases Download entry available before a version is offered", async () => {
-    const openExternal = vi.fn(async () => true);
-    using _bridge = stubGlobal("desktopBridge", { openExternal });
+  it("hides the manual notice on a healthy manual build", async () => {
     setup({
       ...nightlyUpdate([]),
       channel: "latest",
-      currentVersion: "0.2.0-rc.7",
-      status: "idle",
+      currentVersion: "0.2.0-rc.8",
+      status: "up-to-date",
       enabled: false,
       availableVersion: null,
       message: "This build installs updates manually. Download the latest release from GitHub.",
     });
-    await using screen = await render(<SidebarUpdatePill />);
+    await using _screen = await render(<SidebarUpdatePill />);
 
-    const notice = screen.getByRole("button", { name: "Download", exact: true });
-    await expect.element(notice).toBeVisible();
-    await userEvent.click(notice);
     await expect
-      .element(
-        page.getByText(
-          "This build installs updates manually. Download the latest release from GitHub.",
-        ),
-      )
-      .toBeVisible();
-    await expect.element(page.getByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
-    await userEvent.click(page.getByRole("button", { name: "Download", exact: true }).last());
-    expect(openExternal).toHaveBeenCalledWith("https://github.com/chaos-03x/chaos-code/releases");
+      .element(page.getByRole("button", { name: "Download", exact: true }))
+      .not.toBeInTheDocument();
+    await expect.element(page.getByText("Manual update required")).not.toBeInTheDocument();
   });
 
-  it("keeps the Download entry available when the RC check fails", async () => {
-    const openExternal = vi.fn(async () => true);
-    using _bridge = stubGlobal("desktopBridge", { openExternal });
-    setup({
+  it("shows a truthful retry without offering a manual download when the RC check fails", async () => {
+    const message = "Could not check for Chaos updates right now. Try again later.";
+    const failedCheck: DesktopUpdateState = {
       ...nightlyUpdate([]),
       channel: "latest",
-      currentVersion: "0.2.0-rc.7",
+      currentVersion: "0.2.0-rc.8",
       status: "error",
       enabled: false,
       availableVersion: null,
       errorContext: "check",
       canRetry: true,
-      message: "Electron updater failed to check for updates on channel rc.",
-    });
+      message,
+    };
+    const checkForUpdate = vi.fn(async () => ({ checked: true, state: failedCheck }));
+    using _bridge = stubGlobal("desktopBridge", { checkForUpdate });
+    using toast = vi.spyOn(toastManager, "add");
+    setup(failedCheck);
     await using screen = await render(<SidebarUpdatePill />);
 
-    const notice = screen.getByRole("button", { name: "Download", exact: true });
-    await expect.element(notice).toBeVisible();
-    await userEvent.click(notice);
     await expect
-      .element(page.getByText("Electron updater failed to check for updates on channel rc."))
-      .toBeVisible();
-    await userEvent.click(page.getByRole("button", { name: "Download", exact: true }).last());
-    expect(openExternal).toHaveBeenCalledWith("https://github.com/chaos-03x/chaos-code/releases");
+      .element(page.getByRole("button", { name: "Download", exact: true }))
+      .not.toBeInTheDocument();
+    const retry = screen.getByRole("button", { name: `Check for updates: ${message}` });
+    await expect.element(retry).toBeVisible();
+    await userEvent.click(retry);
+    await vi.waitFor(() => expect(checkForUpdate).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(toast).toHaveBeenCalledOnce());
+    expect(toast.mock.calls[0]?.[0]).toMatchObject({
+      type: "error",
+      title: "Could not check for updates",
+      description: message,
+    });
   });
 
   it("leaves a disabled unconfigured update feed hidden", async () => {

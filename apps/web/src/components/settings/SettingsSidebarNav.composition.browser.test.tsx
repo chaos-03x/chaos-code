@@ -9,9 +9,22 @@ const THEME_ITEM: SettingsSearchItem = { id: "theme", title: "Theme", to: "/sett
 const settingsSearch = vi.hoisted((): { items: ReadonlyArray<SettingsSearchItem> } => ({
   items: [],
 }));
+type ConnectState = {
+  auth: { isLoaded: boolean; isSignedIn: boolean };
+  openAuthPrompt: () => void;
+};
 
-function setup(items: ReadonlyArray<SettingsSearchItem> = [THEME_ITEM]) {
+const connectState = vi.hoisted((): ConnectState => ({
+  auth: { isLoaded: true, isSignedIn: false },
+  openAuthPrompt: () => {},
+}));
+
+function setup(
+  items: ReadonlyArray<SettingsSearchItem> = [THEME_ITEM],
+  auth: ConnectState["auth"] = { isLoaded: true, isSignedIn: false },
+) {
   settingsSearch.items = items;
+  connectState.auth = auth;
 }
 
 vi.mock("./useAvailableSettingsSearchItems", () => ({
@@ -19,6 +32,32 @@ vi.mock("./useAvailableSettingsSearchItems", () => ({
   useHasSecretProvidersEnvironment: () => false,
 }));
 vi.mock("../chat/GlobalVoiceInputIndicator", () => ({ GlobalVoiceInputIndicator: () => null }));
+vi.mock(import("../../cloud/publicConfig"), async (original) => ({
+  ...(await original()),
+  hasCloudPublicConfig: () => true,
+}));
+vi.mock(import("../clerk/T3ConnectAccountPages"), () => ({
+  T3_CONNECT_ACCOUNT_PAGES: [] as never,
+}));
+vi.mock(import("../clerk/clerkLoadFailure"), async (original) => ({
+  ...(await original()),
+  useClerkLoadFailed: () => false,
+}));
+vi.mock(import("../clerk/useT3ConnectAuthPrompt"), async (original) => ({
+  ...(await original()),
+  useT3ConnectAuthPrompt: (() => ({ openAuthPrompt: connectState.openAuthPrompt })) as never,
+}));
+vi.mock(import("@clerk/react"), async (original) => {
+  const actual = await original();
+  const UserButton = Object.assign(() => <button type="button" aria-label="Open account menu" />, {
+    UserProfilePage: () => null,
+  });
+  return {
+    ...actual,
+    useAuth: (() => connectState.auth) as never,
+    UserButton: UserButton as never,
+  };
+});
 
 it("ignores composing keys in the search", async () => {
   setup();
@@ -165,4 +204,45 @@ it("navigates from a section label in the compact search overlay and closes on b
   await search.click();
   await userEvent.keyboard("{Escape}");
   expect(documentEscapes).toBe(1);
+});
+
+it("shows the signed-out account entry and dispatches sign in, and shows the signed-in avatar", async () => {
+  const openAuthPrompt = vi.fn();
+  connectState.openAuthPrompt = openAuthPrompt;
+  const viewport = { width: window.innerWidth, height: window.innerHeight };
+  await using _viewport = {
+    [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
+  };
+  await page.viewport(1280, 800);
+
+  setup([THEME_ITEM], { isLoaded: true, isSignedIn: false });
+  {
+    await using _screen = await render(
+      <SidebarProvider defaultOpen>
+        <SettingsSidebarNav pathname="/settings/general" />
+      </SidebarProvider>,
+      { router: "/settings/general" },
+    );
+    const signIn = page.getByRole("button", { name: "Sign in to Chaos Connect" });
+    await expect.element(signIn).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Open account menu" }))
+      .not.toBeInTheDocument();
+    await userEvent.click(signIn);
+    expect(openAuthPrompt).toHaveBeenCalledOnce();
+  }
+
+  setup([THEME_ITEM], { isLoaded: true, isSignedIn: true });
+  {
+    await using _screen = await render(
+      <SidebarProvider defaultOpen>
+        <SettingsSidebarNav pathname="/settings/general" />
+      </SidebarProvider>,
+      { router: "/settings/general" },
+    );
+    await expect.element(page.getByRole("button", { name: "Open account menu" })).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Sign in to Chaos Connect" }))
+      .not.toBeInTheDocument();
+  }
 });

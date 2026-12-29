@@ -2,10 +2,12 @@ import { desktopTrackMismatchText } from "@t3tools/client-runtime/state/server";
 import type {
   DesktopBridge,
   DesktopUpdateActionResult,
+  DesktopUpdateCheckResult,
   DesktopUpdateState,
 } from "@t3tools/contracts/ipc";
 import { CHAOS_UPDATE_REPOSITORY } from "@t3tools/shared/chaosIdentity";
 import { desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
+import { compareSemverVersions } from "@t3tools/shared/semver";
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "../i18n/messages";
@@ -50,6 +52,17 @@ export function getDesktopUpdateReleaseHistoryUrl(
   repository: string | undefined = import.meta.env.T3CODE_DESKTOP_UPDATE_REPOSITORY,
 ): string {
   return desktopReleaseRepositoryUrl(repository);
+}
+
+/** Only a confirmed newer manual offer gets a release download URL. */
+export function getDesktopUpdateManualOfferUrl(
+  state: Pick<DesktopUpdateState, "status" | "availableVersion" | "currentVersion">,
+  repository: string | undefined = CHAOS_UPDATE_REPOSITORY,
+): string | null {
+  if (state.status !== "manual") return null;
+  const version = state.availableVersion?.trim();
+  if (!version || compareSemverVersions(version, state.currentVersion) <= 0) return null;
+  return getDesktopUpdateReleaseUrl(version, repository);
 }
 
 export function resolveDesktopUpdateButtonAction(
@@ -115,6 +128,13 @@ export function getArm64IntelBuildWarningDescription(
 export const manualUpdateGuidance = msg(
   "This copy can’t install updates. Run the AppImage directly or install the .deb on Ubuntu or Debian.",
 );
+
+export function getDesktopUpdateManualGuidance(
+  state: Pick<DesktopUpdateState, "message"> | null,
+  resolve: MessageResolver = mSource,
+): string {
+  return state?.message?.trim() || resolve(manualUpdateGuidance);
+}
 
 export function getDesktopUpdateButtonTooltip(
   state: DesktopUpdateState,
@@ -276,6 +296,12 @@ export function canCheckForUpdate(state: DesktopUpdateState | null): boolean {
   if (!state) return false;
   return (
     state.status !== "checking" && state.status !== "downloading" && state.status !== "disabled"
+  );
+}
+
+export function isDesktopUpdateCheckFailed(result: DesktopUpdateCheckResult): boolean {
+  return (
+    !result.checked || (result.state.status === "error" && result.state.errorContext === "check")
   );
 }
 

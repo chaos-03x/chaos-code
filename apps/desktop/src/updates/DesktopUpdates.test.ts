@@ -21,7 +21,7 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopUpdatePolicy from "./DesktopUpdatePolicy.ts";
 import * as DesktopUpdates from "./DesktopUpdates.ts";
-import { flushCallbacks, makeHarness } from "./updatesTestHarness.ts";
+import { flushCallbacks, makeHarness, type UpdatesHarnessOptions } from "./updatesTestHarness.ts";
 
 const encodeUpdateState = Schema.encodeEffect(DesktopUpdateStateSchema);
 
@@ -62,9 +62,61 @@ const chaosRcRelease = ({
   assets: assets ?? chaosRcAssets(version),
 });
 
+const chaosRcFiles = (version: string) => [
+  {
+    name: `Chaos-${version}-x64.dmg`,
+    size: 100,
+    sha256: "a".repeat(64),
+    role: "installer",
+    platform: "darwin-x64",
+  },
+  {
+    name: `Chaos-${version}-x64.zip`,
+    size: 100,
+    sha256: "b".repeat(64),
+    role: "installer",
+    platform: "darwin-x64",
+  },
+  {
+    name: `Chaos-${version}-x64.exe`,
+    size: 100,
+    sha256: "c".repeat(64),
+    role: "installer",
+    platform: "win32-x64",
+  },
+  {
+    name: `chaos-${version}-linux-x64.tar.gz`,
+    size: 100,
+    sha256: "d".repeat(64),
+    role: "cli-archive",
+    platform: "linux-x64",
+  },
+];
+
+const unsignedPlatform = (overrides: Record<string, unknown> | undefined) => ({
+  enabled: false,
+  signed: false,
+  verified: false,
+  manifest: null,
+  blockmaps: [],
+  reason: "desktop artifact is not production-signed",
+  ...overrides,
+});
+
 const chaosRcMetadata = (
   version: string,
-  platformOverrides: Partial<Record<"darwin-x64" | "win32-x64", Record<string, unknown>>> = {},
+  options: {
+    readonly platformOverrides?: Partial<
+      Record<"darwin-x64" | "win32-x64", Record<string, unknown>>
+    >;
+    readonly files?: ReadonlyArray<{
+      readonly name: string;
+      readonly size?: number;
+      readonly sha256: string;
+      readonly role: string;
+      readonly platform?: string;
+    }>;
+  } = {},
 ) => ({
   schemaVersion: 1,
   version,
@@ -73,26 +125,11 @@ const chaosRcMetadata = (
   source: { repository: "chaos-03x/chaos-code" },
   updater: {
     platforms: {
-      "darwin-x64": {
-        enabled: true,
-        signed: true,
-        verified: true,
-        manifest: "latest-mac.yml",
-        blockmaps: [],
-        reason: null,
-        ...platformOverrides["darwin-x64"],
-      },
-      "win32-x64": {
-        enabled: true,
-        signed: true,
-        verified: true,
-        manifest: "latest.yml",
-        blockmaps: [],
-        reason: null,
-        ...platformOverrides["win32-x64"],
-      },
+      "darwin-x64": unsignedPlatform(options.platformOverrides?.["darwin-x64"]),
+      "win32-x64": unsignedPlatform(options.platformOverrides?.["win32-x64"]),
     },
   },
+  files: options.files ?? chaosRcFiles(version),
 });
 
 const chaosReleaseHttp =
@@ -113,6 +150,14 @@ const chaosReleaseHttp =
     }
     return new Response(null, { status: 404 });
   };
+
+const failingRcElectronCheck = () =>
+  Effect.fail(
+    new ElectronUpdater.ElectronUpdaterCheckForUpdatesError({
+      channel: "rc",
+      cause: new Error("offline"),
+    }),
+  );
 
 // Subscribes before emitting, so the state the emit publishes is the one awaited, not a scheduler yield.
 const nextPublishedState = (emit: () => void) =>
@@ -1228,7 +1273,9 @@ describe("DesktopUpdates", () => {
               state.message,
               "Automatic installation isn't available for this build. Download Chaos 0.2.0-rc.8 from GitHub Releases.",
             );
+            assert.isNull(state.errorContext);
             assert.equal(harness.checkCount(), 0);
+            assert.equal(harness.feedUrls().length, 0);
             assert.isFalse((yield* updates.download).accepted);
             assert.isFalse((yield* updates.install).accepted);
             assert.equal(harness.downloadCount(), 0);
@@ -1247,63 +1294,206 @@ describe("DesktopUpdates", () => {
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
+  it.effect("hides healthy RC builds when the installed version is the same or newer", () =>
+    Effect.gen(function* () {
+      const cases = [
+        { platform: "darwin" as const, current: "0.2.0-rc.8", listed: "0.2.0-rc.8" },
+        { platform: "win32" as const, current: "0.2.0-rc.8", listed: "0.2.0-rc.8" },
+        { platform: "darwin" as const, current: "0.2.0-rc.8", listed: "0.2.0-rc.7" },
+      ];
+      for (const testCase of cases) {
+        const harness = makeHarness({
+          platform: testCase.platform,
+          appVersion: testCase.current,
+          appUpdateYml: chaosAppUpdateYml(),
+          env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
+          httpResponse: chaosReleaseHttp(testCase.listed, chaosRcMetadata(testCase.listed)),
+          checkForUpdates: failingRcElectronCheck(),
+        });
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const updates = yield* DesktopUpdates.DesktopUpdates;
+            yield* updates.configure;
+            assert.isTrue((yield* updates.check("menu")).checked);
+            const state = yield* updates.getState;
+            assert.equal(state.status, "up-to-date");
+            assert.isNull(state.availableVersion);
+            assert.equal(state.errorContext, null);
+            assert.isFalse(state.enabled);
+            assert.include(state.message ?? "", "installs updates manually");
+            assert.equal(harness.checkCount(), 0);
+            assert.equal(harness.httpRequests().length, 1);
+            assert.equal(harness.feedUrls().length, 0);
+            assert.isFalse((yield* updates.download).accepted);
+          }),
+        ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+      }
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
   it.effect(
-    "keeps manual download state accurate when release metadata or installer assets are missing",
+    "reports missing, unverified, rate-limited, 404, offline and failed RC checks without falling back to the unsigned feed",
     () =>
       Effect.gen(function* () {
         const offered = "0.2.0-rc.8";
-        const missingMetadataHarness = makeHarness({
-          appVersion: "0.2.0-rc.7",
-          appUpdateYml: chaosAppUpdateYml(),
-          env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
-          httpResponse: chaosReleaseHttp(offered, chaosRcMetadata(offered), {
-            assets: chaosRcAssets(offered).filter(
-              (asset) => !asset.name.endsWith("-metadata.json"),
-            ),
-          }),
-        });
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            const updates = yield* DesktopUpdates.DesktopUpdates;
-            yield* updates.configure;
-            assert.isTrue((yield* updates.check("menu")).checked);
-            const state = yield* updates.getState;
-            assert.equal(state.status, "manual");
-            assert.equal(state.availableVersion, offered);
-            assert.include(state.message ?? "", "Release details for 0.2.0-rc.8 are not available");
-            assert.equal(missingMetadataHarness.httpRequests().length, 1);
-            assert.equal(missingMetadataHarness.checkCount(), 0);
-            assert.isFalse((yield* updates.download).accepted);
-          }),
-        ).pipe(Effect.provide(Layer.merge(TestClock.layer(), missingMetadataHarness.layer)));
+        const cases: ReadonlyArray<{
+          readonly name: string;
+          readonly platform?: NodeJS.Platform;
+          readonly httpResponse?: UpdatesHarnessOptions["httpResponse"];
+          readonly httpFailure?: UpdatesHarnessOptions["httpFailure"];
+          readonly requestCount: number;
+          readonly message: string;
+        }> = [
+          {
+            name: "missing release metadata asset",
+            httpResponse: chaosReleaseHttp(offered, chaosRcMetadata(offered), {
+              assets: chaosRcAssets(offered).filter(
+                (asset) => !asset.name.endsWith("-metadata.json"),
+              ),
+            }),
+            requestCount: 1,
+            message: `Release details for Chaos ${offered} are not available yet. Try again later.`,
+          },
+          {
+            name: "missing macOS installer asset",
+            httpResponse: chaosReleaseHttp(offered, chaosRcMetadata(offered), {
+              assets: chaosRcAssets(offered).filter((asset) => !asset.name.endsWith(".dmg")),
+            }),
+            requestCount: 2,
+            message: `The macOS installer for Chaos ${offered} isn't available yet. Try again later.`,
+          },
+          {
+            name: "missing Windows installer asset",
+            platform: "win32",
+            httpResponse: chaosReleaseHttp(offered, chaosRcMetadata(offered), {
+              assets: chaosRcAssets(offered).filter((asset) => !asset.name.endsWith(".exe")),
+            }),
+            requestCount: 2,
+            message: `The Windows installer for Chaos ${offered} isn't available yet. Try again later.`,
+          },
+          {
+            name: "installer absent from verified metadata files",
+            httpResponse: chaosReleaseHttp(offered, chaosRcMetadata(offered, { files: [] })),
+            requestCount: 2,
+            message: `Could not verify the Chaos ${offered} installer. Try again later.`,
+          },
+          {
+            name: "metadata source mismatch",
+            httpResponse: chaosReleaseHttp(offered, {
+              ...chaosRcMetadata(offered),
+              source: { repository: "untested/chaos-code" },
+            }),
+            requestCount: 2,
+            message: "Could not check for Chaos updates right now. Try again later.",
+          },
+          {
+            name: "GitHub rate limit 403",
+            httpResponse: () => new Response(null, { status: 403 }),
+            requestCount: 1,
+            message: "Could not check for Chaos updates right now. Try again later.",
+          },
+          {
+            name: "missing release list 404",
+            httpResponse: () => new Response(null, { status: 404 }),
+            requestCount: 1,
+            message: "Could not check for Chaos updates right now. Try again later.",
+          },
+          {
+            name: "invalid release list",
+            httpResponse: () => jsonResponse({ message: "API rate limit exceeded" }),
+            requestCount: 1,
+            message: "Could not check for Chaos updates right now. Try again later.",
+          },
+          {
+            name: "offline transport failure",
+            httpFailure: () => new TypeError("fetch failed"),
+            requestCount: 1,
+            message: "Could not check for Chaos updates right now. Try again later.",
+          },
+          {
+            name: "service unavailable 503",
+            httpResponse: () => new Response(null, { status: 503 }),
+            requestCount: 1,
+            message: "Could not check for Chaos updates right now. Try again later.",
+          },
+        ];
 
-        const missingInstallerHarness = makeHarness({
-          appVersion: "0.2.0-rc.7",
-          appUpdateYml: chaosAppUpdateYml(),
-          env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
-          httpResponse: chaosReleaseHttp(offered, chaosRcMetadata(offered), {
-            assets: chaosRcAssets(offered).filter((asset) => !asset.name.endsWith(".dmg")),
-          }),
-        });
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            const updates = yield* DesktopUpdates.DesktopUpdates;
-            yield* updates.configure;
-            assert.isTrue((yield* updates.check("menu")).checked);
-            const state = yield* updates.getState;
-            assert.equal(state.status, "manual");
-            assert.equal(state.availableVersion, offered);
-            assert.include(
-              state.message ?? "",
-              "The macOS installer for 0.2.0-rc.8 isn't available",
-            );
-            assert.equal(missingInstallerHarness.httpRequests().length, 2);
-            assert.equal(missingInstallerHarness.checkCount(), 0);
-            assert.isFalse((yield* updates.install).accepted);
-          }),
-        ).pipe(Effect.provide(Layer.merge(TestClock.layer(), missingInstallerHarness.layer)));
+        for (const testCase of cases) {
+          const harness = makeHarness({
+            ...(testCase.platform === undefined ? {} : { platform: testCase.platform }),
+            appVersion: "0.2.0-rc.7",
+            appUpdateYml: chaosAppUpdateYml(),
+            env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
+            ...(testCase.httpResponse !== undefined
+              ? { httpResponse: testCase.httpResponse }
+              : testCase.httpFailure !== undefined
+                ? { httpFailure: testCase.httpFailure }
+                : {}),
+            checkForUpdates: failingRcElectronCheck(),
+          });
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const updates = yield* DesktopUpdates.DesktopUpdates;
+              yield* updates.configure;
+              assert.isTrue((yield* updates.check("menu")).checked, testCase.name);
+              const state = yield* updates.getState;
+              assert.equal(state.status, "error", testCase.name);
+              assert.equal(state.errorContext, "check", testCase.name);
+              assert.isTrue(state.canRetry, testCase.name);
+              assert.isNull(state.availableVersion, testCase.name);
+              assert.deepEqual(state.releaseNotes, [], testCase.name);
+              assert.isFalse(state.enabled, testCase.name);
+              assert.equal(state.message, testCase.message, testCase.name);
+              assert.equal(harness.checkCount(), 0, testCase.name);
+              assert.equal(harness.feedUrls().length, 0, testCase.name);
+              assert.equal(harness.httpRequests().length, testCase.requestCount, testCase.name);
+              assert.isFalse((yield* updates.download).accepted, testCase.name);
+            }),
+          ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+        }
       }).pipe(Effect.provide(TestClock.layer())),
   );
+
+  it.effect("keeps a confirmed manual offer when a later RC check fails", () => {
+    const offered = "0.2.0-rc.8";
+    let failing = false;
+    const harness = makeHarness({
+      appVersion: "0.2.0-rc.7",
+      appUpdateYml: chaosAppUpdateYml(),
+      env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
+      httpResponse: (request) => {
+        if (failing) return new Response(null, { status: 403 });
+        return chaosReleaseHttp(offered, chaosRcMetadata(offered))(request);
+      },
+      checkForUpdates: failingRcElectronCheck(),
+    });
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        assert.isTrue((yield* updates.check("menu")).checked);
+        const offeredState = yield* updates.getState;
+        assert.equal(offeredState.status, "manual");
+        assert.equal(offeredState.availableVersion, offered);
+        const message = offeredState.message;
+        assert.equal(
+          message,
+          `Automatic installation isn't available for this build. Download Chaos ${offered} from GitHub Releases.`,
+        );
+
+        failing = true;
+        assert.isTrue((yield* updates.check("menu")).checked);
+        const preserved = yield* updates.getState;
+        assert.equal(preserved.status, "manual");
+        assert.equal(preserved.availableVersion, offered);
+        assert.equal(preserved.message, message);
+        assert.isNull(preserved.errorContext);
+        assert.equal(harness.checkCount(), 0);
+        assert.equal(harness.httpRequests().length, 3);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
 
   it.effect(
     "keeps explicit Stable opt-in off the rc stream and lets a default RC build switch to Stable",
@@ -1390,38 +1580,6 @@ describe("DesktopUpdates", () => {
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
-
-  it.effect(
-    "falls back to the feed with retry preserved when release metadata cannot be read",
-    () => {
-      const harness = makeHarness({
-        appVersion: "0.2.0-rc.7",
-        appUpdateYml: chaosAppUpdateYml(),
-        env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
-        httpResponse: () => new Response(null, { status: 503 }),
-        checkForUpdates: Effect.fail(
-          new ElectronUpdater.ElectronUpdaterCheckForUpdatesError({
-            channel: "rc",
-            cause: new Error("offline"),
-          }),
-        ),
-      });
-
-      return Effect.scoped(
-        Effect.gen(function* () {
-          const updates = yield* DesktopUpdates.DesktopUpdates;
-          yield* updates.configure;
-          assert.isTrue((yield* updates.check("menu")).checked);
-          const state = yield* updates.getState;
-          assert.equal(state.status, "error");
-          assert.equal(state.errorContext, "check");
-          assert.isTrue(state.canRetry);
-          assert.equal(harness.checkCount(), 1);
-          assert.equal(harness.httpRequests().length, 1);
-        }),
-      ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
-    },
-  );
 });
 
 describe("describeUpdateErrorCause", () => {

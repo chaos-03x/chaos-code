@@ -37,7 +37,7 @@ import {
   managedUpdatesDenial,
   managedUpdatesMessage,
 } from "@t3tools/client-runtime/contract-labels";
-import { desktopDownloadPage, desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
+import { desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
 import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
 import { resolvePastedPath } from "@t3tools/shared/path";
 import * as Equal from "effect/Equal";
@@ -50,8 +50,10 @@ import {
   canCheckForUpdate,
   getDesktopUpdateButtonTooltip,
   getDesktopUpdateDisabledReason,
+  getDesktopUpdateManualGuidance,
+  getDesktopUpdateManualOfferUrl,
   isDesktopUpdateButtonDisabled,
-  manualUpdateGuidance,
+  isDesktopUpdateCheckFailed,
   resolveDesktopUpdateButtonAction,
 } from "../../components/desktopUpdate.logic";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
@@ -259,18 +261,17 @@ function AboutVersionSection() {
     void bridge
       .checkForUpdate()
       .then((result) => {
-        if (!result.checked) {
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title: gt`Could not check for updates`,
-              description:
-                updatesDenial ??
-                result.state.message ??
-                gt`Automatic updates are not available in this build.`,
-            }),
-          );
-        }
+        if (!isDesktopUpdateCheckFailed(result)) return;
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: gt`Could not check for updates`,
+            description:
+              updatesDenial ??
+              result.state.message ??
+              gt`Automatic updates are not available in this build.`,
+          }),
+        );
       })
       .catch((error: unknown) => {
         toastManager.add(
@@ -308,23 +309,25 @@ function AboutVersionSection() {
   };
   const buttonLabel =
     actionLabel[action] ?? statusLabel[updateState?.status ?? ""] ?? gt`Check for Updates`;
+  const manualOfferUrl =
+    updateState?.status === "manual" && updateState.availableVersion && !updatesDenial
+      ? getDesktopUpdateManualOfferUrl(updateState)
+      : null;
+  const manualGuidance = getDesktopUpdateManualGuidance(updateState, messages);
   const description =
-    updateState?.status === "manual" && updateState.availableVersion && !updatesDenial ? (
+    manualOfferUrl !== null && updateState?.availableVersion ? (
       <>
-        {gt`Update ${{ version: updateState.availableVersion }} available`}.{" "}
-        {messages(manualUpdateGuidance)}{" "}
+        {gt`Update ${{ version: updateState.availableVersion }} available`}. {manualGuidance}{" "}
         <Button
           size="xs"
           variant="link"
-          onClick={() =>
-            void ensureLocalApi().shell.openExternal(desktopDownloadPage(updateState.channel))
-          }
+          onClick={() => void ensureLocalApi().shell.openExternal(manualOfferUrl)}
         >
           <T>Open downloads</T>
         </Button>
       </>
     ) : updateState?.enabled === false && disabledReason === null ? (
-      messages(manualUpdateGuidance)
+      manualGuidance
     ) : action === "download" || action === "install" ? (
       gt`Update available.`
     ) : (
