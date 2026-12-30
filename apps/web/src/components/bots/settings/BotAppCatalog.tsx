@@ -1,20 +1,8 @@
 import type { McpServerConfig } from "@t3tools/contracts/agentTools";
 import type { BotConnectorAccountView } from "../useBotsController";
 import {
-  filterMcpCatalog,
-  MCP_CATALOG_ALL_LABEL,
-  MCP_CATALOG_CATEGORIES,
-  MCP_CATALOG_CUSTOM_LABEL,
-  MCP_CATALOG_CUSTOM_LINE,
-  MCP_CATALOG_NO_MATCH,
-  MCP_CATALOG_SETUP_GUIDE_LABEL,
   MCP_CATALOG_SHARED_GRANT_NOTE,
-  mcpCatalogAuthDetail,
-  mcpCatalogAuthLabel,
-  mcpCatalogCustomMatches,
   mcpCatalogScopeCopy,
-  mcpCatalogUrl,
-  type McpCatalogCategory,
   type McpCatalogEntry,
   type McpCatalogScope,
 } from "@t3tools/client-runtime/mcp-catalog";
@@ -23,12 +11,11 @@ import { offersMcpSignIn } from "@t3tools/client-runtime/tools-settings";
 import type { BotConnectorPlatform } from "@t3tools/contracts/bots";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useAtomValue } from "@effect/atom-react";
-import { mSource, msg, useGT, useMessages, type M } from "gt-react";
+import { mSource, msg, T, useGT, useMessages, type M } from "gt-react";
 import {
-  CheckIcon,
   ChevronRightIcon,
-  ExternalLinkIcon,
   GlobeIcon,
+  InfoIcon,
   MessageCircleIcon,
   MessagesSquareIcon,
   PlusIcon,
@@ -36,18 +23,29 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import { cn } from "~/lib/utils";
 import { formatEnvironmentQueryError, useEnvironmentQuery } from "~/state/query";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useMcpSignInDialog } from "../../chat/McpSignInDialog";
 import { useMcpCatalogServerDialog } from "../../settings/McpServerDialog";
-import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
+import {
+  Dialog,
+  DialogDescription,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "../../ui/dialog";
+import { Empty, EmptyHeader, EmptyTitle } from "../../ui/empty";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../../ui/input-group";
-import { Label } from "../../ui/label";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../../ui/select";
-import { ToggleGroup, ToggleGroupItem } from "../../ui/toggle-group";
+import { SharedTooltipTrigger } from "../../ui/shared-tooltip";
+import {
+  BotPanelList,
+  BotPanelSection,
+  BotSegmentedChoice,
+  BotStatusDotText,
+} from "../botPanelPrimitives";
 
 export const BOT_CONNECTOR_APPS = [
   {
@@ -124,9 +122,9 @@ function connectorKindLabel(kind: BotConnectorStatusKind, resolve: M): string {
     case "failed":
       return resolve(msg("Needs attention"));
     case "pending_enable":
-      return resolve(msg("Needs enable"));
+      return resolve(msg("Admin must enable"));
     case "pending_admin":
-      return resolve(msg("Needs admin approval"));
+      return resolve(msg("Needs approval"));
     case "needs_credentials":
       return resolve(msg("Needs credentials"));
     case "needs_permission":
@@ -482,9 +480,10 @@ export function botConnectorAccountPresentation(
 }
 
 const CHAT_CONNECTORS_CATEGORY = "chat-connectors" as const;
-type BotAppCatalogCategory = "all" | typeof CHAT_CONNECTORS_CATEGORY | McpCatalogCategory;
+type BotAppCatalogCategory = "all" | typeof CHAT_CONNECTORS_CATEGORY | "mcp";
 
 const CHAT_CONNECTORS_LABEL = msg("Chat connectors");
+const MCP_APPS_LABEL = msg("MCP apps");
 
 function filterConnectorApps(query: string, resolve: M): ReadonlyArray<BotConnectorAppDefinition> {
   const needle = query.trim().toLowerCase();
@@ -498,30 +497,32 @@ function filterConnectorApps(query: string, resolve: M): ReadonlyArray<BotConnec
 }
 
 export interface BotAppCatalogProps {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
   readonly accounts: ReadonlyArray<BotConnectorAccountView>;
   readonly busy: string | null;
   readonly environmentId: EnvironmentId | null;
   readonly scopeLabel?: string | undefined;
   readonly onOpenConnector: (platform: BotConnectorPlatform) => void;
-  readonly onDisconnect: (account: BotConnectorAccountView) => void;
 }
 
 /**
- * The Bot's single Add app catalog: local chat connectors, the shared remote MCP templates and
- * Custom URL. Remote picks only prefill the environment's server dialog; sign-in starts after save.
+ * The Bot's Add app dialog: local chat channels first, then the native MCP catalog for remote apps.
  */
 export function BotAppCatalog(props: BotAppCatalogProps) {
   if (props.environmentId === null) {
     return (
-      <BotAppCatalogView
+      <BotAppCatalogDialog
+        open={props.open}
+        onOpenChange={props.onOpenChange}
         accounts={props.accounts}
         busy={props.busy}
         scope={{ kind: "environment" }}
         mcpAvailable={false}
-        onOpenConnector={props.onOpenConnector}
-        onDisconnect={props.onDisconnect}
-        onAddCatalog={() => {}}
-        onAddCustomUrl={() => {}}
+        onOpenConnector={(platform) => {
+          props.onOpenChange(false);
+          props.onOpenConnector(platform);
+        }}
       />
     );
   }
@@ -533,8 +534,9 @@ function BotAppCatalogWithEnvironment({
   scopeLabel,
   accounts,
   busy,
+  open,
+  onOpenChange,
   onOpenConnector,
-  onDisconnect,
 }: Omit<BotAppCatalogProps, "environmentId"> & { readonly environmentId: EnvironmentId }) {
   const [signInRequest, setSignInRequest] = useState<{ readonly name: string } | null>(null);
   const [signInHostKey, setSignInHostKey] = useState<number | null>(null);
@@ -553,15 +555,25 @@ function BotAppCatalogWithEnvironment({
   const handleSignInHandled = () => setSignInRequest(null);
   return (
     <>
-      <BotAppCatalogView
+      <BotAppCatalogDialog
+        open={open}
+        onOpenChange={onOpenChange}
         accounts={accounts}
         busy={busy}
         scope={scope}
         mcpAvailable
-        onOpenConnector={onOpenConnector}
-        onDisconnect={onDisconnect}
-        onAddCatalog={servers.addCatalog}
-        onAddCustomUrl={servers.addCustomUrl}
+        onOpenConnector={(platform) => {
+          onOpenChange(false);
+          onOpenConnector(platform);
+        }}
+        onOpenMcpCatalog={() => {
+          onOpenChange(false);
+          servers.openCatalog();
+        }}
+        onAddCustomUrl={() => {
+          onOpenChange(false);
+          servers.addCustomUrl();
+        }}
       />
       {servers.dialog}
       {signInHostKey === null ? null : (
@@ -654,63 +666,86 @@ function BotMcpPostSaveSignIn({
 export interface BotAppCatalogViewProps {
   readonly accounts: ReadonlyArray<BotConnectorAccountView>;
   readonly busy: string | null;
-  readonly scope: McpCatalogScope;
+  readonly scope?: McpCatalogScope | undefined;
   readonly mcpAvailable: boolean;
   readonly onOpenConnector: (platform: BotConnectorPlatform) => void;
-  readonly onDisconnect: (account: BotConnectorAccountView) => void;
-  readonly onAddCatalog: (
+  readonly onDisconnect?: ((account: BotConnectorAccountView) => void) | undefined;
+  readonly onAddCatalog?: (
     entry: McpCatalogEntry,
     variables: Readonly<Record<string, string>>,
   ) => void;
-  readonly onAddCustomUrl: () => void;
+  readonly onAddCustomUrl?: (() => void) | undefined;
+  readonly onOpenMcpCatalog?: (() => void) | undefined;
 }
 
-export function BotAppCatalogView({
-  accounts,
-  busy,
-  scope,
-  mcpAvailable,
-  onOpenConnector,
-  onDisconnect,
-  onAddCatalog,
-  onAddCustomUrl,
-}: BotAppCatalogViewProps) {
+function BotAppCatalogDialog({
+  open,
+  onOpenChange,
+  scope = { kind: "environment" },
+  ...viewProps
+}: BotAppCatalogViewProps & {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const scopeLabel = scope.kind === "project" ? gt`Project only` : gt`Environment only`;
+  const grantHelp = `${m(mcpCatalogScopeCopy(scope))} ${m(MCP_CATALOG_SHARED_GRANT_NOTE)}`;
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogPopup className="max-h-[85dvh] sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>
+            <T>Add app</T>
+          </DialogTitle>
+          <DialogDescription>
+            <span className="inline-flex flex-wrap items-center gap-1.5">
+              <span>{scopeLabel}</span>
+              <span aria-hidden>·</span>
+              <span>{gt`Shared sign-in`}</span>
+              <SharedTooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    size="icon-micro"
+                    variant="ghost-muted"
+                    aria-label={gt`Shared sign-in`}
+                  />
+                }
+                label={grantHelp}
+              >
+                <InfoIcon />
+              </SharedTooltipTrigger>
+            </span>
+          </DialogDescription>
+        </DialogHeader>
+        <DialogPanel>
+          <BotAppCatalogView {...viewProps} scope={scope} />
+        </DialogPanel>
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+function connectorIcon(app: BotConnectorAppDefinition) {
+  if (app.platform === "telegram") return MessageCircleIcon;
+  if (app.platform === "lark" || app.platform === "slack") return MessagesSquareIcon;
+  return GlobeIcon;
+}
+
+export function BotAppCatalogView(props: BotAppCatalogViewProps) {
+  const { accounts, busy, mcpAvailable, onAddCustomUrl, onOpenConnector, onOpenMcpCatalog } = props;
   const gt = useGT();
   const m = useMessages();
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<BotAppCatalogCategory>("all");
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [choices, setChoices] = useState<Readonly<Record<string, string>>>({});
-  const connectorApps =
-    category === "all" || category === CHAT_CONNECTORS_CATEGORY
-      ? filterConnectorApps(query, m)
-      : [];
-  const remoteEntries =
-    category === CHAT_CONNECTORS_CATEGORY
-      ? []
-      : filterMcpCatalog({
-          query,
-          category: category === "all" ? "all" : category,
-          resolve: m,
-        });
-  const showCustom =
-    category === "all" && (query.trim() === "" || mcpCatalogCustomMatches(query, m));
-  const showChatConnectors = category === "all" || category === CHAT_CONNECTORS_CATEGORY;
-  const noMatch = connectorApps.length === 0 && remoteEntries.length === 0 && !showCustom;
-  const setChoice = (id: string, value: string) =>
-    setChoices((current) => ({ ...current, [id]: value }));
-  const addCatalog = (entry: McpCatalogEntry, variables: Readonly<Record<string, string>>) => {
-    setExpandedId(null);
-    onAddCatalog(entry, variables);
-  };
+  const showChat = category === "all" || category === CHAT_CONNECTORS_CATEGORY;
+  const showMcp = category === "all" || category === "mcp";
+  const apps = showChat ? filterConnectorApps(query, m) : [];
+  const noMatch = showChat && apps.length === 0 && !showMcp;
 
   return (
-    <div className="flex flex-col gap-3" data-testid="bot-app-catalog">
-      <div className="flex flex-col gap-1">
-        <h3 className="font-medium text-sm">{gt`Add app`}</h3>
-        <p className="text-muted-foreground text-xs">{m(mcpCatalogScopeCopy(scope))}</p>
-        <p className="text-muted-foreground text-xs">{m(MCP_CATALOG_SHARED_GRANT_NOTE)}</p>
-      </div>
+    <div className="flex flex-col gap-4" data-testid="bot-app-catalog">
       <InputGroup>
         <InputGroupAddon>
           <SearchIcon aria-hidden />
@@ -724,390 +759,138 @@ export function BotAppCatalogView({
           onChange={(event) => setQuery(event.currentTarget.value)}
         />
       </InputGroup>
-      <ToggleGroup
-        aria-label={gt`Category`}
-        value={[category]}
-        className="flex flex-wrap"
-        onValueChange={(values) => {
-          const next = values[0];
-          if (next === "all" || next === CHAT_CONNECTORS_CATEGORY) {
-            setCategory(next);
-            return;
-          }
-          const found = MCP_CATALOG_CATEGORIES.find(({ id }) => id === next);
-          if (found !== undefined) setCategory(found.id);
-        }}
-      >
-        <ToggleGroupItem value="all">{m(MCP_CATALOG_ALL_LABEL)}</ToggleGroupItem>
-        <ToggleGroupItem value={CHAT_CONNECTORS_CATEGORY}>
-          {m(CHAT_CONNECTORS_LABEL)}
-        </ToggleGroupItem>
-        {MCP_CATALOG_CATEGORIES.map((info) => (
-          <ToggleGroupItem key={info.id} value={info.id}>
-            {m(info.label)}
-          </ToggleGroupItem>
-        ))}
-      </ToggleGroup>
-      {!mcpAvailable ? (
-        <p className="text-muted-foreground text-xs">
-          {gt`Connect an environment to add MCP apps.`}
-        </p>
-      ) : null}
-      <div
-        className="@container/bot-app-catalog flex flex-col gap-4"
-        data-testid="bot-connector-apps"
-      >
-        {showChatConnectors && connectorApps.length > 0 ? (
-          <section className="flex flex-col gap-2" aria-label={m(CHAT_CONNECTORS_LABEL)}>
-            <h4 className="px-1 font-medium text-muted-foreground text-xs">
-              {m(CHAT_CONNECTORS_LABEL)}
-            </h4>
-            <div className="grid gap-3 @min-[40rem]/bot-app-catalog:grid-cols-2">
-              {connectorApps.map((app) => (
-                <LocalConnectorCard
+      <div className="max-w-full overflow-x-auto">
+        <BotSegmentedChoice<BotAppCatalogCategory>
+          ariaLabel={gt`Category`}
+          className="w-max flex-nowrap"
+          value={category}
+          options={[
+            { value: "all", label: gt`All` },
+            { value: CHAT_CONNECTORS_CATEGORY, label: m(CHAT_CONNECTORS_LABEL) },
+            { value: "mcp", label: m(MCP_APPS_LABEL) },
+          ]}
+          onValueChange={setCategory}
+        />
+      </div>
+      {showChat && apps.length > 0 ? (
+        <BotPanelSection title={m(CHAT_CONNECTORS_LABEL)} className="flex flex-col gap-0">
+          <BotPanelList data-testid="bot-app-catalog-channels">
+            {apps.map((app) => {
+              const Icon = connectorIcon(app);
+              const connectedCount = accounts.filter(
+                (account) =>
+                  account.platform === app.platform &&
+                  botConnectorAccountPresentation(account, m).connected,
+              ).length;
+              return (
+                <div
                   key={app.platform}
-                  app={app}
-                  accounts={accounts.filter((account) => account.platform === app.platform)}
-                  busy={busy}
-                  onOpenConnector={onOpenConnector}
-                  onDisconnect={onDisconnect}
-                />
-              ))}
-            </div>
-          </section>
-        ) : null}
-        {showCustom ? (
-          <BotAppCard
-            testId="bot-app-custom-url"
-            icon={<GlobeIcon aria-hidden className="size-4" />}
-            title={m(MCP_CATALOG_CUSTOM_LABEL)}
-            description={m(MCP_CATALOG_CUSTOM_LINE)}
-            action={
+                  data-testid={`bot-connector-app-${app.platform}`}
+                  className="flex min-w-0 items-center gap-3 px-2.5 py-2"
+                >
+                  <span
+                    aria-hidden
+                    className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"
+                  >
+                    <Icon className="size-4" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <span className="block truncate font-medium text-foreground text-sm">
+                      {m(app.label)}
+                    </span>
+                    <span className="block truncate text-muted-foreground text-xs">
+                      {m(app.setupHint)}
+                    </span>
+                  </div>
+                  {connectedCount > 0 ? (
+                    <BotStatusDotText tone="success" dot className="shrink-0">
+                      {gt`${{ count: connectedCount }} connected`}
+                    </BotStatusDotText>
+                  ) : null}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost-muted"
+                    disabled={busy !== null}
+                    data-testid={`bot-connector-add-${app.platform}`}
+                    onClick={() => onOpenConnector(app.platform)}
+                  >
+                    {connectedCount > 0 ? gt`Add account` : gt`Connect`}
+                    <ChevronRightIcon aria-hidden />
+                  </Button>
+                </div>
+              );
+            })}
+          </BotPanelList>
+        </BotPanelSection>
+      ) : null}
+      {showMcp ? (
+        <BotPanelSection title={m(MCP_APPS_LABEL)}>
+          <BotPanelList>
+            <div className="flex min-w-0 items-center gap-3 px-2.5 py-2">
+              <span
+                aria-hidden
+                className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"
+              >
+                <GlobeIcon className="size-4" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <span className="block truncate font-medium text-foreground text-sm">
+                  {m(MCP_APPS_LABEL)}
+                </span>
+                <span className="block truncate text-muted-foreground text-xs">
+                  {mcpAvailable ? gt`Shared sign-in` : gt`Environment only`}
+                </span>
+              </div>
               <Button
                 type="button"
                 size="sm"
-                variant="outline"
-                disabled={!mcpAvailable || busy !== null}
-                onClick={onAddCustomUrl}
+                variant="ghost-muted"
+                disabled={!mcpAvailable || busy !== null || onOpenMcpCatalog === undefined}
+                data-testid="bot-app-mcp-catalog"
+                onClick={() => onOpenMcpCatalog?.()}
               >
-                {gt`Set up`}
+                {mcpAvailable ? gt`Browse` : gt`Environment only`}
                 <PlusIcon aria-hidden />
               </Button>
-            }
-          />
-        ) : null}
-        {MCP_CATALOG_CATEGORIES.map((info) => {
-          const inCategory = remoteEntries.filter((entry) => entry.category === info.id);
-          if (inCategory.length === 0) return null;
-          return (
-            <section key={info.id} aria-label={m(info.label)} className="flex flex-col gap-2">
-              <h4 className="px-1 font-medium text-muted-foreground text-xs">{m(info.label)}</h4>
-              <div className="grid gap-3 @min-[40rem]/bot-app-catalog:grid-cols-2">
-                {inCategory.map((entry) => {
-                  const variable = entry.variable;
-                  const expanded = expandedId === entry.id;
-                  const selectedValue =
-                    variable === undefined
-                      ? ""
-                      : (choices[entry.id] ??
-                        variable.defaultValue ??
-                        variable.choices[0]?.value ??
-                        "");
-                  const selectedChoice =
-                    variable?.choices.find(({ value }) => value === selectedValue) ??
-                    variable?.choices[0];
-                  return (
-                    <BotAppCard
-                      key={entry.id}
-                      testId={`bot-app-${entry.id}`}
-                      icon={<GlobeIcon aria-hidden className="size-4" />}
-                      title={entry.name}
-                      description={m(entry.line)}
-                      badge={
-                        <Badge size="sm" variant="secondary">
-                          {m(mcpCatalogAuthLabel(entry))}
-                        </Badge>
-                      }
-                      action={
-                        variable === undefined ? (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            disabled={!mcpAvailable}
-                            onClick={() => addCatalog(entry, {})}
-                          >
-                            {gt`Add`}
-                          </Button>
-                        ) : (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            aria-expanded={expanded}
-                            disabled={!mcpAvailable}
-                            onClick={() =>
-                              setExpandedId((current) => (current === entry.id ? null : entry.id))
-                            }
-                          >
-                            {expanded ? <CheckIcon aria-hidden /> : null}
-                            {expanded ? gt`Close` : gt`Set up`}
-                          </Button>
-                        )
-                      }
-                    >
-                      {entry.authNote === undefined ? null : (
-                        <p className="text-muted-foreground text-2xs">{m(entry.authNote)}</p>
-                      )}
-                      {entry.auth === "token" ? (
-                        <p className="text-muted-foreground text-2xs">
-                          {gt`Enter the token as a secret in the next step; it stays write-only.`}
-                        </p>
-                      ) : null}
-                      <a
-                        href={entry.docsUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-primary text-xs underline-offset-2 hover:underline"
-                      >
-                        {m(MCP_CATALOG_SETUP_GUIDE_LABEL)}
-                        <ExternalLinkIcon aria-hidden className="size-3" />
-                      </a>
-                      {expanded && variable !== undefined ? (
-                        <div className="flex flex-col gap-2.5 border-border/60 border-t pt-3">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <Label render={<span />} className="text-xs">
-                              {m(variable.label)}
-                            </Label>
-                            <Select
-                              value={selectedValue}
-                              onValueChange={(value) => {
-                                if (typeof value === "string") {
-                                  setChoice(entry.id, value);
-                                }
-                              }}
-                            >
-                              <SelectTrigger
-                                size="sm"
-                                aria-label={m(variable.label)}
-                                className="min-w-44"
-                              >
-                                <SelectValue>
-                                  {selectedChoice === undefined
-                                    ? selectedValue
-                                    : m(selectedChoice.label)}
-                                </SelectValue>
-                              </SelectTrigger>
-                              <SelectPopup>
-                                {variable.choices.map((choice) => (
-                                  <SelectItem key={choice.value} value={choice.value}>
-                                    {m(choice.label)}
-                                  </SelectItem>
-                                ))}
-                              </SelectPopup>
-                            </Select>
-                          </div>
-                          <p
-                            dir="ltr"
-                            className="break-all font-mono text-muted-foreground text-xs"
-                          >
-                            {mcpCatalogUrl(entry, {
-                              [variable.key]: selectedValue,
-                            })}
-                          </p>
-                          <p className="text-muted-foreground text-xs">
-                            {m(mcpCatalogAuthDetail(entry))}
-                          </p>
-                          <div className="flex justify-end">
-                            <Button
-                              type="button"
-                              size="sm"
-                              disabled={!mcpAvailable}
-                              onClick={() =>
-                                addCatalog(entry, {
-                                  [variable.key]: selectedValue,
-                                })
-                              }
-                            >
-                              {gt`Continue`}
-                            </Button>
-                          </div>
-                        </div>
-                      ) : null}
-                    </BotAppCard>
-                  );
-                })}
+            </div>
+            {onAddCustomUrl === undefined ? null : (
+              <div className="flex min-w-0 items-center gap-3 px-2.5 py-2">
+                <span
+                  aria-hidden
+                  className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"
+                >
+                  <GlobeIcon className="size-4" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <span className="block truncate font-medium text-foreground text-sm">
+                    {gt`Custom URL`}
+                  </span>
+                  <span className="block truncate text-muted-foreground text-xs">{gt`Set up`}</span>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost-muted"
+                  disabled={!mcpAvailable || busy !== null}
+                  data-testid="bot-app-custom-url"
+                  onClick={onAddCustomUrl}
+                >
+                  {gt`Set up`}
+                  <PlusIcon aria-hidden />
+                </Button>
               </div>
-            </section>
-          );
-        })}
-        {noMatch ? (
-          <p className="py-6 text-center text-muted-foreground text-sm">
-            {m(MCP_CATALOG_NO_MATCH)}
-          </p>
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
-function LocalConnectorCard({
-  app,
-  accounts,
-  busy,
-  onOpenConnector,
-  onDisconnect,
-}: {
-  readonly app: BotConnectorAppDefinition;
-  readonly accounts: ReadonlyArray<BotConnectorAccountView>;
-  readonly busy: string | null;
-  readonly onOpenConnector: (platform: BotConnectorPlatform) => void;
-  readonly onDisconnect: (account: BotConnectorAccountView) => void;
-}) {
-  const gt = useGT();
-  const m = useMessages();
-  const connectedCount = accounts.filter(
-    (account) => botConnectorAccountPresentation(account, m).connected,
-  ).length;
-  const Icon =
-    app.platform === "telegram"
-      ? MessageCircleIcon
-      : app.platform === "lark"
-        ? MessagesSquareIcon
-        : app.platform === "slack"
-          ? MessagesSquareIcon
-          : GlobeIcon;
-  return (
-    <BotAppCard
-      testId={`bot-connector-app-${app.platform}`}
-      icon={<Icon aria-hidden className="size-4" />}
-      title={m(app.label)}
-      description={m(app.description)}
-      badge={
-        connectedCount > 0 ? (
-          <Badge size="sm" variant="success">
-            {gt`${{ count: connectedCount }} connected`}
-          </Badge>
-        ) : undefined
-      }
-      action={
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={busy !== null}
-          data-testid={`bot-connector-add-${app.platform}`}
-          onClick={() => onOpenConnector(app.platform)}
-        >
-          {accounts.length === 0 ? gt`Connect` : gt`Add account`}
-          <ChevronRightIcon aria-hidden />
-        </Button>
-      }
-    >
-      {accounts.length > 0 ? (
-        <ul className="flex flex-col gap-1 border-border/60 border-t pt-2">
-          {accounts.map((account) => {
-            const presentation = botConnectorAccountPresentation(account, m);
-            return (
-              <li
-                key={account.accountId}
-                data-testid={`bot-connector-${account.accountId}`}
-                className="flex min-w-0 flex-wrap items-center gap-2 rounded-md px-1 py-1"
-              >
-                <div className="min-w-[9rem] flex-1">
-                  <span className="block break-words font-medium text-xs">
-                    {account.displayName || account.externalAccountId}
-                  </span>
-                  <span className="block break-all text-muted-foreground text-2xs">
-                    {account.accountId}
-                  </span>
-                  {presentation.details.length === 0 ? null : (
-                    <span
-                      className="mt-0.5 block break-words text-muted-foreground text-2xs"
-                      data-testid={`bot-connector-status-${account.accountId}`}
-                    >
-                      {presentation.details.join(" · ")}
-                    </span>
-                  )}
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <Badge
-                    size="sm"
-                    variant={presentation.variant}
-                    data-testid={`bot-connector-status-badge-${account.accountId}`}
-                  >
-                    {presentation.label}
-                  </Badge>
-                  {account.status !== "revoked" && account.status !== "disconnected" ? (
-                    <Button
-                      type="button"
-                      size="micro"
-                      variant="outline"
-                      disabled={busy !== null}
-                      data-testid={`bot-connector-disconnect-${account.accountId}`}
-                      onClick={() => onDisconnect(account)}
-                    >
-                      {gt`Disconnect`}
-                    </Button>
-                  ) : null}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      ) : (
-        <span className="text-muted-foreground text-2xs">
-          {gt`No ${{ app: m(app.label) }} account connected yet.`}
-        </span>
-      )}
-    </BotAppCard>
-  );
-}
-
-function BotAppCard({
-  testId,
-  icon,
-  title,
-  description,
-  badge,
-  action,
-  children,
-  className,
-}: {
-  readonly testId: string;
-  readonly icon: React.ReactNode;
-  readonly title: string;
-  readonly description: string;
-  readonly badge?: React.ReactNode | undefined;
-  readonly action?: React.ReactNode | undefined;
-  readonly children?: React.ReactNode | undefined;
-  readonly className?: string | undefined;
-}) {
-  return (
-    <div
-      data-testid={testId}
-      className={cn(
-        "flex min-w-0 flex-col gap-2.5 rounded-xl border border-border/80 bg-background/50 p-3.5 text-xs",
-        className,
-      )}
-    >
-      <div className="flex min-w-0 items-start gap-3">
-        <span
-          aria-hidden
-          className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"
-        >
-          {icon}
-        </span>
-        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <span className="truncate font-medium text-foreground text-sm">{title}</span>
-            {badge}
-          </div>
-          <span className="text-muted-foreground text-2xs leading-relaxed">{description}</span>
-        </div>
-        {action === undefined ? null : <div className="shrink-0">{action}</div>}
-      </div>
-      {children}
+            )}
+          </BotPanelList>
+        </BotPanelSection>
+      ) : null}
+      {noMatch ? (
+        <Empty size="compact" className="min-h-0" data-testid="bot-app-catalog-empty">
+          <EmptyHeader>
+            <EmptyTitle>{gt`No matches`}</EmptyTitle>
+          </EmptyHeader>
+        </Empty>
+      ) : null}
     </div>
   );
 }

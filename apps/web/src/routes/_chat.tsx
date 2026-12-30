@@ -2,6 +2,7 @@ import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 
 import { BotWorkspaceView } from "../components/bots/BotWorkspaceView";
+import { BotSettingsModal } from "../components/bots/settings/BotSettingsModal";
 import { ThreadRouteView } from "../components/ThreadRouteView";
 import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
@@ -18,6 +19,7 @@ function ChatRouteLayout() {
   useBotCapabilityMirror();
   const workspaceOpen = useBotsStore((state) => state.ui.workspaceOpen);
   const preparingBotId = useBotsStore((state) => state.ui.preparingBotId);
+  const settingsDrawerOpen = useBotsStore((state) => state.ui.settingsDrawerOpen);
   const botsSupported = useBotsStore(
     (state) => state.botCapableEnvironmentIds !== null && state.botCapableEnvironmentIds.length > 0,
   );
@@ -37,7 +39,13 @@ function ChatRouteLayout() {
     const state = useBotsStore.getState();
     if (state.ui.workspaceOpen) state.closeWorkspace();
     if (state.ui.preparingBotId !== null) state.clearPreparingBot();
+    if (state.ui.settingsDrawerOpen) state.closeSettingsDrawer();
   }, [routeKey]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- closing Bot settings when a full-size app modal opens keeps two native modals from stacking
+  useEffect(() => {
+    if (!modalOpen || !settingsDrawerOpen) return;
+    useBotsStore.getState().closeSettingsDrawer();
+  }, [modalOpen, settingsDrawerOpen]);
   return (
     <>
       <div className={showBotWorkspace ? "hidden" : "contents"} inert={showBotWorkspace}>
@@ -54,6 +62,7 @@ function ChatRouteLayout() {
         {modalOpen ? <Outlet /> : null}
       </div>
       {showBotWorkspace ? <BotWorkspaceView /> : null}
+      {botsSupported && !modalOpen ? <BotSettingsModal /> : null}
       <GlobalVoiceInputIndicator hidden={modalOpen} />
     </>
   );

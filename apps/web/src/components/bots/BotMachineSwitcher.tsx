@@ -175,7 +175,7 @@ export function BotMachineSwitcher({
           <Button
             type="button"
             size="micro"
-            variant="outline"
+            variant="ghost-muted"
             disabled={busy !== null}
             onClick={() => {
               if (variant === "inline") requestInlineMove(lastTarget);
@@ -192,7 +192,7 @@ export function BotMachineSwitcher({
     isRecovering && coordinator !== null ? (
       <div
         data-testid="bot-switch-recovering"
-        className="flex flex-wrap items-center gap-1.5 rounded-md border border-warning/30 bg-warning/10 px-2 py-1.5 text-2xs"
+        className="flex flex-wrap items-center gap-1.5 rounded-md bg-warning/10 px-2 py-1.5 text-2xs"
       >
         <span className="min-w-0 flex-1 text-warning-foreground">
           {gt`This Bot needs to be reconfirmed on its machine before it can continue.`}
@@ -201,7 +201,7 @@ export function BotMachineSwitcher({
           <Button
             type="button"
             size="micro"
-            variant="outline"
+            variant="secondary"
             data-testid="bot-switch-reconfirm"
             disabled={busy !== null}
             onClick={() => void reconfirm()}
@@ -219,7 +219,7 @@ export function BotMachineSwitcher({
     pendingSwitchId !== null ? (
       <div
         data-testid="bot-switch-paused"
-        className="flex flex-wrap items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-1.5 text-2xs"
+        className="flex flex-wrap items-center gap-1.5 rounded-md bg-muted/30 px-2 py-1.5 text-2xs"
       >
         <span className="min-w-0 flex-1 text-muted-foreground">
           {gt`A machine move is paused. Cancel it to keep using the Bot on its machine.`}
@@ -227,7 +227,7 @@ export function BotMachineSwitcher({
         <Button
           type="button"
           size="micro"
-          variant="outline"
+          variant="ghost-muted"
           data-testid="bot-switch-cancel"
           disabled={busy !== null}
           onClick={() => void cancel()}
@@ -258,12 +258,14 @@ export function BotMachineSwitcher({
         >
           <PopoverTrigger
             render={
-              <button
+              <Button
                 type="button"
+                size="xs"
+                variant="ghost-muted"
                 data-testid="bot-machine-switcher"
                 aria-label={gt`Run on machine`}
                 disabled={machines.length === 0}
-                className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-0.5 rounded-md px-1 py-0.5 font-medium text-muted-foreground text-xs transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60 aria-expanded:bg-accent aria-expanded:text-foreground"
+                className="max-w-full min-w-0"
               />
             }
           >
@@ -298,9 +300,11 @@ export function BotMachineSwitcher({
                   const current = machine.environmentId === activeMachineId;
                   const isPending = pendingTarget === machine.environmentId;
                   return (
-                    <button
+                    <Button
                       key={machine.environmentId}
                       type="button"
+                      size="xs-multiline"
+                      variant={isPending || current ? "secondary" : "ghost-muted"}
                       role="radio"
                       aria-checked={current}
                       data-testid={`bot-machine-option-${machine.environmentId}`}
@@ -312,11 +316,7 @@ export function BotMachineSwitcher({
                         }
                         requestInlineMove(machine.environmentId);
                       }}
-                      className={cn(
-                        "flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-left text-xs transition-colors hover:bg-accent disabled:cursor-default disabled:opacity-50 sm:min-h-10",
-                        current && "bg-muted/60",
-                        isPending && "bg-primary/10 ring-1 ring-primary/30",
-                      )}
+                      className="w-full justify-start text-left"
                     >
                       <span
                         className={cn(
@@ -336,7 +336,7 @@ export function BotMachineSwitcher({
                           gt`Switch`
                         )}
                       </span>
-                    </button>
+                    </Button>
                   );
                 })}
               </div>
@@ -402,6 +402,7 @@ export function BotMachineSwitcher({
         >
           <SelectTrigger
             size="xs"
+            variant="ghost"
             data-testid="bot-machine-switcher"
             aria-label={gt`Run on machine`}
             disabled={!canSwitch || machines.length === 0}

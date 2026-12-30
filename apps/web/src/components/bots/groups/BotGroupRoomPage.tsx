@@ -29,6 +29,7 @@ import {
 
 import { isElectron } from "~/env";
 import { useRenderedAppearance } from "~/hooks/useTheme";
+import { useOwnerWindow } from "~/lib/ownerWindow";
 import { workspaceAreaProps } from "~/lib/workspaceFocus";
 import ChatMarkdown from "../../ChatMarkdown";
 import { WorkspacePageHeader } from "../../WorkspacePageHeader";
@@ -49,7 +50,6 @@ import {
 } from "../../chat/composerMenuHighlight";
 import { MESSAGE_HEADING_LEVEL } from "../../chat/TimelineRowParts";
 import { Alert, AlertAction, AlertDescription } from "../../ui/alert";
-import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
 import { PortalContainerContext } from "../../ui/portal-container";
 import { ScrollArea } from "../../ui/scroll-area";
@@ -57,6 +57,7 @@ import { SidebarInset } from "../../ui/sidebar";
 import { Spinner } from "../../ui/spinner";
 import { Textarea } from "../../ui/textarea";
 import { BotMascot } from "../BotMascot";
+import { BotStatusDotText } from "../botPanelPrimitives";
 import { BotGroupManageSheet } from "./BotGroupManageSheet";
 import { useBotGroupAccessibleResources } from "./useBotGroupDirectory";
 import { useBotGroupWorkspace } from "./useBotGroupWorkspace";
@@ -89,6 +90,7 @@ function BotGroupRoomComposer(props: {
   readonly onStop: () => void;
 }) {
   const gt = useGT();
+  const ownerWindow = useOwnerWindow();
   const resolvedTheme = useRenderedAppearance();
   const listId = `${useId()}-group-mentions`;
   const composerRef = useRef<HTMLDivElement>(null);
@@ -195,8 +197,8 @@ function BotGroupRoomComposer(props: {
     };
     queueMicrotask(() => {
       if (restoreCaret()) return;
-      if (typeof window.requestAnimationFrame === "function") {
-        window.requestAnimationFrame(() => {
+      if (typeof ownerWindow.requestAnimationFrame === "function") {
+        ownerWindow.requestAnimationFrame(() => {
           restoreCaret();
         });
       }
@@ -256,7 +258,7 @@ function BotGroupRoomComposer(props: {
           <AlertAction>
             <Button
               size="micro"
-              variant="outline"
+              variant="ghost-muted"
               disabled={props.sending || props.draft.text.trim().length === 0}
               data-testid="bot-group-retry-send"
               onClick={props.onSend}
@@ -595,7 +597,7 @@ export function BotGroupRoomPage(props: {
       </div>
       <Button
         size="sm"
-        variant="outline"
+        variant="ghost-muted"
         aria-label={gt`Manage room`}
         title={gt`Manage room`}
         disabled={workspace.room === null}
@@ -669,7 +671,7 @@ export function BotGroupRoomPage(props: {
         <p className="max-w-sm text-muted-foreground text-xs">
           {gt`This group chat no longer exists on this environment. Choose another group chat.`}
         </p>
-        <Button size="sm" variant="outline" onClick={props.onBack}>
+        <Button size="sm" variant="ghost-muted" onClick={props.onBack}>
           <ArrowLeftIcon aria-hidden />
           {gt`Back to group chats`}
         </Button>
@@ -686,7 +688,11 @@ export function BotGroupRoomPage(props: {
           {gt`This topic no longer exists in this group chat. Choose another topic without sending this draft to a different one.`}
         </p>
         {firstThread === null ? null : (
-          <Button size="sm" variant="outline" onClick={() => props.onSelectTopic(firstThread.id)}>
+          <Button
+            size="sm"
+            variant="ghost-muted"
+            onClick={() => props.onSelectTopic(firstThread.id)}
+          >
             {gt`Open ${{ title: firstThread.title }}`}
           </Button>
         )}
@@ -699,9 +705,6 @@ export function BotGroupRoomPage(props: {
       <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
         <MessagesSquareIcon aria-hidden className="size-5 text-muted-foreground" />
         <h2 className="font-medium text-sm">{gt`No topics yet`}</h2>
-        <p className="max-w-sm text-muted-foreground text-xs">
-          {gt`Start a topic to begin this group chat. Existing rooms stay unchanged until you start one.`}
-        </p>
         <Button
           size="sm"
           disabled={topicBusy}
@@ -754,8 +757,8 @@ export function BotGroupRoomPage(props: {
               <Button
                 key={thread.id}
                 type="button"
-                size="xs-pill"
-                variant={thread.id === workspace.activeThreadId ? "default" : "outline"}
+                size="xs"
+                variant={thread.id === workspace.activeThreadId ? "secondary" : "ghost-muted"}
                 aria-pressed={thread.id === workspace.activeThreadId}
                 className="max-w-48 shrink-0"
                 onClick={() => props.onSelectTopic(thread.id)}
@@ -824,7 +827,7 @@ export function BotGroupRoomPage(props: {
           ) : null}
           {workspace.messagesLoaded && workspace.messages.length === 0 ? (
             <p className="py-4 text-center text-muted-foreground text-sm">
-              {gt`No messages yet. Start the conversation or @mention a Bot.`}
+              {gt`Message or @mention a Bot`}
             </p>
           ) : null}
           {workspace.messages.map((message) => {
@@ -865,9 +868,9 @@ export function BotGroupRoomPage(props: {
                   <span className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
                     {message.senderKind === "user" ? gt`You` : senderLabel}
                     {message.senderKind === "bot" && memberDisplay !== null ? (
-                      <Badge size="sm" variant="outline">
+                      <BotStatusDotText tone="muted" className="shrink-0">
                         {memberDisplay.machineLabel}
-                      </Badge>
+                      </BotStatusDotText>
                     ) : null}
                   </span>
                   <ChatMarkdown
@@ -887,7 +890,7 @@ export function BotGroupRoomPage(props: {
           })}
         </div>
       </ScrollArea>
-      <div className="shrink-0 border-border border-t bg-card/30 px-3 py-2">
+      <div className="shrink-0 border-border/50 border-t px-3 py-2">
         <BotGroupRoomComposer
           key={composerKey}
           draft={draft}

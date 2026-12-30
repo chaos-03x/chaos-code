@@ -54,16 +54,11 @@ export function BotDiscordSetup({
 }) {
   const gt = useGT();
   return (
-    <div
-      className="flex flex-col gap-3 rounded-lg border border-border/80 bg-background/50 p-3"
-      data-testid="bot-discord-setup"
-    >
+    <div className="flex flex-col gap-3" data-testid="bot-discord-setup">
       <Alert variant="info" size="compact" data-testid="bot-discord-local-scope-note">
-        <AlertDescription>
-          {gt`This local Discord bot connects through the Discord Gateway to receive messages and reply as your Bot. It is separate from remote MCP apps in the catalog.`}
-        </AlertDescription>
+        <AlertDescription>{gt`Local Discord`}</AlertDescription>
       </Alert>
-      <div className="flex flex-col gap-2 rounded-lg border border-border/70 p-2.5 text-xs">
+      <div className="flex flex-col gap-2 text-xs">
         <span className="font-medium text-foreground">{gt`Discord bot setup`}</span>
         <ol className="flex list-decimal flex-col gap-1.5 pl-4 text-muted-foreground">
           <li>{gt`Create a Discord application, add a Bot, and copy its bot token.`}</li>
@@ -83,7 +78,7 @@ export function BotDiscordSetup({
               {DISCORD_REQUIRED_PERMISSIONS.join(", ")}
             </code>
           </li>
-          <li>{gt`Paste the bot token below; it is stored write-only.`}</li>
+          <li>{gt`Write-only token`}</li>
         </ol>
       </div>
       <div className="flex flex-col gap-1">
@@ -112,14 +107,8 @@ export function BotDiscordSetup({
           placeholder={gt`Discord bot token`}
           data-testid="bot-connector-discord-bot-token"
         />
-        <p className="text-muted-foreground text-2xs">
-          {gt`The bot token is write-only, never shown again, and cleared after connecting or discarding.`}
-        </p>
       </div>
-      <details
-        className="group rounded-lg border border-border/70 px-2.5 py-1.5 text-xs"
-        data-testid="bot-connector-advanced"
-      >
+      <details className="group text-xs" data-testid="bot-connector-advanced">
         <summary className="flex cursor-pointer list-none items-center gap-1.5 text-muted-foreground [&::-webkit-details-marker]:hidden">
           <span className="min-w-0 flex-1">{gt`Owner, allowlist and advanced options`}</span>
           <ChevronDownIcon
@@ -183,7 +172,7 @@ export function BotDiscordSetup({
         <Button
           type="button"
           size="sm"
-          variant="outline"
+          variant="ghost-muted"
           disabled={busy !== null}
           data-testid="bot-connector-reset"
           onClick={onReset}

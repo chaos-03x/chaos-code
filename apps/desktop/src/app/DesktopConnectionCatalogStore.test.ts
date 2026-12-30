@@ -30,16 +30,21 @@ const encodeLegacySavedEnvironments = Schema.encodeEffect(
   ),
 );
 // `key` models Electron's os_crypt key: replacing it orphans everything encrypted before.
-function layerSafeStorageFor(available: boolean, key: Ref.Ref<string> | null = null) {
+function safeStorageServiceFor(
+  available: boolean,
+  key: Ref.Ref<string> | null = null,
+  onDecrypt?: () => void,
+): ElectronSafeStorage.ElectronSafeStorage["Service"] {
   const prefix = Effect.gen(function* () {
     return key === null ? "encrypted:" : `encrypted:${yield* Ref.get(key)}:`;
   });
-  return Layer.succeed(ElectronSafeStorage.ElectronSafeStorage, {
+  return {
     isEncryptionAvailable: Effect.succeed(available),
     encryptString: (value) =>
       prefix.pipe(Effect.map((current) => textEncoder.encode(`${current}${value}`))),
     decryptString: (value) => {
       return Effect.gen(function* () {
+        onDecrypt?.();
         const decoded = textDecoder.decode(value);
         const current = yield* prefix;
         if (!decoded.startsWith(current)) {
@@ -51,13 +56,12 @@ function layerSafeStorageFor(available: boolean, key: Ref.Ref<string> | null = n
       });
     },
     selectedStorageBackend: Effect.succeedNone,
-  } satisfies ElectronSafeStorage.ElectronSafeStorage["Service"]);
+  } satisfies ElectronSafeStorage.ElectronSafeStorage["Service"];
 }
 
-function layerFor(
+function layerForService(
   baseDir: string,
-  encryptionAvailable = true,
-  key: Ref.Ref<string> | null = null,
+  safeStorage: ElectronSafeStorage.ElectronSafeStorage["Service"],
   fileSystemLayer: Layer.Layer<FileSystem.FileSystem> = NodeServices.layer,
 ) {
   const layerEnvironment = DesktopEnvironment.layer({
@@ -75,10 +79,9 @@ function layerFor(
       Layer.mergeAll(NodeServices.layer, DesktopConfig.layerTest({ T3CODE_HOME: baseDir })),
     ),
   );
-  const layerSafeStorage = layerSafeStorageFor(encryptionAvailable, key);
   const layerDependencies = Layer.mergeAll(
     layerEnvironment,
-    layerSafeStorage,
+    Layer.succeed(ElectronSafeStorage.ElectronSafeStorage, safeStorage),
     NodeServices.layer,
     NodeCrypto.layer,
     fileSystemLayer,
@@ -90,6 +93,20 @@ function layerFor(
   return DesktopConnectionCatalogStore.layer.pipe(
     Layer.provideMerge(layerSavedEnvironments),
     Layer.provideMerge(layerDependencies),
+  );
+}
+
+function layerFor(
+  baseDir: string,
+  encryptionAvailable = true,
+  key: Ref.Ref<string> | null = null,
+  onDecrypt?: () => void,
+  fileSystemLayer: Layer.Layer<FileSystem.FileSystem> = NodeServices.layer,
+) {
+  return layerForService(
+    baseDir,
+    safeStorageServiceFor(encryptionAvailable, key, onDecrypt),
+    fileSystemLayer,
   );
 }
 
@@ -249,6 +266,87 @@ describe("DesktopConnectionCatalogStore", () => {
     ),
   );
 
+  it.effect(
+    "migrates legacy profiles when the ad-hoc local backend cannot decrypt a Chromium bearer token",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-desktop-connection-catalog-test-",
+        });
+        const safeStorage = ElectronSafeStorage.makeMacAdHocLocalStorage({
+          homeDirectory: baseDir,
+          env: { CHAOS_CODE_HOME: baseDir },
+        });
+        yield* Effect.gen(function* () {
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          const environment = yield* DesktopEnvironment.DesktopEnvironment;
+          const records: readonly PersistedSavedEnvironmentRecord[] = [
+            {
+              environmentId: EnvironmentId.make("ssh-environment"),
+              label: "SSH",
+              httpBaseUrl: "http://127.0.0.1:41773/",
+              wsBaseUrl: "ws://127.0.0.1:41773/",
+              createdAt: "2026-06-02T00:00:00.000Z",
+              lastConnectedAt: null,
+              desktopSsh: {
+                alias: "devbox",
+                hostname: "devbox.example.com",
+                username: "julius",
+                port: 22,
+              },
+            },
+            {
+              environmentId: EnvironmentId.make("legacy-bearer"),
+              label: "Legacy Bearer",
+              httpBaseUrl: "https://legacy.example.com/",
+              wsBaseUrl: "wss://legacy.example.com/",
+              createdAt: "2026-06-03T00:00:00.000Z",
+              lastConnectedAt: null,
+            },
+          ];
+          yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
+          const legacyRegistry = yield* encodeLegacySavedEnvironments({
+            version: 1,
+            records: records.map((record) =>
+              record.environmentId === "legacy-bearer"
+                ? {
+                    ...record,
+                    encryptedBearerToken: Base64.encode(
+                      textEncoder.encode("v10:chromium-encrypted-token"),
+                    ),
+                  }
+                : record,
+            ),
+          });
+          const legacyRegistryContents = `${legacyRegistry}\n`;
+          yield* fileSystem.writeFileString(
+            environment.savedEnvironmentRegistryPath,
+            legacyRegistryContents,
+          );
+
+          const migrated = yield* store.get;
+          assert.isTrue(Option.isSome(migrated));
+          if (Option.isNone(migrated)) return;
+          const catalog = yield* decodeConnectionCatalog(migrated.value);
+
+          assert.equal(catalog.profiles.length, 2);
+          assert.isTrue(
+            catalog.profiles.some(
+              (profile) =>
+                profile._tag === "BearerConnectionProfile" &&
+                String(profile.environmentId) === "legacy-bearer",
+            ),
+          );
+          assert.deepEqual(catalog.credentials, []);
+          assert.equal(
+            yield* fileSystem.readFileString(environment.savedEnvironmentRegistryPath),
+            legacyRegistryContents,
+          );
+        }).pipe(Effect.provide(layerForService(baseDir, safeStorage)));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("preserves a catalog encrypted with a lost key and starts a fresh one", () =>
     Effect.gen(function* () {
       const path = yield* Path.Path;
@@ -323,5 +421,43 @@ describe("DesktopConnectionCatalogStore", () => {
         assert.isNotEmpty(yield* savedFilesHolding(environment.stateDir, original));
       }),
     ),
+  );
+
+  it.effect("does not decrypt an already preserved unreadable catalog again on set", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-desktop-connection-catalog-test-",
+      });
+      const key = yield* Ref.make("original-key");
+      let decryptCalls = 0;
+      const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore.pipe(
+        Effect.provide(
+          layerFor(baseDir, true, key, () => {
+            decryptCalls += 1;
+          }),
+        ),
+      );
+      const stateDir = path.join(baseDir, "userdata");
+      const catalogPath = path.join(stateDir, "connection-catalog.json");
+
+      assert.isTrue(yield* store.set('{"schemaVersion":1,"targets":[]}'));
+      const original = yield* fileSystem.readFileString(catalogPath);
+      yield* Ref.set(key, "regenerated-key");
+
+      assert.deepStrictEqual(yield* store.get, Option.none());
+      assert.equal(decryptCalls, 1);
+      const backupsBeforeSet = yield* savedFilesHolding(stateDir, original);
+      assert.isTrue(backupsBeforeSet.some((name) => name.endsWith(".undecryptable")));
+
+      const fresh = '{"schemaVersion":1,"targets":[],"profiles":[]}';
+      assert.isTrue(yield* store.set(fresh));
+      assert.equal(decryptCalls, 1);
+      const backupsAfterSet = yield* savedFilesHolding(stateDir, original);
+      assert.equal(backupsAfterSet.length, 1);
+      assert.isTrue(backupsAfterSet[0]?.endsWith(".undecryptable"));
+      assert.deepStrictEqual(yield* store.get, Option.some(fresh));
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

@@ -14,6 +14,7 @@ const {
   writeFileSyncMock,
   copyFileSyncMock,
   execFileSyncMock,
+  spawnSyncMock,
   readFileSyncMock,
   symlinkSyncMock,
   readlinkSyncMock,
@@ -27,6 +28,7 @@ const {
   writeFileSyncMock: vi.fn(),
   copyFileSyncMock: vi.fn(),
   execFileSyncMock: vi.fn(),
+  spawnSyncMock: vi.fn(),
   readFileSyncMock: vi.fn(),
   symlinkSyncMock: vi.fn(),
   readlinkSyncMock: vi.fn(),
@@ -62,6 +64,7 @@ vi.mock("node:fs", () => ({
 
 vi.mock("node:child_process", () => ({
   execFileSync: execFileSyncMock,
+  spawnSync: spawnSyncMock,
 }));
 
 import * as DesktopConfig from "./DesktopConfig.ts";
@@ -78,6 +81,7 @@ describe("DesktopPreReadyPlatform", () => {
     writeFileSyncMock.mockReset();
     copyFileSyncMock.mockReset();
     execFileSyncMock.mockReset();
+    spawnSyncMock.mockReset();
     readFileSyncMock.mockReset().mockReturnValue("{}");
     symlinkSyncMock.mockReset();
     readlinkSyncMock.mockReset();
@@ -215,6 +219,54 @@ describe("DesktopPreReadyPlatform", () => {
         );
         const entry = writeFileSyncMock.mock.calls.find(([path]) => path.endsWith(".desktop"))?.[1];
         assert.include(String(entry), "Exec=/xdg/com.chaoscode.ChaosCode/chaos-code %U");
+      }),
+    ).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          process.execPath = execPath;
+          vi.unstubAllEnvs();
+        }),
+      ),
+    );
+  });
+
+  it.effect("keeps Chromium safeStorage when codesign has no ad-hoc signature", () => {
+    vi.stubEnv("VITE_DEV_SERVER_URL", "");
+    getSwitchValueMock.mockReturnValue("");
+    const execPath = process.execPath;
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const outputs = [
+          {
+            execPath: "/Applications/Chaos-Signed.app/Contents/MacOS/Chaos",
+            result: {
+              error: undefined,
+              status: 0,
+              stdout:
+                "Executable=Chaos\nSignature=Developer ID Application\nTeamIdentifier=not set\n",
+              stderr: "",
+            },
+          },
+          {
+            execPath: "/Applications/Chaos-Probe-Error.app/Contents/MacOS/Chaos",
+            result: { error: undefined, status: 1, stdout: "", stderr: "codesign failed" },
+          },
+        ];
+        for (const output of outputs) {
+          process.execPath = output.execPath;
+          appendSwitchMock.mockClear();
+          spawnSyncMock.mockReturnValue(output.result);
+          yield* Layer.build(
+            DesktopPreReadyPlatform.layer.pipe(
+              Layer.provide(Layer.succeed(HostProcess.Platform, "darwin")),
+              Layer.provide(Layer.succeed(HostProcess.HomeDirectory, "/Users/alice")),
+              Layer.provide(DesktopConfig.layerTest({})),
+            ),
+          );
+          assert.isFalse(
+            appendSwitchMock.mock.calls.some(([name]) => name === "use-mock-keychain"),
+          );
+        }
       }),
     ).pipe(
       Effect.ensuring(

@@ -24,6 +24,7 @@ import {
   renderUrlHandlerDesktopEntry,
   replacedVersionedAppImagePath,
 } from "./DesktopLinuxUrlHandler.ts";
+import { shouldUseMacAdHocLocalKeyStorage } from "../electron/ElectronSafeStorage.ts";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 
 export interface DesktopPreReadyCommandLineReader {
@@ -112,6 +113,16 @@ export const make = Effect.gen(function* () {
   const linuxDesktopEntryConfig = yield* LinuxDesktopEntryConfig;
   return yield* Effect.sync((): DesktopPreReadyElectronOptions["Service"] => {
     Electron.app.on("child-process-gone", keepAliveAfterLastGpuFallback);
+    if (
+      shouldUseMacAdHocLocalKeyStorage({
+        platform,
+        isPackaged: Electron.app.isPackaged,
+        execPath: process.execPath,
+        env: process.env,
+      })
+    ) {
+      Electron.app.commandLine.appendSwitch("use-mock-keychain");
+    }
     const linuxPasswordStoreCommandLine =
       platform === "linux"
         ? readCommandLineSwitchValue(Electron.app.commandLine, "password-store")

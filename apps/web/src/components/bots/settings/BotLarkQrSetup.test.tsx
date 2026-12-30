@@ -258,8 +258,8 @@ describe("BotLarkQrSetup web surface", () => {
           groupMsgStatus: "pending_admin",
         },
       }),
-      "Needs enable",
-      "not active",
+      "Admin must enable",
+      "needs to enable",
     ],
     [
       "pending_admin",
@@ -273,8 +273,8 @@ describe("BotLarkQrSetup web surface", () => {
           groupMsgStatus: "pending_admin",
         },
       }),
-      "Needs admin approval",
-      "not fully available",
+      "Needs approval",
+      "needs to approve",
     ],
   ] as const)(
     "shows %s as waiting for admin rather than connected",

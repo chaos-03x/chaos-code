@@ -24,6 +24,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
 import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
@@ -278,6 +279,17 @@ function connectionId(prefix: "bearer" | "ssh", environmentId: string): string {
   return `${prefix}:${environmentId}`;
 }
 
+function skipUnreadableLegacySecret(
+  environmentId: string,
+  catalogPath: string,
+  reason: string,
+): Effect.Effect<Option.Option<string>> {
+  return Effect.logWarning(
+    "Skipping an unreadable legacy bearer credential during connection catalog migration; the legacy registry is preserved.",
+    { catalogPath, environmentId, reason },
+  ).pipe(Effect.as(Option.none<string>()));
+}
+
 const migrateSavedEnvironmentRecords = Effect.fn(
   "desktop.connectionCatalogStore.migrateSavedEnvironmentRecords",
 )(function* (
@@ -341,6 +353,12 @@ const migrateSavedEnvironmentRecords = Effect.fn(
       }),
     );
     const token = yield* savedEnvironments.getSecret(record.environmentId).pipe(
+      Effect.catchTags({
+        DesktopSavedEnvironmentSecretDecodeError: (error) =>
+          skipUnreadableLegacySecret(record.environmentId, catalogPath, error._tag),
+        DesktopSavedEnvironmentSecretProtectionError: (error) =>
+          skipUnreadableLegacySecret(record.environmentId, catalogPath, error._tag),
+      }),
       Effect.mapError(
         (cause) =>
           new DesktopConnectionCatalogStoreMigrationError({
@@ -389,6 +407,7 @@ export const make = Effect.gen(function* () {
         }),
     ),
   );
+  const preservedUnreadableCatalog = yield* Ref.make<string | null>(null);
 
   // An unreadable catalog may still hold another build's saved environments and credentials.
   const keepUnreadableCatalogFile = Effect.gen(function* () {
@@ -493,6 +512,7 @@ export const make = Effect.gen(function* () {
         Effect.catchTags({
           ElectronSafeStorageDecryptError: (error) =>
             preserveUndecryptableCatalog(snapshot.raw, encryptedCatalog, error).pipe(
+              Effect.tap(() => Ref.set(preservedUnreadableCatalog, snapshot.raw)),
               Effect.as(Option.none<string>()),
             ),
         }),
@@ -573,8 +593,23 @@ export const make = Effect.gen(function* () {
       if (!(yield* encryptionAvailable)) {
         return false;
       }
-      yield* keepUnreadableCatalog;
+      const preservedRaw = yield* Ref.get(preservedUnreadableCatalog);
+      let alreadyPreserved = false;
+      if (preservedRaw !== null) {
+        const currentDocument = yield* readDocument(fileSystem, catalogPath).pipe(
+          Effect.catch(() => Effect.succeedNone),
+        );
+        alreadyPreserved = Option.exists(
+          currentDocument,
+          (snapshot) => snapshot.raw === preservedRaw,
+        );
+      }
+      if (preservedRaw !== null && !alreadyPreserved) {
+        yield* Ref.set(preservedUnreadableCatalog, null);
+      }
+      if (!alreadyPreserved) yield* keepUnreadableCatalog;
       yield* writeCatalog(catalog);
+      yield* Ref.set(preservedUnreadableCatalog, null);
       return true;
     }),
   });

@@ -32,7 +32,7 @@ import { Input } from "../../ui/input";
 import { Label } from "../../ui/label";
 import { QRCodeSvg } from "../../ui/qr-code";
 import { Spinner } from "../../ui/spinner";
-import { ToggleGroup, ToggleGroupItem } from "../../ui/toggle-group";
+import { BotSegmentedChoice } from "../botPanelPrimitives";
 
 export interface BotLarkQrSetupProps extends LarkQrSetupCallbacks {
   readonly botId: BotId;
@@ -125,10 +125,7 @@ function BotLarkQrSetupScoped(props: BotLarkQrSetupProps) {
       data-phase={snapshot.phase}
       data-region={snapshot.region}
       aria-busy={snapshot.phase === "starting" || undefined}
-      className={cn(
-        "flex flex-col gap-3 rounded-lg border border-border/80 bg-background/50 p-3",
-        props.className,
-      )}
+      className={cn("flex flex-col gap-3", props.className)}
     >
       <div className="flex items-start gap-2.5">
         <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
@@ -136,37 +133,22 @@ function BotLarkQrSetupScoped(props: BotLarkQrSetupProps) {
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <h3 className="font-medium text-sm">{gt`Set up Feishu or Lark`}</h3>
-          <p className="text-muted-foreground text-2xs">
-            {gt`Scan a QR code to create a bot app, or set up manually with app credentials.`}
-          </p>
+          <p className="text-muted-foreground text-2xs">{gt`Scan to create`}</p>
         </div>
       </div>
 
       <div className="flex flex-col gap-1.5">
         <span className="text-muted-foreground text-2xs">{gt`Choose Feishu or Lark`}</span>
-        <ToggleGroup
-          aria-label={gt`Choose Feishu or Lark`}
-          value={[snapshot.region]}
-          onValueChange={(values) => {
-            const next = values[0];
-            if (next === "feishu" || next === "lark") controller.setRegion(next);
-          }}
-        >
-          <ToggleGroupItem
-            value="feishu"
-            disabled={snapshot.phase === "starting"}
-            data-testid="bot-lark-qr-region-feishu"
-          >
-            {gt`Feishu`}
-          </ToggleGroupItem>
-          <ToggleGroupItem
-            value="lark"
-            disabled={snapshot.phase === "starting"}
-            data-testid="bot-lark-qr-region-lark"
-          >
-            {gt`Lark`}
-          </ToggleGroupItem>
-        </ToggleGroup>
+        <BotSegmentedChoice<LarkRegion>
+          ariaLabel={gt`Choose Feishu or Lark`}
+          value={snapshot.region}
+          disabled={snapshot.phase === "starting"}
+          options={[
+            { value: "feishu", label: gt`Feishu`, dataTestId: "bot-lark-qr-region-feishu" },
+            { value: "lark", label: gt`Lark`, dataTestId: "bot-lark-qr-region-lark" },
+          ]}
+          onValueChange={(next) => controller.setRegion(next)}
+        />
         <span className="text-muted-foreground text-2xs" data-testid="bot-lark-qr-service">
           {gt`Sign in with ${{ service }}.`}
         </span>
@@ -258,7 +240,7 @@ function BotLarkQrSetupScoped(props: BotLarkQrSetupProps) {
 
           <div className="flex flex-wrap items-center gap-2">
             <Button
-              variant="outline"
+              variant="secondary"
               size="sm"
               render={<a href={qrUrl} target="_blank" rel="noopener noreferrer" />}
               data-testid="bot-lark-qr-open"
@@ -268,7 +250,7 @@ function BotLarkQrSetupScoped(props: BotLarkQrSetupProps) {
             </Button>
             <Button
               type="button"
-              variant="outline"
+              variant="ghost-muted"
               size="sm"
               data-testid="bot-lark-qr-copy"
               onClick={() => copyToClipboard(qrUrl, undefined)}
@@ -312,14 +294,11 @@ function BotLarkQrSetupScoped(props: BotLarkQrSetupProps) {
           data-testid="bot-lark-qr-pending-enable"
         >
           <TriangleAlertIcon />
-          <AlertTitle>{gt`Needs enable`}</AlertTitle>
+          <AlertTitle>{gt`Admin must enable`}</AlertTitle>
           <AlertDescription>
             {organization === null
               ? gt`An organization admin still needs to enable ${{ name: accountLabel ?? service }} in ${{ service }} before anyone can message it.`
               : gt`An admin in ${{ org: organization }} still needs to enable ${{ name: accountLabel ?? service }} in ${{ service }} before anyone can message it.`}
-            <span className="text-2xs">
-              {gt`The app is saved, but it is not active until it is enabled.`}
-            </span>
           </AlertDescription>
         </Alert>
       ) : null}
@@ -332,14 +311,11 @@ function BotLarkQrSetupScoped(props: BotLarkQrSetupProps) {
           data-testid="bot-lark-qr-pending-admin"
         >
           <TriangleAlertIcon />
-          <AlertTitle>{gt`Needs admin approval`}</AlertTitle>
+          <AlertTitle>{gt`Needs approval`}</AlertTitle>
           <AlertDescription>
             {organization === null
               ? gt`An organization admin still needs to approve ${{ name: accountLabel ?? service }} in ${{ service }}.`
               : gt`An admin in ${{ org: organization }} still needs to approve ${{ name: accountLabel ?? service }} in ${{ service }}.`}
-            <span className="text-2xs">
-              {gt`The app is saved, but the bot is not fully available until approval completes.`}
-            </span>
           </AlertDescription>
         </Alert>
       ) : null}

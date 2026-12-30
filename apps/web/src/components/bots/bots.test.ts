@@ -66,6 +66,7 @@ import { useRightPanelStore } from "../../rightPanelStore";
 import { environmentSession } from "../../state/session";
 import { ConfirmDialogHost } from "../ConfirmDialogHost";
 import { PortalContainerContext } from "../ui/portal-container";
+import { SidebarProvider } from "../ui/sidebar";
 import { BotCreateDialog, type BotCreateSubmitInput } from "./BotCreateDialog";
 import { getBotOfferStore } from "./BotOfferCardRpc";
 import { submitBotCreateOnce } from "./botCreateFlow";
@@ -105,7 +106,7 @@ import {
   resolveReconfirmTargetMachineId,
 } from "./BotWorkspaceView";
 import { BotAppCatalogView, botConnectorAccountPresentation } from "./settings/BotAppCatalog";
-import { BotSettingsDrawer } from "./settings/BotSettingsDrawer";
+import { BotSettingsModal } from "./settings/BotSettingsModal";
 import { BotMemoryEditorStatusText, botMemoryEditorStatus } from "./settings/BotMemoryPanel";
 import { buildBotCustomTemplateDefinition } from "./settings/BotBackupImportPanel";
 import { BotWorkerList } from "./BotWorkerList";
@@ -5897,6 +5898,7 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
       environmentId: ENVIRONMENT_ID,
       selectedBotId: BOT_ID,
       selectedBot: botRecord(),
+      proactive: proactiveSettingsFixture(),
       automations: [
         automationFixture({ schedule: "0 18 * * 1,3,5", timeZone: "UTC" }),
         automationFixture({
@@ -5933,7 +5935,9 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(html).toContain("<details");
     expect(html).toContain('data-testid="bot-proactive-panel"');
     expect(html).toContain('data-testid="bot-proactive-look-now"');
-    expect(html).toContain('data-testid="bot-proactive-tidy-now"');
+    expect(html).not.toContain('data-testid="bot-proactive-tidy-now"');
+    expect(html).not.toContain('data-testid="bot-proactive-tidy-schedule-wrap"');
+    expect(html).toContain('data-testid="bot-proactive-tidy-toggle"');
     expect(html).toContain("What should it watch for?");
     expect(html).toContain("Look Around");
     expect(html).toContain("Memory Upkeep");
@@ -6491,11 +6495,11 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
     expect(panelHtml).toContain('data-testid="bot-connectors-panel"');
     expect(panelHtml).toContain('data-testid="bot-connector-tg-1"');
     expect(panelHtml).toContain("Telegram Bot");
-    expect(panelHtml).toContain('data-testid="bot-connector-apps"');
-    expect(panelHtml).toContain('data-testid="bot-connector-app-telegram"');
-    expect(panelHtml).toContain('data-testid="bot-connector-app-lark"');
-    expect(panelHtml).toContain('data-testid="bot-connector-add-telegram"');
-    expect(panelHtml).toContain('data-testid="bot-connector-add-lark"');
+    expect(panelHtml).toContain('data-testid="bot-connectors-add"');
+    expect(panelHtml).toContain("Add app");
+    expect(panelHtml).not.toContain('data-testid="bot-connector-apps"');
+    expect(panelHtml).not.toContain('data-testid="bot-connector-app-telegram"');
+    expect(panelHtml).not.toContain('data-testid="bot-connector-add-telegram"');
     expect(panelHtml).not.toContain('data-testid="bot-pr-watches"');
     expect(panelHtml).not.toContain("&lt;accountId&gt;");
     expect(panelHtml).not.toContain("write-only-secret-token");
@@ -6564,42 +6568,93 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
       onCreateBot: noop,
       onRetry: noop,
     };
-    const groupedHtml = renderToStaticMarkup(
-      createElement(BotTopBar, { ...baseTopBarProps, bots, folders }),
-    );
-    expect(groupedHtml).toContain('data-testid="bots-chips"');
-    expect(groupedHtml).toContain('data-testid="bot-list-search"');
-    expect(groupedHtml).toContain('data-testid="bot-group-pinned"');
-    expect(groupedHtml).toContain('data-testid="bot-folder-group-folder-1"');
-    expect(groupedHtml).toContain('data-testid="bot-folder-group-folder-2"');
-    expect(groupedHtml).toContain('data-testid="bot-folder-toggle-folder-1"');
-    expect(groupedHtml).toContain('data-testid="bots-dock-create"');
-    expect(groupedHtml).toContain('data-testid="bot-chip-bot-2"');
-    expect(groupedHtml).toContain('data-testid="bot-chip-bot-1"');
-    expect(groupedHtml).toContain('data-testid="bot-chip-bot-3"');
-    expect(groupedHtml).toContain('data-testid="bot-chat-label-bot-1"');
-    expect(groupedHtml).toContain("Home chat");
-    expect(groupedHtml.match(/data-testid="bot-chip-bot-2"/g)?.length).toBe(1);
-    expect(groupedHtml).toContain('role="img"');
-    expect(groupedHtml).toContain('aria-label="1 working"');
+    const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    const topBarContainer = document.createElement("div");
+    document.body.append(topBarContainer);
+    const topBarRoot = createRoot(topBarContainer);
+    try {
+      await act(async () => {
+        topBarRoot.render(createElement(BotTopBar, { ...baseTopBarProps, bots, folders }));
+      });
+      await act(async () => {
+        await drain();
+      });
+      expect(topBarContainer.querySelector('[data-testid="bots-chips"]')).not.toBeNull();
+      expect(topBarContainer.querySelector('[data-testid="bot-list-search"]')).toBeNull();
+      expect(topBarContainer.querySelector('[data-testid="bot-group-pinned"]')).toBeNull();
+      expect(topBarContainer.querySelector('[data-testid="bot-folder-group-folder-1"]')).toBeNull();
+      expect(topBarContainer.querySelector('[data-testid="bots-dock-create"]')).toBeNull();
+      expect(topBarContainer.querySelector('[data-testid="bots-create-button"]')).not.toBeNull();
+      expect(topBarContainer.querySelector('[data-testid="bot-chat-label-bot-1"]')).toBeNull();
+      expect(topBarContainer.textContent).not.toContain("Home chat");
+      expect(topBarContainer.querySelector('[data-testid="bot-chip-bot-2"]')).not.toBeNull();
+      expect(topBarContainer.querySelector('[data-testid="bot-chip-bot-1"]')).not.toBeNull();
+      expect(topBarContainer.querySelector('[data-testid="bot-chip-bot-3"]')).not.toBeNull();
+      expect(topBarContainer.querySelectorAll('[data-testid="bot-chip-bot-2"]').length).toBe(1);
+      expect(topBarContainer.querySelector('[role="img"][aria-label="1 working"]')).not.toBeNull();
 
-    const collapsedHtml = renderToStaticMarkup(
-      createElement(BotTopBar, {
-        ...baseTopBarProps,
-        bots,
-        folders: [folderFixture({ collapsed: true })],
-      }),
-    );
-    expect(collapsedHtml).toContain('data-testid="bot-folder-group-folder-1"');
-    expect(collapsedHtml).toContain('data-testid="bot-folder-toggle-folder-1"');
-    expect(collapsedHtml).not.toContain('data-testid="bot-chip-bot-1"');
-    expect(collapsedHtml).toContain('data-testid="bot-chip-bot-2"');
+      await act(async () => {
+        topBarContainer
+          .querySelector<HTMLButtonElement>('[data-testid="bot-list-search-toggle"]')
+          ?.click();
+      });
+      await act(async () => {
+        await drain();
+      });
+      expect(topBarContainer.querySelector('[data-testid="bot-list-search"]')).not.toBeNull();
+      expect(topBarContainer.querySelector('[data-testid="bot-group-pinned"]')).not.toBeNull();
+      expect(
+        topBarContainer.querySelector('[data-testid="bot-folder-group-folder-1"]'),
+      ).not.toBeNull();
+      expect(
+        topBarContainer.querySelector('[data-testid="bot-folder-group-folder-2"]'),
+      ).not.toBeNull();
+      expect(
+        topBarContainer.querySelector('[data-testid="bot-folder-toggle-folder-1"]'),
+      ).not.toBeNull();
+      expect(
+        [...topBarContainer.querySelectorAll('[data-testid^="bot-chip-bot-"]')].map((row) =>
+          row.getAttribute("data-testid"),
+        ),
+      ).toEqual(["bot-chip-bot-2", "bot-chip-bot-1", "bot-chip-bot-3"]);
 
-    const compactHtml = renderToStaticMarkup(
-      createElement(BotTopBar, { ...baseTopBarProps, bots, folders: [] }),
-    );
-    expect(compactHtml).toContain('data-testid="bots-chips"');
-    expect(compactHtml).not.toContain('data-testid="bot-folder-group-folder-1"');
+      await act(async () => {
+        topBarRoot.render(
+          createElement(BotTopBar, {
+            ...baseTopBarProps,
+            bots,
+            folders: [folderFixture({ collapsed: true })],
+          }),
+        );
+      });
+      await act(async () => {
+        await drain();
+      });
+      expect(
+        topBarContainer.querySelector('[data-testid="bot-folder-group-folder-1"]'),
+      ).not.toBeNull();
+      expect(
+        topBarContainer.querySelector('[data-testid="bot-folder-toggle-folder-1"]'),
+      ).not.toBeNull();
+      expect(topBarContainer.querySelector('[data-testid="bot-chip-bot-1"]')).toBeNull();
+      expect(topBarContainer.querySelector('[data-testid="bot-chip-bot-2"]')).not.toBeNull();
+
+      await act(async () => {
+        topBarRoot.render(createElement(BotTopBar, { ...baseTopBarProps, bots, folders: [] }));
+      });
+      await act(async () => {
+        await drain();
+      });
+      expect(topBarContainer.querySelector('[data-testid="bots-chips"]')).not.toBeNull();
+      expect(topBarContainer.querySelector('[data-testid="bot-folder-group-folder-1"]')).toBeNull();
+    } finally {
+      await act(async () => {
+        topBarRoot.unmount();
+      });
+      topBarContainer.remove();
+      globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
+    }
 
     const folderInputs: unknown[] = [];
     const deleteInputs: unknown[] = [];
@@ -6754,8 +6809,31 @@ describe("desktop Bot R4 schedule, proactive, suggestions, credentials and folde
         botId: BOT_ID,
       }),
     );
-    expect(reloadedHtml).toContain('value="04:15"');
-    expect(reloadedHtml).toContain('value="09:00"');
+    expect(reloadedHtml).not.toContain('data-testid="bot-proactive-look-schedule-editor"');
+    expect(reloadedHtml).not.toContain('data-testid="bot-proactive-look-now"');
+    expect(reloadedHtml).not.toContain("What should it watch for?");
+    expect(reloadedHtml).not.toContain('value="04:15"');
+    expect(reloadedHtml).not.toContain('data-testid="bot-proactive-tidy-schedule-editor"');
+    expect(reloadedHtml).not.toContain('data-testid="bot-proactive-tidy-schedule-wrap"');
+    expect(reloadedHtml).not.toContain('data-testid="bot-proactive-tidy-now"');
+    expect(reloadedHtml).not.toContain('value="09:00"');
+
+    const undoWhileOffHtml = renderToStaticMarkup(
+      createElement(AutomationsPanel, {
+        controller: {
+          ...controller,
+          proactive: proactiveSettingsFixture({
+            lookAround: { enabled: false, schedule: "15 4 * * *", focus: "calm" },
+            tidyUp: { enabled: false, schedule: "0 9 * * 1-5" },
+          }),
+          lastTidyRevisionId: 7,
+        },
+        botId: BOT_ID,
+      }),
+    );
+    expect(undoWhileOffHtml).toContain('data-testid="bot-proactive-undo-tidy"');
+    expect(undoWhileOffHtml).not.toContain('data-testid="bot-proactive-tidy-now"');
+    expect(undoWhileOffHtml).not.toContain('data-testid="bot-proactive-tidy-schedule-wrap"');
 
     const withTidyRevision: BotsControllerState = {
       ...controller,
@@ -7018,32 +7096,16 @@ describe("desktop Bot A5-1 RPC wiring and capability gating", () => {
 });
 
 describe("desktop Bot settings drawer and modular panels", () => {
-  const renderWithSession = (element: ReturnType<typeof createElement>): string => {
-    const session = {
-      authenticated: true,
-      permissions: [AuthOrchestrationOperateScope],
-      scopes: [AuthOrchestrationOperateScope],
-      auth: {},
-    } as unknown as AuthSessionState;
-    const registry = AtomRegistry.make({
-      initialValues: [
-        [
-          environmentSession.sessionStateAtom(ENVIRONMENT_ID),
-          AsyncResult.success(session),
-          { skipInitialRun: true },
-        ],
-      ],
-    });
-    try {
-      return renderToStaticMarkup(
-        createElement(RegistryContext.Provider, { value: registry }, element),
-      );
-    } finally {
-      registry.dispose();
-    }
-  };
-
-  it("renders inline settings as a grouped directory with every section and no scrim overlay", () => {
+  it("renders settings in the centered BotSettingsModal with sidebar navigation for every section", async () => {
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        homeFileRead: async (botId, path) => ({
+          ok: true,
+          value: { botId, path, revision: 1, content: "", updatedAt: T0 },
+        }),
+        memoryRevisionsList: async () => ({ ok: true, value: { revisions: [] } }),
+      }),
+    );
     const controller: BotsControllerState = {
       ...createInitialBotsControllerState(),
       environmentId: ENVIRONMENT_ID,
@@ -7064,31 +7126,45 @@ describe("desktop Bot settings drawer and modular panels", () => {
         settingsDrawerTab: "memory",
       },
     });
-    const directoryHtml = renderWithSession(createElement(BotSettingsDrawer));
-    expect(directoryHtml).toContain('data-testid="bot-settings-drawer"');
-    expect(directoryHtml).not.toContain("bot-settings-scrim");
-    expect(directoryHtml).not.toContain("aria-modal");
-    expect(directoryHtml).not.toContain('role="tablist"');
-    expect(directoryHtml).not.toContain('data-testid="bot-settings-tab-');
-    expect(directoryHtml).toContain('data-testid="bot-settings-body-directory"');
-    expect(directoryHtml).toContain('data-testid="bot-settings-directory"');
-    expect(directoryHtml).toContain('data-testid="bot-settings-group-bot"');
-    expect(directoryHtml).toContain('data-testid="bot-settings-group-work"');
-    expect(directoryHtml).toContain('data-testid="bot-settings-group-maintenance"');
-    for (const section of [
-      "general",
-      "organization",
-      "machine",
-      "memory",
-      "automations",
-      "connectors",
-      "groups",
-      "backup",
-    ] as const) {
-      expect(directoryHtml).toContain(`data-testid="bot-settings-row-${section}"`);
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    try {
+      await act(async () => {
+        root.render(createElement(SidebarProvider, null, createElement(BotSettingsModal)));
+        await drain();
+      });
+      const modal = document.querySelector<HTMLElement>('[data-testid="bot-settings-modal"]');
+      expect(modal).not.toBeNull();
+      expect(modal?.getAttribute("aria-label")).toBe("Alpha settings");
+      expect(modal?.querySelector('[data-testid="bot-settings-sidebar"]')).not.toBeNull();
+      expect(modal?.querySelector('[data-testid="bot-settings-bot-identity"]')).not.toBeNull();
+      expect(modal?.querySelector('[data-testid="bot-settings-bot-switcher"]')).toBeNull();
+      expect(modal?.querySelector('[data-testid="bot-settings-body-memory"]')).not.toBeNull();
+      expect(document.querySelector('[data-testid="bot-settings-body-directory"]')).toBeNull();
+      expect(document.querySelector('[data-testid="bot-settings-directory"]')).toBeNull();
+      expect(modal?.querySelector('[role="tablist"]')).toBeNull();
+      expect(modal?.querySelector("nav")?.getAttribute("aria-label")).toBe("Bot settings sections");
+      for (const section of [
+        "general",
+        "organization",
+        "machine",
+        "memory",
+        "automations",
+        "connectors",
+        "groups",
+        "backup",
+      ] as const) {
+        expect(modal?.querySelector(`[data-testid="bot-settings-nav-${section}"]`)).not.toBeNull();
+      }
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+      globalThis.IS_REACT_ACT_ENVIRONMENT = false;
     }
-    expect(directoryHtml).toContain("Profile, avatar and purpose");
-    expect(directoryHtml).toContain("Manage connected apps");
   });
 
   it("renders cross-machine members, overlapping ceramic avatars, mentions and a user-only composer", () => {
@@ -7186,7 +7262,8 @@ describe("desktop Bot settings drawer and modular panels", () => {
     expect(html).toContain('data-testid="bot-automation-run-run-active"');
     expect(html).toContain('data-testid="bot-automation-run-cancel-run-active"');
     expect(html).not.toContain('data-testid="bot-automation-run-cancel-run-done"');
-    expect(html).toContain('data-testid="bot-automation-delete-auto-1"');
+    expect(html).toContain('data-testid="bot-automation-more-auto-1"');
+    expect(html).not.toContain('data-testid="bot-automation-delete-auto-1"');
     expect(html).toContain('data-testid="bot-automation-new"');
     expect(html).toContain('data-testid="bot-pr-watches"');
     expect(html).not.toContain('data-testid="bot-automation-editor"');
@@ -7287,6 +7364,24 @@ describe("desktop Bot settings drawer and modular panels", () => {
     expect(html.match(/data-testid="bot-general-mascot-shape-/g) ?? []).toHaveLength(7);
     expect(html.match(/data-testid="bot-general-mascot-glaze-/g) ?? []).toHaveLength(8);
     expect(html).toContain('data-testid="bot-diagnostics"');
+
+    const starCHtml = renderToStaticMarkup(
+      createElement(BotMachineAuthorityPanel, {
+        controller: {
+          ...controller,
+          selectedBot: botRecord({ mascot: BOT_MASCOT_STAR_C_TOKEN }),
+        },
+        bot: botRecord({ mascot: BOT_MASCOT_STAR_C_TOKEN }),
+        environmentId: ENVIRONMENT_ID,
+        machines: [],
+        includeAuthority: false,
+        includeDiagnostics: false,
+        includeUndelivered: false,
+      }),
+    );
+    expect(starCHtml).toContain('data-testid="bot-general-mascot-preset-star-c"');
+    expect(starCHtml).not.toContain('data-testid="bot-general-mascot-shape-');
+    expect(starCHtml).not.toContain('data-testid="bot-general-mascot-glaze-');
   });
 });
 
@@ -7697,11 +7792,22 @@ describe("Bot pop-out window behavior", () => {
     expect(mascotClass()).not.toContain("bm-mascot--blinking");
   });
 
-  it("renders settings inline without a modal scrim or portal", async () => {
+  it("renders settings in a centered modal portal and closes on Escape", async () => {
+    vi.useRealTimers();
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        homeFileRead: async (botId, path) => ({
+          ok: true,
+          value: { botId, path, revision: 1, content: "", updatedAt: T0 },
+        }),
+        memoryRevisionsList: async () => ({ ok: true, value: { revisions: [] } }),
+      }),
+    );
     const base = createInitialBotsControllerState();
     useBotsStore.setState({
       controller: {
         ...base,
+        environmentId: ENVIRONMENT_ID,
         selectedBotId: BOT_ID,
         selectedBot: botRecord({ mascot: "ceramic:cube:ivory" }),
         shell: { ...base.shell, bots: [botSummary()] },
@@ -7716,6 +7822,7 @@ describe("Bot pop-out window behavior", () => {
     const portalTarget = createContainer();
     const ownerWindow = Object.assign(new EventTarget(), {
       document,
+      matchMedia: (query: string) => window.matchMedia(query),
     }) as unknown as Window;
 
     await mountIn(
@@ -7726,32 +7833,29 @@ describe("Bot pop-out window behavior", () => {
         createElement(
           PortalContainerContext,
           { value: portalTarget },
-          createElement(BotSettingsDrawer),
+          createElement(SidebarProvider, null, createElement(BotSettingsModal)),
         ),
       ),
     );
+    await act(async () => {
+      await drain();
+    });
 
-    expect(portalTarget.querySelector('[data-testid="bot-settings-scrim"]')).toBeNull();
-    expect(reactRoot.querySelector('[data-testid="bot-settings-drawer"]')).not.toBeNull();
+    expect(reactRoot.querySelector('[data-testid="bot-settings-modal"]')).toBeNull();
     expect(portalTarget.querySelector('[data-testid="bot-settings-drawer"]')).toBeNull();
-    expect(reactRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
-    await act(async () => {
-      reactRoot
-        .querySelector<HTMLButtonElement>('[data-testid="bot-settings-row-memory"]')
-        ?.click();
-      await Promise.resolve();
-    });
-    expect(reactRoot.querySelector('[data-testid="bot-settings-body-memory"]')).not.toBeNull();
-    await act(async () => {
-      reactRoot.querySelector<HTMLButtonElement>('[data-testid="bot-settings-back"]')?.click();
-      await Promise.resolve();
-    });
-    expect(reactRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
+    const modal = document.querySelector<HTMLElement>('[data-testid="bot-settings-modal"]');
+    expect(modal).not.toBeNull();
+    expect(modal?.querySelector('[data-testid="bot-settings-body-memory"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-settings-body-directory"]')).toBeNull();
 
     await act(async () => {
-      ownerWindow.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      modal?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+      await drain();
     });
-    expect(useBotsStore.getState().ui.settingsDrawerOpen).toBe(true);
+    expect(useBotsStore.getState().ui.settingsDrawerOpen).toBe(false);
+    expect(document.querySelector('[data-testid="bot-settings-modal"]')).toBeNull();
   });
 });
 
@@ -7812,7 +7916,8 @@ describe("Bot Home declutter layout and interactions", () => {
       }),
     );
     expect(html).toContain('data-testid="bot-home-idle"');
-    expect(html).toContain("Nothing needs you right now. Send a message to get started.");
+    expect(html).toContain("Nothing needs you");
+    expect(html).not.toContain("Send a message to get started");
     expect(html).not.toContain('data-testid="bot-home-needs-you"');
     expect(html).not.toContain('data-testid="bot-home-in-progress"');
     expect(html).not.toContain('data-testid="bot-home-waiting"');
@@ -8051,6 +8156,7 @@ describe("Bot Home declutter layout and interactions", () => {
         chatHistoryChatId: "chat-home",
         chatHistory: [historySegment],
       };
+      useBotsStore.setState({ controller });
       const panelRoot = createContainer();
       const portalRoot = createContainer();
       await mountIn(
@@ -8058,12 +8164,17 @@ describe("Bot Home declutter layout and interactions", () => {
         createElement(
           PortalContainerContext,
           { value: portalRoot },
-          createElement(BotHomePanel, {
-            threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
-            controller,
-            machines,
-            onOpenThread: noop,
-          }),
+          createElement(
+            Fragment,
+            null,
+            createElement(BotHomePanel, {
+              threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+              controller,
+              machines,
+              onOpenThread: noop,
+            }),
+            createElement(SidebarProvider, null, createElement(BotSettingsModal)),
+          ),
         ),
       );
       const more = panelRoot.querySelector<HTMLButtonElement>('[data-testid="bot-home-more"]');
@@ -8129,10 +8240,11 @@ describe("Bot Home declutter layout and interactions", () => {
       expect(groupRow?.textContent).toContain("Release Room");
       await act(async () => {
         groupRow?.click();
-        await Promise.resolve();
+        await drain();
       });
       expect(useBotsStore.getState().ui.workspaceOpen).toBe(false);
-      expect(panelRoot.querySelector('[data-testid="bot-settings-body-groups"]')).not.toBeNull();
+      expect(useBotsStore.getState().ui.settingsDrawerTab).toBe("groups");
+      expect(document.querySelector('[data-testid="bot-settings-body-groups"]')).not.toBeNull();
     });
   });
 });
@@ -8195,6 +8307,13 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     await act(async () => {
       setter?.call(input, value);
       input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+
+  const blurInput = async (input: HTMLElement): Promise<void> => {
+    await act(async () => {
+      input.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+      await drain();
     });
   };
 
@@ -8511,6 +8630,8 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     expect(
       document.querySelector('[data-testid="bot-create-mascot-toggle"] [data-chaos-brand-mascot]'),
     ).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-create-mascot-shape-bear"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-create-mascot-glaze-obsidian"]')).toBeNull();
 
     await clickSelector('[data-testid="bot-create-mascot-material-plush"]');
     expect(
@@ -8518,10 +8639,20 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
         .querySelector('[data-testid="bot-mascot-preset-star-c"]')
         ?.getAttribute("aria-pressed"),
     ).toBe("false");
+    expect(document.querySelector('[data-testid="bot-create-mascot-shape-bear"]')).not.toBeNull();
+    expect(
+      document.querySelector('[data-testid="bot-create-mascot-glaze-obsidian"]'),
+    ).not.toBeNull();
     await clickSelector('[data-testid="bot-create-mascot-shape-bear"]');
     await clickSelector('[data-testid="bot-create-mascot-glaze-obsidian"]');
     await clickSelector('[data-testid="bot-mascot-preset-star-c"]');
+    expect(document.querySelector('[data-testid="bot-create-mascot-shape-bear"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-create-mascot-glaze-obsidian"]')).toBeNull();
     await clickSelector('[data-testid="bot-create-mascot-material-ceramic"]');
+    expect(document.querySelector('[data-testid="bot-create-mascot-shape-bear"]')).not.toBeNull();
+    expect(
+      document.querySelector('[data-testid="bot-create-mascot-glaze-obsidian"]'),
+    ).not.toBeNull();
     expect(
       document
         .querySelector('[data-testid="bot-mascot-preset-star-c"]')
@@ -8533,6 +8664,8 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
         .querySelector('[data-testid="bot-mascot-preset-star-c"]')
         ?.getAttribute("aria-pressed"),
     ).toBe("true");
+    expect(document.querySelector('[data-testid="bot-create-mascot-shape-bear"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-create-mascot-glaze-obsidian"]')).toBeNull();
     await clickSelector('[data-testid="bot-create-submit"]');
     await act(async () => {
       await Promise.resolve();
@@ -8599,14 +8732,14 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
           updates.push({
             botId: input.botId,
             name: input.name,
-            mascot: input.mascot ?? null,
+            mascot: input.mascot,
           });
           return {
             ok: true,
             value: {
               bot: botRecord({
                 name: input.name ?? "Alpha",
-                mascot: input.mascot ?? null,
+                mascot: input.mascot === undefined ? BOT_MASCOT_STAR_C_TOKEN : input.mascot,
               }),
             },
           };
@@ -8649,6 +8782,8 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     expect(preset).not.toBeNull();
     expect(preset?.getAttribute("aria-pressed")).toBe("true");
     expect(preset?.querySelector("[data-chaos-brand-mascot]")).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-general-mascot-shape-bear"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-general-mascot-glaze-obsidian"]')).toBeNull();
     const panelHtml = document.querySelector('[data-testid="bot-general-panel"]')?.innerHTML ?? "";
     expect(panelHtml.indexOf('data-testid="bot-general-mascot-preset-star-c"')).toBeGreaterThan(-1);
     expect(panelHtml.indexOf('data-testid="bot-general-mascot-preset-star-c"')).toBeLessThan(
@@ -8658,42 +8793,52 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     const nameInput = document.querySelector<HTMLInputElement>("#bot-general-name");
     expect(nameInput).not.toBeNull();
     await setInputValue(nameInput!, "Renamed Alpha");
-    await clickSelector('[data-testid="bot-general-save"]');
-    await act(async () => {
-      await drain();
-    });
+    await blurInput(nameInput!);
     expect(updates.at(-1)).toMatchObject({
       botId: BOT_ID,
       name: "Renamed Alpha",
-      mascot: BOT_MASCOT_STAR_C_TOKEN,
     });
+    expect(updates.at(-1)?.mascot).toBeUndefined();
+    expect(
+      document
+        .querySelector('[data-testid="bot-general-mascot-preset-star-c"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("true");
 
     await clickSelector('[data-testid="bot-general-mascot-material-ceramic"]');
-    expect(
-      document
-        .querySelector('[data-testid="bot-general-mascot-preset-star-c"]')
-        ?.getAttribute("aria-pressed"),
-    ).toBe("false");
-    expect(
-      document
-        .querySelector('[data-testid="bot-general-mascot-material-ceramic"]')
-        ?.getAttribute("aria-pressed"),
-    ).toBe("true");
-    await clickSelector('[data-testid="bot-general-mascot-preset-star-c"]');
-    expect(
-      document
-        .querySelector('[data-testid="bot-general-mascot-preset-star-c"]')
-        ?.getAttribute("aria-pressed"),
-    ).toBe("true");
-    expect(
-      document
-        .querySelector('[data-testid="bot-general-mascot-material-ceramic"]')
-        ?.getAttribute("aria-pressed"),
-    ).toBe("false");
-    await clickSelector('[data-testid="bot-general-save"]');
     await act(async () => {
       await drain();
     });
+    expect(
+      document
+        .querySelector('[data-testid="bot-general-mascot-preset-star-c"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("false");
+    expect(
+      document
+        .querySelector('[data-testid="bot-general-mascot-material-ceramic"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(document.querySelector('[data-testid="bot-general-mascot-shape-bear"]')).not.toBeNull();
+    expect(
+      document.querySelector('[data-testid="bot-general-mascot-glaze-obsidian"]'),
+    ).not.toBeNull();
+    await clickSelector('[data-testid="bot-general-mascot-preset-star-c"]');
+    await act(async () => {
+      await drain();
+    });
+    expect(
+      document
+        .querySelector('[data-testid="bot-general-mascot-preset-star-c"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(
+      document
+        .querySelector('[data-testid="bot-general-mascot-material-ceramic"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("false");
+    expect(document.querySelector('[data-testid="bot-general-mascot-shape-bear"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-general-mascot-glaze-obsidian"]')).toBeNull();
     expect(updates.at(-1)?.mascot).toBe(BOT_MASCOT_STAR_C_TOKEN);
   });
 
@@ -8915,10 +9060,14 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
       "bot-suggestion-start-suggestion-1",
     ]) {
       const tag = new RegExp(`<button[^>]*data-testid="${testId}"[^>]*>`).exec(html)?.[0] ?? "";
-      expect(tag).toContain("h-8 px-3 shrink-0 whitespace-nowrap");
-      expect(tag).toContain("min-w-16");
-      expect(tag).toContain("[&amp;_svg]:size-3.5");
-      expect(tag).not.toContain("min-h-11");
+      expect(tag).toContain('data-slot="button"');
+      expect(tag).toContain("h-7 gap-1.5");
+      expect(tag).toContain("sm:h-6");
+      expect(tag).toContain("sm:text-xs");
+      expect(tag).toContain("whitespace-nowrap");
+      expect(tag).toContain("min-h-11 sm:min-h-0");
+      expect(tag).toContain("sm:[&amp;_svg:not([class*=&#x27;size-&#x27;])]:size-3.5");
+      expect(tag).not.toContain("w-full");
     }
     expect(html).toContain("lucide-play size-3.5");
     const needsStart = html.indexOf('data-testid="bot-home-needs-you"');
@@ -9011,9 +9160,8 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     );
     const advanced = document.querySelector('[data-testid="bot-create-advanced"]');
     expect(advanced?.textContent).toContain("Focus projects (optional)");
-    expect(advanced?.textContent).toContain(
-      "Leave empty to work across all projects. Bound projects get priority context and set the default working folder.",
-    );
+    expect(advanced?.textContent).toContain("Leave empty for all projects.");
+    expect(advanced?.textContent).not.toContain("Bound projects get priority context");
     expect(advanced?.textContent).not.toContain("Time zone");
     expect(advanced?.querySelector("#bot-create-timezone")).toBeNull();
     expect(document.querySelector("#bot-create-timezone")).toBeNull();
@@ -9102,11 +9250,20 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
       await drain();
     });
     await clickSelector('[data-testid="bot-general-mascot-material-plush"]');
+    await act(async () => {
+      await drain();
+    });
     await clickSelector('[data-testid="bot-general-mascot-shape-bear"]');
+    await act(async () => {
+      await drain();
+    });
     const initialPreview = document.querySelector<HTMLElement>('[data-bot-mascot-glaze="celadon"]');
     expect(initialPreview?.style.getPropertyValue("--bm-mid")).toBe("#9fdcc3");
     expect(initialPreview?.style.getPropertyValue("--bm-eye-light")).toBe("#1b1e26");
     await clickSelector('[data-testid="bot-general-mascot-glaze-obsidian"]');
+    await act(async () => {
+      await drain();
+    });
     const obsidianSwatch = document.querySelector<HTMLButtonElement>(
       '[data-testid="bot-general-mascot-glaze-obsidian"]',
     );
@@ -9123,10 +9280,6 @@ describe("Chaos mascot materials, brand mark and real-event wiring", () => {
     );
     expect(obsidianPreview?.style.getPropertyValue("--bm-mid")).toBe("#232732");
     expect(obsidianPreview?.style.getPropertyValue("--bm-eye-light")).toBe("#fbf9f5");
-    await clickSelector('[data-testid="bot-general-save"]');
-    await act(async () => {
-      await drain();
-    });
     expect(updates.at(-1)?.mascot).toBe("plush:bear:obsidian");
 
     const emojiController: BotsControllerState = {
@@ -10469,8 +10622,12 @@ describe("desktop Bot helium visual audit fixes", () => {
       "bot-suggestion-start-suggestion-1",
     ]) {
       const tag = tagFor(html, testId);
-      expect(tag).toContain("min-w-16");
-      expect(tag).toContain("[&amp;_svg]:size-3.5");
+      expect(tag).toContain('data-slot="button"');
+      expect(tag).toContain("h-7 gap-1.5");
+      expect(tag).toContain("sm:h-6");
+      expect(tag).toContain("min-h-11 sm:min-h-0");
+      expect(tag).toContain("sm:[&amp;_svg:not([class*=&#x27;size-&#x27;])]:size-3.5");
+      expect(tag).not.toContain("w-full");
     }
     expect(html).toContain("lucide-play size-3.5");
     const needsStart = html.indexOf('data-testid="bot-home-needs-you"');
@@ -10490,11 +10647,11 @@ describe("desktop Bot helium visual audit fixes", () => {
       itemTag!.indexOf("Review the three open dependency PRs"),
     );
     const stopTag = tagFor(html, `bot-home-worker-stop-${takenThread}`);
-    expect(stopTag).toContain("border-border/60");
-    expect(stopTag).toContain("bg-muted/40");
-    expect(stopTag).toContain("sm:border-transparent");
-    expect(stopTag).toContain("sm:bg-transparent");
-    expect(stopTag).toContain("sm:hover:bg-muted");
+    expect(stopTag).toContain('data-slot="button"');
+    expect(stopTag).toContain('aria-label="Stop Check payment callback timeouts"');
+    expect(stopTag).toContain("size-11 sm:size-7");
+    expect(stopTag).toContain("border-transparent");
+    expect(stopTag).toContain("text-muted-foreground");
   });
 
   it("UX-P1-3: moves worker status badges to the metadata line and omits Running when taken over", () => {
@@ -10625,20 +10782,31 @@ describe("desktop Bot helium visual audit fixes", () => {
     expect(html).toContain("dev");
     expect(html).toContain("break-all");
     expect(html).toContain(String(TARGET_ENVIRONMENT_ID));
-    expect(html).toContain('data-testid="bot-general-save"');
-    expect(html).toContain("Save changes");
+    expect(html).not.toContain('data-testid="bot-home-authority-expected"');
+    expect(html).toContain('data-testid="bot-machine-home"');
+    expect(html).toContain("Home: dev");
+    expect(html).toContain('data-testid="bot-machine-advanced"');
+    expect(html.match(/<code\b/g) ?? []).toHaveLength(1);
+    expect(html).not.toContain('data-testid="bot-general-save"');
+    expect(html).not.toContain('data-testid="bot-model-defaults-save"');
+    expect(html).not.toContain("Save changes");
     expect(html).not.toContain(">Save purpose<");
     expect(html).not.toContain(">Save details<");
+    expect(html).toContain('data-testid="bot-general-more"');
+    expect(html).toContain('role="status"');
 
     const undeliveredStart = html.indexOf('data-testid="bot-undelivered-outcome-1"');
     expect(undeliveredStart).toBeGreaterThan(-1);
     const undeliveredRow = html.slice(undeliveredStart, html.indexOf("</li>", undeliveredStart));
     expect(undeliveredRow).toContain("Automatic delivery gave up; a review is needed");
     expect(undeliveredRow).not.toContain(">Failed<");
-    expect(undeliveredRow.match(/data-slot="badge"/g) ?? []).toHaveLength(1);
+    expect(undeliveredRow.match(/data-slot="badge"/g) ?? []).toHaveLength(0);
+    expect(undeliveredRow).toContain("text-destructive");
+    expect(undeliveredRow).toContain("size-1.5");
+    expect(undeliveredRow).toContain("rounded-full");
   });
 
-  it("UX-P1-10/11: dims Memory Upkeep controls while off and keeps Delete visibly destructive", () => {
+  it("UX-P1-10/11: hides Memory Upkeep controls while off, keeps undo available, and keeps Delete visibly destructive", async () => {
     const controller: BotsControllerState = {
       ...createInitialBotsControllerState(),
       environmentId: ENVIRONMENT_ID,
@@ -10653,16 +10821,22 @@ describe("desktop Bot helium visual audit fixes", () => {
     const html = renderToStaticMarkup(
       createElement(AutomationsPanel, { controller, botId: BOT_ID }),
     );
-    const wrapTag =
-      /<div[^>]*data-testid="bot-proactive-tidy-schedule-wrap"[^>]*>/.exec(html)?.[0] ?? "";
-    expect(wrapTag).toContain("opacity-50");
-    expect(wrapTag).toContain("pointer-events-none");
-    const presetTag = tagFor(html, "bot-proactive-tidy-schedule-preset-daily");
-    expect(presetTag).toMatch(/\sdisabled(?:=|\s|>)/);
-    const tidyNowTag = tagFor(html, "bot-proactive-tidy-now");
-    expect(tidyNowTag).not.toMatch(/\sdisabled(?:=|\s|>)/);
-    const deleteTag = tagFor(html, "bot-automation-delete-auto-1");
-    expect(deleteTag).toContain("text-destructive");
+    expect(html).not.toContain('data-testid="bot-proactive-tidy-schedule-wrap"');
+    expect(html).not.toContain('data-testid="bot-proactive-tidy-schedule-preset-daily"');
+    expect(html).not.toContain('data-testid="bot-proactive-tidy-now"');
+    expect(html).toContain('data-testid="bot-proactive-tidy-toggle"');
+    expect(html).toContain("memory tidy");
+    expect(html).toContain('data-testid="bot-automation-more-auto-1"');
+    expect(html).not.toContain('data-testid="bot-automation-delete-auto-1"');
+
+    const undoWhileOffHtml = renderToStaticMarkup(
+      createElement(AutomationsPanel, {
+        controller: { ...controller, lastTidyRevisionId: 7 },
+        botId: BOT_ID,
+      }),
+    );
+    expect(undoWhileOffHtml).toContain('data-testid="bot-proactive-undo-tidy"');
+    expect(undoWhileOffHtml).not.toContain('data-testid="bot-proactive-tidy-now"');
 
     const enabledHtml = renderToStaticMarkup(
       createElement(AutomationsPanel, {
@@ -10676,15 +10850,58 @@ describe("desktop Bot helium visual audit fixes", () => {
         botId: BOT_ID,
       }),
     );
-    const enabledWrapTag =
-      /<div[^>]*data-testid="bot-proactive-tidy-schedule-wrap"[^>]*>/.exec(enabledHtml)?.[0] ?? "";
-    expect(enabledWrapTag).not.toContain("opacity-50");
+    expect(enabledHtml).toContain('data-testid="bot-proactive-tidy-schedule-wrap"');
+    expect(enabledHtml).toContain('data-testid="bot-proactive-tidy-now"');
     expect(tagFor(enabledHtml, "bot-proactive-tidy-schedule-preset-daily")).not.toMatch(
       /\sdisabled(?:=|\s|>)/,
     );
+
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        automationsList: async () => ({
+          ok: true,
+          value: { automations: [automationFixture()] },
+        }),
+        automationsListRuns: async () => ({ ok: true, value: { runs: [] } }),
+        proactiveGet: async () => ({ ok: true, value: proactiveSettingsFixture() }),
+      }),
+    );
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    try {
+      await act(async () => {
+        root.render(createElement(AutomationsPanel, { controller, botId: BOT_ID }));
+        await drain();
+      });
+      const more = container.querySelector<HTMLButtonElement>(
+        '[data-testid="bot-automation-more-auto-1"]',
+      );
+      expect(more).not.toBeNull();
+      await act(async () => {
+        more?.click();
+        await drain();
+      });
+      const deleteItem = document.querySelector<HTMLElement>(
+        '[data-testid="bot-automation-delete-auto-1"]',
+      );
+      expect(deleteItem).not.toBeNull();
+      expect(deleteItem?.getAttribute("data-variant")).toBe("destructive");
+      expect(deleteItem?.className).toContain("text-destructive-foreground");
+      expect(document.querySelector('[data-testid="bot-automation-run-auto-1"]')).not.toBeNull();
+      expect(document.querySelector('[data-testid="bot-automation-toggle-auto-1"]')).not.toBeNull();
+      expect(document.querySelector('[data-testid="bot-automation-edit-auto-1"]')).not.toBeNull();
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+      globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+    }
   });
 
-  it("UX-P2-2: frames Ceramic/Plush as a segmented track, hides the picker hint while open, and pads the dialog body", async () => {
+  it("UX-P2-2: renders Ceramic/Plush/Star-C as flat segmented choices, hides the picker hint while open, and pads the dialog body", async () => {
     const container = document.createElement("div");
     document.body.append(container);
     const root = createRoot(container);
@@ -10718,8 +10935,27 @@ describe("desktop Bot helium visual audit fixes", () => {
         toggle?.click();
       });
       expect(document.querySelector('[data-testid="bot-create-mascot-picker"]')).not.toBeNull();
-      const materialGroup = document.querySelector('[role="group"][aria-label="Mascot material"]');
-      expect(materialGroup?.className).toContain("inline-flex rounded-lg bg-muted/70 p-0.5");
+      expect(document.querySelector('[data-slot="toggle-group"]')).toBeNull();
+      expect(document.querySelectorAll('[data-slot="toggle"]').length).toBe(0);
+      const materialGroup = document.querySelector('[role="group"][aria-label="Official mascot"]');
+      expect(materialGroup).not.toBeNull();
+      expect(materialGroup?.getAttribute("data-slot")).toBeNull();
+      expect(materialGroup?.classList.contains("inline-flex")).toBe(true);
+      expect(materialGroup?.className).not.toContain("rounded-lg");
+      expect(materialGroup?.className).not.toContain("bg-input/40");
+      const materialButtons = [
+        ...(materialGroup?.querySelectorAll<HTMLButtonElement>("button[aria-pressed]") ?? []),
+      ];
+      expect(materialButtons.map((button) => button.dataset.testid)).toEqual([
+        "bot-mascot-preset-star-c",
+        "bot-create-mascot-material-ceramic",
+        "bot-create-mascot-material-plush",
+      ]);
+      expect(
+        materialButtons
+          .filter((button) => button.getAttribute("aria-pressed") === "true")
+          .map((button) => button.dataset.testid),
+      ).toEqual(["bot-create-mascot-material-ceramic"]);
       expect(document.body.textContent).not.toContain(
         "Click the mascot to pick its material, shape and glaze.",
       );
@@ -11368,6 +11604,13 @@ describe("desktop Bot batch 2 UX flows", () => {
     });
   };
 
+  const blurElement = async (element: HTMLElement): Promise<void> => {
+    await act(async () => {
+      element.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+      await drain();
+    });
+  };
+
   const clickDialogButton = async (label: "Cancel" | "Confirm"): Promise<void> => {
     const dialog = document.querySelector('[data-slot="alert-dialog-popup"]');
     expect(dialog).not.toBeNull();
@@ -11475,7 +11718,11 @@ describe("desktop Bot batch 2 UX flows", () => {
     expect(preview).toContain("release-notes");
     expect(preview).toContain("Draft release notes");
     expect(preview).toContain("Every Monday at 9:00 AM");
-    expect(preview).toContain("github");
+    const integrations =
+      document.querySelector('[data-testid="bot-template-integrations"]')?.textContent ?? "";
+    expect(integrations).toContain("GitHub");
+    expect(integrations).toContain("Telegram");
+    expect(integrations).not.toContain("github");
     expect(preview).toContain("Connect GitHub before the first run.");
 
     const search = document.querySelector<HTMLInputElement>(
@@ -11485,7 +11732,7 @@ describe("desktop Bot batch 2 UX flows", () => {
     expect(document.querySelector('[data-testid="bot-create-template-tpl-release"]')).toBeNull();
     expect(document.querySelector('[data-testid="bot-create-template-tpl-old"]')).not.toBeNull();
     await setInputElement(search, "missing");
-    expect(document.body.textContent).toContain("No templates match your search.");
+    expect(document.body.textContent).toContain("No matching templates.");
     await setInputElement(search, "");
     await click('[data-testid="bot-create-template-tpl-old"]');
     const oldPreview =
@@ -11587,22 +11834,23 @@ describe("desktop Bot batch 2 UX flows", () => {
       document.querySelector<HTMLInputElement>("#bot-general-name")!,
       "Renamed",
     );
+    await blurElement(document.querySelector<HTMLInputElement>("#bot-general-name")!);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({ botId: BOT_ID, name: "Renamed" });
+    expect(
+      document
+        .querySelector('label[for="bot-general-name"]')
+        ?.parentElement?.querySelector('[role="status"]')?.textContent,
+    ).toContain("Saved");
+
     await setInputElement(
       document.querySelector<HTMLTextAreaElement>("#bot-general-purpose")!,
       "New purpose",
     );
-    await click('[data-testid="bot-general-save"]');
-    await act(async () => {
-      await drain();
-    });
-    expect(updates).toHaveLength(1);
-    expect(updates[0]).toMatchObject({ botId: BOT_ID, name: "Renamed" });
+    await blurElement(document.querySelector<HTMLTextAreaElement>("#bot-general-purpose")!);
     expect(writes).toHaveLength(1);
     expect(writes[0]).toMatchObject({ path: "SOUL.md", baseVersion: 1 });
     expect(String(writes[0]?.content)).toContain("New purpose");
-    expect(
-      document.querySelector('[data-testid="bot-general-partial-save"]')?.textContent,
-    ).toContain("Profile saved");
     expect(
       document.querySelector('[data-testid="bot-general-purpose-conflict"]')?.textContent,
     ).toContain("SOUL.md changed elsewhere");
@@ -11610,17 +11858,25 @@ describe("desktop Bot batch 2 UX flows", () => {
       "New purpose",
     );
 
-    await click('[data-testid="bot-general-save"]');
+    const retry = [...document.querySelectorAll<HTMLButtonElement>("button")].find(
+      (button) => button.textContent?.trim() === "Try again",
+    );
+    expect(retry).not.toBeUndefined();
     await act(async () => {
+      retry?.click();
       await drain();
     });
     expect(updates).toHaveLength(1);
     expect(writes).toHaveLength(2);
     expect(document.querySelector('[data-testid="bot-general-purpose-conflict"]')).toBeNull();
-    expect(document.querySelector('[data-testid="bot-general-partial-save"]')).toBeNull();
-    expect(document.querySelector('[data-testid="bot-general-saved"]')?.textContent).toContain(
-      "Changes saved",
+    expect(document.querySelector<HTMLTextAreaElement>("#bot-general-purpose")?.value).toBe(
+      "New purpose",
     );
+    expect(
+      document
+        .querySelector('label[for="bot-general-purpose"]')
+        ?.parentElement?.querySelector('[role="status"]')?.textContent,
+    ).toContain("Saved");
   });
 
   it("reloads the latest SOUL.md on conflict without overwriting the name draft", async () => {
@@ -11681,14 +11937,12 @@ describe("desktop Bot batch 2 UX flows", () => {
       document.querySelector<HTMLInputElement>("#bot-general-name")!,
       "Draft name",
     );
+    await blurElement(document.querySelector<HTMLInputElement>("#bot-general-name")!);
     await setInputElement(
       document.querySelector<HTMLTextAreaElement>("#bot-general-purpose")!,
       "My purpose",
     );
-    await click('[data-testid="bot-general-save"]');
-    await act(async () => {
-      await drain();
-    });
+    await blurElement(document.querySelector<HTMLTextAreaElement>("#bot-general-purpose")!);
     expect(document.querySelector('[data-testid="bot-general-purpose-conflict"]')).not.toBeNull();
     await click('[data-testid="bot-general-purpose-reload"]');
     await act(async () => {
@@ -11702,7 +11956,7 @@ describe("desktop Bot batch 2 UX flows", () => {
     expect(document.querySelector('[data-testid="bot-general-purpose-conflict"]')).toBeNull();
   });
 
-  it("drills into Settings and connectors in the right dock and guards unsaved profile edits", async () => {
+  it("opens settings and connectors in the centered modal and guards unsaved profile edits", async () => {
     setBotRpcInvokerFactoryForTest(() =>
       mockInvoker({
         groupsList: async () => ({ ok: true, value: { groups: [] } }),
@@ -11734,9 +11988,11 @@ describe("desktop Bot batch 2 UX flows", () => {
           machines: [],
           onOpenThread: noop,
         }),
+        createElement(SidebarProvider, null, createElement(BotSettingsModal)),
         createElement(ConfirmDialogHost),
       ),
     );
+    const modal = () => document.querySelector<HTMLElement>('[data-testid="bot-settings-modal"]');
     expect(panelRoot.querySelector('[data-testid="bot-home-settings"]')).not.toBeNull();
     expect(panelRoot.querySelector('[data-testid="bot-home-connectors"]')).not.toBeNull();
     expect(panelRoot.querySelector('[data-testid="bot-home-back"]')).not.toBeNull();
@@ -11745,15 +12001,14 @@ describe("desktop Bot batch 2 UX flows", () => {
     await act(async () => {
       await drain();
     });
-    expect(panelRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
-    expect(panelRoot.querySelector('[data-testid="bot-dock-settings-directory"]')).not.toBeNull();
-    expect(panelRoot.querySelector('[data-testid="bot-settings-back"]')).not.toBeNull();
-    expect(panelRoot.querySelector('[role="tablist"]')).toBeNull();
-    expect(panelRoot.querySelector('[data-testid="bot-dock-settings-group-bot"]')).not.toBeNull();
-    expect(panelRoot.querySelector('[data-testid="bot-dock-settings-group-work"]')).not.toBeNull();
-    expect(
-      panelRoot.querySelector('[data-testid="bot-dock-settings-group-maintenance"]'),
-    ).not.toBeNull();
+    expect(modal()).not.toBeNull();
+    expect(panelRoot.querySelector('[data-testid="bot-settings-modal"]')).toBeNull();
+    expect(modal()?.querySelector('[data-testid="bot-settings-sidebar"]')).not.toBeNull();
+    expect(modal()?.querySelector('[data-testid="bot-settings-body-general"]')).not.toBeNull();
+    expect(modal()?.querySelector('[data-testid="bot-settings-body-directory"]')).toBeNull();
+    expect(modal()?.querySelector('[data-testid="bot-settings-back"]')).toBeNull();
+    expect(modal()?.querySelector('[role="tablist"]')).toBeNull();
+    expect(modal()?.querySelector('[data-testid="bot-settings-bot-identity"]')).not.toBeNull();
     for (const section of [
       "general",
       "organization",
@@ -11764,77 +12019,123 @@ describe("desktop Bot batch 2 UX flows", () => {
       "groups",
       "backup",
     ] as const) {
-      expect(
-        panelRoot.querySelector(`[data-testid="bot-dock-settings-row-${section}"]`),
-      ).not.toBeNull();
+      expect(modal()?.querySelector(`[data-testid="bot-settings-nav-${section}"]`)).not.toBeNull();
     }
-    expect(panelRoot.textContent).toContain("Profile, avatar and purpose");
-    expect(panelRoot.textContent).toContain("Manage connected apps");
-    await click('[data-testid="bot-dock-settings-row-connectors"]');
+    await click('[data-testid="bot-settings-nav-connectors"]');
     await act(async () => {
       await drain();
     });
-    expect(panelRoot.querySelector('[data-testid="bot-settings-body-connectors"]')).not.toBeNull();
-    expect(panelRoot.querySelector('[data-testid="bot-connector-apps"]')).not.toBeNull();
-    await click('[data-testid="bot-settings-back"]');
+    expect(modal()?.querySelector('[data-testid="bot-settings-body-connectors"]')).not.toBeNull();
+    expect(modal()?.querySelector('[data-testid="bot-connectors-add"]')).not.toBeNull();
+    await click('[data-testid="bot-settings-close"]');
     await act(async () => {
       await drain();
     });
-    expect(panelRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
-    await click('[data-testid="bot-settings-back"]');
-    await act(async () => {
-      await drain();
-    });
+    expect(modal()).toBeNull();
     expect(panelRoot.querySelector('[data-testid="bot-home-connectors"]')).not.toBeNull();
 
     await click('[data-testid="bot-home-connectors"]');
     await act(async () => {
       await drain();
     });
-    expect(panelRoot.querySelector('[data-testid="bot-settings-body-connectors"]')).not.toBeNull();
-    expect(panelRoot.querySelector('[data-testid="bot-connector-apps"]')).not.toBeNull();
-    await click('[data-testid="bot-settings-back"]');
+    expect(modal()?.querySelector('[data-testid="bot-settings-body-connectors"]')).not.toBeNull();
+    expect(modal()?.querySelector('[data-testid="bot-connectors-add"]')).not.toBeNull();
+    await click('[data-testid="bot-settings-close"]');
     await act(async () => {
       await drain();
     });
+    expect(modal()).toBeNull();
     expect(panelRoot.querySelector('[data-testid="bot-home-connectors"]')).not.toBeNull();
 
     await click('[data-testid="bot-home-settings"]');
     await act(async () => {
       await drain();
     });
-    await click('[data-testid="bot-dock-settings-row-general"]');
-    await act(async () => {
-      await drain();
-    });
+    expect(modal()?.querySelector('[data-testid="bot-settings-body-general"]')).not.toBeNull();
     await setInputElement(
       document.querySelector<HTMLInputElement>("#bot-general-name")!,
       "Unsaved",
     );
     expect(isBotProfileDraftDirty(String(BOT_ID))).toBe(true);
-    await click('[data-testid="bot-settings-back"]');
+    await click('[data-testid="bot-settings-close"]');
     await act(async () => {
       await drain();
     });
     await clickDialogButton("Cancel");
-    expect(panelRoot.querySelector('[data-testid="bot-settings-body-general"]')).not.toBeNull();
+    expect(modal()?.querySelector('[data-testid="bot-settings-body-general"]')).not.toBeNull();
     expect(document.querySelector<HTMLInputElement>("#bot-general-name")?.value).toBe("Unsaved");
     expect(isBotProfileDraftDirty(String(BOT_ID))).toBe(true);
-    await click('[data-testid="bot-settings-back"]');
+    await click('[data-testid="bot-settings-close"]');
     await act(async () => {
       await drain();
     });
     await clickDialogButton("Confirm");
-    expect(panelRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
+    expect(modal()).toBeNull();
     expect(isBotProfileDraftDirty(String(BOT_ID))).toBe(false);
-    await click('[data-testid="bot-dock-settings-row-connectors"]');
+    await click('[data-testid="bot-home-connectors"]');
     await act(async () => {
       await drain();
     });
-    expect(panelRoot.querySelector('[data-testid="bot-settings-body-connectors"]')).not.toBeNull();
+    expect(modal()?.querySelector('[data-testid="bot-settings-body-connectors"]')).not.toBeNull();
   });
 
-  it("guards unsaved memory drafts across settings and resets after explicit discard", async () => {
+  it("opens recovery review in the settings modal machine section", async () => {
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [] } }),
+        suggestionsList: async () => ({ ok: true, value: { suggestions: [] } }),
+        foldersList: async () => ({ ok: true, value: { folders: [] } }),
+        connectorsList: async () => ({ ok: true, value: { accounts: [] } }),
+        homeFileRead: async (botId, path) => ({
+          ok: true,
+          value: {
+            botId,
+            path,
+            revision: 1,
+            content: "# Soul\n\n## Goal\nOld purpose",
+            updatedAt: T0,
+          },
+        }),
+      }),
+    );
+    seedSelectedBot();
+    const controller: BotsControllerState = {
+      ...baseHomeController(),
+      coordinatorState: coordinatorStateFixture({
+        status: "recovering",
+        activeMachineId: "machine-a",
+        pendingSwitchId: "switch-1",
+      }),
+    };
+    useBotsStore.setState({ controller });
+    const panelRoot = await mount(
+      createElement(
+        Fragment,
+        null,
+        createElement(BotHomePanel, {
+          threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+          controller,
+          machines: [],
+          onOpenThread: noop,
+        }),
+        createElement(SidebarProvider, null, createElement(BotSettingsModal)),
+        createElement(ConfirmDialogHost),
+      ),
+    );
+    const review = panelRoot.querySelector<HTMLButtonElement>(
+      '[data-testid="bot-home-recovering-review"]',
+    );
+    expect(review).not.toBeNull();
+    await act(async () => {
+      review?.click();
+      await drain();
+    });
+    expect(useBotsStore.getState().ui.settingsDrawerOpen).toBe(true);
+    expect(useBotsStore.getState().ui.settingsDrawerTab).toBe("machine");
+    expect(document.querySelector('[data-testid="bot-settings-body-machine"]')).not.toBeNull();
+  });
+
+  it("guards unsaved memory drafts across sections and resets after explicit discard", async () => {
     setBotRpcInvokerFactoryForTest(() =>
       mockInvoker({
         groupsList: async () => ({ ok: true, value: { groups: [] } }),
@@ -11867,59 +12168,57 @@ describe("desktop Bot batch 2 UX flows", () => {
           machines: [],
           onOpenThread: noop,
         }),
+        createElement(SidebarProvider, null, createElement(BotSettingsModal)),
         createElement(ConfirmDialogHost),
       ),
     );
+    const modal = () => document.querySelector<HTMLElement>('[data-testid="bot-settings-modal"]');
     await click('[data-testid="bot-home-settings"]');
     await act(async () => {
       await drain();
     });
-    await click('[data-testid="bot-dock-settings-row-memory"]');
+    await click('[data-testid="bot-settings-nav-memory"]');
     await act(async () => {
       await drain();
     });
     const memoryTextarea = () =>
-      panelRoot.querySelector<HTMLTextAreaElement>('[data-testid="bot-memory-panel"] textarea');
-    expect(memoryTextarea()?.value).toBe("Server memory");
+      document.querySelector<HTMLTextAreaElement>('[data-testid="bot-memory-panel"] textarea');
+    await vi.waitFor(() => expect(memoryTextarea()?.value).toBe("Server memory"));
     await setInputElement(memoryTextarea()!, "Draft memory");
     expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(true);
 
-    await click('[data-testid="bot-settings-back"]');
+    await click('[data-testid="bot-settings-nav-general"]');
     await act(async () => {
       await drain();
     });
     await clickDialogButton("Cancel");
-    expect(panelRoot.querySelector('[data-testid="bot-settings-body-memory"]')).not.toBeNull();
+    expect(modal()?.querySelector('[data-testid="bot-settings-body-memory"]')).not.toBeNull();
     expect(memoryTextarea()?.value).toBe("Draft memory");
     expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(true);
 
-    await click('[data-testid="bot-settings-back"]');
+    await click('[data-testid="bot-settings-nav-general"]');
     await act(async () => {
       await drain();
     });
     await clickDialogButton("Confirm");
-    expect(panelRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
+    expect(modal()?.querySelector('[data-testid="bot-settings-body-general"]')).not.toBeNull();
     expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
 
-    await click('[data-testid="bot-dock-settings-row-memory"]');
+    await click('[data-testid="bot-settings-nav-memory"]');
     await act(async () => {
       await drain();
     });
-    expect(memoryTextarea()?.value).toBe("Server memory");
+    await vi.waitFor(() => expect(memoryTextarea()?.value).toBe("Server memory"));
     expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
-    await click('[data-testid="bot-settings-back"]');
+    await click('[data-testid="bot-settings-close"]');
     await act(async () => {
       await drain();
     });
-    expect(panelRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
-    await click('[data-testid="bot-settings-back"]');
-    await act(async () => {
-      await drain();
-    });
+    expect(modal()).toBeNull();
     expect(panelRoot.querySelector('[data-testid="bot-home-connectors"]')).not.toBeNull();
   });
 
-  it("guards staged automation edits on cancel, panel switches and back", async () => {
+  it("guards staged automation edits on cancel, section switches and close", async () => {
     setBotRpcInvokerFactoryForTest(() =>
       mockInvoker({
         groupsList: async () => ({ ok: true, value: { groups: [] } }),
@@ -11955,23 +12254,25 @@ describe("desktop Bot batch 2 UX flows", () => {
           machines: [],
           onOpenThread: noop,
         }),
+        createElement(SidebarProvider, null, createElement(BotSettingsModal)),
         createElement(ConfirmDialogHost),
       ),
     );
+    const modal = () => document.querySelector<HTMLElement>('[data-testid="bot-settings-modal"]');
     await click('[data-testid="bot-home-settings"]');
     await act(async () => {
       await drain();
     });
-    await click('[data-testid="bot-dock-settings-row-automations"]');
+    await click('[data-testid="bot-settings-nav-automations"]');
     await act(async () => {
       await drain();
     });
     await click('[data-testid="bot-automation-new"]');
     const automationTitle = () =>
-      panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-automation-title"]');
+      document.querySelector<HTMLInputElement>('[data-testid="bot-automation-title"]');
     const automationCancel = () =>
       [
-        ...(panelRoot.querySelectorAll<HTMLButtonElement>(
+        ...(document.querySelectorAll<HTMLButtonElement>(
           '[data-testid="bot-automation-editor"] button',
         ) ?? []),
       ].find((button) => button.textContent?.trim() === "Cancel");
@@ -11984,7 +12285,7 @@ describe("desktop Bot batch 2 UX flows", () => {
       await drain();
     });
     await clickDialogButton("Cancel");
-    expect(panelRoot.querySelector('[data-testid="bot-automation-editor"]')).not.toBeNull();
+    expect(modal()?.querySelector('[data-testid="bot-automation-editor"]')).not.toBeNull();
     expect(automationTitle()?.value).toBe("Draft automation");
     expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(true);
 
@@ -11993,39 +12294,49 @@ describe("desktop Bot batch 2 UX flows", () => {
       await drain();
     });
     await clickDialogButton("Confirm");
-    expect(panelRoot.querySelector('[data-testid="bot-automation-editor"]')).toBeNull();
+    expect(modal()?.querySelector('[data-testid="bot-automation-editor"]')).toBeNull();
     expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
 
     await click('[data-testid="bot-automation-new"]');
     expect(automationTitle()?.value).toBe("");
     await setInputElement(automationTitle()!, "Keep this draft");
-    await click('[data-testid="bot-settings-back"]');
+    await click('[data-testid="bot-settings-close"]');
     await act(async () => {
       await drain();
     });
     await clickDialogButton("Cancel");
-    expect(panelRoot.querySelector('[data-testid="bot-settings-body-automations"]')).not.toBeNull();
+    expect(modal()?.querySelector('[data-testid="bot-settings-body-automations"]')).not.toBeNull();
     expect(automationTitle()?.value).toBe("Keep this draft");
     expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(true);
 
-    await click('[data-testid="bot-settings-back"]');
+    await click('[data-testid="bot-settings-nav-general"]');
+    await act(async () => {
+      await drain();
+    });
+    await clickDialogButton("Cancel");
+    expect(modal()?.querySelector('[data-testid="bot-settings-body-automations"]')).not.toBeNull();
+    expect(automationTitle()?.value).toBe("Keep this draft");
+    expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(true);
+
+    await click('[data-testid="bot-settings-nav-general"]');
     await act(async () => {
       await drain();
     });
     await clickDialogButton("Confirm");
-    expect(panelRoot.querySelector('[data-testid="bot-settings-body-directory"]')).not.toBeNull();
+    expect(modal()?.querySelector('[data-testid="bot-settings-body-general"]')).not.toBeNull();
     expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
-    await click('[data-testid="bot-settings-back"]');
+    await click('[data-testid="bot-settings-close"]');
     await act(async () => {
       await drain();
     });
+    expect(modal()).toBeNull();
     expect(panelRoot.querySelector('[data-testid="bot-home-connectors"]')).not.toBeNull();
 
     await click('[data-testid="bot-home-settings"]');
     await act(async () => {
       await drain();
     });
-    await click('[data-testid="bot-dock-settings-row-automations"]');
+    await click('[data-testid="bot-settings-nav-automations"]');
     await act(async () => {
       await drain();
     });
@@ -12070,6 +12381,7 @@ describe("desktop Bot batch 2 UX flows", () => {
     await act(async () => {
       await drain();
     });
+    await click('[data-testid="bot-connectors-add"]');
     await click('[data-testid="bot-connector-add-telegram"]');
     await click('[data-testid="bot-telegram-continue"]');
     const token = () =>
@@ -12091,6 +12403,7 @@ describe("desktop Bot batch 2 UX flows", () => {
     expect(panelRoot.textContent).not.toContain("secret-token-1");
     expect(isBotProfileDraftDirty(String(BOT_ID), String(ENVIRONMENT_ID))).toBe(false);
 
+    await click('[data-testid="bot-connectors-add"]');
     await click('[data-testid="bot-connector-add-lark"]');
     expect(panelRoot.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
     await click('[data-testid="bot-lark-qr-manual"]');
@@ -12246,6 +12559,18 @@ describe("desktop Bot batch 2 UX flows", () => {
       return createElement(BotBackupImportPanel, { controller, botId: BOT_ID });
     };
     await mount(createElement(LiveBackup));
+    const restoreDisclosure = document.querySelector<HTMLDetailsElement>(
+      '[data-testid="bot-backup-restore-disclosure"]',
+    );
+    expect(restoreDisclosure?.tagName).toBe("DETAILS");
+    expect(restoreDisclosure?.open).toBe(false);
+    expect(restoreDisclosure?.textContent).toContain("Restore from backup");
+    const importDisclosure = document.querySelector<HTMLDetailsElement>(
+      '[data-testid="bot-backup-import-disclosure"]',
+    );
+    expect(importDisclosure?.tagName).toBe("DETAILS");
+    expect(importDisclosure?.open).toBe(false);
+    expect(importDisclosure?.textContent).toContain("Selective import");
     const dirInput = document.querySelector<HTMLInputElement>('[data-testid="bot-backup-dir"]')!;
     await setInputElement(dirInput, "/tmp/backup-a");
     await click('[data-testid="bot-backup-verify"]');
@@ -12352,6 +12677,10 @@ describe("desktop Bot batch 2 UX flows", () => {
     ).not.toBeNull();
     expect(document.body.textContent).toContain("Monthly");
     expect(document.body.textContent).toContain("Cron");
+    await click('[data-testid="bot-automation-more-auto-1"]');
+    await act(async () => {
+      await drain();
+    });
     await click('[data-testid="bot-automation-edit-auto-1"]');
     expect(
       document.querySelector<HTMLInputElement>('[data-testid="bot-automation-title"]')?.value,
@@ -12361,6 +12690,13 @@ describe("desktop Bot batch 2 UX flows", () => {
       await drain();
     });
 
+    expect(document.querySelector('[data-testid="bot-pr-watch-add-form"]')).toBeNull();
+    await click('[data-testid="bot-pr-watch-add-toggle"]');
+    expect(document.querySelector('[data-testid="bot-pr-watch-add-form"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-pr-watch-add-cancel"]')).not.toBeNull();
+    await click('[data-testid="bot-pr-watch-add-cancel"]');
+    expect(document.querySelector('[data-testid="bot-pr-watch-add-form"]')).toBeNull();
+    await click('[data-testid="bot-pr-watch-add-toggle"]');
     await setInputElement(
       document.querySelector<HTMLInputElement>('[data-testid="bot-pr-watch-repo"]')!,
       "owner/repo",
@@ -12425,23 +12761,45 @@ describe("desktop Bot batch 2 UX flows", () => {
     await act(async () => {
       await drain();
     });
-    expect(document.querySelector('[data-testid="bot-connector-apps"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connectors-panel"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-acct-1"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connectors-add"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-apps"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-pr-watches"]')).toBeNull();
+
+    await click('[data-testid="bot-connectors-add"]');
+    const catalog = document.querySelector('[data-testid="bot-app-catalog"]');
+    expect(catalog).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-catalog-channels"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="bot-connector-app-telegram"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="bot-connector-app-lark"]')).not.toBeNull();
-    expect(document.querySelector('[data-testid="bot-app-github"]')).not.toBeNull();
-    expect(document.querySelector('[data-testid="bot-app-vercel"]')).not.toBeNull();
-    expect(document.querySelector('[data-testid="bot-app-custom-url"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="bot-connector-app-slack"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="bot-connector-app-discord"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-mcp-catalog"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-custom-url"]')).not.toBeNull();
+    for (const platform of ["telegram", "lark", "slack", "discord"]) {
+      expect(
+        document.querySelector(`[data-testid="bot-connector-add-${platform}"]`),
+      ).not.toBeNull();
+    }
+    const channelsHtml =
+      document.querySelector('[data-testid="bot-app-catalog-channels"]')?.innerHTML ?? "";
+    expect(channelsHtml.indexOf("bot-connector-app-telegram")).toBeGreaterThan(-1);
+    expect(channelsHtml.indexOf("bot-connector-app-telegram")).toBeLessThan(
+      channelsHtml.indexOf("bot-connector-app-lark"),
+    );
+    expect(channelsHtml.indexOf("bot-connector-app-lark")).toBeLessThan(
+      channelsHtml.indexOf("bot-connector-app-slack"),
+    );
+    expect(channelsHtml.indexOf("bot-connector-app-slack")).toBeLessThan(
+      channelsHtml.indexOf("bot-connector-app-discord"),
+    );
     expect(
       document.querySelector('[data-testid="bot-connector-app-slack"]')?.textContent,
     ).toContain("Slack Socket Mode");
     expect(
       document.querySelector('[data-testid="bot-connector-app-discord"]')?.textContent,
     ).toContain("Discord Gateway");
-    expect(document.querySelector('[data-testid="bot-app-slack"]')?.textContent).toContain(
-      "Search channels and send messages",
-    );
     expect(document.querySelector('[data-testid="bot-pr-watches"]')).toBeNull();
 
     await click('[data-testid="bot-connector-add-lark"]');
@@ -12450,6 +12808,9 @@ describe("desktop Bot batch 2 UX flows", () => {
         .querySelector('[data-testid="bot-connector-add-flow"]')
         ?.getAttribute("data-platform"),
     ).toBe("lark");
+    const connectorBackButtons = document.querySelectorAll('[data-testid="bot-connector-back"]');
+    expect(connectorBackButtons).toHaveLength(1);
+    expect(connectorBackButtons[0]?.textContent?.trim()).toBe("Connectors");
     expect(document.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
     await click('[data-testid="bot-lark-qr-manual"]');
     expect(document.querySelector('[data-testid="bot-connector-lark-app-id"]')).not.toBeNull();
@@ -12473,8 +12834,10 @@ describe("desktop Bot batch 2 UX flows", () => {
     ).toBe("lark-1");
     await click('[data-testid="bot-connector-back"]');
     await clickDialogButton("Confirm");
-    expect(document.querySelector('[data-testid="bot-connector-apps"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-add-flow"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-connectors-add"]')).not.toBeNull();
 
+    await click('[data-testid="bot-connectors-add"]');
     await click('[data-testid="bot-connector-add-telegram"]');
     expect(document.querySelector('[data-testid="bot-telegram-walkthrough"]')).not.toBeNull();
     expect(document.body.textContent).toContain("@BotFather");
@@ -12537,15 +12900,14 @@ describe("desktop Bot batch 2 UX flows", () => {
     expect(document.body.textContent).not.toContain("write-only-secret-token");
     await click('[data-testid="bot-telegram-done"]');
     expect(document.querySelector('[data-testid="bot-connector-add-flow"]')).toBeNull();
-    expect(document.querySelector('[data-testid="bot-connector-apps"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connectors-panel"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-connectors-add"]')).not.toBeNull();
   });
 
-  it("unifies local connectors, remote MCP templates and Custom URL in one searchable catalog", async () => {
-    const added: Array<{
-      readonly id: string;
-      readonly variables: Readonly<Record<string, string>>;
-    }> = [];
+  it("keeps chat connectors searchable while MCP apps and Custom URL open from the catalog", async () => {
+    const openedConnectors: string[] = [];
     let customOpened = 0;
+    let mcpCatalogOpened = 0;
     await mount(
       createElement(BotAppCatalogView, {
         accounts: [
@@ -12560,44 +12922,36 @@ describe("desktop Bot batch 2 UX flows", () => {
         busy: null,
         scope: { kind: "environment", label: "Studio Mac" },
         mcpAvailable: true,
-        onOpenConnector: noop,
-        onDisconnect: noop,
-        onAddCatalog: (entry, variables) => added.push({ id: entry.id, variables }),
+        onOpenConnector: (platform) => openedConnectors.push(platform),
         onAddCustomUrl: () => {
           customOpened += 1;
+        },
+        onOpenMcpCatalog: () => {
+          mcpCatalogOpened += 1;
         },
       }),
     );
     const catalog = document.querySelector('[data-testid="bot-app-catalog"]');
     expect(catalog).not.toBeNull();
-    expect(catalog?.textContent).toContain("every agent in Studio Mac gets this server");
-    expect(catalog?.textContent).toContain("shared by server name and address");
-    expect(catalog?.innerHTML).toContain("grid-cols-2");
+    expect(catalog?.textContent).not.toContain("every agent in Studio Mac gets this server");
+    expect(catalog?.querySelector('[data-testid="bot-app-catalog-channels"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="bot-connector-app-telegram"]')).not.toBeNull();
-    expect(document.querySelector('[data-testid="bot-connector-app-lark"]')?.textContent).toContain(
-      "Disconnected",
-    );
-    expect(document.querySelectorAll('[data-testid^="bot-app-"]').length).toBeGreaterThanOrEqual(
-      29,
-    );
+    expect(
+      document.querySelector('[data-testid="bot-connector-app-telegram"]')?.textContent,
+    ).toContain("1 connected");
+    expect(document.querySelector('[data-testid="bot-connector-app-lark"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="bot-connector-app-slack"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="bot-connector-app-discord"]')).not.toBeNull();
-    expect(document.querySelector('[data-testid="bot-app-slack"]')?.textContent).toContain(
-      "Search channels and send messages",
-    );
-    expect(catalog?.textContent).not.toContain("QR");
+    expect(document.querySelector('[data-testid="bot-app-mcp-catalog"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-custom-url"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-sentry"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-pr-watches"]')).toBeNull();
 
     const search = () =>
       document.querySelector<HTMLInputElement>('input[aria-label="Search apps"]');
-    await setInputElement(search()!, "sentry");
-    expect(document.querySelector('[data-testid="bot-app-sentry"]')).not.toBeNull();
-    expect(document.querySelector('[data-testid="bot-app-datadog"]')).toBeNull();
+    await setInputElement(search()!, "slack");
+    expect(document.querySelector('[data-testid="bot-connector-app-slack"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="bot-connector-app-telegram"]')).toBeNull();
-    expect(document.querySelector('[data-testid="bot-app-custom-url"]')).toBeNull();
-    await setInputElement(search()!, "custom url");
-    expect(document.querySelector('[data-testid="bot-app-custom-url"]')).not.toBeNull();
-    expect(document.querySelector('[data-testid="bot-app-sentry"]')).toBeNull();
-    await setInputElement(search()!, "");
 
     const categoryButton = (label: string) =>
       [...(catalog?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
@@ -12606,51 +12960,49 @@ describe("desktop Bot batch 2 UX flows", () => {
     await act(async () => {
       categoryButton("Chat connectors")?.click();
     });
-    expect(document.querySelector('[data-testid="bot-connector-app-telegram"]')).not.toBeNull();
-    expect(document.querySelector('[data-testid="bot-app-sentry"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-connector-app-slack"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="bot-app-custom-url"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-mcp-catalog"]')).toBeNull();
+    await setInputElement(search()!, "missing");
+    expect(document.querySelector('[data-testid="bot-connector-app-slack"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-catalog-empty"]')?.textContent).toContain(
+      "No matches",
+    );
+    await setInputElement(search()!, "");
+    expect(document.querySelector('[data-testid="bot-connector-app-telegram"]')).not.toBeNull();
+
+    await act(async () => {
+      categoryButton("MCP apps")?.click();
+    });
+    expect(document.querySelector('[data-testid="bot-connector-app-telegram"]')).toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-mcp-catalog"]')?.textContent).toContain(
+      "Browse",
+    );
+    expect(document.querySelector('[data-testid="bot-app-custom-url"]')?.textContent).toContain(
+      "Set up",
+    );
+
     await act(async () => {
       categoryButton("All")?.click();
     });
-
-    const datadog = document.querySelector<HTMLElement>('[data-testid="bot-app-datadog"]')!;
-    const datadogSetup = [...datadog.querySelectorAll("button")].find(
-      (button) => button.textContent?.trim() === "Set up",
-    );
     await act(async () => {
-      datadogSetup?.click();
+      document.querySelector<HTMLButtonElement>('[data-testid="bot-app-mcp-catalog"]')?.click();
     });
-    expect(datadog.textContent).toContain("Datadog site");
-    expect(datadog.textContent).toContain("https://mcp.datadoghq.com/v1/mcp");
-    const datadogContinue = [...datadog.querySelectorAll("button")].find(
-      (button) => button.textContent?.trim() === "Continue",
-    );
+    expect(mcpCatalogOpened).toBe(1);
     await act(async () => {
-      datadogContinue?.click();
-    });
-    expect(added.at(-1)).toEqual({ id: "datadog", variables: { site: "datadoghq.com" } });
-    expect(datadog.querySelector('input[type="password"]')).toBeNull();
-
-    const github = document.querySelector<HTMLElement>('[data-testid="bot-app-github"]')!;
-    expect(github.textContent).toContain("Access token");
-    expect(github.textContent).toContain("stays write-only");
-    const githubAdd = [...github.querySelectorAll("button")].find(
-      (button) => button.textContent?.trim() === "Add",
-    );
-    await act(async () => {
-      githubAdd?.click();
-    });
-    expect(added.at(-1)).toEqual({ id: "github", variables: {} });
-
-    await setInputElement(search()!, "custom url");
-    const customCard = document.querySelector<HTMLElement>('[data-testid="bot-app-custom-url"]')!;
-    const customSetUp = [...customCard.querySelectorAll("button")].find(
-      (button) => button.textContent?.trim() === "Set up",
-    );
-    await act(async () => {
-      customSetUp?.click();
+      document.querySelector<HTMLButtonElement>('[data-testid="bot-app-custom-url"]')?.click();
     });
     expect(customOpened).toBe(1);
+    await act(async () => {
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="bot-connector-add-telegram"]')
+        ?.click();
+    });
+    expect(openedConnectors).toEqual(["telegram"]);
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-testid="bot-connector-add-lark"]')?.click();
+    });
+    expect(openedConnectors).toEqual(["telegram", "lark"]);
   });
 
   it("passes the Bot's environment scope to the native MCP server dialog", async () => {
@@ -12694,32 +13046,48 @@ describe("desktop Bot batch 2 UX flows", () => {
     await act(async () => {
       await drain();
     });
-    expect(document.body.textContent).toContain(
+    expect(document.querySelector('[data-testid="bot-connectors-add"]')).not.toBeNull();
+    expect(document.body.textContent).not.toContain(
       "Environment scope: every agent in Studio Mac gets this server.",
     );
-    expect(document.body.textContent).toContain("shared by server name and address");
-    expect(document.querySelector('[data-testid="bot-app-vercel"]')).not.toBeNull();
+
+    await click('[data-testid="bot-connectors-add"]');
+    const botCatalog = document.querySelector('[data-testid="bot-app-catalog"]');
+    expect(botCatalog).not.toBeNull();
+    const botDialog = botCatalog?.closest<HTMLElement>('[data-slot="dialog-popup"]');
+    expect(botDialog).not.toBeNull();
+    const description = botDialog?.querySelector<HTMLElement>('[data-slot="dialog-description"]');
+    expect(description?.textContent).toContain("Environment only");
+    expect(description?.textContent).toContain("Shared sign-in");
+    expect(description?.textContent).not.toContain("Environment scope:");
+    expect(description?.textContent).not.toContain("Sign-ins are shared");
+    expect(botDialog?.querySelector('button[aria-label="Shared sign-in"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="bot-connector-app-slack"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="bot-connector-app-discord"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-mcp-catalog"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="bot-app-custom-url"]')).not.toBeNull();
     expect(document.body.textContent).not.toContain("Scan QR");
     expect(document.querySelector('[data-testid="bot-pr-watches"]')).toBeNull();
 
-    const linear = document.querySelector<HTMLElement>('[data-testid="bot-app-linear"]')!;
-    const linearAdd = [...linear.querySelectorAll("button")].find(
-      (button) => button.textContent?.trim() === "Add",
-    );
+    await click('[data-testid="bot-app-mcp-catalog"]');
     await act(async () => {
-      linearAdd?.click();
       await drain();
     });
-    const dialog = document.querySelector('[data-slot="dialog-popup"]');
-    expect(dialog).not.toBeNull();
+    const dialog = [...document.querySelectorAll<HTMLElement>('[data-slot="dialog-popup"]')].find(
+      (candidate) => candidate.textContent?.includes("Add an MCP server"),
+    );
+    expect(dialog).not.toBeUndefined();
     expect(dialog?.textContent).toContain("Add an MCP server");
-    expect(dialog?.textContent).toContain("Every agent in this environment gets it.");
+    expect(dialog?.textContent).toContain(
+      "Environment scope: every agent in Studio Mac gets this server.",
+    );
     expect(dialog?.textContent).toContain("shared by server name and address");
-    const dialogInputs = [...(dialog?.querySelectorAll<HTMLInputElement>("input") ?? [])];
-    expect(dialogInputs.some((input) => input.value === "linear")).toBe(true);
-    expect(dialogInputs.some((input) => input.value === "https://mcp.linear.app/mcp")).toBe(true);
+    expect(dialog?.textContent).toContain("Search channels and send messages");
+    expect(dialog?.textContent).toContain("Linear");
+    expect(dialog?.textContent).toContain("Vercel");
+    expect(
+      dialog?.querySelector<HTMLInputElement>('input[aria-label="Search MCP servers"]'),
+    ).not.toBeNull();
   });
 
   it("creates a Bot once when first-chat preparation fails and retries only the chat", async () => {
@@ -12965,6 +13333,7 @@ describe("desktop Bot batch 2 UX flows", () => {
       await drain();
     });
 
+    await click('[data-testid="bot-connectors-add"]');
     await click('[data-testid="bot-connector-add-lark"]');
     expect(document.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
     await click('[data-testid="bot-lark-qr-start"]');
@@ -13008,6 +13377,7 @@ describe("desktop Bot batch 2 UX flows", () => {
     expect(document.querySelector('[data-testid="bot-connector-add-flow"]')).toBeNull();
 
     // Legacy webhook retains verification token + signing secret and the webhook URL.
+    await click('[data-testid="bot-connectors-add"]');
     await click('[data-testid="bot-connector-add-lark"]');
     await click('[data-testid="bot-lark-qr-manual"]');
     await click('[data-testid="bot-lark-mode-webhook"]');
@@ -13097,6 +13467,7 @@ describe("desktop Bot batch 2 UX flows", () => {
     await act(async () => {
       await drain();
     });
+    await click('[data-testid="bot-connectors-add"]');
     await click('[data-testid="bot-connector-add-lark"]');
     await click('[data-testid="bot-lark-qr-start"]');
     await act(async () => {
@@ -13122,7 +13493,7 @@ describe("desktop Bot batch 2 UX flows", () => {
           groupMsgStatus: "pending_admin",
         },
       }),
-    ).toMatchObject({ kind: "pending_enable", label: "Needs enable", connected: false });
+    ).toMatchObject({ kind: "pending_enable", label: "Admin must enable", connected: false });
     expect(
       botConnectorAccountPresentation({
         ...larkBase,
@@ -13135,7 +13506,7 @@ describe("desktop Bot batch 2 UX flows", () => {
           groupMsgStatus: "pending_admin",
         },
       }),
-    ).toMatchObject({ kind: "pending_admin", label: "Needs admin approval", connected: false });
+    ).toMatchObject({ kind: "pending_admin", label: "Needs approval", connected: false });
     const failedLark = botConnectorAccountPresentation({
       ...larkBase,
       lark: {
@@ -13247,43 +13618,45 @@ describe("desktop Bot batch 2 UX flows", () => {
       }),
     ).toMatchObject({ kind: "connected", connected: true });
     const html = renderToStaticMarkup(
-      createElement(BotAppCatalogView, {
-        accounts: [
-          {
-            ...larkBase,
-            accountId: "lark-pending",
-            lark: {
-              region: "feishu",
-              connectionMode: "long_connection",
-              wsState: "connected",
-              appEnabled: false,
-              groupMsgStatus: "pending_admin",
+      createElement(ConnectorsPanel, {
+        controller: {
+          ...createInitialBotsControllerState(),
+          environmentId: ENVIRONMENT_ID,
+          selectedBotId: BOT_ID,
+          selectedBot: botRecord(),
+          connectors: [
+            {
+              ...larkBase,
+              accountId: "lark-pending",
+              lark: {
+                region: "feishu",
+                connectionMode: "long_connection",
+                wsState: "connected",
+                appEnabled: false,
+                groupMsgStatus: "pending_admin",
+              },
             },
-          },
-          {
-            ...connectorFixture({ platform: "slack", accountId: "slack-retry" }),
-            slack: {
-              state: "reconnecting",
-              reconnectAttempts: 2,
-              nextRetryDelayMs: 4_000,
-              lastError: "socket closed",
-              appTokenConfigured: true,
-              botTokenConfigured: true,
+            {
+              ...connectorFixture({ platform: "slack", accountId: "slack-retry" }),
+              slack: {
+                state: "reconnecting",
+                reconnectAttempts: 2,
+                nextRetryDelayMs: 4_000,
+                lastError: "socket closed",
+                appTokenConfigured: true,
+                botTokenConfigured: true,
+              },
             },
-          },
-        ],
-        busy: null,
-        scope: { kind: "environment", label: "Studio Mac" },
-        mcpAvailable: false,
-        onOpenConnector: noop,
-        onDisconnect: noop,
-        onAddCatalog: noop,
-        onAddCustomUrl: noop,
+          ],
+        },
+        botId: BOT_ID,
       }),
     );
-    expect(html).toContain("Needs enable");
+    expect(html).toContain("Admin must enable");
     expect(html).toContain("Reconnecting");
     expect(html).toContain("Reconnect attempts: 2");
+    expect(html).toContain('data-testid="bot-connector-lark-pending"');
+    expect(html).toContain('data-testid="bot-connector-slack-retry"');
     expect(html).not.toContain("1 connected");
   });
 
@@ -13337,19 +13710,19 @@ describe("desktop Bot batch 2 UX flows", () => {
     await act(async () => {
       await drain();
     });
-    const catalog = panelRoot.querySelector('[data-testid="bot-app-catalog"]');
+    expect(panelRoot.querySelector('[data-testid="bot-app-catalog"]')).toBeNull();
+    await click('[data-testid="bot-connectors-add"]');
+    const catalog = document.querySelector('[data-testid="bot-app-catalog"]');
     expect(catalog?.textContent).toContain("Slack Socket Mode");
     expect(catalog?.textContent).toContain("Discord Gateway");
-    expect(panelRoot.querySelector('[data-testid="bot-app-slack"]')?.textContent).toContain(
-      "Search channels and send messages",
-    );
+    expect(catalog?.querySelector('[data-testid="bot-app-mcp-catalog"]')).not.toBeNull();
 
     await click('[data-testid="bot-connector-add-slack"]');
     const slackSetup = panelRoot.querySelector('[data-testid="bot-slack-setup"]');
     expect(slackSetup?.textContent).toContain("connections:write");
     expect(slackSetup?.textContent).toContain("app_mentions:read");
     expect(slackSetup?.textContent).toContain("message.im");
-    expect(slackSetup?.textContent).toContain("separate from the remote Slack MCP app");
+    expect(slackSetup?.textContent).toContain("Local Slack");
     await setInputElement(
       panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-account-id"]')!,
       " slack-local ",
@@ -13376,6 +13749,7 @@ describe("desktop Bot batch 2 UX flows", () => {
     expect(panelRoot.querySelector('[data-testid="bot-connector-add-flow"]')).toBeNull();
 
     // Confirmed discard wipes a retyped Slack app token from memory.
+    await click('[data-testid="bot-connectors-add"]');
     await click('[data-testid="bot-connector-add-slack"]');
     await setInputElement(
       panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-slack-app-token"]')!,
@@ -13383,6 +13757,7 @@ describe("desktop Bot batch 2 UX flows", () => {
     );
     await click('[data-testid="bot-connector-back"]');
     await clickDialogButton("Confirm");
+    await click('[data-testid="bot-connectors-add"]');
     await click('[data-testid="bot-connector-add-slack"]');
     expect(
       panelRoot.querySelector<HTMLInputElement>('[data-testid="bot-connector-slack-app-token"]')
@@ -13390,6 +13765,7 @@ describe("desktop Bot batch 2 UX flows", () => {
     ).toBe("");
     await click('[data-testid="bot-connector-back"]');
 
+    await click('[data-testid="bot-connectors-add"]');
     await click('[data-testid="bot-connector-add-discord"]');
     const discordSetup = panelRoot.querySelector('[data-testid="bot-discord-setup"]');
     expect(discordSetup?.textContent).toContain("Message Content Intent");
@@ -13490,6 +13866,7 @@ describe("desktop Bot batch 2 UX flows", () => {
     await act(async () => {
       await drain();
     });
+    await click('[data-testid="bot-connectors-add"]');
     await click('[data-testid="bot-connector-add-telegram"]');
     await click('[data-testid="bot-telegram-continue"]');
     await setInputElement(
@@ -13530,6 +13907,7 @@ describe("desktop Bot batch 2 UX flows", () => {
     await click('[data-testid="bot-telegram-done"]');
 
     // Old host without the setup RPC falls back to the normal connect path, never deleting a webhook.
+    await click('[data-testid="bot-connectors-add"]');
     await click('[data-testid="bot-connector-add-telegram"]');
     await click('[data-testid="bot-telegram-continue"]');
     setBotRpcInvokerFactoryForTest(() =>

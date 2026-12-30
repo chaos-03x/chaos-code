@@ -33,6 +33,7 @@ import {
   loadBotWorkspaceSnapshot,
   openBotHomeWriteIntents,
   type AggregatedBotEntry,
+  type BotBeginRequestInput,
   type BotChangesSync,
   type BotChangesSyncPollResult,
   type BotRequestToken,
@@ -117,7 +118,7 @@ import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
-import { useEffect, useEffectEvent, useSyncExternalStore } from "react";
+import { useEffect, useEffectEvent, useRef, useSyncExternalStore } from "react";
 import { create } from "zustand";
 
 import { provideAtomRuntime } from "@t3tools/client-runtime/state/runtime";
@@ -148,6 +149,7 @@ export interface BotMachineOption {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly connected: boolean;
+  readonly connecting?: boolean | undefined;
   readonly machine: EnvironmentMachineKind;
 }
 
@@ -3974,20 +3976,93 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
 }
 
 const readRequests = new Map<string, Promise<unknown>>();
+const readRequestEnvironmentIds = new Map<string, EnvironmentId>();
+const environmentConnectionGenerations = new Map<EnvironmentId, number>();
+const observedEnvironmentConnected = new Map<string, boolean>();
+const observedSyncConnectedByEnvironment = new Map<string, boolean>();
+const botMutationQueues = new Map<string, Promise<void>>();
+const botMutationGenerations = new Map<string, number>();
+interface DeletedBotTombstone {
+  readonly generation: number;
+  readonly confirmed: boolean;
+}
+const deletedBotMutationKeys = new Map<string, DeletedBotTombstone>();
+let connectionGeneration = 0;
+
+function botMutationKey(environmentId: EnvironmentId, botId: BotId | string): string {
+  return `${String(environmentId)}:${String(botId)}`;
+}
+
+function getBotMutationGeneration(queueKey: string): number {
+  return botMutationGenerations.get(queueKey) ?? 0;
+}
+
+function bumpBotMutationGeneration(queueKey: string): void {
+  botMutationGenerations.set(queueKey, getBotMutationGeneration(queueKey) + 1);
+}
+
+function getEnvironmentConnectionGeneration(environmentId: EnvironmentId): number {
+  return environmentConnectionGenerations.get(environmentId) ?? 0;
+}
+
+function clearReadRequestsForEnvironment(environmentId: EnvironmentId): void {
+  const environmentKey = String(environmentId);
+  for (const [key, requestEnvironmentId] of readRequestEnvironmentIds) {
+    if (String(requestEnvironmentId) !== environmentKey) continue;
+    readRequestEnvironmentIds.delete(key);
+    readRequests.delete(key);
+  }
+}
+
+function bumpEnvironmentConnectionGeneration(environmentId: EnvironmentId): void {
+  environmentConnectionGenerations.set(
+    environmentId,
+    getEnvironmentConnectionGeneration(environmentId) + 1,
+  );
+  clearReadRequestsForEnvironment(environmentId);
+}
+
+function advanceConnectionGeneration(): void {
+  connectionGeneration += 1;
+  readRequests.clear();
+  readRequestEnvironmentIds.clear();
+}
 
 function dedupeRead<T>(
   environmentId: EnvironmentId,
   queryKey: readonly unknown[],
   run: () => Promise<BotRpcResult<T>>,
 ): Promise<BotRpcResult<T>> {
-  const key = JSON.stringify([environmentId, ...queryKey]);
+  const key = JSON.stringify([
+    environmentId,
+    connectionGeneration,
+    getEnvironmentConnectionGeneration(environmentId),
+    ...queryKey,
+  ]);
   const existing = readRequests.get(key) as Promise<BotRpcResult<T>> | undefined;
   if (existing !== undefined) return existing;
   const request = run().finally(() => {
-    if (readRequests.get(key) === request) readRequests.delete(key);
+    if (readRequests.get(key) === request) {
+      readRequests.delete(key);
+      readRequestEnvironmentIds.delete(key);
+    }
   });
   readRequests.set(key, request);
+  readRequestEnvironmentIds.set(key, environmentId);
   return request;
+}
+
+function enqueueBotMutation<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const previous = botMutationQueues.get(key);
+  const operation = previous === undefined ? run() : previous.then(() => run());
+  const tail = operation.then(
+    () => undefined,
+    () => undefined,
+  );
+  botMutationQueues.set(key, tail);
+  return operation.finally(() => {
+    if (botMutationQueues.get(key) === tail) botMutationQueues.delete(key);
+  });
 }
 
 export function botReadQueryKey(
@@ -4065,7 +4140,7 @@ const DEFAULT_BOTS_UI: BotsUiState = {
   workspaceSection: "general",
   preparingBotId: null,
   settingsDrawerOpen: false,
-  settingsDrawerTab: "memory",
+  settingsDrawerTab: "general",
 };
 
 export const createInitialBotsUiState = (): BotsUiState => ({ ...DEFAULT_BOTS_UI });
@@ -4083,6 +4158,8 @@ export interface BotsStore {
   /** Mirrors `capabilities.bots === true` environments from the connection layer. */
   readonly setBotCapableEnvironments: (environmentIds: ReadonlyArray<EnvironmentId>) => void;
   readonly setEnvironment: (environmentId: EnvironmentId) => void;
+  readonly captureBotRequestToken: (input: BotBeginRequestInput) => BotRequestToken;
+  readonly isBotRequestTokenCurrent: (token: BotRequestToken) => boolean;
   readonly loadAggregatedBots: () => Promise<void>;
   readonly reload: () => Promise<void>;
   readonly selectBot: (botId: BotId | null) => Promise<void>;
@@ -4633,9 +4710,45 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
     });
   };
 
+  const updateAggregatedBot = (environmentId: EnvironmentId, bot: BotRecord): void => {
+    set((state) => {
+      const environmentKey = String(environmentId);
+      const existing = state.aggregatedBots.find(
+        (entry) =>
+          String(entry.environmentId) === environmentKey &&
+          String(entry.bot.id) === String(bot.botId),
+      );
+      if (existing === undefined) return state;
+      const summary = botSummaryFromRecord(bot, {
+        needsYou: existing.bot.needsYou,
+        working: existing.bot.working,
+      });
+      const updated = state.aggregatedBots.map((entry) =>
+        String(entry.environmentId) === environmentKey && String(entry.bot.id) === String(bot.botId)
+          ? { ...entry, bot: summary }
+          : entry,
+      );
+      return { aggregatedBots: aggregateBotsAcrossEnvironments(updated) };
+    });
+  };
+
+  const removeAggregatedBot = (environmentId: EnvironmentId, botId: BotId): void => {
+    set((state) => {
+      const environmentKey = String(environmentId);
+      const filtered = state.aggregatedBots.filter(
+        (entry) =>
+          !(
+            String(entry.environmentId) === environmentKey && String(entry.bot.id) === String(botId)
+          ),
+      );
+      if (filtered.length === state.aggregatedBots.length) return state;
+      return { aggregatedBots: aggregateBotsAcrossEnvironments(filtered) };
+    });
+  };
+
   const beginRequest = (
     environmentId: EnvironmentId,
-    resourceKey: string,
+    resourceKey?: string,
     botId?: BotId,
   ): BotRequestToken => {
     // The guard follows whatever environment and Bot the view is on, however they were chosen;
@@ -4648,7 +4761,7 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
     }
     return environmentGuard.beginRequest({
       environmentId,
-      resourceKey,
+      ...(resourceKey === undefined ? {} : { resourceKey }),
       ...(botId === undefined ? {} : { botId }),
     });
   };
@@ -4796,6 +4909,8 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
   const loadCurrent = async (): Promise<void> => {
     const environmentId = get().controller.environmentId;
     if (environmentId === null || !supportsBotsEnvironment(environmentId)) return;
+    const generation = connectionGeneration;
+    const environmentGeneration = getEnvironmentConnectionGeneration(environmentId);
     const invoker = defaultInvokerFor(environmentId);
     const token = beginRequest(environmentId, "bots.list");
     set((state) => ({
@@ -4804,10 +4919,34 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
         environmentId,
       }),
     }));
-    const [summariesResult, templatesResult] = await Promise.all([
+    const results = await Promise.all([
       fetchSummaries(environmentId, invoker),
       dedupeRead(environmentId, botQueryKeys.templates(), () => invoker.templatesList()),
-    ]);
+    ]).catch((error: unknown) => {
+      if (
+        generation !== connectionGeneration ||
+        environmentGeneration !== getEnvironmentConnectionGeneration(environmentId) ||
+        !canApply(token)
+      ) {
+        return null;
+      }
+      markFailure(
+        {
+          kind: "unavailable",
+          message: error instanceof Error ? error.message : String(error),
+        },
+        environmentId,
+      );
+      return null;
+    });
+    if (
+      results === null ||
+      generation !== connectionGeneration ||
+      environmentGeneration !== getEnvironmentConnectionGeneration(environmentId)
+    ) {
+      return;
+    }
+    const [summariesResult, templatesResult] = results;
     if (!canApply(token)) return;
     if (!summariesResult.ok) {
       markFailure(summariesResult.error, environmentId);
@@ -4844,11 +4983,18 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
 
   const refreshSummariesQuiet = async (environmentId: EnvironmentId): Promise<void> => {
     if (get().controller.environmentId !== environmentId) return;
+    const expectedConnGen = getEnvironmentConnectionGeneration(environmentId);
+    const token = beginRequest(environmentId, "bots.summaries");
     const result = await fetchSummaries(environmentId, defaultInvokerFor(environmentId));
+    const isResponseCurrent = (): boolean =>
+      getEnvironmentConnectionGeneration(environmentId) === expectedConnGen &&
+      get().isBotRequestTokenCurrent(token);
     if (!result.ok) {
+      if (!isResponseCurrent()) return;
       if (result.error.kind === "disabled") markFailure(result.error, environmentId);
       return;
     }
+    if (!isResponseCurrent()) return;
     if (get().controller.environmentId !== environmentId) return;
     reconcileKnownBotIds(
       String(environmentId),
@@ -4990,6 +5136,7 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
     }
     const switchedEnvironment = routedEnvironmentId !== null;
     if (switchedEnvironment) switchActiveEnvironment(environmentId);
+    const token = beginRequest(environmentId);
     const invoker = defaultInvokerFor(environmentId);
     const timeZone = input.timeZone?.trim() || defaultAutomationTimeZone();
     const purpose = (input.purpose ?? input.goal ?? "").trim();
@@ -5029,15 +5176,17 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
     }
     idempotency.acknowledge("bots.create", intentKey);
     rememberKnownChatForBot(environmentId, result.value.bot.botId, result.value.homeChat);
-    set((state) => ({
-      controller: reduceBotsControllerState(state.controller, {
-        type: "bot-created",
-        bot: result.value.bot,
-        homeChat: result.value.homeChat,
-      }),
-    }));
-    syncActiveEnvIntoAggregated(environmentId, get().controller.shell.bots);
-    if (switchedEnvironment) void loadCurrent();
+    if (canApply(token)) {
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "bot-created",
+          bot: result.value.bot,
+          homeChat: result.value.homeChat,
+        }),
+      }));
+      syncActiveEnvIntoAggregated(environmentId, get().controller.shell.bots);
+      if (switchedEnvironment) void loadCurrent();
+    }
     return result;
   };
 
@@ -5584,6 +5733,8 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
       }));
       void loadCurrent();
     },
+    captureBotRequestToken: (input) => environmentGuard.beginRequest(input),
+    isBotRequestTokenCurrent: (token) => environmentGuard.canApplyResult(token),
     loadAggregatedBots: loadAggregatedBotsImpl,
     refreshKnownGroupChats,
     reload: async () => {
@@ -5696,24 +5847,46 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
           error: { kind: "unavailable", message: mSource(msg("No environment is selected.")) },
         };
       }
-      const intentKey = `${input.botId}|${input.status ?? ""}|${input.name ?? ""}|${input.mascot ?? ""}|${input.defaultMachine ?? ""}|${input.folderId ?? ""}|${input.pinned ?? ""}|${input.position ?? ""}|${input.botDefaultModelSelection === undefined ? "" : JSON.stringify(input.botDefaultModelSelection)}|${input.workerDefaultModelSelection === undefined ? "" : JSON.stringify(input.workerDefaultModelSelection)}`;
-      const clientRequestId = idempotency.clientRequestIdFor("bots.update", intentKey);
-      const result = await defaultInvokerFor(environmentId).update({ ...input, clientRequestId });
-      if (!result.ok) {
-        if (result.error.kind === "disabled") markFailure(result.error);
-        else
-          set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
-        return result;
-      }
-      idempotency.acknowledge("bots.update", intentKey);
-      set((state) => ({
-        controller: reduceBotsControllerState(state.controller, {
-          type: "bot-updated",
-          bot: result.value.bot,
-        }),
-      }));
-      syncActiveEnvIntoAggregated(environmentId, get().controller.shell.bots);
-      return { ok: true, value: result.value.bot } as const;
+      const token = beginRequest(environmentId);
+      const queueKey = botMutationKey(environmentId, input.botId);
+      const expectedBotMutationGen = getBotMutationGeneration(queueKey);
+      const staleMutationResult = (): { readonly ok: false; readonly error: BotFailureInfo } => ({
+        ok: false,
+        error: {
+          kind: "unavailable",
+          message: mSource(msg("Bots are unavailable on this environment.")),
+        },
+      });
+      return enqueueBotMutation(queueKey, async () => {
+        const isMutationCurrent = (): boolean =>
+          get().isBotRequestTokenCurrent(token) &&
+          !deletedBotMutationKeys.has(queueKey) &&
+          getBotMutationGeneration(queueKey) === expectedBotMutationGen;
+        if (!isMutationCurrent()) return staleMutationResult();
+        const intentKey = `${input.botId}|${input.status ?? ""}|${input.name ?? ""}|${input.mascot ?? ""}|${input.defaultMachine ?? ""}|${input.folderId ?? ""}|${input.pinned ?? ""}|${input.position ?? ""}|${input.botDefaultModelSelection === undefined ? "" : JSON.stringify(input.botDefaultModelSelection)}|${input.workerDefaultModelSelection === undefined ? "" : JSON.stringify(input.workerDefaultModelSelection)}`;
+        const clientRequestId = idempotency.clientRequestIdFor("bots.update", intentKey);
+        const result = await defaultInvokerFor(environmentId).update({ ...input, clientRequestId });
+        if (!result.ok) {
+          if (isMutationCurrent()) {
+            if (result.error.kind === "disabled") markFailure(result.error, environmentId);
+            else
+              set((state) => ({
+                controller: { ...state.controller, notice: result.error.message },
+              }));
+          }
+          return result;
+        }
+        idempotency.acknowledge("bots.update", intentKey);
+        if (!isMutationCurrent()) return staleMutationResult();
+        set((state) => ({
+          controller: reduceBotsControllerState(state.controller, {
+            type: "bot-updated",
+            bot: result.value.bot,
+          }),
+        }));
+        updateAggregatedBot(environmentId, result.value.bot);
+        return { ok: true, value: result.value.bot } as const;
+      });
     },
     copyBot: async (input) => {
       const environmentId = get().controller.environmentId;
@@ -5723,25 +5896,32 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
           error: { kind: "unavailable", message: mSource(msg("No environment is selected.")) },
         };
       }
+      const token = beginRequest(environmentId);
       const intentKey = `${input.sourceBotId}|${input.name}|${input.includeMemory}`;
       const clientRequestId = idempotency.clientRequestIdFor("bots.copy", intentKey);
       const result = await defaultInvokerFor(environmentId).copy({ ...input, clientRequestId });
       if (!result.ok) {
-        if (result.error.kind === "disabled") markFailure(result.error);
-        else
-          set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
+        if (canApply(token)) {
+          if (result.error.kind === "disabled") markFailure(result.error, environmentId);
+          else
+            set((state) => ({
+              controller: { ...state.controller, notice: result.error.message },
+            }));
+        }
         return result;
       }
       idempotency.acknowledge("bots.copy", intentKey);
       rememberKnownChatForBot(environmentId, result.value.bot.botId, result.value.homeChat);
-      set((state) => ({
-        controller: reduceBotsControllerState(state.controller, {
-          type: "bot-created",
-          bot: result.value.bot,
-          homeChat: result.value.homeChat,
-        }),
-      }));
-      syncActiveEnvIntoAggregated(environmentId, get().controller.shell.bots);
+      if (canApply(token)) {
+        set((state) => ({
+          controller: reduceBotsControllerState(state.controller, {
+            type: "bot-created",
+            bot: result.value.bot,
+            homeChat: result.value.homeChat,
+          }),
+        }));
+        syncActiveEnvIntoAggregated(environmentId, get().controller.shell.bots);
+      }
       return result;
     },
     deleteBot: async (botId) => {
@@ -5752,22 +5932,66 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
           error: { kind: "unavailable", message: mSource(msg("No environment is selected.")) },
         };
       }
-      const result = await defaultInvokerFor(environmentId).remove(botId);
-      if (!result.ok) {
-        if (result.error.kind === "disabled") markFailure(result.error);
-        else
-          set((state) => ({ controller: { ...state.controller, notice: result.error.message } }));
-        return result;
-      }
-      forgetKnownBotThreads(String(environmentId), String(botId));
-      set((state) => ({
-        controller: reduceBotsControllerState(state.controller, {
-          type: "bot-deleted",
-          botId,
-        }),
-      }));
-      syncActiveEnvIntoAggregated(environmentId, get().controller.shell.bots);
-      return { ok: true, value: result.value.deleted } as const;
+      const queueKey = botMutationKey(environmentId, botId);
+      bumpBotMutationGeneration(queueKey);
+      const deleteGeneration = getBotMutationGeneration(queueKey);
+      deletedBotMutationKeys.set(queueKey, {
+        generation: deleteGeneration,
+        confirmed: deletedBotMutationKeys.get(queueKey)?.confirmed === true,
+      });
+      const token = beginRequest(environmentId);
+      const staleDeleteResult = (): BotRpcResult<boolean> => ({
+        ok: false,
+        error: {
+          kind: "unavailable",
+          message: mSource(msg("Bots are unavailable on this environment.")),
+        },
+      });
+      const releaseTombstone = () => {
+        const tombstone = deletedBotMutationKeys.get(queueKey);
+        if (tombstone?.generation === deleteGeneration && !tombstone.confirmed) {
+          deletedBotMutationKeys.delete(queueKey);
+        }
+      };
+      return enqueueBotMutation(queueKey, async () => {
+        if (!get().isBotRequestTokenCurrent(token)) {
+          releaseTombstone();
+          return staleDeleteResult();
+        }
+        let result: BotRpcResult<{ readonly deleted: boolean }>;
+        try {
+          result = await defaultInvokerFor(environmentId).remove(botId);
+        } catch (error) {
+          releaseTombstone();
+          throw error;
+        }
+        if (!result.ok) {
+          releaseTombstone();
+          if (canApply(token)) {
+            if (result.error.kind === "disabled") markFailure(result.error, environmentId);
+            else
+              set((state) => ({
+                controller: { ...state.controller, notice: result.error.message },
+              }));
+          }
+          return result;
+        }
+        deletedBotMutationKeys.set(queueKey, {
+          generation: deleteGeneration,
+          confirmed: true,
+        });
+        forgetKnownBotThreads(String(environmentId), String(botId));
+        if (canApply(token)) {
+          set((state) => ({
+            controller: reduceBotsControllerState(state.controller, {
+              type: "bot-deleted",
+              botId,
+            }),
+          }));
+        }
+        removeAggregatedBot(environmentId, botId);
+        return { ok: true, value: result.value.deleted } as const;
+      });
     },
     openHomeChat: async (botId) => {
       const environmentId = get().controller.environmentId;
@@ -7484,7 +7708,7 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
         ui: {
           ...state.ui,
           settingsDrawerOpen: true,
-          ...(tab === undefined ? {} : { settingsDrawerTab: tab }),
+          settingsDrawerTab: tab ?? "general",
         },
       })),
     closeSettingsDrawer: () =>
@@ -7514,6 +7738,14 @@ function getWorkerScanThreads(): ReadonlyArray<BotThreadScanThread> {
 
 export function resetBotsStoreForTest(): void {
   readRequests.clear();
+  readRequestEnvironmentIds.clear();
+  environmentConnectionGenerations.clear();
+  observedEnvironmentConnected.clear();
+  observedSyncConnectedByEnvironment.clear();
+  botMutationQueues.clear();
+  botMutationGenerations.clear();
+  deletedBotMutationKeys.clear();
+  connectionGeneration = 0;
   workerScanThreads = [];
   aggregatedRequestSeq += 1;
   changesSyncRef?.stop();
@@ -7576,11 +7808,51 @@ export function useBotCapabilityMirror(): void {
   }, [botCapableIds, botEnvironments]);
 }
 
+interface BotsControllerEnvironmentInput {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly connection?: { readonly phase: string } | null | undefined;
+  readonly serverConfig?: {
+    readonly environment: {
+      readonly capabilities?: { readonly bots?: boolean } | null;
+    };
+  } | null;
+}
+
+interface BotsControllerInput {
+  readonly environments: ReadonlyArray<BotsControllerEnvironmentInput>;
+  readonly isReady: boolean;
+  readonly primaryEnvironmentId: EnvironmentId | null;
+  readonly connectedEnvironmentIds: ReadonlyArray<EnvironmentId>;
+  readonly machineById: ReadonlyMap<EnvironmentId, EnvironmentMachineKind>;
+  readonly visibleThreads: ReturnType<typeof useVisibleThreadShells>;
+}
+
 export function useBotsController() {
   const { environments, isReady } = useEnvironments();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const connectedEnvironmentIds = useConnectedEnvironmentIds();
   const machineById = useEnvironmentMachines();
+  const visibleThreads = useVisibleThreadShells();
+  return useBotsControllerWithInput({
+    environments,
+    isReady,
+    primaryEnvironmentId,
+    connectedEnvironmentIds,
+    machineById,
+    visibleThreads,
+  });
+}
+
+function useBotsControllerWithInput(input: BotsControllerInput) {
+  const {
+    environments,
+    isReady,
+    primaryEnvironmentId,
+    connectedEnvironmentIds,
+    machineById,
+    visibleThreads,
+  } = input;
   const controller = useBotsStore((state) => state.controller);
   const ui = useBotsStore((state) => state.ui);
   const aggregatedBots = useBotsStore((state) => state.aggregatedBots);
@@ -7590,7 +7862,6 @@ export function useBotsController() {
   const environmentId = controller.environmentId;
   const status = controller.status;
   const disabled = controller.disabled;
-  const visibleThreads = useVisibleThreadShells();
 
   const connected = new Set(connectedEnvironmentIds);
   const botEnvironments = filterBotCapableEnvironments(
@@ -7601,20 +7872,25 @@ export function useBotsController() {
   ).map((entry) => entry.environment);
   const botCapableIds = botEnvironments.map((environment) => environment.environmentId);
   const botsSupported = botEnvironments.length > 0;
-  const machines: BotMachineOption[] = botEnvironments.map((environment) => ({
-    environmentId: environment.environmentId,
-    label: environment.label,
-    connected: connected.has(environment.environmentId),
-    machine: machineById.get(environment.environmentId) ?? "server",
-  }));
+  const machines: BotMachineOption[] = botEnvironments.map((environment) => {
+    const phase = environment.connection?.phase;
+    return {
+      environmentId: environment.environmentId,
+      label: environment.label,
+      connected: connected.has(environment.environmentId),
+      connecting: phase === "connecting" || phase === "reconnecting",
+      machine: machineById.get(environment.environmentId) ?? "server",
+    };
+  });
   const primaryBotCapable =
     primaryEnvironmentId !== null &&
     botCapableIds.some((id) => String(id) === String(primaryEnvironmentId));
-  const fallbackEnvironmentId = primaryBotCapable
-    ? primaryEnvironmentId
-    : (machines.find((machine) => machine.connected)?.environmentId ??
-      machines[0]?.environmentId ??
-      null);
+  const fallbackEnvironmentId =
+    (primaryBotCapable && primaryEnvironmentId !== null && connected.has(primaryEnvironmentId)
+      ? primaryEnvironmentId
+      : null) ??
+    machines.find((machine) => machine.connected)?.environmentId ??
+    null;
 
   const setEnvironmentEvent = useEffectEvent((nextEnvironmentId: EnvironmentId) => {
     useBotsStore.getState().setEnvironment(nextEnvironmentId);
@@ -7637,7 +7913,30 @@ export function useBotsController() {
     if (!unchanged) setCapableEnvironmentIdsEvent(botEnvironments.map((env) => env.environmentId));
   }, [botCapableIds, botEnvironments]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- selects the default Bot-capable environment in the external bots store once the catalog is ready
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- advances each machine's read generation on reconnect so stale pre-disconnect reads are never reused
+  useEffect(() => {
+    const connectedKeys = new Set(connectedEnvironmentIds.map((id) => String(id)));
+    const knownIds = new Map<string, EnvironmentId>();
+    for (const machine of machines) {
+      knownIds.set(String(machine.environmentId), machine.environmentId);
+    }
+    for (const id of connectedEnvironmentIds) {
+      knownIds.set(String(id), id);
+    }
+    for (const key of observedEnvironmentConnected.keys()) {
+      if (!connectedKeys.has(key)) observedEnvironmentConnected.set(key, false);
+    }
+    for (const [key, targetEnvironmentId] of knownIds) {
+      const isConnected = connectedKeys.has(key);
+      const previous = observedEnvironmentConnected.get(key);
+      observedEnvironmentConnected.set(key, isConnected);
+      if (isConnected && previous === false) {
+        bumpEnvironmentConnectionGeneration(targetEnvironmentId);
+      }
+    }
+  }, [connectedEnvironmentIds, machines]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- selects a connected default Bot-capable environment once the catalog is ready
   useEffect(() => {
     if (!isReady) return;
     if (
@@ -7661,11 +7960,50 @@ export function useBotsController() {
           machine.environmentId === machines[index]?.environmentId &&
           machine.label === machines[index]?.label &&
           machine.connected === machines[index]?.connected &&
+          machine.connecting === machines[index]?.connecting &&
           machine.machine === machines[index]?.machine,
       );
     if (!unchanged) useBotsStore.getState().setMachines(machines);
   }, [machines]);
 
+  const syncConnected =
+    botsSupported &&
+    environmentId !== null &&
+    botCapableIds.some((id) => String(id) === String(environmentId)) &&
+    connectedEnvironmentIds.includes(environmentId);
+  const autoReloadedEnvironmentId = useRef<EnvironmentId | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reloads the external bots store after reconnect or an idle/error startup state
+  useEffect(() => {
+    if (environmentId === null) {
+      autoReloadedEnvironmentId.current = null;
+      return;
+    }
+    const envKey = String(environmentId);
+    const previousConnected = observedSyncConnectedByEnvironment.get(envKey);
+    observedSyncConnectedByEnvironment.set(envKey, syncConnected);
+    if (!syncConnected) {
+      autoReloadedEnvironmentId.current = null;
+      return;
+    }
+    if (previousConnected === false) {
+      advanceConnectionGeneration();
+      autoReloadedEnvironmentId.current = environmentId;
+      void useBotsStore.getState().reload();
+      return;
+    }
+    const current = useBotsStore.getState().controller;
+    if (current.environmentId !== environmentId || current.status === "loading") return;
+    if (current.status === "ready") {
+      autoReloadedEnvironmentId.current = null;
+    }
+    if (
+      (previousConnected === undefined || status === "idle" || status === "error") &&
+      autoReloadedEnvironmentId.current !== environmentId
+    ) {
+      autoReloadedEnvironmentId.current = environmentId;
+      void useBotsStore.getState().reload();
+    }
+  }, [environmentId, status, syncConnected]);
   const connectedBotMachineKey = machines
     .filter((machine) => machine.connected)
     .map((machine) => `${String(machine.environmentId)}:${machine.label}`)
@@ -7692,11 +8030,6 @@ export function useBotsController() {
     };
   }, [botsSupported]);
 
-  const syncConnected =
-    botsSupported &&
-    environmentId !== null &&
-    botCapableIds.some((id) => String(id) === String(environmentId)) &&
-    connectedEnvironmentIds.includes(environmentId);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- runs incremental bot changes polling while the selected environment is connected
   useEffect(() => {
     if (!syncConnected) return;
@@ -7823,6 +8156,7 @@ export function useBotsController() {
 }
 
 export const __testing = {
+  useBotsControllerWithInput,
   createInitialBotsControllerState,
   hasBotThreadId,
   reduceBotsControllerState,

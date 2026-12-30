@@ -1845,6 +1845,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     useSearchQueryHistoryStore.getState().remember(threadSearchQuery);
     changeThreadSearch("");
   };
+  const dismissThreadSearch = () => {
+    setSearchFocused(false);
+    clearSearchHighlight();
+    if (isSearchingThreads) clearThreadSearch();
+  };
   const selectThreadSearchResult = useStableCallback((thread: EnvironmentThreadShell) => {
     useSearchQueryHistoryStore.getState().remember(threadSearchQuery);
     const ref = scopeThreadRef(thread.environmentId, thread.id);
@@ -3890,6 +3895,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               projects={projects}
               providerEntriesByEnvironment={providerEntriesByEnvironment}
               onOpenThread={navigateToThread}
+              onDismissThreadSearch={dismissThreadSearch}
               projectsHeader={
                 <SidebarThreadHeader
                   hasProjects={projects.length > 0 || excludedIds.length > 0}
@@ -3935,7 +3941,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   label={<T>Show all projects</T>}
                   render={
                     <Button
-                      variant="outline"
+                      variant="ghost-muted"
                       size="xs"
                       className="max-w-full"
                       onClick={(event) => {
@@ -3960,10 +3966,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           </SidebarGroup>
         }
       >
-        {botsView === "workers" ? <BotSidebarWorkers onOpenThread={navigateToThread} /> : null}
-        {botsView === "groups" ? <BotSidebarGroups /> : null}
+        {botsView === "workers" && showThreadList ? (
+          <BotSidebarWorkers onOpenThread={navigateToThread} />
+        ) : null}
+        {botsView === "groups" && showThreadList ? <BotSidebarGroups /> : null}
         <SidebarGroup
-          className={cn("flex-1", (botsView === "workers" || botsView === "groups") && "hidden")}
+          className={cn(
+            "flex-1",
+            (botsView === "workers" || botsView === "groups") && showThreadList && "hidden",
+          )}
           role="presentation"
         >
           {showRecentSearches ? (

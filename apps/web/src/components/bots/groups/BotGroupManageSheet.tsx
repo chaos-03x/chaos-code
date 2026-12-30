@@ -13,8 +13,9 @@ import { Alert, AlertDescription } from "../../ui/alert";
 import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
 import { ScrollArea } from "../../ui/scroll-area";
-import { Sheet, SheetDescription, SheetHeader, SheetPopup, SheetTitle } from "../../ui/sheet";
+import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "../../ui/sheet";
 import { Spinner } from "../../ui/spinner";
+import { BotPanelList, BotPanelRow, BotPanelSection } from "../botPanelPrimitives";
 import type { BotGroupAccessibleBot } from "./useBotGroupDirectory";
 import type { BotGroupWorkspace } from "./useBotGroupWorkspace";
 import {
@@ -140,17 +141,13 @@ export function BotGroupManageSheet(props: {
       >
         <SheetHeader>
           <SheetTitle>{gt`Manage room`}</SheetTitle>
-          <SheetDescription>
-            {gt`Manage members and topics for this group chat. Changes save to this environment.`}
-          </SheetDescription>
         </SheetHeader>
         <ScrollArea className="min-h-0 flex-1">
-          <div className="flex flex-col gap-5 px-4 pb-6 sm:px-6">
-            <section className="flex flex-col gap-2" data-testid="bot-group-members">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="font-medium text-xs">
-                  {gt`Members (${{ count: String(activeMembers.length) }})`}
-                </h3>
+          <div className="flex flex-col gap-0 px-2 pb-6 sm:px-3">
+            <BotPanelSection
+              data-testid="bot-group-members"
+              title={gt`Members (${{ count: String(activeMembers.length) }})`}
+              actions={
                 <Button
                   type="button"
                   size="xs"
@@ -161,15 +158,17 @@ export function BotGroupManageSheet(props: {
                   {workspace.membersLoading ? <Spinner size="xs" tone="muted" /> : null}
                   {gt`Refresh`}
                 </Button>
-              </div>
+              }
+              className="flex flex-col gap-2"
+            >
               {workspace.membersLoading && workspace.members.length === 0 ? (
                 <div className="flex items-center justify-center py-3">
                   <Spinner size="sm" tone="muted" />
                 </div>
               ) : workspace.members.length === 0 ? (
-                <p className="text-muted-foreground text-xs">{gt`No members yet.`}</p>
+                <p className="px-2.5 text-muted-foreground text-xs">{gt`No members`}</p>
               ) : (
-                <ul className="flex flex-col gap-1.5">
+                <BotPanelList>
                   {workspace.members.map((member) => {
                     const { display, mascot } = displayForMember(member);
                     const memberKey = `${member.groupId}:${member.botId}:${member.machineId}`;
@@ -188,7 +187,7 @@ export function BotGroupManageSheet(props: {
                       />
                     );
                   })}
-                </ul>
+                </BotPanelList>
               )}
               {workspace.membersError !== null ? (
                 <Alert variant="error" size="compact" data-testid="bot-group-members-error">
@@ -202,10 +201,12 @@ export function BotGroupManageSheet(props: {
                   <AlertDescription>{error}</AlertDescription>
                 </Alert>
               ) : null}
-            </section>
+            </BotPanelSection>
 
-            <section className="flex flex-col gap-2">
-              <h3 className="font-medium text-xs">{gt`Add a Bot from your environments`}</h3>
+            <BotPanelSection
+              title={gt`Add a Bot from your environments`}
+              className="flex flex-col gap-2 px-2.5 pb-2"
+            >
               <BotGroupBotPicker
                 bots={props.accessibleBots}
                 selectedKeys={selectedAddKey === null ? [] : [selectedAddKey]}
@@ -213,13 +214,13 @@ export function BotGroupManageSheet(props: {
                   setSelectedAddKey((current) => (current === bot.key ? null : bot.key))
                 }
                 disabled={busy !== null}
-                emptyMessage={gt`No Bots are available to invite yet.`}
+                emptyMessage={gt`No bots to invite`}
               />
               <div>
                 <Button
                   type="button"
                   size="xs"
-                  variant="outline"
+                  variant="secondary"
                   disabled={busy !== null || selectedAddKey === null}
                   data-testid="bot-group-add-member"
                   onClick={() => void addNamedMember()}
@@ -246,27 +247,24 @@ export function BotGroupManageSheet(props: {
                   return { ok: true };
                 }}
               />
-            </section>
+            </BotPanelSection>
 
-            <section className="flex flex-col gap-2">
-              <h3 className="font-medium text-xs">{gt`Topics`}</h3>
+            <BotPanelSection title={gt`Topics`} className="flex flex-col gap-2 px-2.5 pb-2">
               {workspace.threads.length === 0 ? (
-                <p className="text-muted-foreground text-xs">{gt`No topics yet.`}</p>
+                <p className="text-muted-foreground text-xs">{gt`No topics yet`}</p>
               ) : (
-                <div className="flex flex-wrap gap-1.5">
+                <BotPanelList>
                   {workspace.threads.map((thread) => (
-                    <Button
+                    <BotPanelRow
                       key={thread.id}
-                      type="button"
-                      size="xs-pill"
-                      variant={thread.id === workspace.activeThreadId ? "default" : "outline"}
-                      className="max-w-full"
+                      tone={thread.id === workspace.activeThreadId ? "primary" : "default"}
+                      aria-pressed={thread.id === workspace.activeThreadId}
                       onClick={() => props.onSelectTopic(thread.id)}
                     >
                       <span className="block truncate">{thread.title}</span>
-                    </Button>
+                    </BotPanelRow>
                   ))}
-                </div>
+                </BotPanelList>
               )}
               <div className="flex flex-col gap-1.5">
                 <Input
@@ -281,7 +279,7 @@ export function BotGroupManageSheet(props: {
                   <Button
                     type="button"
                     size="xs"
-                    variant="outline"
+                    variant="secondary"
                     disabled={busy !== null}
                     data-testid="bot-group-create-topic"
                     onClick={() => void createTopic()}
@@ -301,7 +299,7 @@ export function BotGroupManageSheet(props: {
                   <AlertDescription>{topicError}</AlertDescription>
                 </Alert>
               ) : null}
-            </section>
+            </BotPanelSection>
           </div>
         </ScrollArea>
       </SheetPopup>

@@ -23,12 +23,14 @@ import { WorkspacePageHeader } from "../../WorkspacePageHeader";
 import { Alert, AlertAction, AlertDescription } from "../../ui/alert";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "../../ui/empty";
 import { Input } from "../../ui/input";
 import { ScrollArea } from "../../ui/scroll-area";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../../ui/select";
 import { SidebarInset } from "../../ui/sidebar";
 import { Spinner } from "../../ui/spinner";
 import { BotMascot } from "../BotMascot";
+import { BotPanelList, BotPanelRow, BotStatusDotText } from "../botPanelPrimitives";
 import { useBotsSelector, useBotsStore } from "../useBotsController";
 import type { BotGroupRouteSearch } from "./botGroupNavigation";
 import { BotGroupBotPicker } from "./BotGroupMemberPicker";
@@ -230,14 +232,12 @@ function NewGroupChatForm(props: {
 
   return (
     <section
-      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+      className="flex flex-col gap-3 border-border/50 border-b pb-4"
       data-testid="bot-group-new-room-form"
     >
       <div className="flex flex-col gap-0.5">
         <h2 className="font-medium text-sm">{gt`New group chat`}</h2>
-        <p className="text-muted-foreground text-xs">
-          {gt`Name the group chat, choose its host and invite named Bots from your environments.`}
-        </p>
+        <p className="text-muted-foreground text-xs">{gt`Name and invite.`}</p>
       </div>
       {machines.length > 1 ? (
         <div className="flex flex-col gap-1">
@@ -272,7 +272,7 @@ function NewGroupChatForm(props: {
           </Select>
         </div>
       ) : effectiveHost === undefined ? null : (
-        <Badge size="sm" variant="outline">
+        <Badge size="sm" variant="secondary" className="self-start w-fit">
           {gt`Host: ${{ machine: effectiveHost.label }}`}
         </Badge>
       )}
@@ -287,9 +287,6 @@ function NewGroupChatForm(props: {
       />
       <div className="flex flex-col gap-1">
         <span className="font-medium text-xs">{gt`Choose Bots to invite`}</span>
-        <span className="text-muted-foreground text-2xs">
-          {gt`Each Bot shows the machine it runs on.`}
-        </span>
       </div>
       <BotGroupBotPicker
         bots={directory.accessibleBots}
@@ -302,16 +299,14 @@ function NewGroupChatForm(props: {
           );
         }}
         disabled={locked}
-        emptyMessage={gt`No Bots are available to invite yet.`}
+        emptyMessage={gt`No bots to invite`}
       />
-      <div
-        className="flex flex-col gap-2 rounded-lg border border-border/70 p-3"
-        data-testid="bot-group-advanced-ref"
-      >
+      <div className="flex flex-col gap-2" data-testid="bot-group-advanced-ref">
         <Button
           type="button"
           size="xs-multiline"
           variant="ghost-muted"
+          className="self-start"
           aria-expanded={advancedOpen}
           data-testid="bot-group-advanced-ref-toggle"
           onClick={() => setAdvancedOpen((value) => !value)}
@@ -320,9 +315,6 @@ function NewGroupChatForm(props: {
         </Button>
         {advancedOpen ? (
           <div className="flex flex-col gap-2">
-            <p className="text-muted-foreground text-2xs">
-              {gt`Invite a Bot by reference when it is not listed above.`}
-            </p>
             <div className="grid gap-2 sm:grid-cols-3">
               <Input
                 size="compact"
@@ -356,17 +348,14 @@ function NewGroupChatForm(props: {
               <Button
                 type="button"
                 size="xs"
-                variant="outline"
-                disabled={locked}
+                variant="secondary"
+                disabled={locked || referenceBotId.trim().length === 0}
                 data-testid="bot-group-ref-add"
                 onClick={() => {
                   const botId = referenceBotId.trim();
                   const machineId = referenceMachineId.trim();
                   const handle = referenceHandle.trim();
-                  if (botId.length === 0) {
-                    setReferenceError(gt`Enter a Bot ID or choose a named Bot above.`);
-                    return;
-                  }
+                  if (botId.length === 0) return;
                   if (
                     referenceMembers.some(
                       (member) =>
@@ -401,7 +390,7 @@ function NewGroupChatForm(props: {
                 {referenceMembers.map((reference) => (
                   <li
                     key={`${reference.botId}:${reference.machineId ?? "local"}`}
-                    className="flex min-w-0 max-w-full items-center gap-1 rounded-md border border-border px-2 py-1 text-xs"
+                    className="flex min-w-0 max-w-full items-center gap-1 rounded-md bg-muted/50 px-2 py-1 text-xs"
                   >
                     <span className="min-w-0 break-all font-mono text-2xs">
                       {reference.handle ?? reference.botId}
@@ -455,7 +444,7 @@ function NewGroupChatForm(props: {
           <AlertAction>
             <Button
               size="micro"
-              variant="outline"
+              variant="ghost-muted"
               disabled={busy !== null}
               data-testid="bot-group-retry-topic"
               onClick={() => void startGeneralTopic(createdGroup)}
@@ -544,19 +533,21 @@ export function BotGroupsDirectoryPage(props: {
         <div className="flex min-w-0 flex-1 flex-col">
           <h1 className="truncate font-semibold text-sm">{gt`Group chats`}</h1>
           <span className="truncate text-muted-foreground text-xs">
-            {gt`Rooms and topics across your environments`}
+            {gt`Cross-environment group chats`}
           </span>
         </div>
-        <Button
-          size="sm"
-          aria-label={gt`New group chat`}
-          title={gt`New group chat`}
-          data-testid="bot-groups-new"
-          onClick={openCreate}
-        >
-          <PlusIcon aria-hidden />
-          <span className="max-sm:hidden">{gt`New group chat`}</span>
-        </Button>
+        {!showCreate ? (
+          <Button
+            size="sm"
+            aria-label={gt`New group chat`}
+            title={gt`New group chat`}
+            data-testid="bot-groups-new"
+            onClick={openCreate}
+          >
+            <PlusIcon aria-hidden />
+            <span className="max-sm:hidden">{gt`New group chat`}</span>
+          </Button>
+        ) : null}
       </WorkspacePageHeader>
       <ScrollArea className="min-h-0 flex-1" hideScrollbars={false}>
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 py-4">
@@ -577,21 +568,21 @@ export function BotGroupsDirectoryPage(props: {
           {directory.rooms.length === 0 &&
           !directory.loading &&
           !directory.hasErrors &&
-          directory.machines.length > 0 ? (
-            <div className="flex flex-col items-center gap-2 rounded-xl border border-border border-dashed px-6 py-10 text-center">
-              <MessagesSquareIcon aria-hidden className="size-6 text-muted-foreground" />
-              <h2 className="font-medium text-sm">{gt`No group chats yet`}</h2>
-              <p className="max-w-sm text-muted-foreground text-xs">
-                {gt`Create a group chat with a few Bots, then start a topic to get going.`}
-              </p>
-            </div>
+          directory.machines.length > 0 &&
+          !showCreate ? (
+            <Empty size="compact" className="min-h-0" data-testid="bot-groups-empty">
+              <EmptyMedia>
+                <MessagesSquareIcon aria-hidden className="size-6 text-muted-foreground" />
+              </EmptyMedia>
+              <EmptyHeader>
+                <EmptyTitle>{gt`No group chats yet`}</EmptyTitle>
+              </EmptyHeader>
+            </Empty>
           ) : null}
           {directory.machines.length === 0 ? (
             <Alert variant="warning" size="compact">
               <CircleAlertIcon aria-hidden />
-              <AlertDescription>
-                {gt`Connect an environment with Bots to use group chats.`}
-              </AlertDescription>
+              <AlertDescription>{gt`Connect an environment.`}</AlertDescription>
             </Alert>
           ) : null}
           {directory.machines.map((machine) => {
@@ -609,9 +600,9 @@ export function BotGroupsDirectoryPage(props: {
                     {machine.label}
                   </span>
                   {machine.connected ? null : (
-                    <Badge size="sm" variant="secondary">
+                    <BotStatusDotText tone="muted" dot>
                       {gt`Offline`}
-                    </Badge>
+                    </BotStatusDotText>
                   )}
                 </div>
                 {loading && rooms.length === 0 ? (
@@ -632,81 +623,80 @@ export function BotGroupsDirectoryPage(props: {
                   </Alert>
                 ) : null}
                 {rooms.length === 0 ? null : (
-                  <ul className="flex flex-col gap-1.5">
+                  <BotPanelList>
                     {rooms.map(({ group }) => {
                       const members = group.members?.slice(0, 3) ?? [];
                       return (
-                        <li key={`${environmentKey}:${group.id}`}>
-                          <button
-                            type="button"
-                            data-testid={`bot-group-room-${group.id}`}
-                            aria-label={gt`Open group chat ${{ name: group.name }}`}
-                            onClick={() =>
-                              props.onOpenRoom({
-                                environmentId: environmentKey,
-                                groupId: group.id,
-                              })
-                            }
-                            className="flex min-h-14 w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl border border-border bg-card px-3 py-2.5 text-left outline-none transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                          >
-                            {members.length > 0 ? (
-                              <span className="flex shrink-0 items-center">
-                                {members.map((member, index) => {
-                                  const bot = directory.accessibleBots.find(
-                                    (candidate) =>
-                                      candidate.botId === member.botId &&
-                                      (member.machineId === "local" ||
-                                      member.machineId === environmentKey
-                                        ? candidate.environmentId === environmentKey
-                                        : candidate.environmentId === member.machineId),
-                                  );
-                                  return (
-                                    <span
-                                      key={`${member.botId}:${member.machineId}`}
-                                      className={
-                                        index === 0
-                                          ? "flex size-7 items-center justify-center rounded-full border-2 border-card bg-muted"
-                                          : "-ml-2 flex size-7 items-center justify-center rounded-full border-2 border-card bg-muted"
-                                      }
-                                    >
-                                      <BotMascot
-                                        botId={String(member.botId)}
-                                        name={bot?.name ?? member.handle}
-                                        mascot={bot?.mascot ?? null}
-                                        status={bot?.status ?? "active"}
-                                        size={24}
-                                      />
-                                    </span>
-                                  );
-                                })}
-                              </span>
-                            ) : (
-                              <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-muted/60 text-muted-foreground">
-                                <UsersIcon aria-hidden className="size-4" />
-                              </span>
-                            )}
-                            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                              <span
-                                className="truncate font-medium text-foreground text-sm"
-                                dir="auto"
-                              >
-                                {group.name}
-                              </span>
-                              <span className="truncate text-muted-foreground text-xs">
-                                {replyModeLabel(gt, group, directory.accessibleBots)}
-                                {" · "}
-                                {gt`${{ count: String(group.members?.length ?? group.memberBotIds?.length ?? 0) }} members`}
-                              </span>
+                        <BotPanelRow
+                          key={`${environmentKey}:${group.id}`}
+                          multiline
+                          data-testid={`bot-group-room-${group.id}`}
+                          aria-label={gt`Open group chat ${{ name: group.name }}`}
+                          className="h-auto min-h-14"
+                          onClick={() =>
+                            props.onOpenRoom({
+                              environmentId: environmentKey,
+                              groupId: group.id,
+                            })
+                          }
+                        >
+                          {members.length > 0 ? (
+                            <span className="flex shrink-0 items-center">
+                              {members.map((member, index) => {
+                                const bot = directory.accessibleBots.find(
+                                  (candidate) =>
+                                    candidate.botId === member.botId &&
+                                    (member.machineId === "local" ||
+                                    member.machineId === environmentKey
+                                      ? candidate.environmentId === environmentKey
+                                      : candidate.environmentId === member.machineId),
+                                );
+                                return (
+                                  <span
+                                    key={`${member.botId}:${member.machineId}`}
+                                    className={
+                                      index === 0
+                                        ? "flex size-7 items-center justify-center rounded-full border-2 border-card bg-muted"
+                                        : "-ml-2 flex size-7 items-center justify-center rounded-full border-2 border-card bg-muted"
+                                    }
+                                  >
+                                    <BotMascot
+                                      botId={String(member.botId)}
+                                      name={bot?.name ?? member.handle}
+                                      mascot={bot?.mascot ?? null}
+                                      status={bot?.status ?? "active"}
+                                      size={24}
+                                    />
+                                  </span>
+                                );
+                              })}
                             </span>
-                            <ChevronRightIcon
-                              aria-hidden
-                              className="size-4 shrink-0 text-muted-foreground/60"
-                            />
-                          </button>
-                        </li>
+                          ) : (
+                            <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-muted/60 text-muted-foreground">
+                              <UsersIcon aria-hidden className="size-4" />
+                            </span>
+                          )}
+                          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                            <span
+                              className="truncate font-medium text-foreground text-sm"
+                              dir="auto"
+                            >
+                              {group.name}
+                            </span>
+                            <span className="truncate text-muted-foreground text-xs">
+                              {replyModeLabel(gt, group, directory.accessibleBots)}
+                              {" · "}
+                              {gt`${{ count: String(group.members?.length ?? group.memberBotIds?.length ?? 0) }} members`}
+                            </span>
+                          </span>
+                          <ChevronRightIcon
+                            aria-hidden
+                            className="size-4 shrink-0 text-muted-foreground/60"
+                          />
+                        </BotPanelRow>
                       );
                     })}
-                  </ul>
+                  </BotPanelList>
                 )}
               </section>
             );

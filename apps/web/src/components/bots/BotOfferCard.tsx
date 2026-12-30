@@ -7,9 +7,10 @@ import {
   type BotOfferOpenTarget,
   type BotOfferStore,
   type BotOfferSnapshot,
+  resolveBotTemplatePreview,
 } from "@t3tools/client-runtime/bots";
 import { useAtomValue } from "@effect/atom-react";
-import { T, Var, useGT } from "gt-react";
+import { T, Var, useGT, useMessages } from "gt-react";
 import {
   BotIcon,
   CheckIcon,
@@ -23,8 +24,8 @@ import {
 import { useEffect, useId, useSyncExternalStore, type ReactNode } from "react";
 import { useEnvironmentScope } from "~/state/session";
 import { environmentPresentations } from "~/state/presentation";
+import { useOwnerWindow } from "~/lib/ownerWindow";
 import { Alert, AlertDescription } from "../ui/alert";
-import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
@@ -32,6 +33,7 @@ import { Spinner } from "../ui/spinner";
 import { Textarea } from "../ui/textarea";
 import { WorkLogRow } from "../chat/WorkLog";
 import { getBotOfferStore } from "./BotOfferCardRpc";
+import { BotStatusDotText } from "./botPanelPrimitives";
 import { useBotsStore } from "./useBotsController";
 
 const MAX_DRAFT_NAME_LENGTH = 128;
@@ -72,6 +74,7 @@ export function BotOfferCard(props: BotOfferCardProps) {
   const syncTargetsEnvironment = useBotsStore(
     (state) => state.controller.environmentId === environmentId,
   );
+  const ownerWindow = useOwnerWindow();
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retains the shared bot changes poller while a Bot offer timeline is mounted
   useEffect(() => {
@@ -80,14 +83,14 @@ export function BotOfferCard(props: BotOfferCardProps) {
     const pollNow = () => {
       void useBotsStore.getState().pollBotChanges();
     };
-    window.addEventListener("focus", pollNow);
-    window.addEventListener("online", pollNow);
+    ownerWindow.addEventListener("focus", pollNow);
+    ownerWindow.addEventListener("online", pollNow);
     return () => {
       stop();
-      window.removeEventListener("focus", pollNow);
-      window.removeEventListener("online", pollNow);
+      ownerWindow.removeEventListener("focus", pollNow);
+      ownerWindow.removeEventListener("online", pollNow);
     };
-  }, [canRead, syncTargetsEnvironment, usesDefaultStore]);
+  }, [canRead, ownerWindow, syncTargetsEnvironment, usesDefaultStore]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors this connection's scopes into the shared offer controller
   useEffect(() => {
@@ -177,7 +180,7 @@ function CreatedBotCard({
       className="flex min-w-0 flex-col gap-3 rounded-xl border border-success/32 bg-success/4 p-4"
     >
       <div className="flex min-w-0 items-start gap-3">
-        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-success/32 bg-background">
+        <span className="flex size-9 shrink-0 items-center justify-center">
           <CheckIcon aria-hidden className="size-5 text-success-foreground" />
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -262,7 +265,7 @@ function OpenBotOfferCard({
       className="flex min-w-0 flex-col gap-3 rounded-xl border border-border/60 bg-card p-4"
     >
       <div className="flex min-w-0 items-start gap-3">
-        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/60 bg-background">
+        <span className="flex size-9 shrink-0 items-center justify-center">
           <BotIcon aria-hidden className="size-5 text-foreground" />
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -377,7 +380,7 @@ function OpenBotOfferCard({
               <Button
                 type="button"
                 size="xs"
-                variant="outline"
+                variant="ghost-muted"
                 disabled={!canOperate || snapshot.previewPending}
                 onClick={() => void controller.retry()}
               >
@@ -404,7 +407,7 @@ function OpenBotOfferCard({
 
       {!canOperate ? (
         <p className="text-xs text-muted-foreground">
-          <T>View only. This connection cannot create or dismiss Bots.</T>
+          <T>Read-only connection.</T>
         </p>
       ) : null}
 
@@ -423,7 +426,7 @@ function OpenBotOfferCard({
             <Button
               type="button"
               size="sm"
-              variant="outline"
+              variant="ghost"
               disabled={pending || snapshot.previewPending}
               onClick={() => void controller.cancelEdit()}
             >
@@ -435,7 +438,7 @@ function OpenBotOfferCard({
           <Button
             type="button"
             size="sm"
-            variant={snapshot.editing ? "outline" : "default"}
+            variant={snapshot.editing ? "secondary" : "default"}
             disabled={!canConfirm || busy}
             onClick={confirm}
           >
@@ -448,7 +451,7 @@ function OpenBotOfferCard({
             <Button
               type="button"
               size="sm"
-              variant="outline"
+              variant="ghost-muted"
               disabled={pending || snapshot.previewPending}
               onClick={() => controller.startEdit()}
             >
@@ -469,73 +472,87 @@ function OpenBotOfferCard({
           </>
         ) : null}
       </div>
-      {!canOperate || canConfirm || snapshot.editing || pending ? null : (
+      {!canOperate || canConfirm || snapshot.editing || pending ? null : snapshot.previewPending ||
+        snapshot.loading ? (
         <p className="text-xs text-muted-foreground">
-          {snapshot.previewPending || snapshot.loading ? (
-            <T>Updating the preview…</T>
-          ) : snapshot.previewStale ? (
-            <T>Update the preview before creating the Bot.</T>
-          ) : preview !== null && preview.issues.length === 0 ? (
-            <T>Preview is not ready to confirm yet.</T>
-          ) : null}
+          <T>Updating the preview…</T>
         </p>
-      )}
+      ) : snapshot.previewStale ? (
+        <p className="text-xs text-muted-foreground">
+          <T>Update the preview first.</T>
+        </p>
+      ) : null}
     </div>
   );
 }
 
 function TemplateDetails({ template }: { readonly template: BotOfferTemplateView }) {
-  const schedules = template.schedules;
+  const resolve = useMessages();
+  const preview = resolveBotTemplatePreview(
+    template.templateId,
+    {
+      name: template.name,
+      line: template.line,
+      firstChat: template.firstChat,
+      needsSetup: template.needsSetup,
+      skills: template.skills,
+      schedules: template.schedules,
+    },
+    resolve,
+  );
   return (
-    <div className="flex min-w-0 flex-col gap-2 rounded-lg border border-border/50 bg-background/60 p-3">
+    <div className="flex min-w-0 flex-col gap-2 border-t border-border/50 pt-2.5">
       <div className="flex min-w-0 flex-col gap-0.5">
         <p className="truncate text-xs font-medium text-foreground">
           <T>
-            Template: <Var>{template.name}</Var>
+            Template: <Var>{preview.name}</Var>
           </T>
         </p>
-        {template.line.trim().length > 0 ? (
+        {preview.line.trim().length > 0 ? (
           <p dir="auto" className="text-xs text-muted-foreground">
-            {template.line}
+            {preview.line}
           </p>
         ) : null}
       </div>
-      {template.needsSetup !== null && template.needsSetup.trim().length > 0 ? (
+      {preview.needsSetup !== null ? (
         <p dir="auto" className="text-xs text-muted-foreground">
           <T>
-            Setup needed: <Var>{template.needsSetup}</Var>
+            Setup needed: <Var>{preview.needsSetup}</Var>
           </T>
         </p>
       ) : null}
-      {template.skills.length > 0 ? (
+      {preview.skills.length > 0 ? (
         <div className="flex min-w-0 flex-col gap-1">
           <p className="text-xs font-medium text-muted-foreground">
             <T>Skills</T>
           </p>
           <div className="flex flex-wrap gap-1">
-            {template.skills.map((skill) => (
-              <Badge key={skill} size="sm" variant="secondary">
-                {skill}
-              </Badge>
+            {preview.skills.map((skill) => (
+              <span
+                key={skill.id}
+                className="rounded bg-muted/50 px-1.5 py-0.5 text-2xs text-muted-foreground"
+              >
+                {skill.label}
+              </span>
             ))}
           </div>
         </div>
       ) : null}
-      {schedules.length > 0 ? (
+      {preview.schedules.length > 0 ? (
         <div className="flex min-w-0 flex-col gap-1">
           <p className="flex items-center gap-1 text-xs font-medium text-muted-foreground">
             <ClockIcon aria-hidden className="size-3.5" />
             <T>Paused schedules</T>
           </p>
           <ul className="flex min-w-0 flex-col gap-1">
-            {schedules.map((schedule) => (
+            {preview.schedules.map((schedule) => (
               <li
-                key={`${schedule.when}:${schedule.what}`}
+                key={schedule.id ?? `${schedule.when}:${schedule.what}`}
                 className="flex min-w-0 flex-wrap items-baseline gap-1.5 text-xs text-muted-foreground"
               >
-                <Badge size="sm" variant="secondary">
+                <BotStatusDotText tone="muted" className="shrink-0">
                   <T>Paused</T>
-                </Badge>
+                </BotStatusDotText>
                 <span dir="auto" className="min-w-0">
                   <T>
                     <Var>{schedule.when}</Var>: <Var>{schedule.what}</Var>
@@ -546,10 +563,10 @@ function TemplateDetails({ template }: { readonly template: BotOfferTemplateView
           </ul>
         </div>
       ) : null}
-      {template.firstChat !== null && template.firstChat.trim().length > 0 ? (
+      {preview.firstChat !== null ? (
         <p dir="auto" className="text-xs text-muted-foreground">
           <T>
-            First chat: <Var>{template.firstChat}</Var>
+            First chat: <Var>{preview.firstChat}</Var>
           </T>
         </p>
       ) : null}

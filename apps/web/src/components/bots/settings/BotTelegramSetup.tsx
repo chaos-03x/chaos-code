@@ -190,10 +190,7 @@ export function BotTelegramSetup({
     const hasPairingCode = pairing.pairingCode !== null && pairing.pairingCode.length > 0;
     const hasAllowedSenders = pairing.allowedSenderIds.length > 0;
     return (
-      <div
-        className="flex flex-col gap-3 rounded-lg border border-border/80 bg-background/50 p-3"
-        data-testid="bot-telegram-pairing"
-      >
+      <div className="flex flex-col gap-3" data-testid="bot-telegram-pairing">
         <div className="flex items-center gap-2">
           <span className="flex size-8 items-center justify-center rounded-lg bg-muted text-muted-foreground">
             <MessageCircleIcon aria-hidden className="size-4" />
@@ -239,9 +236,7 @@ export function BotTelegramSetup({
             {gt`Without a pairing code or allowed sender IDs, anyone who can message this bot can reach your Bot. You can reconnect with a pairing code or allowed sender IDs in Advanced.`}
           </p>
         ) : null}
-        <p className="text-muted-foreground text-2xs">
-          {gt`The bot token stays write-only and was cleared from this form after connecting.`}
-        </p>
+        <p className="text-muted-foreground text-2xs">{gt`Write-only`}</p>
         <div className="flex flex-wrap items-center gap-2">
           <Button type="button" size="sm" data-testid="bot-telegram-done" onClick={onDone}>
             {gt`Done`}
@@ -253,10 +248,7 @@ export function BotTelegramSetup({
 
   if (step === "walkthrough") {
     return (
-      <div
-        className="flex flex-col gap-3 rounded-lg border border-border/80 bg-background/50 p-3"
-        data-testid="bot-telegram-walkthrough"
-      >
+      <div className="flex flex-col gap-3" data-testid="bot-telegram-walkthrough">
         <div className="flex items-start gap-2.5">
           <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
             <MessageCircleIcon aria-hidden className="size-4" />
@@ -282,9 +274,7 @@ export function BotTelegramSetup({
             </a>
           </li>
           <li>{gt`Send /newbot and follow the prompts to choose a name and username.`}</li>
-          <li>
-            {gt`Copy the bot token BotFather sends you. Keep it private; Chaos stores it write-only.`}
-          </li>
+          <li>{gt`Copy the bot token from @BotFather. Write-only.`}</li>
         </ol>
         <div className="flex flex-wrap items-center gap-2">
           <Button
@@ -301,10 +291,7 @@ export function BotTelegramSetup({
   }
 
   return (
-    <div
-      className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3"
-      data-testid="bot-telegram-connect"
-    >
+    <div className="flex flex-col gap-2" data-testid="bot-telegram-connect">
       <div className="flex items-center justify-between gap-2">
         <span className="text-muted-foreground text-2xs">
           {gt`Step 2 of 3 · Connect the token`}
@@ -355,14 +342,9 @@ export function BotTelegramSetup({
           placeholder={gt`Paste bot token`}
           data-testid="bot-connector-token"
         />
-        <p className="text-muted-foreground text-2xs">
-          {gt`Paste the token from @BotFather in Telegram. It is write-only and cleared after connecting.`}
-        </p>
+        <p className="text-muted-foreground text-2xs">{gt`Write-only`}</p>
       </div>
-      <details
-        className="group rounded-lg border border-border/70 px-2.5 py-1.5 text-xs"
-        data-testid="bot-connector-advanced"
-      >
+      <details className="group text-xs" data-testid="bot-connector-advanced">
         <summary className="flex cursor-pointer list-none items-center gap-1.5 text-muted-foreground [&::-webkit-details-marker]:hidden">
           <span className="min-w-0 flex-1">{gt`Advanced`}</span>
           <ChevronDownIcon
@@ -492,7 +474,7 @@ export function BotTelegramSetup({
           <Button
             type="button"
             size="sm"
-            variant="outline"
+            variant="ghost-muted"
             disabled={working}
             data-testid="bot-telegram-connect-without-validation"
             onClick={connectWithoutValidation}
@@ -504,7 +486,7 @@ export function BotTelegramSetup({
           <Button
             type="button"
             size="sm"
-            variant="destructive-outline"
+            variant="ghost-destructive"
             disabled={working || !webhookOptIn}
             data-testid="bot-telegram-delete-webhook"
             onClick={() => void deleteWebhookAndConnect()}
@@ -515,7 +497,7 @@ export function BotTelegramSetup({
         <Button
           type="button"
           size="sm"
-          variant="outline"
+          variant="ghost-muted"
           disabled={working}
           data-testid="bot-connector-reset"
           onClick={resetLocal}

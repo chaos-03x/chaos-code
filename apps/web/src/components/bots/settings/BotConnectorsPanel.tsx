@@ -9,28 +9,46 @@ import {
   ChevronDownIcon,
   CircleAlertIcon,
   CopyIcon,
+  GlobeIcon,
+  MessageCircleIcon,
+  MessagesSquareIcon,
   PlugIcon,
+  PlusIcon,
   RefreshCwIcon,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
+import { useEnvironmentHttpBaseUrl } from "~/state/environments";
 import { useBotDraftDiscard, useBotDraftRegistration } from "../botDraftGuard";
+import { SettingsItemRow } from "../../settings/SettingsItemRow";
 import { Alert, AlertDescription } from "../../ui/alert";
-import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
+import { Empty, EmptyHeader, EmptyTitle } from "../../ui/empty";
 import { Input } from "../../ui/input";
 import { Label } from "../../ui/label";
 import { Spinner } from "../../ui/spinner";
-import { ToggleGroup, ToggleGroupItem } from "../../ui/toggle-group";
+import {
+  formatBotIntegrationLabel,
+  BotPanelList,
+  BotPanelSection,
+  BotSegmentedChoice,
+  BotStatusDotText,
+  type BotStatusTone,
+} from "../botPanelPrimitives";
 import {
   useBotsSelector,
   useBotsStore,
   type BotConnectorAccountView,
   type BotsControllerState,
 } from "../useBotsController";
-import { BOT_CONNECTOR_APPS, BotAppCatalog } from "./BotAppCatalog";
+import {
+  BOT_CONNECTOR_APPS,
+  BotAppCatalog,
+  botConnectorAccountPresentation,
+  type BotConnectorAccountPresentation,
+} from "./BotAppCatalog";
 import { BotDiscordSetup } from "./BotDiscordSetup";
 import { BotLarkQrSetup } from "./BotLarkQrSetup";
 import { BotSlackSetup } from "./BotSlackSetup";
@@ -42,6 +60,13 @@ function confirmAction(message: string): Promise<boolean> {
   return Promise.resolve(requestConfirmDialog(message, { variant: "destructive" })).then(
     (answer) => answer === true,
   );
+}
+
+function connectorStatusTone(variant: BotConnectorAccountPresentation["variant"]): BotStatusTone {
+  if (variant === "success") return "success";
+  if (variant === "warning") return "warning";
+  if (variant === "error") return "destructive";
+  return "muted";
 }
 
 export interface BotConnectorCredentialFields {
@@ -164,6 +189,73 @@ export function larkWebhookUrl(accountId: string, origin: string): string {
   return base.length === 0 ? path : `${base}${path}`;
 }
 
+const WEBHOOK_ORIGIN_PATTERN = /^https?:\/\//i;
+
+export function resolveWebhookOrigin(
+  environmentHttpBaseUrl: string | null | undefined,
+  windowOrigin: string | null | undefined,
+): string {
+  for (const candidate of [environmentHttpBaseUrl, windowOrigin]) {
+    const trimmed = candidate?.trim() ?? "";
+    if (WEBHOOK_ORIGIN_PATTERN.test(trimmed)) return trimmed.replace(/\/+$/, "");
+  }
+  return "";
+}
+
+function connectorDraftSnapshot(input: {
+  readonly accountId: string;
+  readonly displayName: string;
+  readonly pairingCode: string;
+  readonly allowedSenderIds: string;
+  readonly credentials: BotConnectorCredentialFields;
+  readonly larkRegion: LarkRegion;
+  readonly larkConnectionMode: LarkConnectionMode;
+}): string {
+  return JSON.stringify([
+    input.accountId,
+    input.displayName,
+    input.pairingCode,
+    input.allowedSenderIds,
+    input.credentials,
+    input.larkRegion,
+    input.larkConnectionMode,
+  ]);
+}
+
+const EMPTY_CONNECTOR_DRAFT_SNAPSHOT = connectorDraftSnapshot({
+  accountId: "",
+  displayName: "",
+  pairingCode: "",
+  allowedSenderIds: "",
+  credentials: EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS,
+  larkRegion: "feishu",
+  larkConnectionMode: "long_connection",
+});
+
+function accountConfigString(account: BotConnectorAccountView, key: string): string {
+  const value = account.config[key];
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function accountAllowedSenderIds(account: BotConnectorAccountView): string {
+  const value = account.config.allowedSenderIds;
+  if (!Array.isArray(value)) return "";
+  return value
+    .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+    .map((entry) => entry.trim())
+    .join(", ");
+}
+
+function accountLarkRegion(account: BotConnectorAccountView): LarkRegion | null {
+  const value = account.lark?.region ?? account.config.region;
+  return value === "feishu" || value === "lark" ? value : null;
+}
+
+function accountLarkConnectionMode(account: BotConnectorAccountView): LarkConnectionMode | null {
+  const value = account.lark?.connectionMode ?? account.config.connectionMode;
+  return value === "long_connection" || value === "webhook" ? value : null;
+}
+
 export function ConnectorsPanel({
   controller,
   botId,
@@ -176,6 +268,7 @@ export function ConnectorsPanel({
   const gt = useGT();
   const m = useMessages();
   const { copyToClipboard, isCopied: webhookCopied } = useCopyToClipboard({ timeout: 2000 });
+  const [catalogOpen, setCatalogOpen] = useState(false);
   const [addPlatform, setAddPlatform] = useState<BotConnectorPlatform | null>(null);
   const [telegramPairing, setTelegramPairing] = useState<BotTelegramPairingInstructions | null>(
     null,
@@ -196,7 +289,10 @@ export function ConnectorsPanel({
   const [larkRegion, setLarkRegion] = useState<LarkRegion>("feishu");
   const [larkConnectionMode, setLarkConnectionMode] =
     useState<LarkConnectionMode>("long_connection");
+  const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
+  const [draftBaseline, setDraftBaseline] = useState<string | null>(null);
   const draftEnvironmentId = environmentId === undefined ? controller.environmentId : environmentId;
+  const environmentHttpBaseUrl = useEnvironmentHttpBaseUrl(draftEnvironmentId);
   const scopeLabel = useBotsSelector((state) =>
     draftEnvironmentId === null
       ? undefined
@@ -205,6 +301,8 @@ export function ConnectorsPanel({
   const connectorScopeKey = `${botId}:${draftEnvironmentId ?? ""}`;
   const [syncedConnectorScopeKey, setSyncedConnectorScopeKey] = useState(connectorScopeKey);
   const resetForm = () => {
+    setEditingAccountId(null);
+    setDraftBaseline(null);
     setAccountId("");
     setDisplayName("");
     setPairingCode("");
@@ -219,21 +317,17 @@ export function ConnectorsPanel({
     setAppSecretMissing(false);
     setVerificationMissing(false);
   };
+  const draftSnapshot = connectorDraftSnapshot({
+    accountId,
+    displayName,
+    pairingCode,
+    allowedSenderIds,
+    credentials,
+    larkRegion,
+    larkConnectionMode,
+  });
   const draftDirty =
-    addPlatform !== null &&
-    (accountId.trim().length > 0 ||
-      displayName.trim().length > 0 ||
-      pairingCode.trim().length > 0 ||
-      allowedSenderIds.trim().length > 0 ||
-      credentials.botToken.trim().length > 0 ||
-      credentials.appToken.trim().length > 0 ||
-      credentials.appId.trim().length > 0 ||
-      credentials.appSecret.trim().length > 0 ||
-      credentials.verificationToken.trim().length > 0 ||
-      credentials.signingSecret.trim().length > 0 ||
-      credentials.apiBaseUrl.trim().length > 0 ||
-      credentials.botUserId.trim().length > 0 ||
-      credentials.botUsername.trim().length > 0);
+    addPlatform !== null && draftSnapshot !== (draftBaseline ?? EMPTY_CONNECTOR_DRAFT_SNAPSHOT);
   useBotDraftRegistration({
     environmentId: draftEnvironmentId,
     botId,
@@ -276,6 +370,43 @@ export function ConnectorsPanel({
     setAddPlatform(platform);
   };
 
+  const openEditFlow = async (account: BotConnectorAccountView) => {
+    if (busy !== null) return;
+    if (draftDirty && !(await confirmAction(gt`Discard unsaved connector setup?`))) return;
+    resetForm();
+    const nextRegion = accountLarkRegion(account) ?? "feishu";
+    const nextMode = accountLarkConnectionMode(account) ?? "long_connection";
+    const nextAllowedSenderIds = accountAllowedSenderIds(account);
+    const nextDisplayName = account.displayName ?? "";
+    const nextCredentials: BotConnectorCredentialFields = {
+      ...EMPTY_BOT_CONNECTOR_CREDENTIAL_FIELDS,
+      appId: accountConfigString(account, "appId"),
+      apiBaseUrl: accountConfigString(account, "apiBaseUrl"),
+      botUserId: accountConfigString(account, "botUserId"),
+      botUsername: accountConfigString(account, "botUsername"),
+    };
+    setAddPlatform(account.platform);
+    setEditingAccountId(account.accountId);
+    setAccountId(account.accountId);
+    setDisplayName(nextDisplayName);
+    setAllowedSenderIds(nextAllowedSenderIds);
+    setCredentials(nextCredentials);
+    setLarkRegion(nextRegion);
+    setLarkConnectionMode(nextMode);
+    if (account.platform === "lark") setLarkManualOpen(true);
+    setDraftBaseline(
+      connectorDraftSnapshot({
+        accountId: account.accountId,
+        displayName: nextDisplayName,
+        pairingCode: "",
+        allowedSenderIds: nextAllowedSenderIds,
+        credentials: nextCredentials,
+        larkRegion: nextRegion,
+        larkConnectionMode: nextMode,
+      }),
+    );
+  };
+
   const closeAddFlow = async () => {
     if (busy !== null) return;
     if (draftDirty && !(await confirmAction(gt`Discard unsaved connector setup?`))) return;
@@ -292,7 +423,7 @@ export function ConnectorsPanel({
   const connect = async () => {
     const platform = addPlatform;
     if (platform === null) return;
-    const nextAccountId = accountId.trim();
+    const nextAccountId = editingAccountId ?? accountId.trim();
     if (busy !== null) return;
     if (nextAccountId.length === 0) {
       setError(gt`Account ID is required.`);
@@ -379,7 +510,10 @@ export function ConnectorsPanel({
       });
   };
 
-  const webhookOrigin = typeof window === "undefined" ? "" : window.location.origin;
+  const webhookOrigin = resolveWebhookOrigin(
+    environmentHttpBaseUrl,
+    globalThis.window?.location?.origin,
+  );
   const larkWebhook =
     addPlatform === "lark" && larkConnectionMode === "webhook"
       ? larkWebhookUrl(accountId, webhookOrigin)
@@ -410,32 +544,15 @@ export function ConnectorsPanel({
     addPlatform === null
       ? null
       : (BOT_CONNECTOR_APPS.find((app) => app.platform === addPlatform) ?? null);
+  const visibleAccounts = controller.connectors.filter((account) => account.status !== "revoked");
 
   return (
-    <section
+    <BotPanelSection
       data-testid="bot-connectors-panel"
-      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+      title={gt`Connectors`}
+      showHeading={false}
+      className="flex flex-col gap-2"
     >
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <PlugIcon aria-hidden className="size-4 text-muted-foreground" />
-          <h2 className="font-medium text-sm">{gt`Connectors`}</h2>
-          <Badge size="sm" variant="secondary">
-            {controller.connectors.length}
-          </Badge>
-        </div>
-        <Button
-          type="button"
-          size="icon-xs"
-          variant="ghost-muted"
-          aria-label={gt`Refresh connectors`}
-          disabled={busy !== null}
-          onClick={() => void useBotsStore.getState().loadConnectors(botId)}
-        >
-          <RefreshCwIcon />
-        </Button>
-      </div>
-
       {error !== null ? (
         <Alert variant="error" size="compact" data-testid="bot-connector-error">
           <CircleAlertIcon />
@@ -444,34 +561,137 @@ export function ConnectorsPanel({
       ) : null}
 
       {activeApp === null ? (
-        <BotAppCatalog
-          accounts={controller.connectors}
-          busy={busy}
-          environmentId={draftEnvironmentId}
-          scopeLabel={scopeLabel}
-          onOpenConnector={(platform) => void openAddFlow(platform)}
-          onDisconnect={(account) => void disconnect(account)}
-        />
-      ) : (
-        <div
-          className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3"
-          data-testid="bot-connector-add-flow"
-          data-platform={activeApp.platform}
-        >
-          <div className="flex items-center gap-2">
+        <>
+          <div className="flex min-h-8 items-center justify-end gap-1">
+            {visibleAccounts.length > 0 ? (
+              <BotStatusDotText tone="muted" className="shrink-0 tabular-nums">
+                {visibleAccounts.length}
+              </BotStatusDotText>
+            ) : null}
             <Button
               type="button"
-              size="micro"
+              size="icon-xs"
+              variant="ghost-muted"
+              aria-label={gt`Refresh connectors`}
+              disabled={busy !== null}
+              onClick={() => void useBotsStore.getState().loadConnectors(botId)}
+            >
+              <RefreshCwIcon />
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              data-testid="bot-connectors-add"
+              disabled={busy !== null}
+              onClick={() => setCatalogOpen(true)}
+            >
+              <PlusIcon aria-hidden />
+              {gt`Add app`}
+            </Button>
+          </div>
+          {visibleAccounts.length === 0 ? (
+            <Empty size="compact" className="min-h-0" data-testid="bot-connectors-empty">
+              <EmptyHeader>
+                <EmptyTitle>{gt`No connected apps`}</EmptyTitle>
+              </EmptyHeader>
+            </Empty>
+          ) : (
+            <BotPanelList data-testid="bot-connector-accounts">
+              {visibleAccounts.map((account) => {
+                const app = BOT_CONNECTOR_APPS.find((item) => item.platform === account.platform);
+                const presentation = botConnectorAccountPresentation(account, m);
+                const Icon =
+                  account.platform === "telegram"
+                    ? MessageCircleIcon
+                    : account.platform === "lark" || account.platform === "slack"
+                      ? MessagesSquareIcon
+                      : GlobeIcon;
+                const name = account.displayName || account.externalAccountId;
+                const detailText = [
+                  app === undefined ? formatBotIntegrationLabel(account.platform) : m(app.label),
+                  account.accountId,
+                  ...presentation.details,
+                ].join(" · ");
+                if (draftEnvironmentId === null) {
+                  return (
+                    <div
+                      key={account.accountId}
+                      data-slot="settings-row"
+                      data-testid={`bot-connector-${account.accountId}`}
+                      className="min-w-0 px-2.5 py-2"
+                    >
+                      <h3 className="truncate font-medium text-sm">{name}</h3>
+                      <p className="truncate text-muted-foreground text-xs">
+                        <BotStatusDotText
+                          tone={connectorStatusTone(presentation.variant)}
+                          dot
+                          className="me-1.5 align-middle"
+                          data-testid={`bot-connector-status-badge-${account.accountId}`}
+                        >
+                          {presentation.label}
+                        </BotStatusDotText>
+                        {detailText}
+                      </p>
+                    </div>
+                  );
+                }
+                return (
+                  <div key={account.accountId} data-testid={`bot-connector-${account.accountId}`}>
+                    <SettingsItemRow
+                      environmentId={draftEnvironmentId}
+                      settingPath={`bot.connectors.${account.accountId}`}
+                      icon={<Icon />}
+                      name={name}
+                      detail={
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate">{detailText}</span>
+                          <BotStatusDotText
+                            tone={connectorStatusTone(presentation.variant)}
+                            dot
+                            className="shrink-0"
+                            data-testid={`bot-connector-status-badge-${account.accountId}`}
+                          >
+                            {presentation.label}
+                          </BotStatusDotText>
+                        </span>
+                      }
+                      enabled={presentation.connected}
+                      readOnly={busy !== null}
+                      onEnabledChange={(enabled) => {
+                        if (enabled) void openEditFlow(account);
+                        else void disconnect(account);
+                      }}
+                      onEdit={() => void openEditFlow(account)}
+                      onRemove={() => void disconnect(account)}
+                    />
+                  </div>
+                );
+              })}
+            </BotPanelList>
+          )}
+        </>
+      ) : (
+        <div
+          className="flex flex-col gap-3"
+          data-testid="bot-connector-add-flow"
+          data-platform={activeApp.platform}
+          data-editing-account={editingAccountId ?? undefined}
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <Button
+              type="button"
+              size="xs"
               variant="ghost-muted"
               data-testid="bot-connector-back"
               disabled={busy !== null}
               onClick={() => void closeAddFlow()}
             >
               <ArrowLeftIcon />
-              {gt`All apps`}
+              {gt`Connectors`}
             </Button>
             <div className="flex min-w-0 flex-1 flex-col">
-              <span className="truncate font-medium text-xs">
+              <span className="truncate font-medium text-sm">
                 {gt`Connect ${{ app: m(activeApp.label) }}`}
               </span>
               <span className="truncate text-muted-foreground text-2xs">
@@ -488,7 +708,7 @@ export function ConnectorsPanel({
               allowedSenderIds={allowedSenderIds}
               busy={busy}
               pairing={telegramPairing}
-              onAccountIdChange={setAccountId}
+              onAccountIdChange={editingAccountId === null ? setAccountId : () => undefined}
               onDisplayNameChange={setDisplayName}
               onPairingCodeChange={setPairingCode}
               onAllowedSenderIdsChange={setAllowedSenderIds}
@@ -506,59 +726,39 @@ export function ConnectorsPanel({
           ) : activeApp.platform === "lark" ? (
             larkManualOpen ? (
               <div className="flex flex-col gap-2" data-testid="bot-lark-legacy-setup">
-                <div className="flex flex-col gap-1.5 rounded-lg border border-border/70 p-2.5">
-                  <span className="text-muted-foreground text-2xs">
-                    {gt`Manual Lark setup. Long connection needs an App ID and App secret. Legacy webhook keeps its verification token and signing secret.`}
-                  </span>
-                  <ToggleGroup
-                    aria-label={gt`Lark region`}
-                    value={[larkRegion]}
-                    onValueChange={(values) => {
-                      const next = values[0];
-                      if (next === "feishu" || next === "lark") setLarkRegion(next);
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-muted-foreground text-2xs">{gt`Manual setup`}</span>
+                  <BotSegmentedChoice<LarkRegion>
+                    ariaLabel={gt`Lark region`}
+                    value={larkRegion}
+                    disabled={busy !== null}
+                    options={[
+                      { value: "feishu", label: gt`Feishu`, dataTestId: "bot-lark-region-feishu" },
+                      { value: "lark", label: gt`Lark`, dataTestId: "bot-lark-region-lark" },
+                    ]}
+                    onValueChange={(next) => setLarkRegion(next)}
+                  />
+                  <BotSegmentedChoice<LarkConnectionMode>
+                    ariaLabel={gt`Lark connection mode`}
+                    value={larkConnectionMode}
+                    disabled={busy !== null}
+                    options={[
+                      {
+                        value: "long_connection",
+                        label: gt`Long connection`,
+                        dataTestId: "bot-lark-mode-long-connection",
+                      },
+                      {
+                        value: "webhook",
+                        label: gt`Webhook (legacy)`,
+                        dataTestId: "bot-lark-mode-webhook",
+                      },
+                    ]}
+                    onValueChange={(next) => {
+                      setLarkConnectionMode(next);
+                      setVerificationMissing(false);
                     }}
-                  >
-                    <ToggleGroupItem
-                      value="feishu"
-                      disabled={busy !== null}
-                      data-testid="bot-lark-region-feishu"
-                    >
-                      {gt`Feishu`}
-                    </ToggleGroupItem>
-                    <ToggleGroupItem
-                      value="lark"
-                      disabled={busy !== null}
-                      data-testid="bot-lark-region-lark"
-                    >
-                      {gt`Lark`}
-                    </ToggleGroupItem>
-                  </ToggleGroup>
-                  <ToggleGroup
-                    aria-label={gt`Lark connection mode`}
-                    value={[larkConnectionMode]}
-                    onValueChange={(values) => {
-                      const next = values[0];
-                      if (next === "long_connection" || next === "webhook") {
-                        setLarkConnectionMode(next);
-                        setVerificationMissing(false);
-                      }
-                    }}
-                  >
-                    <ToggleGroupItem
-                      value="long_connection"
-                      disabled={busy !== null}
-                      data-testid="bot-lark-mode-long-connection"
-                    >
-                      {gt`Long connection`}
-                    </ToggleGroupItem>
-                    <ToggleGroupItem
-                      value="webhook"
-                      disabled={busy !== null}
-                      data-testid="bot-lark-mode-webhook"
-                    >
-                      {gt`Webhook (legacy)`}
-                    </ToggleGroupItem>
-                  </ToggleGroup>
+                  />
                 </div>
                 <div className="flex flex-col gap-1">
                   <Label htmlFor="bot-connector-lark-app-id">
@@ -661,17 +861,15 @@ export function ConnectorsPanel({
                     id="bot-connector-account-id"
                     size="compact"
                     value={accountId}
+                    readOnly={editingAccountId !== null}
                     disabled={busy !== null}
-                    onChange={(event) => setAccountId(event.currentTarget.value)}
+                    onChange={(event) => {
+                      if (editingAccountId === null) setAccountId(event.currentTarget.value);
+                    }}
                     placeholder="my-lark-bot"
                     aria-label={gt`Connector account ID`}
                     data-testid="bot-connector-account-id"
                   />
-                  <p className="text-muted-foreground text-2xs">
-                    {larkConnectionMode === "webhook"
-                      ? gt`Short label used in the webhook URL path.`
-                      : gt`Short label for this Lark connection.`}
-                  </p>
                 </div>
                 {larkWebhook.length > 0 ? (
                   <div className="flex flex-col gap-1" data-testid="bot-connector-lark-webhook">
@@ -689,7 +887,7 @@ export function ConnectorsPanel({
                       <Button
                         type="button"
                         size="sm"
-                        variant="outline"
+                        variant="ghost-muted"
                         disabled={busy !== null}
                         data-testid="bot-connector-copy-webhook"
                         onClick={() => copyToClipboard(larkWebhook, undefined)}
@@ -700,10 +898,7 @@ export function ConnectorsPanel({
                     </div>
                   </div>
                 ) : null}
-                <details
-                  className="group rounded-lg border border-border/70 px-2.5 py-1.5 text-xs"
-                  data-testid="bot-connector-advanced"
-                >
+                <details className="group text-xs" data-testid="bot-connector-advanced">
                   <summary className="flex cursor-pointer list-none items-center gap-1.5 text-muted-foreground [&::-webkit-details-marker]:hidden">
                     <span className="min-w-0 flex-1">{gt`Advanced`}</span>
                     <ChevronDownIcon
@@ -801,7 +996,7 @@ export function ConnectorsPanel({
                   <Button
                     type="button"
                     size="sm"
-                    variant="outline"
+                    variant="ghost-muted"
                     disabled={busy !== null}
                     data-testid="bot-connector-reset"
                     onClick={() => void resetWithConsent()}
@@ -870,7 +1065,7 @@ export function ConnectorsPanel({
               pairingCode={pairingCode}
               allowedSenderIds={allowedSenderIds}
               busy={busy}
-              onAccountIdChange={setAccountId}
+              onAccountIdChange={editingAccountId === null ? setAccountId : () => undefined}
               onDisplayNameChange={setDisplayName}
               onPairingCodeChange={setPairingCode}
               onAllowedSenderIdsChange={setAllowedSenderIds}
@@ -886,7 +1081,7 @@ export function ConnectorsPanel({
               pairingCode={pairingCode}
               allowedSenderIds={allowedSenderIds}
               busy={busy}
-              onAccountIdChange={setAccountId}
+              onAccountIdChange={editingAccountId === null ? setAccountId : () => undefined}
               onDisplayNameChange={setDisplayName}
               onPairingCodeChange={setPairingCode}
               onAllowedSenderIdsChange={setAllowedSenderIds}
@@ -897,7 +1092,16 @@ export function ConnectorsPanel({
           )}
         </div>
       )}
-    </section>
+      <BotAppCatalog
+        open={catalogOpen}
+        onOpenChange={setCatalogOpen}
+        accounts={controller.connectors}
+        busy={busy}
+        environmentId={draftEnvironmentId}
+        scopeLabel={scopeLabel}
+        onOpenConnector={(platform) => void openAddFlow(platform)}
+      />
+    </BotPanelSection>
   );
 }
 

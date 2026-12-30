@@ -56,16 +56,11 @@ export function BotSlackSetup({
 }) {
   const gt = useGT();
   return (
-    <div
-      className="flex flex-col gap-3 rounded-lg border border-border/80 bg-background/50 p-3"
-      data-testid="bot-slack-setup"
-    >
+    <div className="flex flex-col gap-3" data-testid="bot-slack-setup">
       <Alert variant="info" size="compact" data-testid="bot-slack-local-scope-note">
-        <AlertDescription>
-          {gt`This local Slack bot uses Socket Mode to receive messages and reply as your Bot. It is separate from the remote Slack MCP app in the catalog.`}
-        </AlertDescription>
+        <AlertDescription>{gt`Local Slack`}</AlertDescription>
       </Alert>
-      <div className="flex flex-col gap-2 rounded-lg border border-border/70 p-2.5 text-xs">
+      <div className="flex flex-col gap-2 text-xs">
         <span className="font-medium text-foreground">{gt`Slack app setup`}</span>
         <ol className="flex list-decimal flex-col gap-1.5 pl-4 text-muted-foreground">
           <li>{gt`Create a Slack app and enable Socket Mode.`}</li>
@@ -134,14 +129,9 @@ export function BotSlackSetup({
           placeholder={gt`xoxb-… (bot user OAuth token)`}
           data-testid="bot-connector-slack-bot-token"
         />
-        <p className="text-muted-foreground text-2xs">
-          {gt`Both tokens are write-only, never shown again, and cleared after connecting or discarding.`}
-        </p>
+        <p className="text-muted-foreground text-2xs">{gt`Write-only`}</p>
       </div>
-      <details
-        className="group rounded-lg border border-border/70 px-2.5 py-1.5 text-xs"
-        data-testid="bot-connector-advanced"
-      >
+      <details className="group text-xs" data-testid="bot-connector-advanced">
         <summary className="flex cursor-pointer list-none items-center gap-1.5 text-muted-foreground [&::-webkit-details-marker]:hidden">
           <span className="min-w-0 flex-1">{gt`Owner, allowlist and advanced options`}</span>
           <ChevronDownIcon
@@ -229,7 +219,7 @@ export function BotSlackSetup({
         <Button
           type="button"
           size="sm"
-          variant="outline"
+          variant="ghost-muted"
           disabled={busy !== null}
           data-testid="bot-connector-reset"
           onClick={onReset}

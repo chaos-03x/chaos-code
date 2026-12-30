@@ -1,9 +1,15 @@
 import { useGT } from "gt-react";
-import { ChevronRightIcon, MessagesSquareIcon, UsersIcon } from "lucide-react";
+import { ChevronRightIcon, MessagesSquareIcon } from "lucide-react";
 import { useEffect } from "react";
 
-import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
+import { Empty, EmptyHeader, EmptyTitle } from "../../ui/empty";
+import {
+  BotPanelList,
+  BotPanelRow,
+  BotPanelSection,
+  BotStatusDotText,
+} from "../botPanelPrimitives";
 import { openBotGroup } from "../groups/botGroupNavigation";
 import { useBotsStore, type BotsControllerState } from "../useBotsController";
 
@@ -28,20 +34,13 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
   }, []);
   const environmentId = controller.environmentId === null ? null : String(controller.environmentId);
   return (
-    <section
+    <BotPanelSection
       data-testid="bot-groups-panel"
-      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+      title={gt`Group chats`}
+      actions={<BotStatusDotText tone="muted">{controller.groups.length}</BotStatusDotText>}
+      className="flex flex-col gap-2 px-2.5 pb-2"
     >
-      <div className="flex items-center gap-2">
-        <UsersIcon aria-hidden className="size-4 text-muted-foreground" />
-        <h2 className="font-medium text-sm">{gt`Group chats`}</h2>
-        <Badge size="sm" variant="secondary">
-          {controller.groups.length}
-        </Badge>
-      </div>
-      <p className="text-muted-foreground text-xs">
-        {gt`Group chats and topics have their own sidebar view. Open a room to chat and manage its members from the room header.`}
-      </p>
+      <p className="text-muted-foreground text-2xs">{gt`Manage separately`}</p>
       <div>
         <Button
           size="sm"
@@ -56,30 +55,31 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
         </Button>
       </div>
       {controller.groups.length === 0 ? (
-        <p className="text-muted-foreground text-xs">{gt`No group chats in this environment yet.`}</p>
+        <Empty size="compact" className="min-h-0">
+          <EmptyHeader>
+            <EmptyTitle>{gt`No group chats`}</EmptyTitle>
+          </EmptyHeader>
+        </Empty>
       ) : (
-        <ul className="flex flex-col gap-1.5">
+        <BotPanelList>
           {controller.groups.map((group) => (
-            <li key={group.id}>
-              <button
-                type="button"
-                data-testid={`bot-group-${group.id}`}
-                onClick={() => openBotGroup({ environmentId, groupId: group.id })}
-                className="flex min-h-11 w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg border border-border/80 px-3 py-2 text-left outline-none transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              >
-                <span className="min-w-0 flex-1 truncate font-medium text-xs" dir="auto">
-                  {group.name}
-                </span>
-                <Badge size="sm" variant="outline">
-                  {groupReplyModeLabel(gt, group, controller.shell.bots)}
-                </Badge>
-                <ChevronRightIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-              </button>
-            </li>
+            <BotPanelRow
+              key={group.id}
+              data-testid={`bot-group-${group.id}`}
+              onClick={() => openBotGroup({ environmentId, groupId: group.id })}
+            >
+              <span className="min-w-0 flex-1 truncate font-medium text-xs" dir="auto">
+                {group.name}
+              </span>
+              <BotStatusDotText tone="muted" className="shrink-0">
+                {groupReplyModeLabel(gt, group, controller.shell.bots)}
+              </BotStatusDotText>
+              <ChevronRightIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+            </BotPanelRow>
           ))}
-        </ul>
+        </BotPanelList>
       )}
-    </section>
+    </BotPanelSection>
   );
 }
 

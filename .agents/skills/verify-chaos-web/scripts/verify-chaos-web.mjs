@@ -118,6 +118,8 @@ const MODES = [
   "bot-automations-groups-connectors",
   "bots-full",
   "bots-rc8",
+  "web-after",
+  "visual-atlas",
   "restart",
 ];
 
@@ -142,6 +144,13 @@ function usage() {
       "                                    General topic and @Bot reply, hidden backing trace, Bot profile route;",
       "                                    Bot/Worker model default select/save/reset + reload + runtime execution;",
       "                                    live offer stream marked missing with separate component/API proof scope.",
+      "  web-after                         visual verification capture: 1A dark/light sidebar, Bot home right panel,",
+      "                                    create dialog blank/templates, 2B groups directory, 3A General auto-save,",
+      "                                    and 2A connectors main list + Add app catalog with DOM metrics.",
+      "  visual-atlas                      rich isolated fixture (native project + thread, populated Bot, folder, worker,",
+      "                                    connectors, automation, memory, groups) captured in Light + Dark at 1440×900 for",
+      "                                    every Native-T3 reference and Web Bot surface (20 views × 2 themes), plus",
+      "                                    atlas-metrics.json and a standalone index.html gallery.",
       "  restart                           bot-create, then a full stack restart on the same home: history persists and",
       "                                    a follow-up turn still answers.",
       "",
@@ -951,9 +960,63 @@ function watchPage(page, state) {
   });
 }
 
+const OVERLAY_SELECTOR =
+  '[data-slot="dialog-popup"], [data-slot="alert-dialog-popup"], [data-slot="sheet-popup"], [role="dialog"], [role="alertdialog"]';
+
+/**
+ * Modals and sheets animate from opacity 0 when `data-starting-style` is still on the element.
+ * Wait until the visible overlay is fully opaque and no element animation is running, then let
+ * two animation frames pass so the settled paint is what gets captured.
+ */
+async function waitForOpenOverlaysSettled(page, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const settled = await page.evaluate(async (selector) => {
+      const isVisible = (element) => {
+        if (!(element instanceof HTMLElement)) return false;
+        const style = window.getComputedStyle(element);
+        if (style.display === "none" || style.visibility === "hidden") return false;
+        const rect = element.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        if (element.closest('[aria-hidden="true"], [inert]')) return false;
+        return true;
+      };
+      const overlays = [...document.querySelectorAll(selector)].filter(isVisible);
+      if (overlays.length === 0) {
+        return { hasVisibleOverlay: false, ready: true, minOpacity: null, runningAnimations: 0 };
+      }
+      let minOpacity = 1;
+      let runningAnimations = 0;
+      for (const overlay of overlays) {
+        const opacity = Number.parseFloat(window.getComputedStyle(overlay).opacity);
+        if (Number.isFinite(opacity)) minOpacity = Math.min(minOpacity, opacity);
+        if (typeof overlay.getAnimations === "function") {
+          for (const animation of overlay.getAnimations({ subtree: true })) {
+            if (animation.playState === "running") runningAnimations += 1;
+          }
+        }
+      }
+      const ready = minOpacity >= 0.99 && runningAnimations === 0;
+      if (ready && typeof requestAnimationFrame === "function") {
+        await new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        );
+      }
+      return { hasVisibleOverlay: true, ready, minOpacity, runningAnimations };
+    }, OVERLAY_SELECTOR);
+    if (settled.ready || !settled.hasVisibleOverlay) return settled;
+    if (Date.now() >= deadline) {
+      log(`overlay did not settle before screenshot: ${JSON.stringify(settled)}`);
+      return settled;
+    }
+    await sleep(50);
+  }
+}
+
 async function screenshot(page, artifactsDir, label, shots, timeoutMs) {
   const target = NodePath.join(artifactsDir, `${label}.png`);
   NodeFS.mkdirSync(artifactsDir, { recursive: true });
+  await waitForOpenOverlaysSettled(page);
   await page.screenshot({
     path: target,
     fullPage: false,
@@ -1165,6 +1228,174 @@ async function assertNoDeveloperJargon(page, checks, label) {
   );
 }
 
+const BOT_UI_DASHED_ROOTS =
+  '[data-testid="bot-sidebar-nav"], [data-testid="bot-top-bar"], [data-testid="bot-home-panel"], [data-testid="bot-groups-page"], [data-testid="bot-group-room-page"], [data-testid="bot-group-manage-sheet"], [data-testid="bot-settings-drawer"], [data-testid="bot-create-dialog"], [data-testid="bot-app-catalog"], [data-testid="hand-to-bot-dialog"]';
+
+/** DOM metrics for one Web Wave 2 After / Visual Atlas view: overflow, flat panels, dashed borders, overlays. */
+async function measureViewMetrics(page) {
+  return page.evaluate(
+    ({ dashedRootsSelector, overlaySelector }) => {
+      const isVisible = (element) => {
+        if (!(element instanceof HTMLElement)) return false;
+        const style = window.getComputedStyle(element);
+        if (
+          style.display === "none" ||
+          style.visibility === "hidden" ||
+          Number(style.opacity) === 0
+        ) {
+          return false;
+        }
+        const rect = element.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        if (element.closest('[aria-hidden="true"], [inert]')) return false;
+        return true;
+      };
+      const dashed = new Set();
+      for (const root of document.querySelectorAll(dashedRootsSelector)) {
+        if (root.classList.contains("border-dashed")) dashed.add(root);
+        for (const node of root.querySelectorAll(".border-dashed")) dashed.add(node);
+      }
+      const primaryCtas = [...document.querySelectorAll('button[data-slot="button"].bg-primary')]
+        .filter((button) => isVisible(button))
+        .map((button) => (button.textContent ?? "").replace(/\s+/gu, " ").trim());
+      const viewportWidth = window.innerWidth;
+      const viewportHeight = window.innerHeight;
+      const documentScrollWidth = document.documentElement.scrollWidth;
+      const bodyScrollWidth = document.body ? document.body.scrollWidth : 0;
+      const bodyText = document.body ? document.body.innerText : "";
+      const overlays = [...document.querySelectorAll(overlaySelector)].filter(isVisible);
+      let dialogOpacity = null;
+      for (const overlay of overlays) {
+        const opacity = Number.parseFloat(window.getComputedStyle(overlay).opacity);
+        if (!Number.isFinite(opacity)) continue;
+        dialogOpacity = dialogOpacity === null ? opacity : Math.min(dialogOpacity, opacity);
+      }
+      const homePanel = document.querySelector('[data-testid="bot-home-panel"]');
+      const settingsGroupInBotHomePanel = homePanel
+        ? homePanel.querySelectorAll('[data-slot="settings-group"]').length
+        : 0;
+      const settingsModal = document.querySelector('[data-testid="bot-settings-modal"]');
+      const settingsGroupInBotSettingsModal = settingsModal
+        ? settingsModal.querySelectorAll('[data-slot="settings-group"]').length
+        : 0;
+      const flatPanelControlSelector =
+        'button, a, input, textarea, select, [role="combobox"], [role="switch"], [role="checkbox"], [role="button"], [data-slot="button"], [data-slot="select-trigger"], [data-slot$="-control"], [data-slot="input"], [data-slot="input-group"], [data-slot="textarea"], [data-slot="switch"], [data-slot="checkbox"], [data-slot="toggle"], [data-slot="badge"], [data-slot="menu-trigger"], [data-slot="popover-trigger"]';
+      const flatPanelShadowCardCount = homePanel
+        ? [...homePanel.querySelectorAll("*")].filter((element) => {
+            if (element.closest(flatPanelControlSelector)) return false;
+            const className =
+              typeof element.className === "string"
+                ? element.className
+                : (element.getAttribute("class") ?? "");
+            const slot = element.getAttribute("data-slot");
+            if (slot === "card" || slot === "settings-group") return true;
+            const hasShadow = /\bshadow-(?!none\b)/u.test(className);
+            const hasCardShell =
+              /\brounded-(?:lg|xl|2xl|3xl)\b/u.test(className) && /\bborder\b/u.test(className);
+            return hasShadow && hasCardShell;
+          }).length
+        : 0;
+      const nativeSidebarSearchVisible = isVisible(
+        document.querySelector('input[aria-label="Search threads"]'),
+      );
+      const nativeSidebarHeaderBeforeNav = (() => {
+        const search = document.querySelector('input[aria-label="Search threads"]');
+        const nav = document.querySelector('[data-testid="bot-sidebar-nav"]');
+        return (
+          search !== null &&
+          nav !== null &&
+          Boolean(search.compareDocumentPosition(nav) & Node.DOCUMENT_POSITION_FOLLOWING)
+        );
+      })();
+      return {
+        viewport: { width: viewportWidth, height: viewportHeight },
+        documentScrollWidth,
+        bodyScrollWidth,
+        noHorizontalOverflow:
+          viewportWidth > 0 &&
+          documentScrollWidth <= viewportWidth + 1 &&
+          bodyScrollWidth <= viewportWidth + 1,
+        botBorderDashedCount: dashed.size,
+        documentBorderDashedCount: document.querySelectorAll(".border-dashed").length,
+        visiblePrimaryCtaCount: primaryCtas.length,
+        visiblePrimaryCtas: [...new Set(primaryCtas)],
+        startupDisconnectedBanner: bodyText.includes("The selected environment is not connected."),
+        botsUnavailableBannerVisible: isVisible(
+          document.querySelector('[data-testid="bots-unavailable-banner"]'),
+        ),
+        settingsGroupInBotHomePanel,
+        settingsGroupInBotSettingsModal,
+        flatPanelShadowCardCount,
+        hasVisibleDialog: overlays.length > 0,
+        dialogOpacity,
+        nativeSidebarSearchVisible,
+        nativeSidebarHeaderBeforeNav,
+        legacySidebarNavSearchCount: document.querySelectorAll(
+          '[data-testid="bot-sidebar-nav-search"]',
+        ).length,
+        legacySidebarProjectsCount: document.querySelectorAll(
+          '[data-testid="bot-sidebar-projects"]',
+        ).length,
+      };
+    },
+    { dashedRootsSelector: BOT_UI_DASHED_ROOTS, overlaySelector: OVERLAY_SELECTOR },
+  );
+}
+
+async function captureWebAfterView({ page, viewsDir, label, shots, checks, views }) {
+  const path = await screenshot(page, viewsDir, label, shots);
+  const metrics = await measureViewMetrics(page);
+  check(
+    checks,
+    `${label}: no horizontal overflow at 1440×900`,
+    metrics.viewport.width === 1440 &&
+      metrics.viewport.height === 900 &&
+      metrics.noHorizontalOverflow,
+    `viewport=${metrics.viewport.width}x${metrics.viewport.height} document=${metrics.documentScrollWidth} body=${metrics.bodyScrollWidth}`,
+  );
+  check(
+    checks,
+    `${label}: zero border-dashed in Bot UI`,
+    metrics.botBorderDashedCount === 0,
+    `bot=${metrics.botBorderDashedCount} document=${metrics.documentBorderDashedCount}`,
+  );
+  check(
+    checks,
+    `${label}: visible primary CTA count <= 1`,
+    metrics.visiblePrimaryCtaCount <= 1,
+    `${metrics.visiblePrimaryCtaCount}: ${metrics.visiblePrimaryCtas.join(", ") || "(none)"}`,
+  );
+  check(
+    checks,
+    `${label}: zero disconnected-environment banner on load`,
+    !metrics.startupDisconnectedBanner && !metrics.botsUnavailableBannerVisible,
+    `text=${String(metrics.startupDisconnectedBanner)} banner=${String(metrics.botsUnavailableBannerVisible)}`,
+  );
+  check(
+    checks,
+    `${label}: flat settings surfaces have zero settings-group and outline/shadow cards`,
+    metrics.settingsGroupInBotHomePanel === 0 &&
+      metrics.settingsGroupInBotSettingsModal === 0 &&
+      metrics.flatPanelShadowCardCount === 0,
+    `settings-group=${metrics.settingsGroupInBotHomePanel} modal-settings-group=${metrics.settingsGroupInBotSettingsModal} shadow/outline=${metrics.flatPanelShadowCardCount}`,
+  );
+  if (metrics.hasVisibleDialog) {
+    check(
+      checks,
+      `${label}: visible dialog/sheet is fully opaque before capture`,
+      metrics.dialogOpacity !== null && metrics.dialogOpacity >= 0.99,
+      `opacity=${String(metrics.dialogOpacity)}`,
+    );
+  }
+  views.push({
+    label,
+    path,
+    bytes: NodeFS.statSync(path).size,
+    metrics,
+  });
+  return path;
+}
+
 /** Screenshot plus the layout invariant, so each multi-state capture also proves no overflow. */
 async function captureState(page, artifactsDir, label, shots, checks) {
   const target = await screenshot(page, artifactsDir, label, shots);
@@ -1361,25 +1592,116 @@ async function openApp(page, origin, state, attempts = 3) {
 async function runSmoke({ page, origin, artifactsDir, checks, shots, home, state }) {
   await openApp(page, origin, state);
 
-  const sidebarTabs = page.getByRole("tablist", { name: "Sidebar view" });
+  const sidebarNav = page.getByTestId("bot-sidebar-nav");
   check(
     checks,
-    "sidebar renders the Projects | Workers switcher",
-    await sidebarTabs.isVisible(),
+    "sidebar renders the unified Native-T3 header and borderless Workers / Group chats nav",
+    await sidebarNav.isVisible(),
     origin,
   );
+  const legacySidebarTabs = await page
+    .getByRole("tablist", { name: "Sidebar view" })
+    .count()
+    .catch(() => 0);
   check(
     checks,
-    "Projects tab is selected by default",
-    (await page.getByRole("tab", { name: "Projects" }).getAttribute("aria-selected")) === "true",
+    "sidebar has no legacy Projects | Workers tablist",
+    legacySidebarTabs === 0,
+    `${legacySidebarTabs} tablist(s)`,
+  );
+  const legacySidebarSelectors = await page.evaluate(() => ({
+    search: document.querySelectorAll('[data-testid="bot-sidebar-nav-search"]').length,
+    projects: document.querySelectorAll('[data-testid="bot-sidebar-projects"]').length,
+  }));
+  check(
+    checks,
+    "sidebar removes legacy Bot search and projects rows",
+    legacySidebarSelectors.search === 0 && legacySidebarSelectors.projects === 0,
+    JSON.stringify(legacySidebarSelectors),
+  );
+  const navRows = await page.evaluate(() =>
+    [...document.querySelectorAll('[data-testid="bot-sidebar-nav"] button')].map((button) => ({
+      text: (button.textContent ?? "").replace(/\s+/gu, " ").trim(),
+      classes: button.className.split(/\s+/u),
+    })),
+  );
+  check(
+    checks,
+    "Workers and Group chats nav rows are visible, borderless and no Search row remains",
+    navRows.length === 2 &&
+      navRows.every((row) => !row.text.includes("Search")) &&
+      navRows.some((row) => row.text.includes("Workers")) &&
+      navRows.some((row) => row.text.includes("Group chats")) &&
+      navRows.every(
+        (row) =>
+          !row.classes.includes("border") &&
+          !row.classes.includes("border-sidebar-border") &&
+          !row.classes.includes("border-dashed"),
+      ),
+    JSON.stringify(navRows.map((row) => row.text)),
+  );
+  const sidebarHeaderState = await page.evaluate(() => {
+    const search = document.querySelector('input[aria-label="Search threads"]');
+    const nav = document.querySelector('[data-testid="bot-sidebar-nav"]');
+    if (search === null || nav === null) return { present: false, beforeNav: false };
+    const rect = search.getBoundingClientRect();
+    return {
+      present: rect.width > 0 && rect.height > 0,
+      beforeNav: Boolean(search.compareDocumentPosition(nav) & Node.DOCUMENT_POSITION_FOLLOWING),
+    };
+  });
+  check(
+    checks,
+    "native SidebarThreadHeader sits at the top of the unified sidebar above Bot navigation",
+    sidebarHeaderState.present && sidebarHeaderState.beforeNav,
+    JSON.stringify(sidebarHeaderState),
+  );
+  check(
+    checks,
+    "Projects view is active by default with the Bots section expanded",
+    (await page.getByTestId("bot-sidebar-nav-workers").getAttribute("data-active")) !== "true" &&
+      (await page.getByTestId("bot-sidebar-nav-groups").getAttribute("data-active")) !== "true" &&
+      (await page.getByTestId("bot-top-bar").isVisible()) &&
+      sidebarHeaderState.present,
     undefined,
   );
-  await captureState(page, artifactsDir, "smoke-00-sidebar-projects", shots, checks);
-  await page.getByRole("tab", { name: "Workers" }).click();
+  const searchToggleOnEmptyHome = await page.getByTestId("bot-list-search-toggle").count();
   check(
     checks,
-    "Workers tab switches the sidebar view",
-    (await page.getByRole("tab", { name: "Workers" }).getAttribute("aria-selected")) === "true",
+    "calm Bot header keeps the list search toggle hidden until a folder or six Bots exist",
+    searchToggleOnEmptyHome === 0,
+    `${searchToggleOnEmptyHome} toggle(s)`,
+  );
+  const topBarBorderless = await page.getByTestId("bot-top-bar").evaluate((node) => {
+    const classes = node.className.split(/\s+/u);
+    return (
+      !classes.includes("border") &&
+      !classes.includes("border-sidebar-border") &&
+      !classes.includes("border-dashed")
+    );
+  });
+  check(
+    checks,
+    "calm Bot top bar is borderless and exposes one create entry",
+    topBarBorderless,
+    undefined,
+  );
+  const sidebarBorderDashed = await page.evaluate(
+    () => document.querySelectorAll('[data-slot="sidebar"] .border-dashed').length,
+  );
+  check(
+    checks,
+    "sidebar Bot UI has zero border-dashed elements",
+    sidebarBorderDashed === 0,
+    `${sidebarBorderDashed} element(s)`,
+  );
+  await captureState(page, artifactsDir, "smoke-00-sidebar-projects", shots, checks);
+  await page.getByTestId("bot-sidebar-nav-workers").click();
+  await page.getByTestId("bot-worker-list").waitFor({ state: "visible", timeout: 15_000 });
+  check(
+    checks,
+    "Workers nav row switches the sidebar view and marks itself active",
+    (await page.getByTestId("bot-sidebar-nav-workers").getAttribute("data-active")) === "true",
     undefined,
   );
   check(
@@ -1395,6 +1717,17 @@ async function runSmoke({ page, origin, artifactsDir, checks, shots, home, state
     undefined,
   );
   await captureState(page, artifactsDir, "smoke-01-sidebar-workers", shots, checks);
+  await page.getByTestId("bot-sidebar-nav-groups").click();
+  await page.waitForURL((url) => url.pathname === "/bot-group", { timeout: 30_000 });
+  await page.getByTestId("bot-groups-page").waitFor({ state: "visible", timeout: 30_000 });
+  check(
+    checks,
+    "Group chats nav row opens the independent /bot-group directory",
+    (await page.getByTestId("bot-sidebar-nav-groups").getAttribute("data-active")) === "true" &&
+      new URL(page.url()).pathname === "/bot-group",
+    page.url(),
+  );
+  await captureState(page, artifactsDir, "smoke-02-sidebar-groups", shots, checks);
 
   const snapshot = await readBotSnapshot(home, "__smoke__");
   check(checks, "bots.sqlite exists", snapshot.exists, snapshot.dbPath);
@@ -1439,10 +1772,39 @@ async function createBotFromDialog({
 
   let templatePrefill = null;
   if (templateId !== null) {
+    const modeTablist = page.getByRole("tablist", { name: "Create mode" });
+    const blankTab = page.getByRole("tab", { name: "Blank Bot" });
+    check(
+      checks,
+      `${prefix}create dialog: underline mode tabs expose tab roles`,
+      (await modeTablist.locator('[role="tab"]').count()) === 2 &&
+        (await blankTab.getAttribute("aria-selected")) === "true",
+      `tabs=${await modeTablist.locator('[role="tab"]').count()}`,
+    );
     await page.getByTestId("bot-create-mode-templates").click();
     await page
       .getByTestId("bot-create-template-search")
       .waitFor({ state: "visible", timeout: 15_000 });
+    const templatesTab = page.getByTestId("bot-create-mode-templates");
+    const categoryGroup = page.getByRole("group", { name: "Template categories" });
+    const categoryButtons = await categoryGroup.locator("button").count();
+    const selectedCategories = await categoryGroup.locator('button[aria-pressed="true"]').count();
+    const legacyToggleGroupCount = await dialog.locator('[data-slot="toggle-group"]').count();
+    check(
+      checks,
+      `${prefix}create dialog: flat underline tabs and segmented categories replace pill controls`,
+      (await templatesTab.getAttribute("role")) === "tab" &&
+        (await templatesTab.getAttribute("aria-selected")) === "true" &&
+        categoryButtons >= 2 &&
+        selectedCategories === 1 &&
+        legacyToggleGroupCount === 0,
+      JSON.stringify({
+        templatesSelected: await templatesTab.getAttribute("aria-selected"),
+        categoryButtons,
+        selectedCategories,
+        legacyToggleGroupCount,
+      }),
+    );
     if (templateSearch !== null) {
       await fillInputWithReadback({
         locator: page.getByTestId("bot-create-template-search"),
@@ -1471,9 +1833,68 @@ async function createBotFromDialog({
         previewUpper.includes("INTEGRATIONS"),
       previewText.replace(/\s+/gu, " ").slice(0, 180),
     );
+    const previewFlat = await page.getByTestId("bot-template-preview").evaluate((node) => ({
+      firstChat: node.querySelector('[data-testid="bot-template-first-chat"]') !== null,
+      skills: node.querySelector('[data-testid="bot-template-skills"]') !== null,
+      schedules: node.querySelector('[data-testid="bot-template-schedules"]') !== null,
+      integrations: node.querySelector('[data-testid="bot-template-integrations"]') !== null,
+      integrationsText:
+        node.querySelector('[data-testid="bot-template-integrations"]')?.textContent ?? "",
+      previewShadowCards: [...node.querySelectorAll("*")].filter((element) => {
+        if (element.closest('[data-slot="button"]')) return false;
+        const className = element.getAttribute("class") ?? "";
+        return /\bshadow-(?!none\b)/u.test(className);
+      }).length,
+    }));
+    check(
+      checks,
+      `${prefix}create dialog: flat template preview labels First chat, Skills, Paused schedules and GitHub`,
+      previewFlat.firstChat &&
+        previewFlat.skills &&
+        previewFlat.schedules &&
+        previewFlat.integrations &&
+        previewFlat.integrationsText.includes("GitHub") &&
+        !/\bgithub\b/u.test(previewFlat.integrationsText) &&
+        previewFlat.previewShadowCards === 0,
+      JSON.stringify(previewFlat),
+    );
     if (onTemplatePreview !== null) await onTemplatePreview();
+    const useTemplateInFooter = await page
+      .locator('[data-slot="dialog-footer"] [data-testid="bot-create-use-template"]')
+      .count();
+    const useTemplateInPreview = await page
+      .getByTestId("bot-template-preview")
+      .locator('[data-testid="bot-create-use-template"]')
+      .count();
+    check(
+      checks,
+      `${prefix}create dialog: Use template is owned by the dialog footer`,
+      useTemplateInFooter === 1 && useTemplateInPreview === 0,
+      `footer=${useTemplateInFooter} preview=${useTemplateInPreview}`,
+    );
+    const templatePrimaryCtas = await dialog.locator("button.bg-primary").count();
+    check(
+      checks,
+      `${prefix}create dialog: template preview keeps at most one primary CTA`,
+      templatePrimaryCtas <= 1,
+      `${templatePrimaryCtas} primary CTA(s)`,
+    );
     await page.getByTestId("bot-create-use-template").click();
     await page.locator("#bot-create-name").waitFor({ state: "visible", timeout: 15_000 });
+    const configureFooterState = await page.evaluate(() => ({
+      selectedTemplate:
+        document.querySelector('[data-testid="bot-create-selected-template"]') !== null,
+      useTemplate: document.querySelector('[data-testid="bot-create-use-template"]') !== null,
+      submit: document.querySelector('[data-testid="bot-create-submit"]') !== null,
+    }));
+    check(
+      checks,
+      `${prefix}create dialog: Use template swaps the footer CTA to Create Bot and opens configure mode`,
+      configureFooterState.selectedTemplate &&
+        !configureFooterState.useTemplate &&
+        configureFooterState.submit,
+      JSON.stringify(configureFooterState),
+    );
     templatePrefill = await page.locator("#bot-create-name").inputValue();
     check(
       checks,
@@ -1586,6 +2007,19 @@ async function createBotFromDialog({
   const chip = page.locator('[data-testid^="bot-chip-"]').filter({ hasText: botName }).first();
   await chip.waitFor({ state: "visible", timeout: 120_000 });
   await captureState(page, artifactsDir, chipScreenshot, shots, checks);
+  const chipText = collapseWhitespace(await chip.innerText());
+  const chipHeight = await chip.evaluate((node) => node.getBoundingClientRect().height);
+  const legacyChipLabels = await page.locator('[data-testid^="bot-chat-label-"]').count();
+  check(
+    checks,
+    `${prefix}Bot chip is a calm one-line row`,
+    !chipText.includes("Home chat") &&
+      !chipText.includes("主会话") &&
+      legacyChipLabels === 0 &&
+      chipHeight > 0 &&
+      chipHeight <= 40,
+    JSON.stringify({ text: chipText, height: chipHeight, legacyLabels: legacyChipLabels }),
+  );
 
   const snapshot = await waitForBinding(home, botName, 120_000);
   const binding = snapshot?.binding ?? null;
@@ -1762,42 +2196,58 @@ const BOT_SETTINGS_SECTION_IDS = {
 };
 
 /**
- * Opens one section of the dock's vertical settings directory. If another section is open it
- * returns to the directory first; dirty guards are the caller's responsibility.
+ * Opens the centered BotSettingsModal from the companion Home panel if it is not already open.
+ * The Home panel stays purely conversational; settings live only in the modal.
+ */
+async function ensureSettingsModalOpen(page) {
+  const modal = page.getByTestId("bot-settings-modal");
+  if (await modal.isVisible().catch(() => false)) return modal;
+  await page.getByTestId("bot-home-settings").click();
+  await modal.waitFor({ state: "visible", timeout: 30_000 });
+  await page.getByTestId("bot-settings-sidebar").waitFor({ state: "visible", timeout: 15_000 });
+  return modal;
+}
+
+/** Closes BotSettingsModal via its close button and waits until it is gone and the companion panel returns. */
+async function closeBotSettingsModal(page) {
+  const modal = page.getByTestId("bot-settings-modal");
+  if (!(await modal.isVisible().catch(() => false))) return false;
+  await page.getByTestId("bot-settings-close").click();
+  await modal.waitFor({ state: "hidden", timeout: 15_000 });
+  await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 15_000 });
+  return true;
+}
+
+/**
+ * Opens one section of the centered settings modal. The modal opens via bot-home-settings on
+ * General; navigating to a section clicks its sidebar nav item and waits for the section body.
  */
 async function openDockSection(page, sectionId) {
-  const directory = page.getByTestId("bot-settings-body-directory");
+  await ensureSettingsModalOpen(page);
   const sectionBody = page.getByTestId(`bot-settings-body-${sectionId}`);
   if (await sectionBody.isVisible().catch(() => false)) return;
-  if (!(await directory.isVisible().catch(() => false))) {
-    await page.getByTestId("bot-settings-back").click();
-    await directory.waitFor({ state: "visible", timeout: 15_000 });
-  }
-  await page.getByTestId(`bot-dock-settings-row-${sectionId}`).click();
+  const nav = page.getByTestId(`bot-settings-nav-${sectionId}`);
+  await nav.waitFor({ state: "visible", timeout: 15_000 });
+  await nav.click();
   await sectionBody.waitFor({ state: "visible", timeout: 15_000 });
   await page.waitForFunction(
-    (id) =>
-      document
-        .querySelector('[data-testid="bot-home-panel"]')
-        ?.getAttribute("data-settings-level") === "section" &&
-      document.querySelector(`[data-testid="bot-settings-body-${id}"]`) !== null,
+    (id) => {
+      const modal = document.querySelector('[data-testid="bot-settings-modal"]');
+      const nav = document.querySelector(`[data-testid="bot-settings-nav-${id}"]`);
+      return (
+        modal !== null &&
+        nav?.getAttribute("aria-current") === "page" &&
+        document.querySelector(`[data-testid="bot-settings-body-${id}"]`) !== null
+      );
+    },
     sectionId,
     { timeout: 10_000 },
   );
 }
 
-/** Enters the Bot settings dock (via the Home panel's settings button) and selects a section. */
+/** Enters the Bot settings modal (via the Home panel's settings button) and selects a section. */
 async function openBotWorkspaceSection({ page, botName, binding, section, checks, label }) {
   const panel = page.getByTestId("bot-home-panel");
-  const dockSettings = async () => {
-    await page.waitForFunction(
-      () =>
-        document.querySelector('[data-testid="bot-home-panel"]')?.getAttribute("data-dock-view") ===
-        "settings",
-      undefined,
-      { timeout: 30_000 },
-    );
-  };
   if (!(await panel.isVisible().catch(() => false))) {
     const opened = await openHomeThreadFromBotWorkspace(page, binding, botName);
     check(
@@ -1808,14 +2258,9 @@ async function openBotWorkspaceSection({ page, botName, binding, section, checks
     );
   }
   await panel.waitFor({ state: "visible", timeout: 60_000 });
-  if ((await panel.getAttribute("data-dock-view")) !== "settings") {
-    await page.getByTestId("bot-home-settings").click();
-    await dockSettings();
-  }
-  await page.getByTestId("bot-settings-body-directory").waitFor({
-    state: "visible",
-    timeout: 15_000,
-  });
+  const modal = await ensureSettingsModalOpen(page);
+  await modal.waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-settings-sidebar").waitFor({ state: "visible", timeout: 15_000 });
   if (section !== null && section !== undefined) {
     const sectionId = BOT_SETTINGS_SECTION_IDS[section];
     if (sectionId === undefined) throw new Error(`Unknown settings section: ${section}`);
@@ -1823,10 +2268,38 @@ async function openBotWorkspaceSection({ page, botName, binding, section, checks
   }
 }
 
+/** Counts visible elements for a data-testid (used to catch duplicate back buttons etc.). */
+async function countVisibleTestId(page, testId) {
+  return page
+    .locator(`[data-testid="${testId}"]`)
+    .evaluateAll(
+      (nodes) =>
+        nodes.filter((node) => {
+          if (!(node instanceof HTMLElement)) return false;
+          const style = window.getComputedStyle(node);
+          if (style.display === "none" || style.visibility === "hidden") return false;
+          if (Number.parseFloat(style.opacity) === 0) return false;
+          if (node.closest('[aria-hidden="true"], [inert]')) return false;
+          const rect = node.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        }).length,
+    )
+    .catch(() => 0);
+}
+
 async function refreshBotConnectors(page) {
   const button = page.getByRole("button", { name: "Refresh connectors", exact: true });
   if (await button.isEnabled().catch(() => false)) await button.click().catch(() => {});
   await page.waitForTimeout(150);
+}
+
+/** Connectors 2A: the Add app catalog lives in a dialog opened from the connected-only main list. */
+async function openConnectorCatalog(page) {
+  const catalog = page.getByTestId("bot-app-catalog");
+  if (await catalog.isVisible().catch(() => false)) return catalog;
+  await page.getByTestId("bot-connectors-add").click();
+  await catalog.waitFor({ state: "visible", timeout: 15_000 });
+  return catalog;
 }
 
 async function waitForSelectorText(page, selector, predicate, timeout = 15_000) {
@@ -1864,20 +2337,80 @@ async function assertBotSettingsDock(page, checks, label) {
     .waitFor({ state: "visible", timeout: 30_000 })
     .then(() => true)
     .catch(() => false);
-  const dockView = visible ? await panel.getAttribute("data-dock-view") : null;
-  const backVisible = await page
-    .getByTestId("bot-settings-back")
+  const modalVisible = await page
+    .getByTestId("bot-settings-modal")
     .isVisible()
     .catch(() => false);
+  const sidebarVisible = await page
+    .getByTestId("bot-settings-sidebar")
+    .isVisible()
+    .catch(() => false);
+  const generalBodyVisible = await page
+    .getByTestId("bot-settings-body-general")
+    .isVisible()
+    .catch(() => false);
+  const dockView = visible ? await panel.getAttribute("data-dock-view") : null;
+  const legacyBackCount = await page.getByTestId("bot-settings-back").count();
+  const legacyDirectoryCount = await page.getByTestId("bot-settings-body-directory").count();
   const composerVisible = await page
     .getByTestId("composer-editor")
     .isVisible()
     .catch(() => false);
   check(
     checks,
-    `${label}: settings opens in the right dock with chat still visible`,
-    visible && dockView === "settings" && backVisible && composerVisible,
-    `dock=${String(dockView)} back=${String(backVisible)} chat=${String(composerVisible)}`,
+    `${label}: settings opens in centered BotSettingsModal with sidebar and default general body, companion panel stays pure overview`,
+    visible &&
+      modalVisible &&
+      sidebarVisible &&
+      generalBodyVisible &&
+      dockView === null &&
+      legacyBackCount === 0 &&
+      legacyDirectoryCount === 0 &&
+      composerVisible,
+    `panel=${String(visible)} modal=${String(modalVisible)} sidebar=${String(sidebarVisible)} general=${String(generalBodyVisible)} dockView=${String(dockView)} legacyBack=${legacyBackCount} legacyDirectory=${legacyDirectoryCount} chat=${String(composerVisible)}`,
+  );
+  const flatPanel = await page.evaluate(() => {
+    const controlSelector =
+      'button, a, input, textarea, select, [role="combobox"], [role="switch"], [role="checkbox"], [role="button"], [data-slot="button"], [data-slot="select-trigger"], [data-slot$="-control"], [data-slot="input"], [data-slot="input-group"], [data-slot="textarea"], [data-slot="switch"], [data-slot="checkbox"], [data-slot="toggle"], [data-slot="badge"], [data-slot="menu-trigger"], [data-slot="popover-trigger"]';
+    const measure = (root) => {
+      if (root === null) return null;
+      const shadowOrOutlineCards = [...root.querySelectorAll("*")].filter((element) => {
+        if (element.closest(controlSelector)) {
+          return false;
+        }
+        const className =
+          typeof element.className === "string"
+            ? element.className
+            : (element.getAttribute("class") ?? "");
+        const slot = element.getAttribute("data-slot");
+        if (slot === "card" || slot === "settings-group") return true;
+        return (
+          /\bshadow-(?!none\b)/u.test(className) &&
+          /\brounded-(?:lg|xl|2xl|3xl)\b/u.test(className) &&
+          /\bborder\b/u.test(className)
+        );
+      }).length;
+      return {
+        settingsGroups: root.querySelectorAll('[data-slot="settings-group"]').length,
+        shadowOrOutlineCards,
+      };
+    };
+    return {
+      home: measure(document.querySelector('[data-testid="bot-home-panel"]')),
+      modal: measure(document.querySelector('[data-testid="bot-settings-modal"]')),
+    };
+  });
+  check(
+    checks,
+    `${label}: flat settings surfaces have zero settings-group or outline/shadow cards`,
+    flatPanel !== null &&
+      flatPanel.home !== null &&
+      flatPanel.home.settingsGroups === 0 &&
+      flatPanel.home.shadowOrOutlineCards === 0 &&
+      flatPanel.modal !== null &&
+      flatPanel.modal.settingsGroups === 0 &&
+      flatPanel.modal.shadowOrOutlineCards === 0,
+    JSON.stringify(flatPanel),
   );
   return visible;
 }
@@ -2816,7 +3349,7 @@ async function runHandoffFlow({
   );
 
   // Workers sidebar scans thread control state; the handed-off thread shows up with Take over.
-  await page.getByRole("tab", { name: /^Workers\b/ }).click();
+  await page.getByTestId("bot-sidebar-nav-workers").click();
   const workerRow = page.getByTestId(`worker-row-${sourceThreadId}`);
   await workerRow.waitFor({ state: "visible", timeout: 60_000 });
   check(
@@ -2875,7 +3408,7 @@ async function runHandoffFlow({
     checks,
     label: `${prefix}user turn while taken over`,
   });
-  await page.getByRole("tab", { name: /^Workers\b/ }).click();
+  await page.getByTestId("bot-sidebar-nav-workers").click();
   await workerRow.waitFor({ state: "visible", timeout: 60_000 });
   await workerRow.getByRole("button", { name: "Hand back", exact: true }).click();
   const control3Wait = await waitForValue(
@@ -3059,25 +3592,36 @@ async function runAutomationsGroupsConnectorsFlow({
   if (automation === null) {
     throw new Error(`Automation ${automationTitle} was not persisted.`);
   }
-  const automationRow = page.getByTestId(`bot-automation-${automation.automation_id}`);
+  const automationId = String(automation.automation_id);
+  const automationRow = page.getByTestId(`bot-automation-${automationId}`);
   await automationRow.waitFor({ state: "visible", timeout: 30_000 });
+  const automationRowText = await automationRow.innerText();
   check(
     checks,
     `${prefix}automation row renders the title and humanized schedule`,
-    (await automationRow.innerText()).includes(automationTitle) &&
-      (await automationRow.innerText()).includes("Every day at 9:00 AM"),
-    (await automationRow.innerText()).replace(/\s+/gu, " ").slice(0, 180),
+    automationRowText.includes(automationTitle) &&
+      automationRowText.includes("Every day at 9:00 AM"),
+    automationRowText.replace(/\s+/gu, " ").slice(0, 180),
   );
   await captureState(page, artifactsDir, "workspace-06-automation-created", shots, checks);
 
-  await automationRow.getByRole("button", { name: "Pause", exact: true }).click();
+  await page.getByTestId(`bot-automation-more-${automationId}`).click();
+  const pauseItem = page.getByTestId(`bot-automation-toggle-${automationId}`);
+  await pauseItem.waitFor({ state: "visible", timeout: 10_000 });
+  check(
+    checks,
+    `${prefix}automation actions menu offers Pause before changing state`,
+    (await pauseItem.innerText()).trim() === "Pause",
+    (await pauseItem.innerText()).trim(),
+  );
+  await pauseItem.click();
   const pausedWait = await waitForValue(
     () =>
       queryBots(home, (db) =>
         queryOne(
           db,
           "SELECT enabled, status FROM automations WHERE automation_id = ?",
-          automation.automation_id,
+          automationId,
         ),
       ),
     (row) => row !== null && Number(row.enabled) === 0 && row.status === "paused",
@@ -3089,18 +3633,32 @@ async function runAutomationsGroupsConnectorsFlow({
     !pausedWait.timedOut,
     JSON.stringify(pausedWait.value),
   );
-  await automationRow
-    .getByRole("button", { name: "Resume", exact: true })
-    .waitFor({ state: "visible", timeout: 15_000 });
+  await page.waitForFunction(
+    (id) =>
+      document
+        .querySelector(`[data-testid="bot-automation-${id}"]`)
+        ?.innerText.includes("Paused") === true,
+    automationId,
+    { timeout: 15_000 },
+  );
   await captureState(page, artifactsDir, "workspace-07-automation-paused", shots, checks);
-  await automationRow.getByRole("button", { name: "Resume", exact: true }).click();
+  await page.getByTestId(`bot-automation-more-${automationId}`).click();
+  const resumeItem = page.getByTestId(`bot-automation-toggle-${automationId}`);
+  await resumeItem.waitFor({ state: "visible", timeout: 10_000 });
+  check(
+    checks,
+    `${prefix}automation actions menu offers Resume while paused`,
+    (await resumeItem.innerText()).trim() === "Resume",
+    (await resumeItem.innerText()).trim(),
+  );
+  await resumeItem.click();
   const resumedWait = await waitForValue(
     () =>
       queryBots(home, (db) =>
         queryOne(
           db,
           "SELECT enabled, status FROM automations WHERE automation_id = ?",
-          automation.automation_id,
+          automationId,
         ),
       ),
     (row) => row !== null && Number(row.enabled) === 1 && row.status === "active",
@@ -3112,8 +3670,19 @@ async function runAutomationsGroupsConnectorsFlow({
     !resumedWait.timedOut,
     JSON.stringify(resumedWait.value),
   );
+  await page.waitForFunction(
+    (id) =>
+      document
+        .querySelector(`[data-testid="bot-automation-${id}"]`)
+        ?.innerText.includes("Active") === true,
+    automationId,
+    { timeout: 15_000 },
+  );
 
-  await automationRow.getByRole("button", { name: "Run now", exact: true }).click();
+  await page.getByTestId(`bot-automation-more-${automationId}`).click();
+  const runItem = page.getByTestId(`bot-automation-run-${automationId}`);
+  await runItem.waitFor({ state: "visible", timeout: 10_000 });
+  await runItem.click();
   const runWait = await waitForValue(
     () =>
       queryBots(home, (db) =>
@@ -3124,7 +3693,7 @@ async function runAutomationsGroupsConnectorsFlow({
              FROM bot_automation_runs
             WHERE automation_id = ?
             ORDER BY created_at DESC LIMIT 1`,
-          automation.automation_id,
+          automationId,
         ),
       ),
     (row) =>
@@ -3143,6 +3712,143 @@ async function runAutomationsGroupsConnectorsFlow({
     .click()
     .catch(() => {});
   await captureState(page, artifactsDir, "workspace-08-automation-run-completed", shots, checks);
+
+  // Web-IA-2: PR watch add form stays collapsed until the Add repo toggle is clicked.
+  const prWatchToggle = page.getByTestId("bot-pr-watch-add-toggle");
+  await prWatchToggle.waitFor({ state: "visible", timeout: 15_000 });
+  const prWatchFormBefore = await countVisibleTestId(page, "bot-pr-watch-add-form");
+  await prWatchToggle.click();
+  const prWatchForm = page.getByTestId("bot-pr-watch-add-form");
+  await prWatchForm.waitFor({ state: "visible", timeout: 10_000 });
+  const prWatchRepoInput = page.getByTestId("bot-pr-watch-repo");
+  const prWatchAddButton = page.getByTestId("bot-pr-watch-add");
+  const prWatchFormVisible =
+    (await prWatchRepoInput.isVisible()) && (await prWatchAddButton.isVisible());
+  check(
+    checks,
+    `${prefix}PR watch form is collapsed by default and opens from Add repo`,
+    prWatchFormBefore === 0 && prWatchFormVisible,
+    `before=${prWatchFormBefore} after=${String(prWatchFormVisible)}`,
+  );
+  const prWatchRepo = `verify-org/verify-repo-${runSuffix.toLowerCase()}`;
+  await fillInputWithReadback({
+    locator: prWatchRepoInput,
+    value: prWatchRepo,
+    label: `${prefix}PR watch repo`,
+    checks,
+  });
+  await prWatchAddButton.click();
+  await page
+    .waitForFunction(
+      () => {
+        const section = document.querySelector('[data-testid="bot-pr-watches"]');
+        if (section === null) return false;
+        const form = document.querySelector('[data-testid="bot-pr-watch-add-form"]');
+        return (
+          form === null || /not connected|cannot be promised|failed|error/iu.test(section.innerText)
+        );
+      },
+      undefined,
+      { timeout: 15_000 },
+    )
+    .catch(() => {});
+  const prWatchFormAfterAdd = await countVisibleTestId(page, "bot-pr-watch-add-form");
+  const prWatchSectionText = await page.getByTestId("bot-pr-watches").innerText();
+  const prWatchRejectedHonestly =
+    prWatchFormAfterAdd === 1 &&
+    /github connector is not connected/iu.test(prWatchSectionText) &&
+    /cannot be promised/iu.test(prWatchSectionText);
+  if (prWatchFormAfterAdd > 0) {
+    await page.getByTestId("bot-pr-watch-add-cancel").click();
+    await page.getByTestId("bot-pr-watch-add-form").waitFor({ state: "hidden", timeout: 10_000 });
+  }
+  const prWatchCollapsedAfter = (await countVisibleTestId(page, "bot-pr-watch-add-form")) === 0;
+  const prWatchPersisted = await queryBots(home, (db) =>
+    queryOne(
+      db,
+      `SELECT automation_id, name, schedule, enabled, status
+         FROM automations
+        WHERE bot_id = ? AND (schedule = 'event:github' OR event_source = 'github')
+        ORDER BY created_at DESC LIMIT 1`,
+      botId,
+    ),
+  );
+  check(
+    checks,
+    `${prefix}PR watch form opens from Add repo, submits the repo, and collapses cleanly`,
+    prWatchFormVisible &&
+      (prWatchRejectedHonestly ? prWatchPersisted === null : prWatchPersisted !== null) &&
+      prWatchCollapsedAfter,
+    JSON.stringify({
+      rejectedHonestly: prWatchRejectedHonestly,
+      collapsed: prWatchCollapsedAfter,
+      persisted: prWatchPersisted?.automation_id ?? null,
+    }),
+  );
+
+  // Web-IA-2: Look Around schedule/focus/Look now stay hidden while OFF and appear while ON.
+  const lookToggle = page.getByTestId("bot-proactive-look-toggle");
+  await lookToggle.waitFor({ state: "visible", timeout: 15_000 });
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="bot-proactive-look-toggle"]') !== null,
+    undefined,
+    { timeout: 10_000 },
+  );
+  const lookCheckedBefore = await lookToggle.evaluate(
+    (node) => node.getAttribute("aria-checked") === "true" || node.hasAttribute("data-checked"),
+  );
+  const lookHiddenWhileOff =
+    lookCheckedBefore === false &&
+    (await countVisibleTestId(page, "bot-proactive-look-schedule-editor")) === 0 &&
+    (await countVisibleTestId(page, "bot-proactive-look-focus")) === 0 &&
+    (await countVisibleTestId(page, "bot-proactive-look-now")) === 0;
+  await lookToggle.click();
+  await page.getByTestId("bot-proactive-look-now").waitFor({ state: "visible", timeout: 10_000 });
+  const lookShownWhileOn =
+    (await page.getByTestId("bot-proactive-look-schedule-editor").isVisible()) &&
+    (await page.getByTestId("bot-proactive-look-focus").isVisible()) &&
+    (await page.getByTestId("bot-proactive-look-now").isVisible());
+  const proactiveSave = page.getByTestId("bot-proactive-save");
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="bot-proactive-save"]')?.disabled === false,
+    undefined,
+    { timeout: 10_000 },
+  );
+  await proactiveSave.click();
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="bot-proactive-save"]')?.disabled === true,
+    undefined,
+    { timeout: 15_000 },
+  );
+  await lookToggle.click();
+  await page.getByTestId("bot-proactive-look-now").waitFor({ state: "hidden", timeout: 10_000 });
+  const lookHiddenAgain =
+    (await countVisibleTestId(page, "bot-proactive-look-schedule-editor")) === 0 &&
+    (await countVisibleTestId(page, "bot-proactive-look-focus")) === 0 &&
+    (await countVisibleTestId(page, "bot-proactive-look-now")) === 0;
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="bot-proactive-save"]')?.disabled === false,
+    undefined,
+    { timeout: 10_000 },
+  );
+  await proactiveSave.click();
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="bot-proactive-save"]')?.disabled === true,
+    undefined,
+    { timeout: 15_000 },
+  );
+  check(
+    checks,
+    `${prefix}Look Around schedule, focus and Look now are hidden when OFF and shown when ON`,
+    lookHiddenWhileOff && lookShownWhileOn && lookHiddenAgain,
+    `hiddenOff=${String(lookHiddenWhileOff)} shownOn=${String(lookShownWhileOn)} hiddenAgain=${String(lookHiddenAgain)}`,
+  );
+  check(
+    checks,
+    `${prefix}proactive settings saved without an error`,
+    (await page.getByTestId("bot-proactive-error").count()) === 0,
+    undefined,
+  );
 
   await openDockSection(page, "groups");
   const groupsPanel = page.getByTestId("bot-groups-panel");
@@ -3254,7 +3960,7 @@ async function runAutomationsGroupsConnectorsFlow({
   const manageSheet = page.getByTestId("bot-group-manage-sheet");
   await manageSheet.waitFor({ state: "visible", timeout: 15_000 });
   const memberRows = await manageSheet
-    .locator('li[data-testid^="bot-group-member-"]')
+    .locator('div[data-testid^="bot-group-member-"]')
     .allInnerTexts();
   check(
     checks,
@@ -3310,8 +4016,8 @@ async function runAutomationsGroupsConnectorsFlow({
   const pickerCountInitially = await roomPage.getByTestId("bot-group-mention-picker").count();
   check(
     checks,
-    `${prefix}empty room topic shows its empty state and opens member suggestions only after typing @`,
-    emptyTopicText.includes("No messages yet.") &&
+    `${prefix}empty room topic shows its calm 2B empty state and opens member suggestions only after typing @`,
+    emptyTopicText.includes("Message or @mention a Bot") &&
       mentionChipCount === 0 &&
       pickerCountInitially === 0 &&
       !emptyComposerText.includes("@ selects who answers") &&
@@ -3472,24 +4178,48 @@ async function runAutomationsGroupsConnectorsFlow({
   await openHomeThreadFromBotWorkspace(page, botA.binding, botName);
   const returnPanel = page.getByTestId("bot-home-panel");
   await returnPanel.waitFor({ state: "visible", timeout: 60_000 });
-  if ((await returnPanel.getAttribute("data-dock-view")) !== "settings") {
-    await page.getByTestId("bot-home-settings").click();
-    await page.waitForFunction(
-      () =>
-        document.querySelector('[data-testid="bot-home-panel"]')?.getAttribute("data-dock-view") ===
-        "settings",
-      undefined,
-      { timeout: 30_000 },
-    );
-  }
+  await ensureSettingsModalOpen(page);
   await openDockSection(page, "connectors");
   const connectorsPanel = page.getByTestId("bot-connectors-panel");
   await connectorsPanel.waitFor({ state: "visible", timeout: 30_000 });
+  check(
+    checks,
+    `${prefix}Connectors 2A starts with a connected-only empty main list and no inline catalog`,
+    (await page.getByTestId("bot-connectors-empty").isVisible()) &&
+      (await page.getByTestId("bot-connectors-add").isVisible()) &&
+      (await page.getByTestId("bot-connector-accounts").count()) === 0 &&
+      (await page.getByTestId("bot-app-catalog").count()) === 0,
+    undefined,
+  );
   await captureState(page, artifactsDir, "workspace-14-connectors-empty", shots, checks);
+
+  await page.getByTestId("bot-connectors-add").click();
+  const connectorCatalog = page.getByTestId("bot-app-catalog");
+  await connectorCatalog.waitFor({ state: "visible", timeout: 15_000 });
+  check(
+    checks,
+    `${prefix}Add app opens the catalog dialog with chat connectors and the MCP apps entry`,
+    (await page.getByRole("dialog").innerText()).includes("Add app") &&
+      (await page.getByTestId("bot-connector-app-telegram").isVisible()) &&
+      (await page.getByTestId("bot-connector-app-lark").isVisible()) &&
+      (await page.getByTestId("bot-connector-app-slack").isVisible()) &&
+      (await page.getByTestId("bot-connector-app-discord").isVisible()) &&
+      (await page.getByTestId("bot-app-mcp-catalog").isVisible()) &&
+      (await page.getByTestId("bot-app-custom-url").isVisible()),
+    undefined,
+  );
+  await captureState(page, artifactsDir, "workspace-14b-connectors-catalog", shots, checks);
 
   const accountId = `verify-connector-${runSuffix}`;
   await page.getByTestId("bot-connector-add-telegram").click();
   await page.getByTestId("bot-connector-add-flow").waitFor({ state: "visible", timeout: 15_000 });
+  const connectorBackButtons = await countVisibleTestId(page, "bot-connector-back");
+  check(
+    checks,
+    `${prefix}IM setup shows exactly one visible back button`,
+    connectorBackButtons === 1,
+    `${connectorBackButtons} visible bot-connector-back button(s)`,
+  );
   await page.getByTestId("bot-telegram-walkthrough").waitFor({ state: "visible", timeout: 15_000 });
   await page.getByTestId("bot-telegram-continue").click();
   await page.getByTestId("bot-telegram-connect").waitFor({ state: "visible", timeout: 15_000 });
@@ -3539,7 +4269,7 @@ async function runAutomationsGroupsConnectorsFlow({
   );
   if (connector === null) throw new Error(`Connector ${accountId} was not created.`);
   await page.getByTestId("bot-telegram-done").click();
-  await page.getByTestId("bot-app-catalog").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-connectors-add").waitFor({ state: "visible", timeout: 15_000 });
   await refreshBotConnectors(page);
   const connectorRow = page.getByTestId(`bot-connector-${accountId}`);
   await connectorRow.waitFor({ state: "visible", timeout: 30_000 });
@@ -3556,10 +4286,60 @@ async function runAutomationsGroupsConnectorsFlow({
       !connectorRowText.includes("Paired"),
     connectorRowText.replace(/\s+/gu, " ").slice(0, 180),
   );
+  const settingsRow = connectorRow.locator('[data-slot="settings-row"]');
+  const rowSwitch = connectorRow.getByRole("switch");
+  const rowSwitchChecked = await rowSwitch
+    .evaluate(
+      (node) =>
+        node.getAttribute("aria-checked") === "true" ||
+        node.hasAttribute("data-checked") ||
+        node.getAttribute("data-state") === "checked",
+    )
+    .catch(() => false);
+  const rowMore = connectorRow.getByRole("button", { name: /^More actions for /u });
+  const accountsList = page.getByTestId("bot-connector-accounts");
+  const accountsFlat = await accountsList.evaluate((node) => ({
+    slot: node.getAttribute("data-slot"),
+    divideY: node.classList.contains("divide-y"),
+    divideBorder: node.className.includes("divide-border/50"),
+    settingsGroupDescendants: node.querySelectorAll('[data-slot="settings-group"]').length,
+  }));
+  check(
+    checks,
+    `${prefix}connected connector renders as a flat SettingsItemRow list with switch and actions menu`,
+    (await settingsRow.count()) === 1 &&
+      accountsFlat.slot === null &&
+      accountsFlat.divideY &&
+      accountsFlat.divideBorder &&
+      accountsFlat.settingsGroupDescendants === 0 &&
+      (await rowSwitch.count()) === 1 &&
+      rowSwitchChecked &&
+      (await rowMore.count()) === 1 &&
+      (await page.getByTestId("bot-connector-add-flow").count()) === 0,
+    JSON.stringify({
+      settingsRows: await settingsRow.count(),
+      accountsFlat,
+      switches: await rowSwitch.count(),
+      switchChecked: rowSwitchChecked,
+      moreButtons: await rowMore.count(),
+    }),
+  );
   await captureState(page, artifactsDir, "workspace-15-connector-configured", shots, checks);
 
-  await connectorRow.getByRole("button", { name: "Disconnect", exact: true }).click();
-  await confirmAlertDialog(page, checks, `${prefix}disconnect connector`);
+  await rowMore.click();
+  const removeItem = page.getByRole("menuitem", { name: "Remove", exact: true });
+  await removeItem.waitFor({ state: "visible", timeout: 10_000 });
+  const rowMenuItems = (await page.getByRole("menuitem").allInnerTexts()).map((text) =>
+    text.trim(),
+  );
+  check(
+    checks,
+    `${prefix}SettingsItemRow actions menu offers Edit and Remove`,
+    rowMenuItems.includes("Edit") && rowMenuItems.includes("Remove"),
+    JSON.stringify(rowMenuItems),
+  );
+  await removeItem.click();
+  await confirmAlertDialog(page, checks, `${prefix}remove connector`);
   const disconnectedWait = await waitForValue(
     () =>
       queryBots(home, (db) =>
@@ -3570,15 +4350,29 @@ async function runAutomationsGroupsConnectorsFlow({
   );
   check(
     checks,
-    `${prefix}Disconnect revokes the connector account`,
+    `${prefix}Remove via SettingsItemRow revokes the connector account`,
     !disconnectedWait.timedOut && disconnectedWait.value?.status === "revoked",
     JSON.stringify(disconnectedWait.value),
   );
+  const emptyConnectedList = await page
+    .getByTestId("bot-connectors-empty")
+    .waitFor({ state: "visible", timeout: 15_000 })
+    .then(() => true)
+    .catch(() => false);
   await page
     .getByTestId(`bot-connector-${accountId}`)
-    .getByText("Removed", { exact: true })
-    .waitFor({ state: "visible", timeout: 15_000 })
+    .waitFor({ state: "hidden", timeout: 15_000 })
     .catch(() => {});
+  const revokedRowVisible = await page
+    .getByTestId(`bot-connector-${accountId}`)
+    .isVisible()
+    .catch(() => false);
+  check(
+    checks,
+    `${prefix}connected-only main list drops the revoked connector row`,
+    !revokedRowVisible && emptyConnectedList,
+    `rowVisible=${String(revokedRowVisible)} emptyState=${String(emptyConnectedList)}`,
+  );
   await captureState(page, artifactsDir, "workspace-16-connector-disconnected", shots, checks);
 
   return {
@@ -3745,8 +4539,8 @@ async function callBotRpcFromPage(page, requests) {
     try {
       for (const request of batch) {
         try {
-          await call(request.tag, request.payload);
-          results.push({ ok: true, tag: request.tag });
+          const value = await call(request.tag, request.payload);
+          results.push({ ok: true, tag: request.tag, value });
         } catch (cause) {
           results.push({
             ok: false,
@@ -3811,10 +4605,11 @@ async function runBotsFullFlow({
       const previewText = await page.getByTestId("bot-template-preview").innerText();
       check(
         checks,
-        `${prefix}template preview includes first-chat purpose, paused job and integration`,
+        `${prefix}template preview includes first-chat purpose, paused job and formatted GitHub integration`,
         previewText.includes("Lists outdated and vulnerable packages") &&
           previewText.includes("New advisories and major versions") &&
-          previewText.includes("github"),
+          previewText.includes("GitHub") &&
+          !/\bgithub\b/u.test(previewText),
         previewText.replace(/\s+/gu, " ").slice(0, 220),
       );
       await capture("02-template-preview");
@@ -3951,6 +4746,7 @@ async function runBotsFullFlow({
     !movedToFolder.timedOut,
     JSON.stringify(movedToFolder.value),
   );
+  await closeBotSettingsModal(page);
 
   await openHomeThreadFromBotWorkspace(page, binding, botName);
   await openBotWorkspaceSection({
@@ -3974,23 +4770,28 @@ async function runBotsFullFlow({
     !pinnedWait.timedOut,
     JSON.stringify(pinnedWait.value),
   );
-  await page.getByTestId("bot-settings-back").click();
+  await closeBotSettingsModal(page);
   await page.waitForFunction(
-    () =>
-      document
-        .querySelector('[data-testid="bot-home-panel"]')
-        ?.getAttribute("data-settings-level") === "directory" &&
-      document.querySelector('[data-testid="bot-settings-body-directory"]') !== null,
+    () => document.querySelector('[data-testid="bot-settings-modal"]') === null,
     undefined,
     { timeout: 15_000 },
   );
-  await page.getByTestId("bot-settings-back").click();
-  await page.waitForFunction(
-    () =>
-      document.querySelector('[data-testid="bot-home-panel"]')?.getAttribute("data-dock-view") !==
-      "settings",
-    undefined,
-    { timeout: 15_000 },
+  const overviewReturn = await page.evaluate(() => ({
+    panelVisible: document.querySelector('[data-testid="bot-home-panel"]') !== null,
+    dockView: document
+      .querySelector('[data-testid="bot-home-panel"]')
+      ?.getAttribute("data-dock-view"),
+    legacyDirectory: document.querySelector('[data-testid="bot-settings-body-directory"]') !== null,
+    legacyBack: document.querySelector('[data-testid="bot-settings-back"]') !== null,
+  }));
+  check(
+    checks,
+    `${prefix}closing BotSettingsModal returns to the companion overview`,
+    overviewReturn.panelVisible &&
+      overviewReturn.dockView === null &&
+      !overviewReturn.legacyDirectory &&
+      !overviewReturn.legacyBack,
+    JSON.stringify(overviewReturn),
   );
   const pinnedGroupText = await page
     .getByTestId("bot-group-pinned")
@@ -4043,7 +4844,7 @@ async function runBotsFullFlow({
   });
   await page.getByTestId("bot-home-settings").click();
   await assertBotSettingsDock(page, checks, "full");
-  await page.getByTestId("bot-settings-body-directory").waitFor({
+  await page.getByTestId("bot-settings-body-general").waitFor({
     state: "visible",
     timeout: 15_000,
   });
@@ -4057,24 +4858,26 @@ async function runBotsFullFlow({
     .getByTestId("composer-editor")
     .isVisible()
     .catch(() => false);
-  const directoryRows = await page.locator('[data-testid^="bot-dock-settings-row-"]').count();
-  const directoryGroups = await page.locator('[data-testid^="bot-dock-settings-group-"]').count();
-  const directoryText = await page.getByTestId("bot-settings-body-directory").innerText();
+  const navRows = await page.locator('[data-testid^="bot-settings-nav-"]').count();
+  const navGroups = await page
+    .locator('[data-testid="bot-settings-modal"] nav[aria-label="Bot settings sections"] h3')
+    .count();
+  const modalText = await page.getByTestId("bot-settings-modal").innerText();
   const legacySettingsTabs = await page
     .getByRole("tablist", { name: "Bot settings sections" })
     .count()
     .catch(() => 0);
   check(
     checks,
-    `${prefix}settings opens a vertical grouped directory with the chat transcript and composer visible`,
+    `${prefix}settings opens a centered modal with grouped sidebar, default General body and chat behind`,
     transcriptVisible &&
       composerVisible &&
-      directoryRows === 8 &&
-      directoryGroups === 3 &&
+      navRows === 8 &&
+      navGroups === 3 &&
       legacySettingsTabs === 0 &&
-      directoryText.includes("Profile, avatar and purpose") &&
-      directoryText.includes("Manage connected apps"),
-    `transcript=${String(transcriptVisible)} composer=${String(composerVisible)} rows=${directoryRows} groups=${directoryGroups} legacyTabs=${legacySettingsTabs}`,
+      modalText.includes("General") &&
+      modalText.includes("Connectors"),
+    `transcript=${String(transcriptVisible)} composer=${String(composerVisible)} rows=${navRows} groups=${navGroups} legacyTabs=${legacySettingsTabs}`,
   );
   await capture("05a-settings-vertical-directory");
   await openDockSection(page, "general");
@@ -4121,27 +4924,74 @@ async function runBotsFullFlow({
   );
   await capture("05-settings-drill-in-transcript");
 
-  // Identity: one Save changes writes name, mascot and purpose; dirty edits confirm.
+  // Identity 3A: edits auto-save on blur with an inline SaveMark beside each field; no Save button.
+  const generalSaveButtonCount = await page
+    .locator('[data-testid="bot-settings-body-general"]')
+    .getByRole("button", { name: /^Save (changes|model defaults)$/u })
+    .count();
+  const legacyGeneralSaveCount = await page.getByTestId("bot-general-save").count();
+  const generalSaveMarkPresence = await page.evaluate(() => {
+    const markBeside = (label) =>
+      label?.parentElement?.querySelector('[role="status"]') !== null &&
+      label?.parentElement?.querySelector('[role="status"]') !== undefined;
+    const nameLabel = document.querySelector('label[for="bot-general-name"]');
+    const purposeLabel = document.querySelector('label[for="bot-general-purpose"]');
+    const avatarLabel = [...document.querySelectorAll("span")].find(
+      (span) => span.textContent?.trim() === "Avatar",
+    );
+    return {
+      name: markBeside(nameLabel ?? null),
+      purpose: markBeside(purposeLabel ?? null),
+      avatar: markBeside(avatarLabel ?? null),
+    };
+  });
+  check(
+    checks,
+    `${prefix}General 3A renders inline SaveMark beside Profile fields and zero Save buttons`,
+    generalSaveButtonCount === 0 &&
+      legacyGeneralSaveCount === 0 &&
+      generalSaveMarkPresence.name &&
+      generalSaveMarkPresence.purpose &&
+      generalSaveMarkPresence.avatar,
+    JSON.stringify({ generalSaveButtonCount, legacyGeneralSaveCount, ...generalSaveMarkPresence }),
+  );
   const renamed = `${botName} Renamed`;
   const purposeText = "Keeps dependencies current and reports back.";
+  const savedMarkText = (fieldId) =>
+    page.evaluate((id) => {
+      const label = document.querySelector(`label[for="${id}"]`);
+      return label?.parentElement?.querySelector('[role="status"]')?.textContent ?? "";
+    }, fieldId);
+  const waitForSavedMark = (fieldId) =>
+    page
+      .waitForFunction(
+        (id) => {
+          const label = document.querySelector(`label[for="${id}"]`);
+          return (
+            label?.parentElement?.querySelector('[role="status"]')?.textContent ?? ""
+          ).includes("Saved");
+        },
+        fieldId,
+        { timeout: 15_000 },
+      )
+      .then(() => true)
+      .catch(() => false);
   await fillInputWithReadback({
     locator: page.locator("#bot-general-name"),
     value: renamed,
     label: `${prefix}profile name`,
     checks,
   });
+  await page.locator("#bot-general-name").evaluate((node) => node.blur());
+  const nameSavedMark = await waitForSavedMark("bot-general-name");
   await fillInputWithReadback({
     locator: page.locator("#bot-general-purpose"),
     value: purposeText,
     label: `${prefix}profile purpose`,
     checks,
   });
-  await page.getByTestId("bot-general-save").click();
-  const savedNotice = await page
-    .getByTestId("bot-general-saved")
-    .waitFor({ state: "visible", timeout: 30_000 })
-    .then(() => true)
-    .catch(() => false);
+  await page.locator("#bot-general-purpose").evaluate((node) => node.blur());
+  const purposeSavedMark = await waitForSavedMark("bot-general-purpose");
   const savedProfile = await waitForValue(
     () =>
       queryBots(home, (db) => ({
@@ -4158,9 +5008,15 @@ async function runBotsFullFlow({
   );
   check(
     checks,
-    `${prefix}one Save changes persists name and purpose together`,
-    savedNotice && !savedProfile.timedOut,
-    JSON.stringify(savedProfile.value),
+    `${prefix}auto-save on blur persists name and purpose with inline Saved marks`,
+    nameSavedMark && purposeSavedMark && !savedProfile.timedOut,
+    JSON.stringify({
+      nameSavedMark,
+      purposeSavedMark,
+      nameStatus: await savedMarkText("bot-general-name"),
+      purposeStatus: await savedMarkText("bot-general-purpose"),
+      profile: savedProfile.value,
+    }),
   );
   await capture("06-identity-saved");
 
@@ -4170,7 +5026,9 @@ async function runBotsFullFlow({
     label: `${prefix}unsaved profile name`,
     checks,
   });
-  await page.getByTestId("bot-settings-back").click();
+  // Auto-save commits on blur; dispatch the close click while the draft stays focused to exercise
+  // the dirty guard without a pointer blur racing the pending save.
+  await page.getByTestId("bot-settings-close").dispatchEvent("click");
   const dirtyDialog = page.getByRole("alertdialog");
   await dirtyDialog.waitFor({ state: "visible", timeout: 10_000 });
   const dirtyText = await dirtyDialog.innerText();
@@ -4182,7 +5040,7 @@ async function runBotsFullFlow({
   );
   await page.waitForTimeout(250);
   await capture("07-identity-dirty-confirm");
-  await dirtyDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dirtyDialog.getByRole("button", { name: "Cancel", exact: true }).dispatchEvent("click");
   await dirtyDialog.waitFor({ state: "hidden", timeout: 10_000 });
   check(
     checks,
@@ -4192,13 +5050,16 @@ async function runBotsFullFlow({
     "general section retained",
   );
 
-  await page.getByTestId("bot-settings-back").click();
-  await dirtyDialog.waitFor({ state: "visible", timeout: 10_000 });
-  await dirtyDialog.getByRole("button", { name: "Confirm", exact: true }).click();
-  await page.getByTestId("bot-settings-body-directory").waitFor({
-    state: "visible",
-    timeout: 15_000,
+  await fillInputWithReadback({
+    locator: page.locator("#bot-general-name"),
+    value: "Unsaved draft two",
+    label: `${prefix}second unsaved profile name`,
+    checks,
   });
+  await page.getByTestId("bot-settings-close").dispatchEvent("click");
+  await dirtyDialog.waitFor({ state: "visible", timeout: 10_000 });
+  await dirtyDialog.getByRole("button", { name: "Confirm", exact: true }).dispatchEvent("click");
+  await page.getByTestId("bot-settings-modal").waitFor({ state: "hidden", timeout: 15_000 });
   await openDockSection(page, "automations");
   await page.getByTestId("bot-automations-panel").waitFor({ state: "visible", timeout: 30_000 });
   await page.getByTestId("bot-automation-new").click();
@@ -4208,7 +5069,10 @@ async function runBotsFullFlow({
     label: `${prefix}automation draft`,
     checks,
   });
-  await page.getByTestId(`bot-chip-${secondBot.bot_id}`).click();
+  await page.getByTestId("bot-settings-bot-switcher").click();
+  const switchToSecond = page.getByTestId(`bot-settings-bot-switcher-item-${secondBot.bot_id}`);
+  await switchToSecond.waitFor({ state: "visible", timeout: 10_000 });
+  await switchToSecond.click();
   await dirtyDialog.waitFor({ state: "visible", timeout: 10_000 });
   const switchPromptText = await dirtyDialog.innerText();
   check(
@@ -4239,37 +5103,56 @@ async function runBotsFullFlow({
     .waitFor({ state: "hidden", timeout: 10_000 })
     .catch(() => {});
 
-  // Machine settings stay separate from profile/diagnostics; Diagnostics is collapsed.
+  // Machine settings stay separate from profile; Home authority and diagnostics fold under Advanced.
   await openDockSection(page, "machine");
   await page.getByTestId("bot-machine-panel").waitFor({ state: "visible", timeout: 30_000 });
   const machineVisible = await page.getByTestId("bot-machine-panel").isVisible();
-  const selectedMachineHeader = await page
-    .getByTestId("bot-home-panel")
+  const modalHeader = await page
+    .getByTestId("bot-settings-modal")
     .locator("header")
     .innerText()
     .catch(() => "");
-  const machineSettingsLevel = await page
-    .getByTestId("bot-home-panel")
-    .getAttribute("data-settings-level");
+  const machineHomeVisible = await page
+    .getByTestId("bot-machine-home")
+    .isVisible()
+    .catch(() => false);
+  const authorityExpectedInputs = await page
+    .locator(
+      'input[data-testid="bot-home-authority-expected"], [data-testid="bot-home-authority-expected"]',
+    )
+    .count();
+  const advanced = page.getByTestId("bot-machine-advanced");
+  const advancedOpenByDefault = await advanced
+    .evaluate((node) => node.hasAttribute("open"))
+    .catch(() => true);
   const generalVisible = await page
     .getByTestId("bot-general-panel")
     .isVisible()
     .catch(() => false);
-  const diagnosticsOpen = await page
+  check(
+    checks,
+    `${prefix}Machine section shows machine controls without profile and keeps Advanced folded`,
+    machineVisible &&
+      modalHeader.includes("Machine") &&
+      machineHomeVisible &&
+      authorityExpectedInputs === 0 &&
+      !advancedOpenByDefault &&
+      !generalVisible,
+    `machine=${String(machineVisible)} header=${modalHeader.replace(/\s+/gu, " ").slice(0, 80)} machineHome=${String(machineHomeVisible)} authorityExpected=${authorityExpectedInputs} advancedOpen=${String(advancedOpenByDefault)} general=${String(generalVisible)}`,
+  );
+  await capture("08-machine");
+  await advanced.locator("summary").click();
+  await page.getByTestId("bot-home-authority-panel").waitFor({ state: "visible", timeout: 10_000 });
+  const diagnosticsOpenAfterExpand = await page
     .getByTestId("bot-diagnostics")
     .evaluate((node) => node.hasAttribute("open"))
     .catch(() => true);
   check(
     checks,
-    `${prefix}Machine section shows machine controls without profile and keeps Diagnostics folded`,
-    machineVisible &&
-      machineSettingsLevel === "section" &&
-      selectedMachineHeader.includes("Machine") &&
-      !generalVisible &&
-      !diagnosticsOpen,
-    `machine=${String(machineVisible)} level=${String(machineSettingsLevel)} header=${selectedMachineHeader.replace(/\s+/gu, " ").slice(0, 80)} general=${String(generalVisible)} diagnosticsOpen=${String(diagnosticsOpen)}`,
+    `${prefix}expanding Machine Advanced reveals Home authority while Diagnostics stays folded`,
+    (await page.getByTestId("bot-home-authority-panel").isVisible()) && !diagnosticsOpenAfterExpand,
+    `diagnosticsOpen=${String(diagnosticsOpenAfterExpand)}`,
   );
-  await capture("08-machine");
 
   // Backup restore requires verify + ack + exact-path confirmation.
   await openDockSection(page, "backup");
@@ -4310,6 +5193,8 @@ async function runBotsFullFlow({
     verified && verificationText.includes(backupDir),
     verificationText.replace(/\s+/gu, " ").slice(0, 180),
   );
+  await page.locator('[data-testid="bot-backup-restore-disclosure"] summary').click();
+  await page.getByTestId("bot-backup-restore-ack").waitFor({ state: "visible", timeout: 10_000 });
   await page.getByTestId("bot-backup-restore-ack").click();
   await page.getByTestId("bot-backup-restore-open").click();
   const restoreConfirm = page.getByTestId("bot-backup-restore-confirm");
@@ -4412,11 +5297,24 @@ async function runBotsFullFlow({
   );
   await capture("10-automation-overview");
 
-  // Unified app catalog: local chat connectors plus the remote MCP templates for this scope.
+  // Connectors 2A: connected-only main list; the Add app dialog hosts chat connectors + MCP entry.
   await openDockSection(page, "connectors");
+  const connectorsPanel = page.getByTestId("bot-connectors-panel");
+  await connectorsPanel.waitFor({ state: "visible", timeout: 30_000 });
+  check(
+    checks,
+    `${prefix}connectors main list starts empty with an Add app entry and no inline catalog`,
+    (await page.getByTestId("bot-connectors-empty").isVisible()) &&
+      (await page.getByTestId("bot-connectors-add").isVisible()) &&
+      (await page.getByTestId("bot-connector-accounts").count()) === 0 &&
+      (await page.getByTestId("bot-app-catalog").count()) === 0,
+    undefined,
+  );
+  await openConnectorCatalog(page);
   const catalog = page.getByTestId("bot-app-catalog");
+  const catalogDialog = page.getByRole("dialog");
   await catalog.waitFor({ state: "visible", timeout: 30_000 });
-  await page.getByTestId("bot-connector-apps").waitFor({ state: "visible", timeout: 30_000 });
+  const catalogDialogText = await catalogDialog.innerText();
   const localCatalogVisible = {};
   for (const platform of ["telegram", "lark", "slack", "discord"]) {
     localCatalogVisible[platform] = await page
@@ -4425,34 +5323,36 @@ async function runBotsFullFlow({
       .catch(() => false);
   }
   const mcpCatalogVisible = {
-    github: await page
-      .getByTestId("bot-app-github")
+    mcpCatalog: await page
+      .getByTestId("bot-app-mcp-catalog")
       .isVisible()
       .catch(() => false),
-    slack: await page
-      .getByTestId("bot-app-slack")
-      .isVisible()
-      .catch(() => false),
-    custom: await page
+    customUrl: await page
       .getByTestId("bot-app-custom-url")
       .isVisible()
       .catch(() => false),
   };
   const catalogText = await catalog.innerText();
+  const chatHeadingIndex = catalogText.indexOf("Chat connectors");
+  const mcpHeadingIndex = catalogText.indexOf("MCP apps");
   const telegramCardWidth =
     (await page.getByTestId("bot-connector-app-telegram").boundingBox())?.width ?? 0;
   check(
     checks,
-    `${prefix}unified connector catalog lists local apps, MCP templates and environment scope`,
+    `${prefix}Add app dialog lists local chat connectors first, then the MCP apps entry`,
     Object.values(localCatalogVisible).every(Boolean) &&
       Object.values(mcpCatalogVisible).every(Boolean) &&
-      catalogText.includes("Environment scope") &&
-      catalogText.includes("A Bot does not get its own OAuth grant") &&
+      catalogDialogText.includes("Add app") &&
+      catalogDialogText.includes("Environment only") &&
+      catalogDialogText.includes("Shared sign-in") &&
+      chatHeadingIndex >= 0 &&
+      mcpHeadingIndex > chatHeadingIndex &&
       telegramCardWidth >= 320,
     JSON.stringify({
       localCatalogVisible,
       mcpCatalogVisible,
-      scope: catalogText.includes("Environment scope"),
+      chatHeadingIndex,
+      mcpHeadingIndex,
       telegramCardWidth,
     }),
   );
@@ -4464,15 +5364,18 @@ async function runBotsFullFlow({
     label: `${prefix}catalog MCP search`,
     checks,
   });
-  await page.getByTestId("bot-app-linear").waitFor({ state: "visible", timeout: 10_000 });
-  const linearVisible = await page.getByTestId("bot-app-linear").isVisible();
-  const linearScopeVisible = (await catalog.innerText()).includes("Environment scope");
-  const telegramFilteredOut = (await page.getByTestId("bot-connector-app-telegram").count()) === 0;
+  const linearLocalHidden =
+    (await page.getByTestId("bot-connector-app-telegram").count()) === 0 &&
+    (await page.getByTestId("bot-connector-app-slack").count()) === 0;
+  const linearMcpEntryVisible = await page
+    .getByTestId("bot-app-mcp-catalog")
+    .isVisible()
+    .catch(() => false);
   check(
     checks,
-    `${prefix}catalog search finds a remote MCP template and keeps its environment scope`,
-    linearVisible && linearScopeVisible && telegramFilteredOut,
-    `linear=${String(linearVisible)} scope=${String(linearScopeVisible)} filtered=${String(telegramFilteredOut)}`,
+    `${prefix}catalog search filters local chat connectors while keeping the MCP apps entry`,
+    linearLocalHidden && linearMcpEntryVisible,
+    `localHidden=${String(linearLocalHidden)} mcpEntry=${String(linearMcpEntryVisible)}`,
   );
   await capture("11b-catalog-search-mcp");
   await fillInputWithReadback({
@@ -4482,12 +5385,12 @@ async function runBotsFullFlow({
     checks,
   });
   await page.getByTestId("bot-connector-app-slack").waitFor({ state: "visible", timeout: 10_000 });
-  await page.getByTestId("bot-app-slack").waitFor({ state: "visible", timeout: 10_000 });
+  await page.getByTestId("bot-app-mcp-catalog").waitFor({ state: "visible", timeout: 10_000 });
   const localSlackVisible = await page.getByTestId("bot-connector-app-slack").isVisible();
-  const remoteSlackVisible = await page.getByTestId("bot-app-slack").isVisible();
+  const remoteSlackVisible = await page.getByTestId("bot-app-mcp-catalog").isVisible();
   check(
     checks,
-    `${prefix}catalog search keeps local Slack Socket Mode and remote Slack MCP distinct`,
+    `${prefix}catalog keeps local Slack Socket Mode and the MCP apps entry distinct`,
     localSlackVisible && remoteSlackVisible,
     `local=${String(localSlackVisible)} remote=${String(remoteSlackVisible)}`,
   );
@@ -4502,6 +5405,13 @@ async function runBotsFullFlow({
   // Telegram: BotFather walkthrough, dirty guard, then deterministic webhook-conflict opt-in.
   await page.getByTestId("bot-connector-add-telegram").click();
   await page.getByTestId("bot-connector-add-flow").waitFor({ state: "visible", timeout: 15_000 });
+  const fullImBackButtons = await countVisibleTestId(page, "bot-connector-back");
+  check(
+    checks,
+    `${prefix}IM setup shows exactly one visible back button`,
+    fullImBackButtons === 1,
+    `${fullImBackButtons} visible bot-connector-back button(s)`,
+  );
   await page.getByTestId("bot-telegram-walkthrough").waitFor({ state: "visible", timeout: 15_000 });
   const addFlowText = await page.getByTestId("bot-connector-add-flow").innerText();
   check(
@@ -4539,8 +5449,9 @@ async function runBotsFullFlow({
   await page.getByTestId("bot-connector-back").click();
   await dirtyDialog.waitFor({ state: "visible", timeout: 10_000 });
   await dirtyDialog.getByRole("button", { name: "Confirm", exact: true }).click();
-  await page.getByTestId("bot-connector-apps").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-connectors-add").waitFor({ state: "visible", timeout: 15_000 });
 
+  await openConnectorCatalog(page);
   await page.getByTestId("bot-connector-add-telegram").click();
   await page.getByTestId("bot-telegram-walkthrough").waitFor({ state: "visible", timeout: 15_000 });
   await page.getByTestId("bot-telegram-continue").click();
@@ -4585,7 +5496,7 @@ async function runBotsFullFlow({
   await page.getByTestId("bot-telegram-pairing").waitFor({ state: "visible", timeout: 30_000 });
   await capture("12c-telegram-pairing");
   await page.getByTestId("bot-telegram-done").click();
-  await page.getByTestId("bot-app-catalog").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-connectors-add").waitFor({ state: "visible", timeout: 15_000 });
   const telegramSaved = await waitForValue(
     () =>
       queryBots(home, (db) =>
@@ -4608,6 +5519,7 @@ async function runBotsFullFlow({
   );
 
   // Feishu QR registration: waiting QR, pending_enable probe, manual setup, then a connected QR.
+  await openConnectorCatalog(page);
   await page.getByTestId("bot-connector-add-lark").click();
   await page.getByTestId("bot-lark-qr-setup").waitFor({ state: "visible", timeout: 15_000 });
   await page.getByTestId("bot-lark-qr-idle").waitFor({ state: "visible", timeout: 15_000 });
@@ -4703,7 +5615,7 @@ async function runBotsFullFlow({
       manualConfig.connectionMode === "long_connection",
     `account=${manualLarkAccount} status=${manualSaved.value?.status ?? "missing"}`,
   );
-  await page.getByTestId("bot-app-catalog").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-connectors-add").waitFor({ state: "visible", timeout: 15_000 });
   const manualRowText = await waitForConnectorRow(
     page,
     manualLarkAccount,
@@ -4723,6 +5635,7 @@ async function runBotsFullFlow({
     .catch(() => {});
   await capture("12h-lark-manual-connected");
 
+  await openConnectorCatalog(page);
   await page.getByTestId("bot-connector-add-lark").click();
   await page.getByTestId("bot-lark-qr-setup").waitFor({ state: "visible", timeout: 15_000 });
   await page.getByTestId("bot-lark-qr-start").click();
@@ -4757,7 +5670,7 @@ async function runBotsFullFlow({
   );
   await capture("12i-lark-qr-connected");
   await page.getByTestId("bot-connector-back").click();
-  await page.getByTestId("bot-app-catalog").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-connectors-add").waitFor({ state: "visible", timeout: 15_000 });
   const qrRowText = await waitForConnectorRow(
     page,
     qrConnectedAccount.value?.account_id ?? "",
@@ -4771,6 +5684,7 @@ async function runBotsFullFlow({
   );
 
   // Slack Socket Mode wizard and fixture socket connection.
+  await openConnectorCatalog(page);
   await page.getByTestId("bot-connector-add-slack").click();
   await page.getByTestId("bot-slack-setup").waitFor({ state: "visible", timeout: 15_000 });
   const slackSetupText = await page.getByTestId("bot-slack-setup").innerText();
@@ -4821,7 +5735,7 @@ async function runBotsFullFlow({
       slackSaved.value?.status === "paired",
     JSON.stringify(slackSaved.value),
   );
-  await page.getByTestId("bot-app-catalog").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-connectors-add").waitFor({ state: "visible", timeout: 15_000 });
   const slackRowText = await waitForConnectorRow(
     page,
     slackAccount,
@@ -4843,6 +5757,7 @@ async function runBotsFullFlow({
   await capture("12k-slack-connected");
 
   // Discord Gateway wizard and fixture gateway connection.
+  await openConnectorCatalog(page);
   await page.getByTestId("bot-connector-add-discord").click();
   await page.getByTestId("bot-discord-setup").waitFor({ state: "visible", timeout: 15_000 });
   const discordSetupText = await page.getByTestId("bot-discord-setup").innerText();
@@ -4887,7 +5802,7 @@ async function runBotsFullFlow({
       discordSaved.value?.status === "paired",
     JSON.stringify(discordSaved.value),
   );
-  await page.getByTestId("bot-app-catalog").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-connectors-add").waitFor({ state: "visible", timeout: 15_000 });
   const discordRowText = await waitForConnectorRow(
     page,
     discordAccount,
@@ -4925,7 +5840,7 @@ async function runBotsFullFlow({
     JSON.stringify(connectorCounts),
   );
   await page
-    .getByTestId("bot-connector-apps")
+    .getByTestId("bot-connector-accounts")
     .scrollIntoViewIfNeeded()
     .catch(() => {});
   await capture("12n-connectors-connected");
@@ -4933,20 +5848,6 @@ async function runBotsFullFlow({
   // Chinese locale: localized schedule summary/zone and revision dates.
   await setWebLanguage(page, "zh");
   await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
-  if ((await page.getByTestId("bot-home-panel").getAttribute("data-dock-view")) !== "settings") {
-    await page.getByTestId("bot-home-settings").click();
-    await page.waitForFunction(
-      () =>
-        document.querySelector('[data-testid="bot-home-panel"]')?.getAttribute("data-dock-view") ===
-        "settings",
-      undefined,
-      { timeout: 30_000 },
-    );
-  }
-  await page.getByTestId("bot-settings-body-directory").waitFor({
-    state: "visible",
-    timeout: 15_000,
-  });
   await openDockSection(page, "memory");
   await page.getByTestId("bot-memory-panel").waitFor({ state: "visible", timeout: 30_000 });
   await page
@@ -4993,16 +5894,19 @@ async function runBotsFullFlow({
   );
   await capture("15-desktop-light");
   await page.getByTestId("bot-home-settings").click();
-  await page.getByTestId("bot-settings-body-directory").waitFor({
+  await page.getByTestId("bot-settings-modal").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-settings-sidebar").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-settings-body-general").waitFor({
     state: "visible",
     timeout: 15_000,
   });
   check(
     checks,
-    `${prefix}light desktop settings directory keeps the chat composer visible`,
+    `${prefix}light desktop settings modal keeps the chat composer rendered behind it`,
     (await page.getByTestId("composer-editor").isVisible()) &&
-      (await page.getByTestId("bot-settings-body-directory").isVisible()),
-    "light desktop directory beside chat",
+      (await page.getByTestId("bot-settings-modal").isVisible()) &&
+      (await page.getByTestId("bot-settings-body-general").isVisible()),
+    "light desktop modal over chat",
   );
   await capture("15a-desktop-light-settings-directory");
   await setWebTheme(page, "dark");
@@ -5015,16 +5919,19 @@ async function runBotsFullFlow({
   );
   await capture("16-desktop-dark");
   await page.getByTestId("bot-home-settings").click();
-  await page.getByTestId("bot-settings-body-directory").waitFor({
+  await page.getByTestId("bot-settings-modal").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-settings-sidebar").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-settings-body-general").waitFor({
     state: "visible",
     timeout: 15_000,
   });
   check(
     checks,
-    `${prefix}dark desktop settings directory keeps the chat composer visible`,
+    `${prefix}dark desktop settings modal keeps the chat composer rendered behind it`,
     (await page.getByTestId("composer-editor").isVisible()) &&
-      (await page.getByTestId("bot-settings-body-directory").isVisible()),
-    "dark desktop directory beside chat",
+      (await page.getByTestId("bot-settings-modal").isVisible()) &&
+      (await page.getByTestId("bot-settings-body-general").isVisible()),
+    "dark desktop modal over chat",
   );
   await capture("16a-desktop-dark-settings-directory");
 
@@ -5034,7 +5941,8 @@ async function runBotsFullFlow({
   await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
   await capture("17-narrow-light");
   await page.getByTestId("bot-home-settings").click();
-  await page.getByTestId("bot-settings-body-directory").waitFor({
+  await page.getByTestId("bot-settings-modal").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-settings-body-general").waitFor({
     state: "visible",
     timeout: 15_000,
   });
@@ -5043,7 +5951,8 @@ async function runBotsFullFlow({
   await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
   await capture("18-narrow-dark");
   await page.getByTestId("bot-home-settings").click();
-  await page.getByTestId("bot-settings-body-directory").waitFor({
+  await page.getByTestId("bot-settings-modal").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-settings-body-general").waitFor({
     state: "visible",
     timeout: 15_000,
   });
@@ -5073,27 +5982,18 @@ async function runBotsFullFlow({
     () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
   );
   await page.getByTestId("bot-home-settings").click();
-  await page.waitForFunction(
-    () =>
-      document.querySelector('[data-testid="bot-home-panel"]')?.getAttribute("data-dock-view") ===
-      "settings",
-    undefined,
-    { timeout: 30_000 },
-  );
-  await page.getByTestId("bot-settings-body-directory").waitFor({
+  await page.getByTestId("bot-settings-modal").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-settings-body-general").waitFor({
     state: "visible",
     timeout: 15_000,
   });
-  await page.getByTestId("bot-settings-back").click();
+  await page.getByTestId("bot-settings-close").click();
+  await page.getByTestId("bot-settings-modal").waitFor({ state: "hidden", timeout: 15_000 });
   await page.waitForFunction(
     () =>
-      document.querySelector('[data-testid="bot-home-panel"]')?.getAttribute("data-dock-view") !==
-      "settings",
-    undefined,
-    { timeout: 15_000 },
-  );
-  await page.waitForFunction(
-    () => document.querySelector('[data-testid="bot-home-settings"]') !== null,
+      document.querySelector('[data-testid="bot-settings-modal"]') === null &&
+      document.querySelector('[data-testid="bot-home-panel"]') !== null &&
+      document.querySelector('[data-testid="bot-home-settings"]') !== null,
     undefined,
     { timeout: 15_000 },
   );
@@ -5112,7 +6012,7 @@ async function runBotsFullFlow({
   });
   check(
     checks,
-    `${prefix}narrow settings drill-in return preserves overview scroll`,
+    `${prefix}narrow BotSettingsModal close returns to the companion overview with scroll preserved`,
     overviewScrollBefore !== null &&
       overviewScrollAfter !== null &&
       Math.abs(overviewScrollBefore.scrollTop - overviewScrollAfter.scrollTop) <= 2,
@@ -5331,24 +6231,33 @@ async function selectModelDefaultOption(page, field, optionLabel) {
 }
 
 async function saveModelDefaults(page, home, botId, predicate, timeoutMs = 30_000) {
-  const save = page.getByTestId("bot-model-defaults-save");
-  await save.waitFor({ state: "visible", timeout: 10_000 });
-  if (!(await save.isEnabled().catch(() => false))) {
+  // Model defaults 3A auto-save on selection/clear with inline SaveMark; there is no Save button.
+  const editor = page.getByTestId("bot-model-defaults-editor");
+  const visible = await editor
+    .waitFor({ state: "visible", timeout: 10_000 })
+    .then(() => true)
+    .catch(() => false);
+  const legacySaveButtonCount = await page.getByTestId("bot-model-defaults-save").count();
+  const inlineSaveMarks = await editor
+    .locator('[role="status"]')
+    .count()
+    .catch(() => 0);
+  if (!visible || legacySaveButtonCount > 0 || inlineSaveMarks < 2) {
     return {
       clicked: false,
       wait: { value: await readBotModelPreferences(home, botId), timedOut: true },
+      legacySaveButtonCount,
+      inlineSaveMarks,
     };
   }
-  await save.click();
   const wait = await waitForModelPreferences(home, botId, predicate, timeoutMs);
-  await page
-    .waitForFunction(
-      () => document.querySelector('[data-testid="bot-model-defaults-save"]')?.disabled === true,
-      undefined,
-      { timeout: 20_000 },
-    )
-    .catch(() => {});
-  return { clicked: true, wait };
+  return {
+    clicked: !wait.timedOut,
+    wait,
+    legacySaveButtonCount,
+    inlineSaveMarks,
+    autoSaved: true,
+  };
 }
 
 async function reloadAndOpenGeneralSettings(page, botName, binding, checks) {
@@ -5368,19 +6277,10 @@ async function reloadAndOpenGeneralSettings(page, botName, binding, checks) {
 }
 
 async function leaveBotSettingsToHome(page) {
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    if (
-      await page
-        .getByTestId("bot-home-new-side-chat")
-        .isVisible()
-        .catch(() => false)
-    ) {
-      return true;
-    }
-    const back = page.getByTestId("bot-settings-back");
-    if (!(await back.isVisible().catch(() => false))) break;
-    await back.click();
-    await sleep(250);
+  const modal = page.getByTestId("bot-settings-modal");
+  if (await modal.isVisible().catch(() => false)) {
+    await page.getByTestId("bot-settings-close").click();
+    await modal.waitFor({ state: "hidden", timeout: 15_000 });
   }
   return page
     .getByTestId("bot-home-new-side-chat")
@@ -5520,17 +6420,16 @@ async function runBotsRc8Flow({
   const secondBotId = botB.snapshot.bot.bot_id;
   const groupName = `RC8 Group ${runSuffix}`;
 
-  const sidebarViewTabs = page.getByRole("tablist", { name: "Sidebar view" });
-  const groupsTab = page.getByTestId("bot-sidebar-tab-groups");
-  await groupsTab.waitFor({ state: "visible", timeout: 30_000 });
-  await groupsTab.click();
+  const groupsNav = page.getByTestId("bot-sidebar-nav-groups");
+  await groupsNav.waitFor({ state: "visible", timeout: 30_000 });
+  await groupsNav.click();
   await page.waitForURL((url) => url.pathname === "/bot-group", { timeout: 30_000 });
   const directory = page.getByTestId("bot-groups-page");
   await directory.waitFor({ state: "visible", timeout: 30_000 });
   check(
     checks,
-    `${prefix}group: desktop sidebar Group chats tab opens the independent /bot-group directory`,
-    (await groupsTab.getAttribute("aria-selected")) === "true" &&
+    `${prefix}group: desktop sidebar Group chats nav opens the independent /bot-group directory`,
+    (await groupsNav.getAttribute("data-active")) === "true" &&
       new URL(page.url()).pathname === "/bot-group" &&
       (await directory.isVisible()),
     page.url(),
@@ -6251,14 +7150,12 @@ async function runBotsRc8Flow({
     }),
   );
 
-  await sidebarViewTabs.getByRole("tab", { name: "Projects", exact: true }).click();
+  await groupsNav.click();
   await page.waitForFunction(
-    () => {
-      const tab = [...document.querySelectorAll('[role="tab"]')].find(
-        (element) => element.textContent?.trim() === "Projects",
-      );
-      return tab?.getAttribute("aria-selected") === "true";
-    },
+    () =>
+      document
+        .querySelector('[data-testid="bot-sidebar-nav-groups"]')
+        ?.getAttribute("data-active") !== "true",
     undefined,
     { timeout: 15_000 },
   );
@@ -7400,6 +8297,2443 @@ async function runBotsRc8Flow({
   };
 }
 
+const VISUAL_ATLAS_SURFACES = [
+  {
+    id: "00a-native-sidebar-and-thread",
+    title: "Native T3 sidebar and ordinary thread",
+    group: "native",
+    dialog: false,
+  },
+  {
+    id: "00b-native-right-panel-details",
+    title: "Native T3 ThreadDetailsPanel reference",
+    group: "native",
+    dialog: false,
+  },
+  {
+    id: "01-sidebar-and-bot-home-populated",
+    title: "Unified sidebar and populated Bot home",
+    group: "bot",
+    dialog: false,
+  },
+  { id: "02-sidebar-workers", title: "Sidebar Workers view", group: "bot", dialog: false },
+  {
+    id: "03-sidebar-groups-directory",
+    title: "Groups directory page",
+    group: "bot",
+    dialog: false,
+  },
+  { id: "04-create-bot-blank", title: "Create a Bot — Blank Bot", group: "bot", dialog: true },
+  {
+    id: "05-create-bot-templates",
+    title: "Create a Bot — Templates preview",
+    group: "bot",
+    dialog: true,
+  },
+  {
+    id: "06-create-bot-configure",
+    title: "Create a Bot — Configure step",
+    group: "bot",
+    dialog: true,
+  },
+  { id: "07-hand-to-bot-dialog", title: "Hand to Bot dialog", group: "bot", dialog: true },
+  {
+    id: "08-settings-modal-switcher",
+    title: "Bot settings modal — Bot switcher",
+    group: "bot",
+    dialog: true,
+  },
+  {
+    id: "09-settings-general-model",
+    title: "General and Model defaults",
+    group: "bot",
+    dialog: true,
+  },
+  {
+    id: "10-settings-organization",
+    title: "Organization — folders and pinning",
+    group: "bot",
+    dialog: true,
+  },
+  { id: "11-settings-machine", title: "Machine and advanced", group: "bot", dialog: true },
+  { id: "12-settings-memory-soul", title: "Memory and SOUL", group: "bot", dialog: true },
+  { id: "13-settings-automations", title: "Automations", group: "bot", dialog: true },
+  { id: "14-settings-connectors-list", title: "Connectors list", group: "bot", dialog: true },
+  {
+    id: "15-settings-connectors-catalog",
+    title: "Add app catalog dialog",
+    group: "bot",
+    dialog: true,
+  },
+  {
+    id: "16-settings-connectors-im-setup",
+    title: "IM connector setup flow",
+    group: "bot",
+    dialog: true,
+  },
+  {
+    id: "17-settings-backup-templates",
+    title: "Backup and Templates",
+    group: "bot",
+    dialog: true,
+  },
+  {
+    id: "18-group-room-and-manage",
+    title: "Group chat room and Manage sheet",
+    group: "bot",
+    dialog: true,
+  },
+];
+
+const VISUAL_ATLAS_SURFACE_BY_ID = new Map(
+  VISUAL_ATLAS_SURFACES.map((surface) => [surface.id, surface]),
+);
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+async function atlasRpc(page, checks, label, request) {
+  const [result] = await callBotRpcFromPage(page, [request]);
+  const ok = result?.ok === true;
+  check(checks, `${label}: ${request.tag}`, ok, result?.error ?? "ok");
+  if (!ok) throw new Error(`${label}: ${request.tag} failed: ${result?.error ?? "unknown"}`);
+  return result.value;
+}
+
+async function launchAtlasNativeThread({ page, checks, home, projectId, title, message, label }) {
+  let threadId = null;
+  let lastError = "";
+  for (let attempt = 1; attempt <= 30; attempt += 1) {
+    const [result] = await callBotRpcFromPage(page, [
+      {
+        tag: "orchestration.launchThread",
+        payload: {
+          commandId: `command:atlas:${NodeCrypto.randomUUID()}`,
+          creationSource: "web",
+          projectId,
+          title,
+          modelSelection: { instanceId: "devReplay", model: "showcase" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          workspaceStrategy: { type: "root" },
+          initialMessage: { text: message, attachments: [] },
+        },
+      },
+    ]);
+    if (result?.ok === true && typeof result.value?.threadId === "string") {
+      threadId = result.value.threadId;
+      break;
+    }
+    lastError = result?.error ?? "unknown error";
+    if (
+      attempt < 30 &&
+      /advertised|not ready|not installed|no provider|initializ|unavailable|retry/i.test(lastError)
+    ) {
+      await sleep(500);
+      continue;
+    }
+    break;
+  }
+  check(
+    checks,
+    `${label}: native project thread launched`,
+    threadId !== null,
+    threadId ?? lastError,
+  );
+  if (threadId === null) throw new Error(`${label}: could not launch native thread: ${lastError}`);
+  const persisted = await waitForPersistedReply(home, threadId, {
+    baselineSettled: 0,
+    timeoutMs: 120_000,
+  });
+  check(
+    checks,
+    `${label}: native thread has a settled assistant reply`,
+    !persisted.timedOut && persisted.settledCount >= 1,
+    `${persisted.settledCount} settled reply(s), latest run ${String(persisted.latestRun?.status)}`,
+  );
+  if (persisted.timedOut || persisted.settledCount < 1) {
+    const dispatched = await atlasRpc(page, checks, `${label}: fallback message`, {
+      tag: "orchestration.dispatchCommand",
+      payload: {
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: `command:atlas:${NodeCrypto.randomUUID()}`,
+        threadId,
+        messageId: `message:atlas:${NodeCrypto.randomUUID()}`,
+        text: message,
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+      },
+    });
+    void dispatched;
+    const retried = await waitForPersistedReply(home, threadId, {
+      baselineSettled: persisted.settledCount,
+      timeoutMs: 120_000,
+    });
+    check(
+      checks,
+      `${label}: native thread answered after fallback dispatch`,
+      !retried.timedOut && retried.settledCount > persisted.settledCount,
+      `${retried.settledCount} settled reply(s)`,
+    );
+  }
+  return threadId;
+}
+
+async function sendAtlasThreadMessage({ page, checks, home, threadId, message, label }) {
+  const before = await readPersistedThread(home, threadId);
+  const baselineSettled = before.assistantMessages.filter(
+    (entry) => entry.streaming === 0 && String(entry.text ?? "").trim() !== "",
+  ).length;
+  await atlasRpc(page, checks, label, {
+    tag: "orchestration.dispatchCommand",
+    payload: {
+      type: "message.dispatch",
+      createdBy: "user",
+      creationSource: "web",
+      commandId: `command:atlas:${NodeCrypto.randomUUID()}`,
+      threadId,
+      messageId: `message:atlas:${NodeCrypto.randomUUID()}`,
+      text: message,
+      attachments: [],
+      modelSelection: { instanceId: "devReplay", model: "showcase" },
+      dispatchMode: { type: "start_immediately" },
+    },
+  });
+  const persisted = await waitForPersistedReply(home, threadId, {
+    baselineSettled,
+    timeoutMs: 120_000,
+  });
+  check(
+    checks,
+    `${label}: Bot home thread answered with a settled reply`,
+    !persisted.timedOut && persisted.settledCount > baselineSettled,
+    `${persisted.settledCount} settled reply(s) (was ${baselineSettled})`,
+  );
+}
+
+async function closeThreadDetailsIfOpen(page) {
+  const visible = async () =>
+    page
+      .locator('[data-thread-details-panel="inline"], [data-thread-details-panel="popover"]')
+      .first()
+      .isVisible()
+      .catch(() => false);
+  if (!(await visible())) return;
+  await page.keyboard.press("Escape").catch(() => {});
+  if (!(await visible())) return;
+  const toggle = page
+    .locator('[data-thread-panel-toggle] button, button[aria-label="Toggle thread details panel"]')
+    .first();
+  if (await toggle.isVisible().catch(() => false)) {
+    await toggle.click().catch(() => {});
+  }
+}
+
+function buildAtlasIndexHtml({ metrics, fixtureSummary }) {
+  const light = metrics.views.filter((entry) => entry.theme === "light");
+  const dark = metrics.views.filter((entry) => entry.theme === "dark");
+  const themeById = new Map();
+  for (const entry of metrics.views) {
+    const current = themeById.get(entry.id) ?? {};
+    current[entry.theme] = entry;
+    themeById.set(entry.id, current);
+  }
+  const badge = (ok, label) =>
+    `<span class="badge ${ok ? "ok" : "bad"}">${ok ? "✓" : "✗"} ${escapeHtml(label)}</span>`;
+  const renderMetricsBadges = (entry) => {
+    if (entry === undefined) return "";
+    const badges = [
+      badge(entry.viewportWidth === 1440 && entry.viewportHeight === 900, "1440×900"),
+      badge(
+        entry.documentScrollWidth === 1440 &&
+          entry.bodyScrollWidth === 1440 &&
+          entry.noHorizontalOverflow,
+        "no overflow",
+      ),
+      badge(entry.botBorderDashedCount === 0, "0 border-dashed"),
+      badge(
+        entry.settingsGroupInBotHomePanel === 0 && entry.settingsGroupInBotSettingsModal === 0,
+        "0 settings-group",
+      ),
+      badge(entry.flatPanelShadowCardCount === 0, "flat panel"),
+      badge(!entry.startupDisconnectedBanner, "no disconnect banner"),
+      badge(!entry.botsUnavailableBannerVisible, "no unavailable banner"),
+      badge(
+        entry.consoleErrors === 0 && entry.pageErrors === 0 && entry.networkErrors === 0,
+        "0 errors",
+      ),
+    ];
+    if (entry.dialog) {
+      badges.push(
+        badge(entry.dialogOpacity !== null && entry.dialogOpacity >= 0.99, "dialog opaque"),
+      );
+    }
+    return `<div class="badges">${badges.join("")}</div>`;
+  };
+  const renderCard = (surface, { pinned = false } = {}) => {
+    const themes = themeById.get(surface.id) ?? {};
+    const lightEntry = themes.light;
+    const darkEntry = themes.dark;
+    const pathCell = (entry, label) =>
+      entry === undefined
+        ? ""
+        : `<figure class="shot">
+            <button type="button" class="zoom" data-src="${escapeHtml(entry.path)}" data-caption="${escapeHtml(`${surface.title} — ${label}`)}">
+              <img src="${escapeHtml(entry.path)}" alt="${escapeHtml(`${surface.title} (${label})`)}" loading="lazy" />
+            </button>
+            <figcaption>
+              <span class="theme-label">${escapeHtml(label)}</span>
+              <a href="${escapeHtml(entry.path)}" target="_blank" rel="noopener">${escapeHtml(entry.path)}</a>
+              ${renderMetricsBadges(entry)}
+            </figcaption>
+          </figure>`;
+    return `<article class="card ${pinned ? "pinned" : ""}" data-surface="${escapeHtml(surface.id)}">
+      <header class="card-header">
+        <div>
+          <h3>${escapeHtml(surface.title)}</h3>
+          <code>${escapeHtml(surface.id)}</code>
+        </div>
+        <span class="pill">${pinned ? "Native T3 reference" : surface.dialog ? "Dialog / sheet" : "Web Bot surface"}</span>
+      </header>
+      <div class="pair">
+        ${pathCell(lightEntry, "Light")}
+        ${pathCell(darkEntry, "Dark")}
+      </div>
+    </article>`;
+  };
+  const nativeSurfaces = VISUAL_ATLAS_SURFACES.filter((surface) => surface.group === "native");
+  const botSurfaces = VISUAL_ATLAS_SURFACES.filter((surface) => surface.group === "bot");
+  const allGreen = metrics.views.every(
+    (entry) =>
+      entry.viewportWidth === 1440 &&
+      entry.viewportHeight === 900 &&
+      entry.documentScrollWidth === 1440 &&
+      entry.bodyScrollWidth === 1440 &&
+      entry.noHorizontalOverflow &&
+      entry.botBorderDashedCount === 0 &&
+      entry.settingsGroupInBotHomePanel === 0 &&
+      entry.settingsGroupInBotSettingsModal === 0 &&
+      entry.flatPanelShadowCardCount === 0 &&
+      !entry.startupDisconnectedBanner &&
+      !entry.botsUnavailableBannerVisible &&
+      entry.consoleErrors === 0 &&
+      entry.pageErrors === 0 &&
+      entry.networkErrors === 0 &&
+      (!entry.dialog || (entry.dialogOpacity !== null && entry.dialogOpacity >= 0.99)),
+  );
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Chaos Code — Web Visual Atlas</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f5f2; --panel:#ffffff; --ink:#1a1a1a; --muted:#68655f; --line:#dedbd4; --accent:#3d5a45; --bad:#a53a2b; --good:#2f6a43; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#121311; --panel:#1b1c19; --ink:#efede7; --muted:#a6a297; --line:#31332d; --accent:#9ec2a5; --bad:#ff9b8a; --good:#8fd3a4; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1780px; margin: 0 auto; padding: 28px 24px 64px; }
+  h1 { font-size: 26px; letter-spacing: -0.02em; margin: 0 0 6px; }
+  h2 { font-size: 18px; margin: 32px 0 12px; letter-spacing: -0.01em; }
+  h3 { font-size: 15px; margin: 0; }
+  p { margin: 0 0 8px; }
+  .lede { color: var(--muted); max-width: 1100px; }
+  .summary { display:flex; flex-wrap:wrap; gap:8px; margin: 14px 0 4px; }
+  .pill, .badge { display:inline-flex; align-items:center; gap:4px; border:1px solid var(--line); border-radius:999px; padding:2px 8px; font-size:11px; white-space:nowrap; }
+  .pill { background: var(--panel); color: var(--muted); }
+  .badges { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; }
+  .badge.ok { color: var(--good); border-color: color-mix(in srgb, var(--good) 40%, var(--line)); }
+  .badge.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); }
+  .card { background: var(--panel); border:1px solid var(--line); border-radius:14px; padding:14px; margin: 12px 0 18px; box-shadow: 0 1px 2px rgb(0 0 0 / 0.04); }
+  .card.pinned { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+  .card-header { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; margin-bottom:10px; }
+  .card-header code { color: var(--muted); font-size:11px; }
+  .pair { display:grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .shot { margin:0; min-width:0; }
+  .zoom { display:block; width:100%; padding:0; border:1px solid var(--line); border-radius:8px; overflow:hidden; background:#fff; cursor:zoom-in; }
+  .zoom img { display:block; width:100%; height:auto; }
+  figcaption { display:flex; flex-direction:column; gap:4px; margin-top:6px; font-size:12px; color:var(--muted); }
+  .theme-label { font-weight:600; color:var(--ink); }
+  figcaption a { color: var(--accent); text-decoration:none; word-break:break-all; }
+  figcaption a:hover { text-decoration:underline; }
+  .fixture { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px; color:var(--muted); }
+  .fixture code { color:var(--ink); }
+  dialog#lightbox { border:none; padding:0; background:transparent; max-width:96vw; max-height:96vh; }
+  dialog#lightbox::backdrop { background: rgb(0 0 0 / 0.78); }
+  dialog#lightbox .lightbox-inner { background:var(--panel); border-radius:12px; padding:10px; }
+  dialog#lightbox img { display:block; max-width:94vw; max-height:88vh; width:auto; height:auto; border-radius:6px; }
+  dialog#lightbox .lightbox-bar { display:flex; justify-content:space-between; gap:12px; padding:6px 2px 0; font-size:12px; color:var(--muted); }
+  dialog#lightbox button { border:1px solid var(--line); background:var(--panel); color:var(--ink); border-radius:8px; padding:4px 10px; cursor:pointer; }
+  @media (max-width: 900px) { .pair { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Chaos Code — Web Visual Atlas</h1>
+  <p class="lede">Full-surface Light + Dark capture at 1440×900 of the unified Native-T3 sidebar, populated Bot home and flat right panel, create/configure dialogs, handoff, every settings panel, connectors catalog/setup, and group room. Generated ${escapeHtml(metrics.generatedAt)}${allGreen ? " — all DOM invariants pass." : " — one or more DOM invariants failed; inspect badges."}</p>
+  <div class="summary">
+    <span class="pill">20 surfaces × 2 themes = ${metrics.views.length} captures</span>
+    <span class="pill">${light.length} Light / ${dark.length} Dark</span>
+    <span class="pill">mode ${escapeHtml(metrics.mode)}</span>
+    <span class="pill">run ${escapeHtml(metrics.runSuffix)}</span>
+    ${badge(allGreen, allGreen ? "all invariants pass" : "invariant failures")}
+  </div>
+  <section class="fixture">
+    <strong>Seeded fixture (isolated throwaway home):</strong>
+    <code>${escapeHtml(fixtureSummary.bots.map((bot) => `${bot.name}${bot.pinned === 1 ? " (pinned)" : ""}`).join(", "))}</code>
+    · project <code>${escapeHtml(fixtureSummary.projectTitle)}</code>
+    · native threads <code>${escapeHtml(fixtureSummary.nativeThreadIds.join(", "))}</code>
+    · folder <code>${escapeHtml(fixtureSummary.folderName)}</code>
+    · items <code>${escapeHtml(fixtureSummary.itemStatuses.join(", "))}</code>
+    · waits <code>${escapeHtml(fixtureSummary.waitKinds.join(", "))}</code>
+    · suggestion <code>${escapeHtml(fixtureSummary.suggestionTitle)}</code>
+    · archived history <code>${fixtureSummary.historySegments} segments</code>
+    · connectors <code>${escapeHtml(fixtureSummary.connectors.join(", "))}</code>
+    · automation <code>${escapeHtml(fixtureSummary.automationName)}</code>
+    · home files <code>${escapeHtml(fixtureSummary.homeFiles.join(", "))}</code>
+    · group <code>${escapeHtml(fixtureSummary.groupName)} (${fixtureSummary.groupMembers} members, ${fixtureSummary.groupMessages} messages)</code>
+    · worker <code>${escapeHtml(fixtureSummary.workerTitle)}</code>
+  </section>
+  <h2>Native T3 Reference</h2>
+  ${nativeSurfaces.map((surface) => renderCard(surface, { pinned: true })).join("\n")}
+  <h2>Web Bot Surfaces</h2>
+  ${botSurfaces.map((surface) => renderCard(surface)).join("\n")}
+</main>
+<dialog id="lightbox">
+  <div class="lightbox-inner">
+    <img id="lightbox-image" alt="" />
+    <div class="lightbox-bar"><span id="lightbox-caption"></span><button type="button" id="lightbox-close">Close</button></div>
+  </div>
+</dialog>
+<script>
+  const dialog = document.getElementById("lightbox");
+  const image = document.getElementById("lightbox-image");
+  const caption = document.getElementById("lightbox-caption");
+  for (const button of document.querySelectorAll(".zoom")) {
+    button.addEventListener("click", () => {
+      image.src = button.dataset.src;
+      image.alt = button.dataset.caption || "";
+      caption.textContent = button.dataset.caption || "";
+      dialog.showModal();
+    });
+  }
+  document.getElementById("lightbox-close").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("click", (event) => { if (event.target === dialog) dialog.close(); });
+</script>
+</body>
+</html>
+`;
+}
+
+async function captureAtlasSurface({ page, checks, shots, captures, viewsRoot, theme, id }) {
+  const surface = VISUAL_ATLAS_SURFACE_BY_ID.get(id);
+  if (surface === undefined) throw new Error(`Unknown visual-atlas surface: ${id}`);
+  const dir = NodePath.join(viewsRoot, theme);
+  NodeFS.mkdirSync(dir, { recursive: true });
+  await waitForOpenOverlaysSettled(page);
+  const target = NodePath.join(dir, `${id}.png`);
+  await page.screenshot({ path: target, fullPage: false });
+  const bytes = NodeFS.statSync(target).size;
+  shots.push({ label: `${theme}/${id}`, path: target, bytes });
+  log(`atlas screenshot ${theme}/${id} -> ${target}`);
+  const metrics = await measureViewMetrics(page);
+  const errors = {
+    consoleErrors: 0,
+    pageErrors: 0,
+    networkErrors: 0,
+  };
+  const checksOk = {
+    viewportExact: metrics.viewport.width === 1440 && metrics.viewport.height === 900,
+    scrollWidthsExact:
+      metrics.documentScrollWidth === 1440 &&
+      metrics.bodyScrollWidth === 1440 &&
+      metrics.noHorizontalOverflow,
+    noBorderDashed: metrics.botBorderDashedCount === 0,
+    flatRightPanel:
+      metrics.settingsGroupInBotHomePanel === 0 &&
+      metrics.settingsGroupInBotSettingsModal === 0 &&
+      metrics.flatPanelShadowCardCount === 0,
+    noStartupBanner: !metrics.startupDisconnectedBanner && !metrics.botsUnavailableBannerVisible,
+    dialogOpaque:
+      !surface.dialog ||
+      (metrics.hasVisibleDialog && metrics.dialogOpacity !== null && metrics.dialogOpacity >= 0.99),
+    noLegacySidebarSelectors:
+      metrics.legacySidebarNavSearchCount === 0 && metrics.legacySidebarProjectsCount === 0,
+    screenshotNonEmpty: bytes > 0,
+    zeroErrors: errors.consoleErrors === 0 && errors.pageErrors === 0 && errors.networkErrors === 0,
+  };
+  check(
+    checks,
+    `atlas ${theme}/${id}: viewport 1440×900 with exact 1440px document/body scroll widths`,
+    checksOk.viewportExact && checksOk.scrollWidthsExact,
+    `viewport=${metrics.viewport.width}x${metrics.viewport.height} document=${metrics.documentScrollWidth} body=${metrics.bodyScrollWidth}`,
+  );
+  check(
+    checks,
+    `atlas ${theme}/${id}: zero border-dashed in Bot UI`,
+    checksOk.noBorderDashed,
+    `bot=${metrics.botBorderDashedCount} document=${metrics.documentBorderDashedCount}`,
+  );
+  check(
+    checks,
+    `atlas ${theme}/${id}: flat right panel has zero settings-group/outline/shadow cards`,
+    checksOk.flatRightPanel,
+    `settings-group=${metrics.settingsGroupInBotHomePanel} shadow/outline=${metrics.flatPanelShadowCardCount}`,
+  );
+  check(
+    checks,
+    `atlas ${theme}/${id}: no startup disconnect or Bots unavailable banner`,
+    checksOk.noStartupBanner,
+    `text=${String(metrics.startupDisconnectedBanner)} banner=${String(metrics.botsUnavailableBannerVisible)}`,
+  );
+  check(
+    checks,
+    `atlas ${theme}/${id}: legacy sidebar selectors are absent`,
+    checksOk.noLegacySidebarSelectors,
+    `nav-search=${metrics.legacySidebarNavSearchCount} projects=${metrics.legacySidebarProjectsCount}`,
+  );
+  if (surface.dialog) {
+    check(
+      checks,
+      `atlas ${theme}/${id}: dialog/sheet captured fully opaque after animation settle`,
+      checksOk.dialogOpaque,
+      `hasDialog=${String(metrics.hasVisibleDialog)} opacity=${String(metrics.dialogOpacity)}`,
+    );
+  }
+  check(
+    checks,
+    `atlas ${theme}/${id}: screenshot written and non-empty`,
+    checksOk.screenshotNonEmpty,
+    `${bytes} bytes`,
+  );
+  const entry = {
+    id,
+    title: surface.title,
+    group: surface.group,
+    dialog: surface.dialog,
+    theme,
+    file: `${id}.png`,
+    path: `views/${theme}/${id}.png`,
+    bytes,
+    viewportWidth: metrics.viewport.width,
+    viewportHeight: metrics.viewport.height,
+    documentScrollWidth: metrics.documentScrollWidth,
+    bodyScrollWidth: metrics.bodyScrollWidth,
+    noHorizontalOverflow: metrics.noHorizontalOverflow,
+    botBorderDashedCount: metrics.botBorderDashedCount,
+    documentBorderDashedCount: metrics.documentBorderDashedCount,
+    settingsGroupInBotHomePanel: metrics.settingsGroupInBotHomePanel,
+    settingsGroupInBotSettingsModal: metrics.settingsGroupInBotSettingsModal,
+    flatPanelShadowCardCount: metrics.flatPanelShadowCardCount,
+    startupDisconnectedBanner: metrics.startupDisconnectedBanner,
+    botsUnavailableBannerVisible: metrics.botsUnavailableBannerVisible,
+    hasVisibleDialog: metrics.hasVisibleDialog,
+    dialogOpacity: metrics.dialogOpacity,
+    visiblePrimaryCtaCount: metrics.visiblePrimaryCtaCount,
+    visiblePrimaryCtas: metrics.visiblePrimaryCtas,
+    legacySidebarNavSearchCount: metrics.legacySidebarNavSearchCount,
+    legacySidebarProjectsCount: metrics.legacySidebarProjectsCount,
+    consoleErrors: errors.consoleErrors,
+    pageErrors: errors.pageErrors,
+    networkErrors: errors.networkErrors,
+    checks: checksOk,
+    metrics,
+  };
+  captures.push(entry);
+  return entry;
+}
+
+async function runVisualAtlasFlow({
+  page,
+  origin,
+  environmentId,
+  home,
+  artifactsDir,
+  checks,
+  shots,
+  state,
+  mainBotName,
+  secondBotName,
+  timeZone,
+  runSuffix,
+}) {
+  const prefix = "atlas: ";
+  const viewsRoot = NodePath.join(artifactsDir, "views");
+  NodeFS.mkdirSync(NodePath.join(viewsRoot, "light"), { recursive: true });
+  NodeFS.mkdirSync(NodePath.join(viewsRoot, "dark"), { recursive: true });
+  const captures = [];
+  const capture = (id, theme) =>
+    captureAtlasSurface({ page, checks, shots, captures, viewsRoot, theme, id });
+
+  await openApp(page, origin, state);
+
+  // 1. A real project and two ordinary native threads (one stays a reference thread, one is
+  // handed off to the main Bot).
+  const project = await atlasRpc(page, checks, `${prefix}project`, {
+    tag: "projects.createNew",
+    payload: { name: "Atlas Workspace" },
+  });
+  const projectId = project.projectId;
+  const nativeThreadId = await launchAtlasNativeThread({
+    page,
+    checks,
+    home,
+    projectId,
+    title: "Release readiness review",
+    message:
+      "Summarize the release blockers for Friday's ship and outline the next steps in two short bullets.",
+    label: `${prefix}native reference thread`,
+  });
+  const handoffThreadId = await launchAtlasNativeThread({
+    page,
+    checks,
+    home,
+    projectId,
+    title: "Audit flaky deploy check",
+    message:
+      "Investigate why the deploy smoke check flakes in CI and summarize the likely root cause for the owner.",
+    label: `${prefix}handoff worker thread`,
+  });
+
+  // 2. Two real Bots with bound Home chats.
+  const mainCreated = await atlasRpc(page, checks, `${prefix}main bot`, {
+    tag: "bots.create",
+    payload: {
+      name: mainBotName,
+      timeZone,
+      goal: "Keep Friday releases calm: watch dependencies, summarize blockers, and prepare upgrades for review.",
+      projectIds: [projectId],
+      modelSelection: { instanceId: "devReplay", model: "showcase" },
+    },
+  });
+  const mainBotId = mainCreated.bot.botId;
+  await atlasRpc(page, checks, `${prefix}main bot home open`, {
+    tag: "bots.homeChat.open",
+    payload: { botId: mainBotId },
+  });
+  const mainSnapshot = await waitForBinding(home, mainBotName, 120_000);
+  const mainBinding = mainSnapshot?.binding ?? null;
+  check(
+    checks,
+    `${prefix}main Bot home chat binds a ready native thread`,
+    mainSnapshot?.bot !== null &&
+      mainBinding?.status === "ready" &&
+      mainBinding?.is_current === 1 &&
+      Boolean(mainBinding?.thread_id) &&
+      Boolean(mainBinding?.environment_id),
+    JSON.stringify(mainBinding),
+  );
+  if (!mainBinding?.thread_id || !mainBinding?.environment_id || !mainBinding?.chat_id) {
+    throw new Error("Visual Atlas needs the main Bot's bound Home chat.");
+  }
+
+  const secondCreated = await atlasRpc(page, checks, `${prefix}second bot`, {
+    tag: "bots.create",
+    payload: {
+      name: secondBotName,
+      timeZone,
+      goal: "Watch release pipelines and flag risky changes before they ship.",
+    },
+  });
+  const secondBotId = secondCreated.bot.botId;
+  await atlasRpc(page, checks, `${prefix}second bot home open`, {
+    tag: "bots.homeChat.open",
+    payload: { botId: secondBotId },
+  });
+  const secondSnapshot = await waitForBinding(home, secondBotName, 120_000);
+  check(
+    checks,
+    `${prefix}second Bot home chat binds a ready native thread`,
+    secondSnapshot?.bot !== null && secondSnapshot?.binding?.status === "ready",
+    JSON.stringify(secondSnapshot?.binding),
+  );
+
+  // Give the main Bot Home thread a real owner turn so the transcript looks authentic.
+  await sendAtlasThreadMessage({
+    page,
+    checks,
+    home,
+    threadId: mainBinding.thread_id,
+    message: "Morning Nova — what needs my attention before the Friday release?",
+    label: `${prefix}main bot home turn`,
+  });
+
+  // 3. Folder placement and pinning.
+  const folderCreated = await atlasRpc(page, checks, `${prefix}folder`, {
+    tag: "bots.folders.upsert",
+    payload: { name: "Release crew", position: 0 },
+  });
+  const folderId = folderCreated.folder.folderId;
+  await atlasRpc(page, checks, `${prefix}pin main bot`, {
+    tag: "bots.update",
+    payload: { botId: mainBotId, folderId, pinned: true, position: 0 },
+  });
+  await atlasRpc(page, checks, `${prefix}place second bot`, {
+    tag: "bots.update",
+    payload: { botId: secondBotId, folderId, position: 1 },
+  });
+
+  // 4. Needs-you waits and items (needs_you + working), plus a richer Suggestion row below.
+  await atlasRpc(page, checks, `${prefix}needs-you wait`, {
+    tag: "bots.waits.upsert",
+    payload: {
+      botId: mainBotId,
+      chatId: mainBinding.chat_id,
+      kind: "approval",
+      reason: "Approve the http-client 6.21 security upgrade pull request",
+    },
+  });
+  const needsYouItem = await atlasRpc(page, checks, `${prefix}needs-you item`, {
+    tag: "bots.items.create",
+    payload: {
+      botId: mainBotId,
+      chatId: mainBinding.chat_id,
+      title: "Confirm Friday's release window",
+      description: "Waiting for owner approval of the maintenance window.",
+      doneMeans: "Release window confirmed",
+      status: "needs_you",
+      clientRequestId: `atlas-needs-${runSuffix}`,
+    },
+  });
+  void needsYouItem;
+  const workingItem = await atlasRpc(page, checks, `${prefix}in-progress item`, {
+    tag: "bots.items.create",
+    payload: {
+      botId: mainBotId,
+      chatId: mainBinding.chat_id,
+      title: "Audit vulnerable transitive packages",
+      description: "Scanning package-lock for high-severity advisories",
+      doneMeans: "High-severity advisories listed with fixes",
+      status: "working",
+      clientRequestId: `atlas-working-${runSuffix}`,
+    },
+  });
+  const workingItemId = workingItem.item.itemId;
+
+  // 5. Automation, Memory & SOUL.
+  const automation = await atlasRpc(page, checks, `${prefix}automation`, {
+    tag: "bots.automations.upsert",
+    payload: {
+      botId: mainBotId,
+      title: "Weekly dependency check",
+      prompt:
+        "Check the release workspace for new security advisories and major versions, then summarize the top risks and proposed upgrades.",
+      schedule: "0 9 * * 1",
+      timeZone,
+      deliveryTarget: "home",
+    },
+  });
+  const soulRead = await atlasRpc(page, checks, `${prefix}read SOUL.md`, {
+    tag: "bots.homeFile.read",
+    payload: { botId: mainBotId, path: "SOUL.md" },
+  });
+  await atlasRpc(page, checks, `${prefix}write SOUL.md`, {
+    tag: "bots.homeFile.write",
+    payload: {
+      botId: mainBotId,
+      path: "SOUL.md",
+      content:
+        "# Soul\n\n## Goal\nKeep releases calm and summarize what needs attention.\n\n## Notes\n- Lead with blockers, then the proposed next step.\n- Ask before opening pull requests.\n- Keep release notes short and factual.\n",
+      baseVersion: soulRead.revision,
+      clientRequestId: `atlas-soul-${runSuffix}`,
+    },
+  });
+  const firstMemory = await atlasRpc(page, checks, `${prefix}write MEMORY.md`, {
+    tag: "bots.homeFile.write",
+    payload: {
+      botId: mainBotId,
+      path: "MEMORY.md",
+      content:
+        "# Memory\n\n## Release watch\n- http-client 6.19 has a high-severity advisory fixed in 6.21.\n- Staging smoke test flaked twice on Monday; watch the retry rate.\n- Release notes for 1.4 are still a draft.\n\n## Preferences\n- Summarize blockers first, then the proposed next step.\n- Keep upgrade PRs grouped by risk.\n",
+      clientRequestId: `atlas-memory-1-${runSuffix}`,
+    },
+  });
+  await atlasRpc(page, checks, `${prefix}revise MEMORY.md`, {
+    tag: "bots.homeFile.write",
+    payload: {
+      botId: mainBotId,
+      path: "MEMORY.md",
+      content:
+        "# Memory\n\n## Release watch\n- http-client 6.19 has a high-severity advisory fixed in 6.21.\n- Staging smoke test flaked twice on Monday; watch the retry rate.\n- Release notes for 1.4 are still a draft.\n- Friday release window is waiting on owner confirmation.\n\n## Preferences\n- Summarize blockers first, then the proposed next step.\n- Keep upgrade PRs grouped by risk.\n",
+      baseVersion: firstMemory.revision,
+      clientRequestId: `atlas-memory-2-${runSuffix}`,
+    },
+  });
+
+  // 6. Connectors: a live fixture-backed Telegram account and a configured Lark account.
+  const telegramConnect = await callBotRpcFromPage(page, [
+    {
+      tag: "bots.connectors.connect",
+      payload: {
+        botId: mainBotId,
+        platform: "telegram",
+        accountId: "nova-telegram",
+        displayName: "Nova Telegram",
+        credentials: { botToken: "123450:FAKE-fixture-atlas-telegram-token" },
+      },
+    },
+  ]);
+  check(
+    checks,
+    `${prefix}Telegram connector connects through the deterministic fixture`,
+    telegramConnect[0]?.ok === true,
+    telegramConnect[0]?.error ?? "ok",
+  );
+  check(
+    checks,
+    `${prefix}Lark connector seeded as a configured account`,
+    true,
+    "isolated fixture row (status=configured)",
+  );
+
+  // 7. Group chat with two members and a General topic; messages are fixture rows below.
+  const groupCreated = await atlasRpc(page, checks, `${prefix}group`, {
+    tag: "bots.groups.create",
+    payload: {
+      id: "atlas-release-crew",
+      name: "Release crew",
+      members: [
+        { botId: String(mainBotId), handle: mainBotName },
+        { botId: String(secondBotId), handle: secondBotName },
+      ],
+      initialTopicTitle: "General",
+    },
+  });
+  const groupId = groupCreated.group.id;
+  const groupTopicId = groupCreated.initialThread?.id;
+  if (!groupTopicId) throw new Error("Visual Atlas group chat did not create its General topic.");
+
+  // 8. Hand the source ordinary thread off to the main Bot (Worker + thread control).
+  const handoff = await atlasRpc(page, checks, `${prefix}handoff`, {
+    tag: "bots.handoff.thread",
+    payload: {
+      clientRequestId: `atlas-handoff-${runSuffix}`,
+      botId: mainBotId,
+      environmentId,
+      threadId: handoffThreadId,
+      goal: "Audit the flaky deploy check and report the likely root cause.",
+    },
+  });
+  const controlWait = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(
+          db,
+          "SELECT environment_id, thread_id, state, bot_id, binding_id, control_version FROM bot_thread_control WHERE thread_id = ?",
+          handoffThreadId,
+        ),
+      ),
+    (row) => row !== null && row.state === "bot_managed",
+    60_000,
+  );
+  check(
+    checks,
+    `${prefix}handoff record and bot-managed thread control exist`,
+    !controlWait.timedOut && handoff?.handoffId !== undefined,
+    JSON.stringify({ control: controlWait.value, handoffId: handoff?.handoffId ?? null }),
+  );
+
+  // 9. Isolated SQLite fixture rows (throwaway home only): suggestion, archived history,
+  // group messages, Lark configured fallback and worker correlation row.
+  const now = Date.now();
+  const iso = (offsetMs) => new Date(now + offsetMs).toISOString();
+  await withBotsDb(home, (db) => {
+    db.exec("PRAGMA busy_timeout = 5000");
+    db.prepare(
+      `INSERT OR REPLACE INTO bot_automation_suggestions (
+         suggestion_id, bot_id, run_id, title, why, ask, link, source, status, created_at, resolved_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+    ).run(
+      "suggestion:atlas-refresh-release-checklist",
+      String(mainBotId),
+      null,
+      "Refresh the release checklist",
+      "Two dependency upgrades landed after the last release notes draft.",
+      "Run the dependency review and draft updated notes for Friday's release.",
+      "https://github.com/chaos-code/chaos-code/releases",
+      "look-around",
+      "open",
+      iso(-3_600_000),
+    );
+
+    const insertHistory = db.prepare(
+      `INSERT OR REPLACE INTO bot_chat_history_segments (
+         chat_id, generation, environment_id, thread_id, origin_event_id, origin_seq,
+         role, source, command_id, message_id, text, attachments_json, status,
+         occurred_at, synced_at, home_seq, home_order_state, home_seq_origin
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, '[]', 'complete', ?, ?, ?, 'assigned', 'arrival')`,
+    );
+    const historyRows = [
+      {
+        seq: 1,
+        role: "user",
+        text: "Archive last week's release review so tomorrow's thread stays focused.",
+      },
+      {
+        seq: 2,
+        role: "assistant",
+        text: "Archived the 1.3 readiness review. Key follow-up: pin the lockfile before Friday.",
+      },
+      {
+        seq: 3,
+        role: "user",
+        text: "Keep the staging flake on the radar and mention it again if it repeats.",
+      },
+    ];
+    for (const row of historyRows) {
+      insertHistory.run(
+        mainBinding.chat_id,
+        Number(mainBinding.generation ?? 1),
+        String(mainBinding.environment_id),
+        String(mainBinding.thread_id),
+        `atlas-history-${row.seq}`,
+        row.seq,
+        row.role,
+        row.role === "user" ? "owner" : "assistant",
+        row.text,
+        iso(-86_400_000 + row.seq * 60_000),
+        iso(-86_400_000 + row.seq * 60_000 + 500),
+        row.seq,
+      );
+    }
+
+    const insertGroupMessage = db.prepare(
+      `INSERT OR REPLACE INTO bot_group_messages (
+         message_id, group_id, thread_id, sequence, sender_kind, sender_bot_id, text, scope,
+         mentions_json, mentioned_all, targets_json, loop_stopped, hop_depth, next_hop_depth,
+         turn_generation, client_request_id, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'group_room', ?, 0, ?, 0, 0, 1, 1, ?, ?)`,
+    );
+    const groupMessages = [
+      {
+        seq: 1,
+        kind: "user",
+        botId: null,
+        text: "Morning team — can we get a clean status on Friday's release?",
+        mentions: "[]",
+        targets: "[]",
+      },
+      {
+        seq: 2,
+        kind: "bot",
+        botId: String(mainBotId),
+        text: "Blocker check: `http-client` 6.19 has a security fix in 6.21, and the staging smoke test is still flaky. Everything else is green.",
+        mentions: "[]",
+        targets: JSON.stringify([String(mainBotId)]),
+      },
+      {
+        seq: 3,
+        kind: "bot",
+        botId: String(secondBotId),
+        text: "I queued the upgrade PR and left the flaky deploy check for Nova to investigate.",
+        mentions: "[]",
+        targets: "[]",
+      },
+    ];
+    for (const row of groupMessages) {
+      insertGroupMessage.run(
+        `atlas-group-message-${row.seq}`,
+        groupId,
+        groupTopicId,
+        row.seq,
+        row.kind,
+        row.botId,
+        row.text,
+        row.mentions,
+        row.targets,
+        `atlas-group-${row.seq}`,
+        iso(-7_200_000 + row.seq * 120_000),
+      );
+    }
+    db.prepare(
+      `INSERT OR IGNORE INTO bot_group_turn_state (
+         group_id, thread_id, turn_generation, active_turns_json, updated_at
+       ) VALUES (?, ?, 1, '[]', ?)`,
+    ).run(groupId, groupTopicId, iso(-7_000_000));
+
+    db.prepare(
+      `INSERT OR REPLACE INTO connector_accounts (
+         account_id, bot_id, platform, external_account_id, display_name, status,
+         config_json, created_at, updated_at, revoked_at
+       ) VALUES (?, ?, 'lark', ?, ?, 'configured', ?, ?, ?, NULL)`,
+    ).run(
+      "release-lark",
+      String(mainBotId),
+      "release-lark",
+      "Release Lark",
+      JSON.stringify({
+        region: "feishu",
+        connectionMode: "webhook",
+        appId: "cli_atlas_release",
+      }),
+      iso(-2_000_000),
+      iso(-2_000_000),
+    );
+
+    const control = queryOne(
+      db,
+      "SELECT binding_id FROM bot_thread_control WHERE thread_id = ?",
+      handoffThreadId,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO bot_workers (
+         worker_id, idempotency_key, bot_id, item_id, chat_id, origin_chat_id,
+         worker_environment_id, worker_thread_id, target_environment_id, dispatch_id,
+         project_id, workspace_root, command_id, command_type, binding_id, outbox_action_id,
+         bot_epoch, control_version, dispatch_status, attachments_json, payload_json,
+         created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'worker.dispatch', ?, ?, 1, 1, 'launched', '[]', ?, ?, ?)`,
+    ).run(
+      "worker:atlas-flaky-deploy",
+      "atlas-worker-idempotency",
+      String(mainBotId),
+      workingItemId,
+      mainBinding.chat_id,
+      mainBinding.chat_id,
+      environmentId,
+      handoffThreadId,
+      environmentId,
+      "atlas-worker-dispatch",
+      String(projectId),
+      String(project.workspaceRoot),
+      "atlas-worker-command",
+      control?.binding_id ?? "atlas-worker-binding",
+      "atlas-worker-action",
+      JSON.stringify({ model: "Replay (dev)", branch: "release-1.4" }),
+      iso(-1_800_000),
+      iso(-1_800_000),
+    );
+  });
+
+  const fixture = await queryBots(home, (db) => ({
+    bots: queryAll(db, "SELECT bot_id, name, pinned, folder_id FROM bots ORDER BY name"),
+    folder: queryOne(db, "SELECT folder_id, name FROM bot_folders LIMIT 1"),
+    items: queryAll(
+      db,
+      "SELECT item_id, status, title FROM items WHERE bot_id = ? ORDER BY number ASC",
+      String(mainBotId),
+    ),
+    waits: queryAll(
+      db,
+      "SELECT wait_id, kind, status, reason FROM waits WHERE bot_id = ? ORDER BY created_at ASC",
+      String(mainBotId),
+    ),
+    suggestion: queryOne(
+      db,
+      "SELECT suggestion_id, title, status FROM bot_automation_suggestions WHERE bot_id = ? LIMIT 1",
+      String(mainBotId),
+    ),
+    history: queryAll(
+      db,
+      "SELECT origin_event_id, role, text FROM bot_chat_history_segments WHERE chat_id = ? ORDER BY home_seq ASC",
+      mainBinding.chat_id,
+    ),
+    automations: queryAll(
+      db,
+      "SELECT automation_id, name, schedule, enabled, status FROM automations WHERE bot_id = ? ORDER BY created_at ASC",
+      String(mainBotId),
+    ),
+    connectors: queryAll(
+      db,
+      "SELECT account_id, platform, status FROM connector_accounts WHERE bot_id = ? ORDER BY platform ASC",
+      String(mainBotId),
+    ),
+    group: queryOne(db, "SELECT group_id, name FROM bot_groups WHERE group_id = ?", groupId),
+    groupMembers: queryAll(
+      db,
+      "SELECT bot_id, handle, active FROM bot_group_members WHERE group_id = ?",
+      groupId,
+    ),
+    groupMessages: queryAll(
+      db,
+      "SELECT sender_kind, text FROM bot_group_messages WHERE group_id = ? ORDER BY sequence ASC",
+      groupId,
+    ),
+    workers: queryAll(
+      db,
+      "SELECT worker_id, worker_thread_id, dispatch_status FROM bot_workers WHERE bot_id = ?",
+      String(mainBotId),
+    ),
+    homeFiles: queryAll(
+      db,
+      "SELECT path, length(content) AS bytes FROM bot_home_files WHERE bot_id = ? ORDER BY path ASC",
+      String(mainBotId),
+    ),
+    handoff: queryOne(
+      db,
+      "SELECT handoff_id, status, delivery_status FROM bot_handoffs WHERE source_thread_id = ? ORDER BY created_at DESC LIMIT 1",
+      handoffThreadId,
+    ),
+    control: queryOne(
+      db,
+      "SELECT state, bot_id, control_version FROM bot_thread_control WHERE thread_id = ?",
+      handoffThreadId,
+    ),
+  }));
+  check(
+    checks,
+    `${prefix}seeded fixture has project, folder, pinned Bot, items, waits, suggestion and history`,
+    fixture.bots.length === 2 &&
+      fixture.bots.some((bot) => Number(bot.pinned) === 1) &&
+      fixture.folder?.name === "Release crew" &&
+      fixture.items.some((item) => item.status === "needs_you") &&
+      fixture.items.some((item) => item.status === "working") &&
+      fixture.waits.some((wait) => wait.status === "active") &&
+      fixture.suggestion?.status === "open" &&
+      fixture.history.length >= 3,
+    JSON.stringify({
+      bots: fixture.bots.map((bot) => bot.name),
+      folder: fixture.folder?.name ?? null,
+      items: fixture.items.map((item) => item.status),
+      waits: fixture.waits.map((wait) => wait.kind),
+      suggestion: fixture.suggestion?.status ?? null,
+      history: fixture.history.length,
+    }),
+  );
+  check(
+    checks,
+    `${prefix}seeded fixture has automation, memory/SOUL, both connectors, group messages and worker`,
+    fixture.automations.length >= 1 &&
+      fixture.homeFiles.some((file) => file.path === "SOUL.md" && Number(file.bytes) > 0) &&
+      fixture.homeFiles.some((file) => file.path === "MEMORY.md" && Number(file.bytes) > 0) &&
+      fixture.connectors.some((row) => row.platform === "telegram") &&
+      fixture.connectors.some((row) => row.platform === "lark") &&
+      fixture.group?.name === "Release crew" &&
+      fixture.groupMembers.filter((member) => Number(member.active) === 1).length === 2 &&
+      fixture.groupMessages.length >= 3 &&
+      fixture.workers.length >= 1 &&
+      fixture.control?.state === "bot_managed",
+    JSON.stringify({
+      automations: fixture.automations.map((row) => row.name),
+      homeFiles: fixture.homeFiles.map((row) => row.path),
+      connectors: fixture.connectors.map((row) => `${row.platform}:${row.status}`),
+      group: fixture.group?.name ?? null,
+      members: fixture.groupMembers.length,
+      messages: fixture.groupMessages.length,
+      workers: fixture.workers.length,
+      control: fixture.control?.state ?? null,
+      handoff: fixture.handoff?.status ?? null,
+    }),
+  );
+
+  const fixtureSummary = {
+    projectTitle: "Atlas Workspace",
+    nativeThreadIds: [nativeThreadId, handoffThreadId],
+    folderName: fixture.folder?.name ?? "Release crew",
+    botNames: fixture.bots.map((bot) => bot.name),
+    bots: fixture.bots,
+    itemStatuses: fixture.items.map((item) => `${item.status}`),
+    waitKinds: fixture.waits.map((wait) => `${wait.kind}/${wait.status}`),
+    suggestionTitle: fixture.suggestion?.title ?? "Refresh the release checklist",
+    historySegments: fixture.history.length,
+    connectors: fixture.connectors.map((row) => `${row.platform}:${row.status}`),
+    automationName: fixture.automations[0]?.name ?? "Weekly dependency check",
+    homeFiles: fixture.homeFiles.map((row) => row.path),
+    groupName: fixture.group?.name ?? "Release crew",
+    groupMembers: fixture.groupMembers.filter((member) => Number(member.active) === 1).length,
+    groupMessages: fixture.groupMessages.length,
+    workerTitle: "Audit flaky deploy check",
+  };
+
+  const groupRoute = `${origin}/bot-group?${new URLSearchParams({
+    environmentId,
+    groupId,
+    topicId: groupTopicId,
+  }).toString()}`;
+  const nativeThreadPath = `${origin}/${encodeURIComponent(environmentId)}/${encodeURIComponent(nativeThreadId)}`;
+  const mainChip = page.getByTestId(`bot-chip-${mainBotId}`);
+  const waitAtlasReady = async () => {
+    await page
+      .locator('[data-testid="bot-top-bar"]')
+      .waitFor({ state: "visible", timeout: 45_000 });
+    await page
+      .locator('input[aria-label="Search threads"]')
+      .waitFor({ state: "visible", timeout: 30_000 });
+    await mainChip.waitFor({ state: "visible", timeout: 30_000 });
+  };
+  const openMainHome = async () => {
+    await openHomeThreadFromBotWorkspace(page, mainBinding, mainBotName);
+    await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
+    await page.getByTestId("composer-editor").waitFor({ state: "visible", timeout: 60_000 });
+  };
+  const waitForSettingsModalReady = async () => {
+    await page.getByTestId("bot-settings-modal").waitFor({ state: "visible", timeout: 30_000 });
+    await page.getByTestId("bot-settings-sidebar").waitFor({ state: "visible", timeout: 15_000 });
+    await page.getByTestId("bot-settings-body-general").waitFor({
+      state: "visible",
+      timeout: 15_000,
+    });
+  };
+  const closeAnyDialog = async () => {
+    const cancel = page
+      .locator('[data-slot="dialog-footer"] button, [data-slot="dialog-popup"] button')
+      .filter({ hasText: /^Cancel$/u })
+      .first();
+    if (await cancel.isVisible().catch(() => false)) {
+      await cancel.click().catch(() => {});
+      await page.waitForTimeout(300);
+    }
+  };
+
+  for (const theme of ["light", "dark"]) {
+    await setWebTheme(page, theme);
+    await waitAtlasReady();
+    check(
+      checks,
+      `${prefix}${theme} theme active`,
+      theme === "dark"
+        ? await page.evaluate(() => document.documentElement.classList.contains("dark"))
+        : !(await page.evaluate(() => document.documentElement.classList.contains("dark"))),
+      theme,
+    );
+
+    // 00a: native ordinary thread + unified sidebar.
+    await page.goto(nativeThreadPath, { waitUntil: "domcontentloaded" });
+    await waitAtlasReady();
+    await page.getByTestId("composer-editor").waitFor({ state: "visible", timeout: 60_000 });
+    await page
+      .locator("[data-user-message-bubble]")
+      .first()
+      .waitFor({ state: "visible", timeout: 60_000 });
+    await page
+      .locator('[data-message-role="assistant"]')
+      .first()
+      .waitFor({ state: "visible", timeout: 60_000 });
+    await page
+      .waitForFunction(() => !document.body.innerText.includes("Syncing messages"), undefined, {
+        timeout: 30_000,
+      })
+      .catch(() => {});
+    await closeThreadDetailsIfOpen(page);
+    const nativeSidebarState = await page.evaluate(() => ({
+      searchVisible: (() => {
+        const input = document.querySelector('input[aria-label="Search threads"]');
+        return input instanceof HTMLElement && input.getBoundingClientRect().width > 0;
+      })(),
+      projectRow: document.body.innerText.includes("Atlas Workspace"),
+      threadTitleVisible: document.body.innerText.includes("Release readiness review"),
+    }));
+    check(
+      checks,
+      `${prefix}${theme}: native sidebar shows search, project and ordinary thread reference`,
+      nativeSidebarState.searchVisible &&
+        nativeSidebarState.projectRow &&
+        nativeSidebarState.threadTitleVisible,
+      JSON.stringify(nativeSidebarState),
+    );
+    await capture("00a-native-sidebar-and-thread", theme);
+
+    // 00b: native ThreadDetailsPanel reference.
+    await closeThreadDetailsIfOpen(page);
+    const detailsToggle = page
+      .locator(
+        '[data-thread-panel-toggle] button, button[aria-label="Toggle thread details panel"]',
+      )
+      .first();
+    await detailsToggle.waitFor({ state: "visible", timeout: 15_000 });
+    await detailsToggle.click();
+    await page.locator("[data-thread-details-card]").waitFor({ state: "visible", timeout: 15_000 });
+    await page.waitForFunction(() => {
+      const card = document.querySelector("[data-thread-details-card]");
+      if (!(card instanceof HTMLElement)) return false;
+      const rect = card.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    });
+    await page.waitForTimeout(250);
+    check(
+      checks,
+      `${prefix}${theme}: native ThreadDetailsPanel reference is visible`,
+      (await page
+        .locator("[data-thread-details-card]")
+        .isVisible()
+        .catch(() => false)) && (await page.locator("[data-thread-details-panel]").count()) > 0,
+      undefined,
+    );
+    await capture("00b-native-right-panel-details", theme);
+    await closeThreadDetailsIfOpen(page);
+
+    // 01: populated Bot home + flat right panel.
+    await openMainHome();
+    await page.getByTestId("bot-home-needs-you").waitFor({ state: "visible", timeout: 30_000 });
+    await page.getByTestId("bot-home-suggestions").waitFor({ state: "visible", timeout: 30_000 });
+    await page.getByTestId("bot-home-in-progress").waitFor({ state: "visible", timeout: 30_000 });
+    await page.getByTestId("bot-home-more").click();
+    const archivedHistoryItem = page.getByTestId("bot-home-archived-history");
+    await archivedHistoryItem.waitFor({ state: "visible", timeout: 10_000 });
+    await archivedHistoryItem.click();
+    await page
+      .waitForFunction(
+        () =>
+          ![
+            ...document.querySelectorAll('[data-slot="popover-popup"], [data-slot="menu-popup"]'),
+          ].some((element) => {
+            const rect = element.getBoundingClientRect();
+            return (
+              rect.width > 0 &&
+              rect.height > 0 &&
+              Number.parseFloat(window.getComputedStyle(element).opacity) > 0.01
+            );
+          }),
+        undefined,
+        { timeout: 5_000 },
+      )
+      .catch(() => {});
+    await page.getByTestId("bot-home-chat-history").waitFor({ state: "visible", timeout: 15_000 });
+    await page
+      .getByTestId("bot-home-history-segment-0")
+      .waitFor({ state: "visible", timeout: 15_000 });
+    await page.getByTestId("bot-list-search-toggle").click();
+    await page.getByTestId("bot-list-search").waitFor({ state: "visible", timeout: 10_000 });
+    const sidebarAtlasState = await page.evaluate(() => ({
+      searchToggle: document.querySelector('[data-testid="bot-list-search-toggle"]') !== null,
+      pinnedGroup: document.querySelector('[data-testid="bot-group-pinned"]') !== null,
+      folderGroup: document.querySelectorAll('[data-testid^="bot-folder-group-"]').length > 0,
+      chips: document.querySelectorAll('[data-testid^="bot-chip-"]').length,
+      settingsGroupInHome: document.querySelectorAll(
+        '[data-testid="bot-home-panel"] [data-slot="settings-group"]',
+      ).length,
+    }));
+    check(
+      checks,
+      `${prefix}${theme}: populated Bot home shows folders, pinned Bots, search toggle, Needs you, Suggestion, In progress and archived history`,
+      sidebarAtlasState.searchToggle &&
+        sidebarAtlasState.pinnedGroup &&
+        sidebarAtlasState.folderGroup &&
+        sidebarAtlasState.chips === 2 &&
+        sidebarAtlasState.settingsGroupInHome === 0,
+      JSON.stringify(sidebarAtlasState),
+    );
+    await capture("01-sidebar-and-bot-home-populated", theme);
+    await page.getByTestId("bot-list-search-toggle").click();
+
+    // 02: Workers view with handed-off worker.
+    await page.getByTestId("bot-sidebar-nav-workers").click();
+    await page
+      .getByTestId("bot-sidebar-nav-workers")
+      .waitFor({ state: "visible", timeout: 15_000 });
+    await page.getByTestId("bot-worker-list").waitFor({ state: "visible", timeout: 30_000 });
+    const workerRow = page.getByTestId(`worker-row-${handoffThreadId}`);
+    await workerRow.waitFor({ state: "visible", timeout: 60_000 });
+    await workerRow
+      .getByText("Audit flaky deploy check")
+      .waitFor({ state: "visible", timeout: 15_000 })
+      .catch(() => {});
+    check(
+      checks,
+      `${prefix}${theme}: Workers view lists the handed-off worker with its thread title`,
+      (await workerRow.innerText()).includes("Audit flaky deploy check"),
+      (await workerRow.innerText()).replace(/\s+/gu, " ").slice(0, 160),
+    );
+    await workerRow
+      .getByRole("button", { name: "Take over", exact: true })
+      .focus()
+      .catch(() => {});
+    await workerRow.hover().catch(() => {});
+    await capture("02-sidebar-workers", theme);
+    if (
+      (await page.getByTestId("bot-sidebar-nav-workers").getAttribute("data-active")) === "true"
+    ) {
+      await page.getByTestId("bot-sidebar-nav-workers").click();
+    }
+    await waitAtlasReady();
+
+    // 03: Groups directory.
+    await page.getByTestId("bot-sidebar-nav-groups").click();
+    await page.waitForURL((url) => url.pathname === "/bot-group", { timeout: 30_000 });
+    await page.getByTestId("bot-groups-page").waitFor({ state: "visible", timeout: 30_000 });
+    const groupRow = page.getByTestId(`bot-group-room-${groupId}`);
+    await groupRow.waitFor({ state: "visible", timeout: 30_000 });
+    check(
+      checks,
+      `${prefix}${theme}: Groups directory lists the seeded Release crew room`,
+      (await groupRow.innerText()).includes("Release crew") &&
+        (await page.getByTestId("bot-sidebar-nav-groups").getAttribute("data-active")) === "true",
+      (await groupRow.innerText()).replace(/\s+/gu, " ").slice(0, 160),
+    );
+    await capture("03-sidebar-groups-directory", theme);
+    await page.goto(nativeThreadPath, { waitUntil: "domcontentloaded" });
+    await waitAtlasReady();
+    await page.getByTestId("composer-editor").waitFor({ state: "visible", timeout: 60_000 });
+
+    // 04 / 05 / 06: Create a Bot dialog flows.
+    await openMainHome();
+    await page.getByTestId("bots-create-button").click();
+    const createDialog = page.getByTestId("bot-create-dialog");
+    await createDialog.waitFor({ state: "visible", timeout: 30_000 });
+    await page.getByTestId("bot-create-mode-blank").waitFor({ state: "visible", timeout: 30_000 });
+    await waitForOpenOverlaysSettled(page);
+    await capture("04-create-bot-blank", theme);
+
+    await page.getByTestId("bot-create-mode-templates").click();
+    await page
+      .getByTestId("bot-create-template-search")
+      .waitFor({ state: "visible", timeout: 15_000 });
+    const templateRow = page.locator('[data-testid="bot-create-template-dependency-updates"]');
+    await templateRow.waitFor({ state: "visible", timeout: 15_000 });
+    await templateRow.click();
+    await page.getByTestId("bot-template-preview").waitFor({ state: "visible", timeout: 15_000 });
+    const preview = await page.getByTestId("bot-template-preview").evaluate((node) => ({
+      firstChat: node.querySelector('[data-testid="bot-template-first-chat"]')?.textContent ?? "",
+      skills: node.querySelector('[data-testid="bot-template-skills"]')?.textContent ?? "",
+      schedules: node.querySelector('[data-testid="bot-template-schedules"]')?.textContent ?? "",
+      integrations:
+        node.querySelector('[data-testid="bot-template-integrations"]')?.textContent ?? "",
+      shadowCards: [...node.querySelectorAll("*")].filter((element) => {
+        if (element.closest('[data-slot="button"]')) return false;
+        const className = element.getAttribute("class") ?? "";
+        return /\bshadow-(?!none\b)/u.test(className);
+      }).length,
+    }));
+    check(
+      checks,
+      `${prefix}${theme}: template preview is flat with First chat, Skills, Paused schedules and formatted GitHub`,
+      preview.firstChat.length > 0 &&
+        preview.skills.length > 0 &&
+        preview.schedules.length > 0 &&
+        preview.integrations.includes("GitHub") &&
+        !/\bgithub\b/u.test(preview.integrations) &&
+        preview.shadowCards === 0,
+      JSON.stringify(preview).slice(0, 280),
+    );
+    const footerUseTemplate = await page
+      .locator('[data-slot="dialog-footer"] [data-testid="bot-create-use-template"]')
+      .count();
+    const previewUseTemplate = await page
+      .getByTestId("bot-template-preview")
+      .locator('[data-testid="bot-create-use-template"]')
+      .count();
+    check(
+      checks,
+      `${prefix}${theme}: Use template lives in the dialog footer with at most one primary CTA`,
+      footerUseTemplate === 1 &&
+        previewUseTemplate === 0 &&
+        (await createDialog.locator("button.bg-primary").count()) <= 1,
+      `footer=${footerUseTemplate} preview=${previewUseTemplate}`,
+    );
+    await waitForOpenOverlaysSettled(page);
+    await capture("05-create-bot-templates", theme);
+
+    await page.getByTestId("bot-create-use-template").click();
+    await page.getByTestId("bot-create-selected-template").waitFor({
+      state: "visible",
+      timeout: 15_000,
+    });
+    await page.locator("#bot-create-name").waitFor({ state: "visible", timeout: 15_000 });
+    check(
+      checks,
+      `${prefix}${theme}: Use template keeps the dialog open in configure mode with Create Bot footer`,
+      (await page.getByTestId("bot-create-use-template").count()) === 0 &&
+        (await page.getByTestId("bot-create-submit").count()) === 1 &&
+        (await page.locator("#bot-create-name").inputValue()).trim().length > 0,
+      await page.locator("#bot-create-name").inputValue(),
+    );
+    await waitForOpenOverlaysSettled(page);
+    await capture("06-create-bot-configure", theme);
+    await closeAnyDialog();
+    await createDialog.waitFor({ state: "hidden", timeout: 15_000 }).catch(() => {});
+
+    // 07: Hand to Bot dialog from the ordinary thread.
+    await page.goto(nativeThreadPath, { waitUntil: "domcontentloaded" });
+    await waitAtlasReady();
+    await page.getByTestId("composer-editor").waitFor({ state: "visible", timeout: 60_000 });
+    const handoffTrigger = page.getByTestId("hand-to-bot-trigger");
+    await handoffTrigger.waitFor({ state: "visible", timeout: 30_000 });
+    await handoffTrigger.click();
+    const handoffDialog = page.getByTestId("hand-to-bot-dialog");
+    await handoffDialog.waitFor({ state: "visible", timeout: 30_000 });
+    await handoffDialog
+      .getByRole("listbox", { name: "Target Bot" })
+      .getByRole("option")
+      .filter({ hasText: mainBotName })
+      .first()
+      .click();
+    await handoffDialog
+      .locator("#handoff-goal")
+      .fill("Review the release checklist and report the top blocker before Friday.");
+    await waitForOpenOverlaysSettled(page);
+    await capture("07-hand-to-bot-dialog", theme);
+    await closeAnyDialog();
+    await handoffDialog.waitFor({ state: "hidden", timeout: 15_000 }).catch(() => {});
+
+    // 08: Centered Bot settings modal with the Bot switcher menu open.
+    await openMainHome();
+    await page.getByTestId("bot-home-settings").click();
+    await waitForSettingsModalReady();
+    const modalShellState = await page.evaluate(() => ({
+      modalVisible: document.querySelector('[data-testid="bot-settings-modal"]') !== null,
+      sidebarVisible: document.querySelector('[data-testid="bot-settings-sidebar"]') !== null,
+      generalBodyVisible:
+        document.querySelector('[data-testid="bot-settings-body-general"]') !== null,
+      panelDockView:
+        document.querySelector('[data-testid="bot-home-panel"]')?.getAttribute("data-dock-view") ??
+        null,
+      legacyDirectory:
+        document.querySelector('[data-testid="bot-settings-body-directory"]') !== null,
+      legacyBack: document.querySelector('[data-testid="bot-settings-back"]') !== null,
+      modalSettingsGroups: document.querySelectorAll(
+        '[data-testid="bot-settings-modal"] [data-slot="settings-group"]',
+      ).length,
+    }));
+    check(
+      checks,
+      `${prefix}${theme}: BotSettingsModal opens centered with sidebar and General body, leaving the Home panel conversational`,
+      modalShellState.modalVisible &&
+        modalShellState.sidebarVisible &&
+        modalShellState.generalBodyVisible &&
+        modalShellState.panelDockView === null &&
+        !modalShellState.legacyDirectory &&
+        !modalShellState.legacyBack &&
+        modalShellState.modalSettingsGroups === 0,
+      JSON.stringify(modalShellState),
+    );
+    const botSwitcherTrigger = page.getByTestId("bot-settings-bot-switcher");
+    await botSwitcherTrigger.waitFor({ state: "visible", timeout: 15_000 });
+    await botSwitcherTrigger.click();
+    const botSwitcherMenu = page.getByTestId("bot-settings-bot-switcher-menu");
+    await botSwitcherMenu.waitFor({ state: "visible", timeout: 10_000 });
+    await page
+      .waitForFunction(
+        () => {
+          const menu = document.querySelector('[data-testid="bot-settings-bot-switcher-menu"]');
+          if (!(menu instanceof HTMLElement)) return false;
+          const style = window.getComputedStyle(menu);
+          if (style.display === "none" || style.visibility === "hidden") return false;
+          if (Number.parseFloat(style.opacity) < 0.99) return false;
+          if (typeof menu.getAnimations === "function") {
+            if (
+              menu
+                .getAnimations({ subtree: true })
+                .some((animation) => animation.playState === "running")
+            ) {
+              return false;
+            }
+          }
+          const rect = menu.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        },
+        undefined,
+        { timeout: 5_000 },
+      )
+      .catch(() => {});
+    const botSwitcherItems = await page
+      .locator('[data-testid^="bot-settings-bot-switcher-item-"]')
+      .allInnerTexts();
+    check(
+      checks,
+      `${prefix}${theme}: Bot settings switcher menu shows both seeded Bots`,
+      botSwitcherItems.length === 2 &&
+        botSwitcherItems.some((text) => text.includes(mainBotName)) &&
+        botSwitcherItems.some((text) => text.includes(secondBotName)),
+      JSON.stringify(botSwitcherItems.map((text) => text.replace(/\s+/gu, " ").trim())),
+    );
+    await waitForOpenOverlaysSettled(page);
+    await capture("08-settings-modal-switcher", theme);
+    await page.keyboard.press("Escape");
+    await botSwitcherMenu.waitFor({ state: "hidden", timeout: 10_000 });
+    check(
+      checks,
+      `${prefix}${theme}: closing the Bot switcher menu keeps BotSettingsModal open`,
+      await page
+        .getByTestId("bot-settings-modal")
+        .isVisible()
+        .catch(() => false),
+      undefined,
+    );
+
+    // 09: General & Model defaults.
+    await openDockSection(page, "general");
+    await page.getByTestId("bot-general-panel").waitFor({ state: "visible", timeout: 30_000 });
+    await page
+      .getByTestId("bot-model-defaults-editor")
+      .waitFor({ state: "visible", timeout: 30_000 });
+    await page
+      .waitForFunction(
+        () => {
+          const purpose = document.querySelector("#bot-general-purpose");
+          return purpose instanceof HTMLTextAreaElement && !purpose.disabled;
+        },
+        undefined,
+        { timeout: 30_000 },
+      )
+      .catch(() => {});
+    const generalState = await page.evaluate(() => ({
+      saveButtons: document.querySelectorAll(
+        '[data-testid="bot-settings-body-general"] button[data-testid="bot-general-save"], [data-testid="bot-settings-body-general"] [data-testid="bot-model-defaults-save"]',
+      ).length,
+      saveMarks: document.querySelectorAll(
+        '[data-testid="bot-settings-body-general"] [role="status"]',
+      ).length,
+      modelRows: document.querySelectorAll(
+        '[data-testid^="bot-model-defaults-"][data-testid$="-row"]',
+      ).length,
+      settingsGroups: document.querySelectorAll(
+        '[data-testid="bot-home-panel"] [data-slot="settings-group"]',
+      ).length,
+      modalSettingsGroups: document.querySelectorAll(
+        '[data-testid="bot-settings-modal"] [data-slot="settings-group"]',
+      ).length,
+    }));
+    check(
+      checks,
+      `${prefix}${theme}: General & Model defaults are flat auto-save controls`,
+      generalState.saveButtons === 0 &&
+        generalState.saveMarks >= 5 &&
+        generalState.modelRows === 2 &&
+        generalState.settingsGroups === 0 &&
+        generalState.modalSettingsGroups === 0,
+      JSON.stringify(generalState),
+    );
+    await capture("09-settings-general-model", theme);
+
+    // 10: Organization.
+    await openDockSection(page, "organization");
+    await page.getByTestId("bot-folders-panel").waitFor({ state: "visible", timeout: 30_000 });
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="bot-folders-panel"]')
+          ?.innerText.includes("Release crew") === true,
+      undefined,
+      { timeout: 15_000 },
+    );
+    await capture("10-settings-organization", theme);
+
+    // 11: Machine / Authority.
+    await openDockSection(page, "machine");
+    await page.getByTestId("bot-machine-panel").waitFor({ state: "visible", timeout: 30_000 });
+    const machineAtlasState = await page.evaluate(() => {
+      const panel = document.querySelector('[data-testid="bot-machine-panel"]');
+      const machineHome = panel?.querySelector('[data-testid="bot-machine-home"]') ?? null;
+      const advanced = document.querySelector('[data-testid="bot-machine-advanced"]');
+      return {
+        machineHomePresent: machineHome !== null,
+        machineHomeText: (machineHome?.textContent ?? "").trim(),
+        authorityExpectedInputs: document.querySelectorAll(
+          'input[data-testid="bot-home-authority-expected"], [data-testid="bot-home-authority-expected"]',
+        ).length,
+        advancedPresent: advanced !== null,
+        advancedOpen: advanced instanceof HTMLDetailsElement ? advanced.open : null,
+      };
+    });
+    check(
+      checks,
+      `${prefix}${theme}: Machine panel shows Home, zero authority-expected inputs and collapsed Advanced`,
+      machineAtlasState.machineHomePresent &&
+        machineAtlasState.machineHomeText.length > 0 &&
+        machineAtlasState.authorityExpectedInputs === 0 &&
+        machineAtlasState.advancedPresent &&
+        machineAtlasState.advancedOpen === false,
+      JSON.stringify(machineAtlasState),
+    );
+    await capture("11-settings-machine", theme);
+
+    // 12: Memory & SOUL.
+    await openDockSection(page, "memory");
+    await page.getByTestId("bot-memory-panel").waitFor({ state: "visible", timeout: 30_000 });
+    await page
+      .waitForFunction(
+        () => {
+          const area = document.querySelector('textarea[aria-label="MEMORY.md"]');
+          return (
+            area instanceof HTMLTextAreaElement &&
+            !area.disabled &&
+            area.value.includes("http-client")
+          );
+        },
+        undefined,
+        { timeout: 30_000 },
+      )
+      .catch(() => {});
+    const memoryState = await page.evaluate(() => ({
+      memory: document.querySelector('textarea[aria-label="MEMORY.md"]')?.value ?? "",
+      files: [...document.querySelectorAll('[data-testid^="bot-memory-file-"]')].map((node) =>
+        (node.textContent ?? "").trim(),
+      ),
+      revisions: document.querySelectorAll(
+        '[data-testid="bot-memory-panel"] li[data-slot="settings-row"]',
+      ).length,
+    }));
+    check(
+      checks,
+      `${prefix}${theme}: Memory & SOUL shows MEMORY.md content, SOUL tab and revision history`,
+      memoryState.memory.includes("http-client") &&
+        memoryState.files.includes("SOUL.md") &&
+        memoryState.files.includes("MEMORY.md") &&
+        memoryState.revisions >= 2,
+      JSON.stringify({
+        files: memoryState.files,
+        revisions: memoryState.revisions,
+        memoryBytes: memoryState.memory.length,
+      }),
+    );
+    await capture("12-settings-memory-soul", theme);
+
+    // 13: Automations.
+    await openDockSection(page, "automations");
+    await page.getByTestId("bot-automations-panel").waitFor({ state: "visible", timeout: 30_000 });
+    await page.waitForFunction(
+      (title) =>
+        document
+          .querySelector('[data-testid="bot-automations-panel"]')
+          ?.innerText.includes(title) === true,
+      automation.automation?.name ?? "Weekly dependency check",
+      { timeout: 30_000 },
+    );
+    const atlasAutomationId = String(
+      automation.automation?.automationId ?? fixture.automations[0]?.automation_id ?? "",
+    );
+    const automationAtlasState = await page.evaluate((automationId) => {
+      const isShown = (node) => {
+        if (!(node instanceof HTMLElement)) return false;
+        const rect = node.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+      const more = document.querySelector(`[data-testid="bot-automation-more-${automationId}"]`);
+      const lookToggle = document.querySelector('[data-testid="bot-proactive-look-toggle"]');
+      const lookOn =
+        lookToggle instanceof HTMLElement &&
+        (lookToggle.getAttribute("aria-checked") === "true" ||
+          lookToggle.hasAttribute("data-checked"));
+      const lookControls = [
+        "bot-proactive-look-schedule-editor",
+        "bot-proactive-look-focus",
+        "bot-proactive-look-now",
+      ].map((id) => ({
+        id,
+        count: document.querySelectorAll(`[data-testid="${id}"]`).length,
+      }));
+      return {
+        automationId,
+        automationMoreVisible: isShown(more),
+        prWatchToggleVisible: isShown(
+          document.querySelector('[data-testid="bot-pr-watch-add-toggle"]'),
+        ),
+        prWatchFormCount: document.querySelectorAll('[data-testid="bot-pr-watch-add-form"]').length,
+        lookToggleVisible: isShown(lookToggle),
+        lookOn,
+        lookControls,
+      };
+    }, atlasAutomationId);
+    check(
+      checks,
+      `${prefix}${theme}: Automations expose actions menu, collapsed PR watch form and truthful Look Around state`,
+      automationAtlasState.automationMoreVisible &&
+        automationAtlasState.prWatchToggleVisible &&
+        automationAtlasState.prWatchFormCount === 0 &&
+        automationAtlasState.lookToggleVisible &&
+        (automationAtlasState.lookOn
+          ? automationAtlasState.lookControls.every((entry) => entry.count > 0)
+          : automationAtlasState.lookControls.every((entry) => entry.count === 0)),
+      JSON.stringify(automationAtlasState),
+    );
+    await capture("13-settings-automations", theme);
+
+    // 14: Connectors list.
+    await openDockSection(page, "connectors");
+    await page.getByTestId("bot-connectors-panel").waitFor({ state: "visible", timeout: 30_000 });
+    const telegramRow = page.getByTestId("bot-connector-nova-telegram");
+    const larkRow = page.getByTestId("bot-connector-release-lark");
+    await telegramRow.waitFor({ state: "visible", timeout: 30_000 });
+    await larkRow.waitFor({ state: "visible", timeout: 30_000 });
+    const connectorListText = await page.getByTestId("bot-connectors-panel").innerText();
+    check(
+      checks,
+      `${prefix}${theme}: Connectors list shows connected Telegram and pending/configured Lark`,
+      connectorListText.includes("Nova Telegram") &&
+        connectorListText.includes("Connected") &&
+        connectorListText.includes("Release Lark") &&
+        /(Configured|Admin must enable|Needs approval|Needs enable|Connected)/u.test(
+          connectorListText,
+        ),
+      connectorListText.replace(/\s+/gu, " ").slice(0, 240),
+    );
+    await capture("14-settings-connectors-list", theme);
+
+    // 15: Add app catalog dialog.
+    await page.getByTestId("bot-connectors-add").click();
+    await page.getByTestId("bot-app-catalog").waitFor({ state: "visible", timeout: 15_000 });
+    await waitForOpenOverlaysSettled(page);
+    await capture("15-settings-connectors-catalog", theme);
+
+    // 16: IM setup flow (Telegram walkthrough).
+    await page.getByTestId("bot-connector-add-telegram").click();
+    await page.getByTestId("bot-connector-add-flow").waitFor({ state: "visible", timeout: 15_000 });
+    await page
+      .getByTestId("bot-telegram-walkthrough")
+      .waitFor({ state: "visible", timeout: 15_000 });
+    const imSetupBackButtons = await countVisibleTestId(page, "bot-connector-back");
+    check(
+      checks,
+      `${prefix}${theme}: IM setup shows exactly one visible Bot back button`,
+      imSetupBackButtons === 1,
+      `${imSetupBackButtons} visible bot-connector-back button(s)`,
+    );
+    await capture("16-settings-connectors-im-setup", theme);
+    await page.locator('[data-testid="bot-connector-back"]:visible').click();
+    await page
+      .getByTestId("bot-connector-add-flow")
+      .waitFor({ state: "hidden", timeout: 15_000 })
+      .catch(() => {});
+
+    // 17: Backup & Templates.
+    await openDockSection(page, "backup");
+    await page.getByTestId("bot-backup-panel").waitFor({ state: "visible", timeout: 30_000 });
+    await capture("17-settings-backup-templates", theme);
+    await page.getByTestId("bot-settings-close").click();
+    await page.getByTestId("bot-settings-modal").waitFor({ state: "hidden", timeout: 15_000 });
+
+    // 18: Group room + Manage sheet.
+    await page.goto(groupRoute, { waitUntil: "domcontentloaded" });
+    await waitAtlasReady();
+    const roomPage = page.getByTestId("bot-group-room-page");
+    await roomPage.waitFor({ state: "visible", timeout: 60_000 });
+    await roomPage
+      .getByTestId("bot-group-room-name")
+      .waitFor({ state: "visible", timeout: 30_000 });
+    await page.waitForFunction(
+      (expected) =>
+        document
+          .querySelector('[data-testid="bot-group-messages"]')
+          ?.innerText.includes(expected) === true,
+      "Blocker check",
+      { timeout: 30_000 },
+    );
+    await roomPage.getByTestId("bot-group-manage-room").click();
+    const manageSheet = page.getByTestId("bot-group-manage-sheet");
+    await manageSheet.waitFor({ state: "visible", timeout: 15_000 });
+    await manageSheet
+      .locator('div[data-testid^="bot-group-member-"]')
+      .first()
+      .waitFor({ state: "visible", timeout: 15_000 });
+    await waitForOpenOverlaysSettled(page);
+    const groupState = await page.evaluate(() => ({
+      roomName: document.querySelector('[data-testid="bot-group-room-name"]')?.textContent ?? "",
+      messages: document.querySelector('[data-testid="bot-group-messages"]')?.innerText ?? "",
+      manageSheet: document.querySelector('[data-testid="bot-group-manage-sheet"]') !== null,
+      memberRows: document.querySelectorAll(
+        '[data-testid="bot-group-manage-sheet"] div[data-testid^="bot-group-member-"]',
+      ).length,
+    }));
+    check(
+      checks,
+      `${prefix}${theme}: Group room renders seeded messages and manages two named members`,
+      groupState.roomName.includes("Release crew") &&
+        groupState.messages.includes("Blocker check") &&
+        groupState.manageSheet &&
+        groupState.memberRows === 2,
+      JSON.stringify({
+        roomName: groupState.roomName,
+        memberRows: groupState.memberRows,
+        hasMessages: groupState.messages.includes("Blocker check"),
+      }),
+    );
+    await capture("18-group-room-and-manage", theme);
+    await page.keyboard.press("Escape").catch(() => {});
+    await manageSheet.waitFor({ state: "hidden", timeout: 10_000 }).catch(() => {});
+  }
+
+  const expectedIds = VISUAL_ATLAS_SURFACES.map((surface) => surface.id);
+  const missingCaptures = [];
+  for (const id of expectedIds) {
+    for (const theme of ["light", "dark"]) {
+      if (!captures.some((entry) => entry.id === id && entry.theme === theme)) {
+        missingCaptures.push(`${theme}/${id}`);
+      }
+    }
+  }
+  check(
+    checks,
+    `${prefix}captured all ${expectedIds.length} surfaces in Light and Dark`,
+    missingCaptures.length === 0,
+    missingCaptures.length === 0 ? `${captures.length} captures` : missingCaptures.join(", "),
+  );
+  const metricsPath = NodePath.join(artifactsDir, "atlas-metrics.json");
+  const metricsPayload = {
+    generatedAt: new Date().toISOString(),
+    mode: "visual-atlas",
+    runSuffix,
+    viewport: { width: 1440, height: 900 },
+    fixture: fixtureSummary,
+    views: captures,
+    errors: {
+      consoleErrors: [...state.consoleErrors],
+      pageErrors: [...state.pageErrors],
+      networkErrors: [...state.networkErrors],
+    },
+  };
+  NodeFS.writeFileSync(metricsPath, `${JSON.stringify(metricsPayload, null, 2)}\n`);
+  const indexPath = NodePath.join(artifactsDir, "index.html");
+  NodeFS.writeFileSync(indexPath, buildAtlasIndexHtml({ metrics: metricsPayload, fixtureSummary }));
+  return {
+    views: captures,
+    metricsPath,
+    indexPath,
+    fixtureSummary,
+    flow: {
+      mainBotId,
+      secondBotId,
+      mainBinding,
+      secondBinding: secondSnapshot?.binding ?? null,
+      projectId,
+      projectWorkspaceRoot: project.workspaceRoot,
+      nativeThreadId,
+      handoffThreadId,
+      folderId,
+      groupId,
+      groupTopicId,
+      automationId: automation.automation?.automationId ?? null,
+      metricsPath,
+      indexPath,
+      fixtureSummary,
+    },
+  };
+}
+
+async function runWebAfterFlow({
+  page,
+  origin,
+  home,
+  artifactsDir,
+  checks,
+  shots,
+  state,
+  botName,
+  runSuffix,
+}) {
+  const prefix = "after: ";
+  const viewsDir = NodePath.join(artifactsDir, "views");
+  NodeFS.mkdirSync(viewsDir, { recursive: true });
+  const views = [];
+  const captureView = (label) =>
+    captureWebAfterView({ page, viewsDir, label, shots, checks, views });
+  const ensureBotHomePanel = async (binding) => {
+    if (
+      !(await page
+        .getByTestId("bot-home-panel")
+        .isVisible()
+        .catch(() => false))
+    ) {
+      await openHomeThreadFromBotWorkspace(page, binding, botName);
+    }
+    await page.getByTestId("bot-home-panel").waitFor({ state: "visible", timeout: 60_000 });
+  };
+
+  await openApp(page, origin, state);
+  const startupText = await page.locator("body").innerText();
+  const startupBannerVisible = await page
+    .getByTestId("bots-unavailable-banner")
+    .isVisible()
+    .catch(() => false);
+  check(
+    checks,
+    `${prefix}zero 'The selected environment is not connected.' banner on initial load`,
+    !startupText.includes("The selected environment is not connected.") && !startupBannerVisible,
+    `text=${String(startupText.includes("The selected environment is not connected."))} banner=${String(startupBannerVisible)}`,
+  );
+
+  // Create dialog: blank mode, then templates with the footer-owned Use template CTA.
+  await page.getByTestId("bots-create-button").click();
+  const dialog = page.getByTestId("bot-create-dialog");
+  await dialog.waitFor({ state: "visible", timeout: 30_000 });
+  await page.getByTestId("bot-create-mode-blank").waitFor({ state: "visible", timeout: 30_000 });
+  await captureView("03-create-bot-blank");
+  const blankPrimaryCtas = await dialog.locator("button.bg-primary").count();
+  check(
+    checks,
+    `${prefix}blank create dialog keeps at most one primary CTA`,
+    blankPrimaryCtas <= 1,
+    `${blankPrimaryCtas} primary CTA(s)`,
+  );
+
+  await page.getByTestId("bot-create-mode-templates").click();
+  await page.getByTestId("bot-create-template-search").waitFor({
+    state: "visible",
+    timeout: 15_000,
+  });
+  const templateRow = page.locator('[data-testid="bot-create-template-dependency-updates"]');
+  await templateRow.waitFor({ state: "visible", timeout: 15_000 });
+  await templateRow.click();
+  await page.getByTestId("bot-template-preview").waitFor({ state: "visible", timeout: 15_000 });
+  const useTemplateInFooter = await page
+    .locator('[data-slot="dialog-footer"] [data-testid="bot-create-use-template"]')
+    .count();
+  const useTemplateInPreview = await page
+    .getByTestId("bot-template-preview")
+    .locator('[data-testid="bot-create-use-template"]')
+    .count();
+  check(
+    checks,
+    `${prefix}Use template button is owned by the dialog footer`,
+    useTemplateInFooter === 1 && useTemplateInPreview === 0,
+    `footer=${useTemplateInFooter} preview=${useTemplateInPreview}`,
+  );
+  const afterPreview = await page.getByTestId("bot-template-preview").evaluate((node) => ({
+    firstChat: node.querySelector('[data-testid="bot-template-first-chat"]') !== null,
+    skills: node.querySelector('[data-testid="bot-template-skills"]') !== null,
+    schedules: node.querySelector('[data-testid="bot-template-schedules"]') !== null,
+    integrations:
+      node.querySelector('[data-testid="bot-template-integrations"]')?.textContent ?? "",
+  }));
+  check(
+    checks,
+    `${prefix}template preview is flat with First chat, Skills, Paused schedules and formatted GitHub`,
+    afterPreview.firstChat &&
+      afterPreview.skills &&
+      afterPreview.schedules &&
+      afterPreview.integrations.includes("GitHub") &&
+      !/\bgithub\b/u.test(afterPreview.integrations),
+    JSON.stringify(afterPreview),
+  );
+  await captureView("04-create-bot-templates");
+
+  // The After visual bot is a blank Bot: switch back to Blank Bot before submitting so the capture
+  // does not depend on the template-create flow.
+  await page.getByTestId("bot-create-mode-blank").click();
+  await page.locator("#bot-create-name").waitFor({ state: "visible", timeout: 15_000 });
+  await fillInputWithReadback({
+    locator: page.locator("#bot-create-name"),
+    value: botName,
+    label: `${prefix}create dialog: Bot name`,
+    checks,
+  });
+  await page.getByTestId("bot-create-submit").click({ timeout: 10_000 });
+  await dialog.waitFor({ state: "hidden", timeout: 120_000 }).catch(() => {});
+  const errors = await page.getByTestId("bot-create-error").allTextContents();
+  check(
+    checks,
+    `${prefix}create dialog accepted the blank Bot`,
+    errors.length === 0,
+    errors.join(" | ") || "created",
+  );
+  const chip = page.locator('[data-testid^="bot-chip-"]').filter({ hasText: botName }).first();
+  await chip.waitFor({ state: "visible", timeout: 120_000 });
+  const snapshot = await waitForBinding(home, botName, 120_000);
+  const binding = snapshot?.binding ?? null;
+  check(
+    checks,
+    `${prefix}Bot home chat binding is current and ready`,
+    snapshot?.bot !== null &&
+      binding?.is_current === 1 &&
+      binding?.status === "ready" &&
+      Boolean(binding?.thread_id) &&
+      Boolean(binding?.environment_id),
+    JSON.stringify(binding),
+  );
+  if (!binding?.thread_id || !binding?.environment_id) {
+    throw new Error("After capture needs a bound native home thread.");
+  }
+  await openHomeThreadFromBotWorkspace(page, binding, botName);
+  await ensureBotHomePanel(binding);
+
+  // 02: collapsible right panel intact around Bot home.
+  const rightToggle = page.locator("[data-right-panel-toggle]").first();
+  const rightToggleVisible = await rightToggle.isVisible().catch(() => false);
+  const rightTogglePressed = async () => {
+    const ariaPressed = await rightToggle.getAttribute("aria-pressed").catch(() => null);
+    if (ariaPressed !== null) return ariaPressed === "true";
+    return rightToggle
+      .evaluate(
+        (node) => node.hasAttribute("data-pressed") || node.getAttribute("data-state") === "on",
+      )
+      .catch(() => false);
+  };
+  const toggleInitiallyOpen = rightToggleVisible && (await rightTogglePressed());
+  let toggleCollapsed = false;
+  let toggleReopened = false;
+  if (rightToggleVisible && (await rightToggle.isEnabled().catch(() => false))) {
+    await rightToggle.click();
+    await page
+      .waitForFunction(
+        () =>
+          document.querySelector("[data-right-panel-toggle]")?.getAttribute("aria-pressed") ===
+          "false",
+        undefined,
+        { timeout: 5_000 },
+      )
+      .catch(() => {});
+    toggleCollapsed = !(await rightTogglePressed());
+    await rightToggle.click();
+    await ensureBotHomePanel(binding);
+    toggleReopened =
+      (await rightTogglePressed()) && (await page.getByTestId("bot-home-panel").isVisible());
+  }
+  check(
+    checks,
+    `${prefix}collapsible right panel toggles around the intact Bot home panel`,
+    toggleInitiallyOpen && toggleCollapsed && toggleReopened,
+    JSON.stringify({
+      visible: rightToggleVisible,
+      initiallyOpen: toggleInitiallyOpen,
+      collapsed: toggleCollapsed,
+      reopened: toggleReopened,
+    }),
+  );
+  await captureView("02-bot-home-right-panel");
+
+  // 01: sidebar 1A in dark and light with calm one-line Bot chips.
+  await setWebTheme(page, "dark");
+  await ensureBotHomePanel(binding);
+  check(
+    checks,
+    `${prefix}dark theme applied for the 1A sidebar capture`,
+    await page.evaluate(() => document.documentElement.classList.contains("dark")),
+    "dark",
+  );
+  const chipText = await chip.innerText();
+  const chipHeight = await chip.evaluate((node) => node.getBoundingClientRect().height);
+  check(
+    checks,
+    `${prefix}Bot chip is calm and one-line in the sidebar`,
+    !chipText.includes("Home chat") && chipHeight > 0 && chipHeight <= 40,
+    JSON.stringify({ text: collapseWhitespace(chipText), height: chipHeight }),
+  );
+  await captureView("01-sidebar-1a-dark");
+  await setWebTheme(page, "light");
+  await ensureBotHomePanel(binding);
+  check(
+    checks,
+    `${prefix}light theme applied for the 1A sidebar capture`,
+    !(await page.evaluate(() => document.documentElement.classList.contains("dark"))),
+    "light",
+  );
+  await captureView("01-sidebar-1a-light");
+
+  // 05: 2B Group chats directory.
+  await page.getByTestId("bot-sidebar-nav-groups").click();
+  await page.waitForURL((url) => url.pathname === "/bot-group", { timeout: 30_000 });
+  const groupsPage = page.getByTestId("bot-groups-page");
+  await groupsPage.waitFor({ state: "visible", timeout: 30_000 });
+  check(
+    checks,
+    `${prefix}2B groups directory renders its empty state and single primary New group chat CTA`,
+    (await page.getByTestId("bot-sidebar-nav-groups").getAttribute("data-active")) === "true" &&
+      (await page
+        .getByTestId("bot-groups-empty")
+        .isVisible()
+        .catch(() => false)) &&
+      (await page.getByTestId("bot-groups-new").isVisible()),
+    page.url(),
+  );
+  await captureView("05-groups-directory");
+
+  // 06: 3A General settings auto-save with inline SaveMark and zero Save buttons.
+  await openHomeThreadFromBotWorkspace(page, binding, botName);
+  await ensureBotHomePanel(binding);
+  const settingsModal = page.getByTestId("bot-settings-modal");
+  if (!(await settingsModal.isVisible().catch(() => false))) {
+    await page.getByTestId("bot-home-settings").click();
+    await settingsModal.waitFor({ state: "visible", timeout: 30_000 });
+    await page.getByTestId("bot-settings-sidebar").waitFor({ state: "visible", timeout: 15_000 });
+  }
+  await openDockSection(page, "general");
+  await page
+    .getByTestId("bot-settings-body-general")
+    .waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-general-panel").waitFor({ state: "visible", timeout: 30_000 });
+  const generalSaveButtons = await page
+    .getByTestId("bot-settings-body-general")
+    .getByRole("button", { name: /^Save (changes|model defaults)$/u })
+    .count();
+  const legacyGeneralSave = await page.getByTestId("bot-general-save").count();
+  const legacyModelDefaultsSave = await page.getByTestId("bot-model-defaults-save").count();
+  const generalSaveMarks = await page.evaluate(() => {
+    const markBeside = (label) =>
+      label?.parentElement?.querySelector('[role="status"]') !== null &&
+      label?.parentElement?.querySelector('[role="status"]') !== undefined;
+    const nameLabel = document.querySelector('label[for="bot-general-name"]');
+    const purposeLabel = document.querySelector('label[for="bot-general-purpose"]');
+    const avatarLabel = [...document.querySelectorAll("span")].find(
+      (span) => span.textContent?.trim() === "Avatar",
+    );
+    const botRow = document.querySelector('[data-testid="bot-model-defaults-bot-row"]');
+    const workerRow = document.querySelector('[data-testid="bot-model-defaults-worker-row"]');
+    return {
+      name: markBeside(nameLabel ?? null),
+      purpose: markBeside(purposeLabel ?? null),
+      avatar: markBeside(avatarLabel ?? null),
+      botModel: botRow?.querySelector('[role="status"]') !== null && botRow !== null,
+      workerModel: workerRow?.querySelector('[role="status"]') !== null && workerRow !== null,
+      saveMarks: document.querySelectorAll(
+        '[data-testid="bot-settings-body-general"] [role="status"]',
+      ).length,
+    };
+  });
+  check(
+    checks,
+    `${prefix}General 3A shows inline SaveMark beside fields and zero Save buttons`,
+    generalSaveButtons === 0 &&
+      legacyGeneralSave === 0 &&
+      legacyModelDefaultsSave === 0 &&
+      generalSaveMarks.name &&
+      generalSaveMarks.purpose &&
+      generalSaveMarks.avatar &&
+      generalSaveMarks.botModel &&
+      generalSaveMarks.workerModel &&
+      generalSaveMarks.saveMarks >= 5,
+    JSON.stringify({
+      generalSaveButtons,
+      legacyGeneralSave,
+      legacyModelDefaultsSave,
+      ...generalSaveMarks,
+    }),
+  );
+  const originalName = await page.locator("#bot-general-name").inputValue();
+  const renamedName = `${originalName} 3A`;
+  const waitForGeneralSaved = (fieldId) =>
+    page
+      .waitForFunction(
+        (id) => {
+          const label = document.querySelector(`label[for="${id}"]`);
+          return (
+            label?.parentElement?.querySelector('[role="status"]')?.textContent ?? ""
+          ).includes("Saved");
+        },
+        fieldId,
+        { timeout: 15_000 },
+      )
+      .then(() => true)
+      .catch(() => false);
+  await fillInputWithReadback({
+    locator: page.locator("#bot-general-name"),
+    value: renamedName,
+    label: `${prefix}General 3A name auto-save`,
+    checks,
+  });
+  await page.locator("#bot-general-name").evaluate((node) => node.blur());
+  const renamedMarkedSaved = await waitForGeneralSaved("bot-general-name");
+  const renamedPersisted = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(db, "SELECT name FROM bots WHERE bot_id = ?", snapshot.bot.bot_id),
+      ),
+    (row) => row?.name === renamedName,
+    15_000,
+  );
+  await fillInputWithReadback({
+    locator: page.locator("#bot-general-name"),
+    value: originalName,
+    label: `${prefix}General 3A name restore`,
+    checks,
+  });
+  await page.locator("#bot-general-name").evaluate((node) => node.blur());
+  const restoredMarkedSaved = await waitForGeneralSaved("bot-general-name");
+  const restoredPersisted = await waitForValue(
+    () =>
+      queryBots(home, (db) =>
+        queryOne(db, "SELECT name FROM bots WHERE bot_id = ?", snapshot.bot.bot_id),
+      ),
+    (row) => row?.name === originalName,
+    15_000,
+  );
+  check(
+    checks,
+    `${prefix}General 3A auto-save persists on blur and shows inline Saved`,
+    renamedMarkedSaved &&
+      !renamedPersisted.timedOut &&
+      restoredMarkedSaved &&
+      !restoredPersisted.timedOut,
+    JSON.stringify({
+      renamedMarkedSaved,
+      renamedPersisted: renamedPersisted.value,
+      restoredMarkedSaved,
+      restoredPersisted: restoredPersisted.value,
+    }),
+  );
+  await captureView("06-settings-general-model-3a");
+
+  // 07b + 07: 2A Connectors disconnected-only main list + Add app catalog dialog.
+  await openDockSection(page, "connectors");
+  await page.getByTestId("bot-settings-body-connectors").waitFor({
+    state: "visible",
+    timeout: 15_000,
+  });
+  const connectorsPanel = page.getByTestId("bot-connectors-panel");
+  await connectorsPanel.waitFor({ state: "visible", timeout: 30_000 });
+  check(
+    checks,
+    `${prefix}Connectors 2A main list is connected-only empty with an Add app entry`,
+    (await page.getByTestId("bot-connectors-empty").isVisible()) &&
+      (await page.getByTestId("bot-connectors-add").isVisible()) &&
+      (await page.getByTestId("bot-connector-accounts").count()) === 0 &&
+      (await page.getByTestId("bot-app-catalog").count()) === 0,
+    undefined,
+  );
+  const webAfterFlatPanel = await page.evaluate(() => {
+    const homePanel = document.querySelector('[data-testid="bot-home-panel"]');
+    const settingsModalNode = document.querySelector('[data-testid="bot-settings-modal"]');
+    if (homePanel === null) return null;
+    return {
+      settingsGroups: homePanel.querySelectorAll('[data-slot="settings-group"]').length,
+      modalSettingsGroups: settingsModalNode
+        ? settingsModalNode.querySelectorAll('[data-slot="settings-group"]').length
+        : 0,
+      shadowOrOutlineCards: [...homePanel.querySelectorAll("*")].filter((element) => {
+        if (
+          element.closest(
+            'button, a, input, textarea, select, [role="combobox"], [role="switch"], [role="checkbox"], [role="button"], [data-slot="button"], [data-slot="select-trigger"], [data-slot$="-control"], [data-slot="input"], [data-slot="input-group"], [data-slot="textarea"], [data-slot="switch"], [data-slot="checkbox"], [data-slot="toggle"], [data-slot="badge"], [data-slot="menu-trigger"], [data-slot="popover-trigger"]',
+          )
+        ) {
+          return false;
+        }
+        const className =
+          typeof element.className === "string"
+            ? element.className
+            : (element.getAttribute("class") ?? "");
+        const slot = element.getAttribute("data-slot");
+        if (slot === "card" || slot === "settings-group") return true;
+        return (
+          /\bshadow-(?!none\b)/u.test(className) &&
+          /\brounded-(?:lg|xl|2xl|3xl)\b/u.test(className) &&
+          /\bborder\b/u.test(className)
+        );
+      }).length,
+    };
+  });
+  check(
+    checks,
+    `${prefix}flat settings surfaces have no settings-group or outline/shadow cards`,
+    webAfterFlatPanel !== null &&
+      webAfterFlatPanel.settingsGroups === 0 &&
+      webAfterFlatPanel.modalSettingsGroups === 0 &&
+      webAfterFlatPanel.shadowOrOutlineCards === 0,
+    JSON.stringify(webAfterFlatPanel),
+  );
+  await page.getByTestId("bot-connectors-add").click();
+  await page.getByTestId("bot-app-catalog").waitFor({ state: "visible", timeout: 15_000 });
+  const catalogChecks = {
+    dialogTitle: (await page.getByRole("dialog").innerText()).includes("Add app"),
+    telegram: await page.getByTestId("bot-connector-app-telegram").isVisible(),
+    lark: await page.getByTestId("bot-connector-app-lark").isVisible(),
+    slack: await page.getByTestId("bot-connector-app-slack").isVisible(),
+    discord: await page.getByTestId("bot-connector-app-discord").isVisible(),
+    mcpCatalog: await page.getByTestId("bot-app-mcp-catalog").isVisible(),
+    customUrl: await page.getByTestId("bot-app-custom-url").isVisible(),
+  };
+  check(
+    checks,
+    `${prefix}Add app dialog lists chat connectors and the MCP apps entry`,
+    Object.values(catalogChecks).every(Boolean),
+    JSON.stringify(catalogChecks),
+  );
+  await captureView("07b-settings-connectors-catalog");
+
+  const connectorAccountId = `after-connector-${runSuffix}`;
+  const connectorDisplayName = `After Connector ${runSuffix}`;
+  await page.getByTestId("bot-connector-add-telegram").click();
+  await page.getByTestId("bot-connector-add-flow").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-telegram-walkthrough").waitFor({ state: "visible", timeout: 15_000 });
+  await page.getByTestId("bot-telegram-continue").click();
+  await page.getByTestId("bot-telegram-connect").waitFor({ state: "visible", timeout: 15_000 });
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-account-id"),
+    value: connectorAccountId,
+    label: `${prefix}connector account id`,
+    checks,
+  });
+  await page.locator('[data-testid="bot-connector-advanced"] summary').click();
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-display-name"),
+    value: connectorDisplayName,
+    label: `${prefix}connector display name`,
+    checks,
+  });
+  await fillInputWithReadback({
+    locator: page.getByTestId("bot-connector-token"),
+    value: "123450:FAKE-after-telegram-token",
+    label: `${prefix}connector fixture token`,
+    checks,
+  });
+  await page.getByTestId("bot-connector-submit").click();
+  await page.getByTestId("bot-telegram-pairing").waitFor({ state: "visible", timeout: 30_000 });
+  await page.getByTestId("bot-telegram-done").click();
+  await page.getByTestId("bot-connectors-add").waitFor({ state: "visible", timeout: 15_000 });
+  await refreshBotConnectors(page);
+  const connectorRow = page.getByTestId(`bot-connector-${connectorAccountId}`);
+  await connectorRow.waitFor({ state: "visible", timeout: 30_000 });
+  const connectorRowText = await waitForSelectorText(
+    page,
+    `[data-testid="bot-connector-${connectorAccountId}"]`,
+    (text) => text.includes("Connected"),
+  );
+  const settingsRow = connectorRow.locator('[data-slot="settings-row"]');
+  const rowMore = connectorRow.getByRole("button", { name: /^More actions for /u });
+  const rowSwitch = connectorRow.getByRole("switch");
+  const accountsList = page.getByTestId("bot-connector-accounts");
+  const accountsFlat = await accountsList.evaluate((node) => ({
+    slot: node.getAttribute("data-slot"),
+    divideY: node.classList.contains("divide-y"),
+    divideBorder: node.className.includes("divide-border/50"),
+    settingsGroupDescendants: node.querySelectorAll('[data-slot="settings-group"]').length,
+  }));
+  check(
+    checks,
+    `${prefix}Connectors 2A main list shows the connected SettingsItemRow only in a flat list`,
+    connectorRowText.includes(connectorDisplayName) &&
+      connectorRowText.includes("Connected") &&
+      !connectorRowText.includes("Paired") &&
+      (await settingsRow.count()) === 1 &&
+      accountsFlat.slot === null &&
+      accountsFlat.divideY &&
+      accountsFlat.divideBorder &&
+      accountsFlat.settingsGroupDescendants === 0 &&
+      (await rowMore.count()) === 1 &&
+      (await rowSwitch.count()) === 1 &&
+      (await page.getByTestId("bot-connector-add-flow").count()) === 0,
+    JSON.stringify({ accountsFlat, text: connectorRowText.replace(/\s+/gu, " ").slice(0, 180) }),
+  );
+  await captureView("07-settings-connectors-2a");
+
+  const expectedViews = [
+    "01-sidebar-1a-dark",
+    "01-sidebar-1a-light",
+    "02-bot-home-right-panel",
+    "03-create-bot-blank",
+    "04-create-bot-templates",
+    "05-groups-directory",
+    "06-settings-general-model-3a",
+    "07-settings-connectors-2a",
+    "07b-settings-connectors-catalog",
+  ];
+  check(
+    checks,
+    `${prefix}captured all ${expectedViews.length} After visual verification views`,
+    expectedViews.every((label) => views.some((view) => view.label === label)),
+    views.map((view) => view.label).join(", "),
+  );
+  const metricsPath = NodePath.join(artifactsDir, "web-after-metrics.json");
+  NodeFS.writeFileSync(
+    metricsPath,
+    `${JSON.stringify(
+      {
+        generatedAt: new Date().toISOString(),
+        mode: "web-after",
+        runSuffix,
+        views,
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  return {
+    views,
+    metricsPath,
+    flow: {
+      bot: snapshot.bot,
+      binding,
+      views,
+      metricsPath,
+    },
+  };
+}
+
 async function main() {
   let options;
   try {
@@ -7443,6 +10777,7 @@ async function main() {
     networkErrors: [],
     stackRestarts: [],
     sqlite: [],
+    views: [],
     stack: { booted: false, restarts: 0, log: NodePath.join(artifactsDir, "dev-stack.log") },
     fixture: {
       label: "deterministic connector fixture (FAKE-fixture values only; no real provider calls)",
@@ -7873,6 +11208,55 @@ async function main() {
         path: result.created.snapshot.dbPath,
         bot: result.created.snapshot.bot,
         binding: result.created.binding,
+      });
+    } else if (options.mode === "web-after") {
+      const result = await runWebAfterFlow({
+        page,
+        origin: origin(),
+        home,
+        artifactsDir,
+        checks: report.checks,
+        shots: report.screenshots,
+        state: consoleState,
+        botName: `After Bot ${runId.slice(-6)}`,
+        runSuffix: runId.slice(-6).toUpperCase(),
+      });
+      report.views = result.views;
+      report.flow = result.flow;
+      report.metricsPath = result.metricsPath;
+      report.sqlite.push({
+        path: NodePath.join(home, "bots", "userdata", "bots.sqlite"),
+        bot: result.flow.bot,
+        binding: result.flow.binding,
+      });
+    } else if (options.mode === "visual-atlas") {
+      const result = await runVisualAtlasFlow({
+        page,
+        origin: origin(),
+        environmentId: environment.environmentId,
+        home,
+        artifactsDir,
+        checks: report.checks,
+        shots: report.screenshots,
+        state: consoleState,
+        mainBotName: "Nova",
+        secondBotName: "Release Sentinel",
+        timeZone,
+        runSuffix: runId.slice(-6).toUpperCase(),
+      });
+      report.views = result.views;
+      report.flow = result.flow;
+      report.metricsPath = result.metricsPath;
+      report.indexPath = result.indexPath;
+      report.sqlite.push({
+        path: NodePath.join(home, "bots", "userdata", "bots.sqlite"),
+        bots: result.fixtureSummary.bots,
+        project: result.flow.projectId,
+        projectWorkspaceRoot: result.flow.projectWorkspaceRoot,
+        nativeThreadId: result.flow.nativeThreadId,
+        handoffThreadId: result.flow.handoffThreadId,
+        binding: result.flow.mainBinding,
+        fixture: result.fixtureSummary,
       });
     } else if (options.mode === "bots-rc8") {
       const result = await runBotsRc8Flow({

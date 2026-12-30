@@ -3,10 +3,10 @@ import { CheckIcon, CircleAlertIcon, PlusIcon, XIcon } from "lucide-react";
 import { useState } from "react";
 
 import { Alert, AlertDescription } from "../../ui/alert";
-import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
 import { BotMascot } from "../BotMascot";
+import { BotPanelList, BotPanelRow, BotStatusDotText } from "../botPanelPrimitives";
 import type { BotGroupAccessibleBot } from "./useBotGroupDirectory";
 
 export function BotGroupBotPicker(props: {
@@ -25,15 +25,14 @@ export function BotGroupBotPicker(props: {
     );
   }
   return (
-    <div className="flex flex-col gap-1" data-testid="bot-group-bot-picker">
+    <BotPanelList data-testid="bot-group-bot-picker">
       {props.bots.map((bot) => {
         const selected = props.selectedKeys.includes(bot.key);
         return (
-          <Button
+          <BotPanelRow
             key={bot.key}
-            type="button"
-            size="sm-multiline"
-            variant={selected ? "default" : "outline"}
+            multiline
+            tone={selected ? "primary" : "default"}
             aria-pressed={selected}
             disabled={props.disabled}
             data-testid={`bot-group-bot-option-${bot.key}`}
@@ -56,10 +55,10 @@ export function BotGroupBotPicker(props: {
               </span>
               {selected ? <CheckIcon aria-hidden className="size-3.5 shrink-0" /> : null}
             </span>
-          </Button>
+          </BotPanelRow>
         );
       })}
-    </div>
+    </BotPanelList>
   );
 }
 
@@ -78,13 +77,10 @@ export function BotGroupAdvancedMemberForm(props: {
   const [machineId, setMachineId] = useState("");
   const [handle, setHandle] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const canSubmit = !props.disabled && !props.busy && botId.trim().length > 0;
   const submit = async () => {
-    if (props.disabled || props.busy) return;
+    if (!canSubmit) return;
     const trimmedBotId = botId.trim();
-    if (trimmedBotId.length === 0) {
-      setError(gt`Enter a Bot ID or choose a named Bot above.`);
-      return;
-    }
     setError(null);
     const result = await props.onAdd({
       botId: trimmedBotId,
@@ -100,14 +96,12 @@ export function BotGroupAdvancedMemberForm(props: {
     setHandle("");
   };
   return (
-    <div
-      className="flex flex-col gap-2 rounded-lg border border-border/70 p-3"
-      data-testid="bot-group-advanced-member"
-    >
+    <div className="flex flex-col gap-2" data-testid="bot-group-advanced-member">
       <Button
         type="button"
         size="xs-multiline"
         variant="ghost-muted"
+        className="self-start"
         aria-expanded={open}
         data-testid="bot-group-advanced-member-toggle"
         onClick={() => setOpen((value) => !value)}
@@ -116,9 +110,6 @@ export function BotGroupAdvancedMemberForm(props: {
       </Button>
       {open ? (
         <div className="flex flex-col gap-2">
-          <p className="text-muted-foreground text-2xs">
-            {gt`Add a member by Bot ID when it is not listed above.`}
-          </p>
           <Input
             size="compact"
             value={botId}
@@ -146,18 +137,18 @@ export function BotGroupAdvancedMemberForm(props: {
             data-testid="bot-group-add-member-handle"
             onChange={(event) => setHandle(event.currentTarget.value)}
           />
-          <div>
-            <Button
-              type="button"
-              size="xs"
-              disabled={props.disabled || props.busy}
-              data-testid="bot-group-add-member"
-              onClick={() => void submit()}
-            >
-              <PlusIcon aria-hidden />
-              {gt`Add member`}
-            </Button>
-          </div>
+          <Button
+            type="button"
+            size="xs"
+            variant="secondary"
+            className="self-start"
+            disabled={!canSubmit}
+            data-testid="bot-group-add-member"
+            onClick={() => void submit()}
+          >
+            <PlusIcon aria-hidden />
+            {gt`Add member`}
+          </Button>
           {error === null ? null : (
             <Alert variant="error" size="compact" data-testid="bot-group-advanced-member-error">
               <CircleAlertIcon aria-hidden />
@@ -183,8 +174,8 @@ export function BotGroupMemberRow(props: {
 }) {
   const gt = useGT();
   return (
-    <li
-      className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border/60 px-2 py-2"
+    <div
+      className="flex min-w-0 flex-wrap items-center gap-2 px-2.5 py-2"
       data-testid={`bot-group-member-${props.botId}-${props.machineLabel}`}
     >
       <BotMascot
@@ -197,9 +188,7 @@ export function BotGroupMemberRow(props: {
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="truncate font-medium text-xs">{props.displayName}</span>
         <span className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
-          <Badge size="sm" variant="outline">
-            {props.machineLabel}
-          </Badge>
+          <BotStatusDotText tone="muted">{props.machineLabel}</BotStatusDotText>
           <span className="max-w-full truncate font-mono text-2xs text-muted-foreground">
             {props.mentionLabel}
           </span>
@@ -218,10 +207,8 @@ export function BotGroupMemberRow(props: {
           <XIcon aria-hidden />
         </Button>
       ) : (
-        <Badge size="sm" variant="secondary">
-          {gt`Left`}
-        </Badge>
+        <BotStatusDotText tone="muted">{gt`Left`}</BotStatusDotText>
       )}
-    </li>
+    </div>
   );
 }

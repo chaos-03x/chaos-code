@@ -8,24 +8,23 @@ import {
 } from "@t3tools/client-runtime/bots";
 import { T, useGT } from "gt-react";
 import {
-  BotIcon,
   ChevronDownIcon,
   CircleAlertIcon,
   FolderIcon,
   HandIcon,
-  MessageSquareIcon,
   PinIcon,
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
+  XIcon,
 } from "lucide-react";
 import { useState } from "react";
 
 import { cn } from "~/lib/utils";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
-import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
-import { Input } from "../ui/input";
+import { Empty, EmptyHeader, EmptyTitle } from "../ui/empty";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Spinner } from "../ui/spinner";
 import { BotMascot, botMascotStateFromSummary } from "./BotMascot";
@@ -57,6 +56,10 @@ interface BotTopBarEntry {
   readonly environmentId: EnvironmentId | undefined;
   readonly machineLabel: string;
   readonly bot: BotSummary;
+}
+
+function isTransientEnvironmentNotConnected(message: string): boolean {
+  return message.trim().toLowerCase().includes("selected environment is not connected");
 }
 
 export interface BotHeaderFolderGroup {
@@ -140,6 +143,45 @@ export function BotAvatar({
   );
 }
 
+export function BotListSearchInput({
+  value,
+  onValueChange,
+}: {
+  readonly value: string;
+  readonly onValueChange: (value: string) => void;
+}) {
+  const gt = useGT();
+  return (
+    <InputGroup className="min-w-0">
+      <InputGroupAddon>
+        <SearchIcon aria-hidden className="size-3.5 shrink-0" />
+      </InputGroupAddon>
+      <InputGroupInput
+        type="search"
+        size="compact"
+        value={value}
+        onChange={(event) => onValueChange(event.currentTarget.value)}
+        placeholder={gt`Search bots`}
+        aria-label={gt`Search bots`}
+        data-testid="bot-list-search"
+      />
+      {value.length > 0 ? (
+        <InputGroupAddon align="inline-end">
+          <Button
+            type="button"
+            size="icon-micro"
+            variant="ghost-muted"
+            aria-label={gt`Clear bot search`}
+            onClick={() => onValueChange("")}
+          >
+            <XIcon />
+          </Button>
+        </InputGroupAddon>
+      ) : null}
+    </InputGroup>
+  );
+}
+
 export function BotTopBar({
   bots,
   botEntries,
@@ -163,6 +205,7 @@ export function BotTopBar({
 }: BotTopBarProps) {
   const gt = useGT();
   const [collapsed, setCollapsed] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const folders = foldersProp ?? [];
   const selectedMachine = machines.find((machine) => machine.environmentId === environmentId);
@@ -185,64 +228,80 @@ export function BotTopBar({
   ).size;
   const showMachineTooltip = machines.length > 1 || distinctMachineCount > 1;
   const showMachineAttribution = distinctMachineCount > 1;
-  const sortedBots = sortBotsForHeader(effectiveBots, activeBotId);
   const layout = groupBotsForHeader(effectiveBots, folders, query, chatLabelByBotId);
   const searching = query.trim().length > 0;
-  const collapsedFolderIds = new Set(
-    folders.filter((folder) => folder.collapsed).map((folder) => folder.folderId),
-  );
-  const visibleBots = sortedBots.filter((bot) => {
-    if (bot.pinned === true) return true;
-    if (searching) {
-      return (
-        layout.pinned.some((entry) => entry.id === bot.id) ||
-        layout.folders.some((group) => group.bots.some((entry) => entry.id === bot.id)) ||
-        layout.ungrouped.some((entry) => entry.id === bot.id)
-      );
-    }
-    return (
-      bot.folderId === null || bot.folderId === undefined || !collapsedFolderIds.has(bot.folderId)
-    );
-  });
+  const showSearch = searchOpen || searching;
   const matchCount =
     layout.pinned.length +
     layout.folders.reduce((total, group) => total + group.bots.length, 0) +
     layout.ungrouped.length;
+  const flatBots = [
+    ...layout.pinned,
+    ...layout.folders.flatMap((group) => group.bots),
+    ...layout.ungrouped,
+  ];
+  const showFolderChrome = showSearch && layout.folders.length > 0;
   const showUnavailable = status === "unavailable" || disabled;
-  const showError = status === "error" && error !== null;
+  const showSearchToggle =
+    !collapsed &&
+    effectiveBots.length > 0 &&
+    !showUnavailable &&
+    (showSearch || effectiveBots.length >= 6 || folders.length > 0);
+  const transientEnvironmentError = error !== null && isTransientEnvironmentNotConnected(error);
+  const environmentStillConnecting = selectedMachine?.connecting === true;
+  const showError =
+    status === "error" &&
+    error !== null &&
+    !(transientEnvironmentError && environmentStillConnecting);
   const loading = status === "loading" && effectiveBots.length === 0;
   const noEnvironment = environmentId === null;
   const canCreate = environmentId !== null && !showUnavailable && status !== "loading";
   const handToBotDisabled =
     onHandToBot === undefined || environmentId === null || showUnavailable || status !== "ready";
+  const headerAccessory =
+    effectiveBots.length > 0 || globalNeedsYou > 0 || busy ? (
+      <span className="flex shrink-0 items-center gap-1.5">
+        {effectiveBots.length > 0 ? (
+          <span className="font-normal text-2xs text-sidebar-muted-foreground tabular-nums">
+            {effectiveBots.length}
+          </span>
+        ) : null}
+        {globalNeedsYou > 0 ? (
+          <span
+            data-testid="bots-global-needs-you"
+            aria-label={gt`${{ count: globalNeedsYou }} need you`}
+            className="rounded-sm bg-warning/16 px-1 font-medium text-3xs text-warning-foreground tabular-nums"
+          >
+            {globalNeedsYou}
+          </span>
+        ) : null}
+        {busy ? <Spinner size="xs" tone="muted" /> : null}
+      </span>
+    ) : undefined;
 
   const renderBotRow = (bot: BotSummary) => {
     const active = bot.id === activeBotId;
     const entry = entryByBotId.get(String(bot.id));
     const machineLabel = entry?.machineLabel ?? "";
     const showChipMachineAttribution = showMachineAttribution && machineLabel.length > 0;
-    const chatLabel = chatLabelByBotId?.get(String(bot.id)) ?? gt`Home chat`;
     const chipTooltip =
       showMachineTooltip && machineLabel.length > 0
         ? gt`${{ name: bot.name }} · ${{ machine: machineLabel }}`
         : null;
     const chipButton = (
-      <button
+      <Button
         type="button"
+        variant={active ? "secondary" : "ghost-muted"}
+        size="default"
         aria-pressed={active}
         aria-label={
           bot.needsYou > 0
-            ? gt`${{ name: bot.name }}, ${{ chat: chatLabel }}, ${{ count: bot.needsYou }} need you`
-            : gt`${{ name: bot.name }}, ${{ chat: chatLabel }}`
+            ? gt`${{ name: bot.name }}, ${{ count: bot.needsYou }} need you`
+            : bot.name
         }
         data-testid={`bot-chip-${bot.id}`}
         onClick={() => onSelectBot(bot.id, entry?.environmentId)}
-        className={cn(
-          "group flex min-h-10 w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1 text-left transition-colors",
-          active
-            ? "bg-sidebar-row-selected text-sidebar-foreground"
-            : "text-sidebar-foreground/85 hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
-        )}
+        className="h-8 w-full min-w-0 justify-start text-left sm:h-8"
       >
         <BotMascot
           botId={bot.id}
@@ -253,33 +312,26 @@ export function BotTopBar({
             needsYou: bot.needsYou,
             working: bot.working,
           })}
-          size={26}
+          size={20}
           badge={bot.needsYou <= 0}
           className="pointer-events-none shrink-0"
         />
-        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className="flex min-w-0 items-center gap-1">
-            <span className="truncate font-medium text-xs">{bot.name}</span>
-            {bot.pinned === true ? (
-              <PinIcon aria-hidden className="size-2.5 shrink-0 text-warning-foreground/80" />
-            ) : null}
+        <span className="min-w-0 flex-1 truncate font-medium">{bot.name}</span>
+        {bot.pinned === true ? (
+          <PinIcon aria-hidden className="size-2.5 shrink-0 text-warning-foreground/80" />
+        ) : null}
+        {showChipMachineAttribution ? (
+          <span data-testid={`bot-chip-machine-${bot.id}`} className="sr-only">
+            {machineLabel}
           </span>
-          <span className="flex min-w-0 items-center gap-1 text-2xs text-sidebar-muted-foreground">
-            <MessageSquareIcon aria-hidden className="size-2.5 shrink-0 opacity-70" />
-            <span data-testid={`bot-chat-label-${bot.id}`} className="truncate">
-              {chatLabel}
-            </span>
-            {showChipMachineAttribution ? (
-              <span data-testid={`bot-chip-machine-${bot.id}`} className="truncate opacity-70">
-                · {machineLabel}
-              </span>
-            ) : null}
-          </span>
-        </span>
+        ) : null}
         {bot.needsYou > 0 ? (
-          <Badge size="sm" variant="warning" data-testid={`bot-needs-badge-${bot.id}`}>
+          <span
+            data-testid={`bot-needs-badge-${bot.id}`}
+            className="shrink-0 font-medium text-2xs text-warning-foreground tabular-nums"
+          >
             {bot.needsYou}
-          </Badge>
+          </span>
         ) : bot.working > 0 ? (
           <span
             role="img"
@@ -287,7 +339,7 @@ export function BotTopBar({
             className="size-1.5 shrink-0 rounded-full bg-info"
           />
         ) : null}
-      </button>
+      </Button>
     );
     return (
       <li key={bot.id} data-testid={`bot-row-${bot.id}`} className="min-w-0">
@@ -304,202 +356,199 @@ export function BotTopBar({
     <section
       aria-label={gt`Bots`}
       data-testid="bot-top-bar"
-      className="flex shrink-0 flex-col gap-2 px-2 pt-1 pb-2"
+      className="flex shrink-0 flex-col gap-1 pt-2"
     >
-      <div className="flex min-w-0 flex-col gap-1.5 rounded-xl border border-sidebar-border bg-background/70 p-1.5">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <div className="flex shrink-0 items-center gap-1.5">
-            <BotIcon aria-hidden className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
-            <span
-              data-testid="bots-label"
-              className="whitespace-nowrap font-medium text-2xs text-sidebar-muted-foreground uppercase tracking-wide"
-            >
-              <T>Bots</T>
-            </span>
-            {effectiveBots.length > 0 ? (
-              <span className="text-2xs text-sidebar-muted-foreground/80 tabular-nums">
-                {effectiveBots.length}
-              </span>
-            ) : null}
-            <Button
-              type="button"
-              size="icon-micro"
-              variant="ghost-muted"
-              aria-label={collapsed ? gt`Expand bots` : gt`Collapse bots`}
-              aria-expanded={!collapsed}
-              data-testid="bots-collapse-toggle"
-              onClick={() => setCollapsed((value) => !value)}
-            >
-              <ChevronDownIcon
-                aria-hidden
-                className={cn("transition-transform", collapsed && "-rotate-90")}
-              />
-            </Button>
-            {globalNeedsYou > 0 ? (
-              <Badge
-                size="sm"
-                variant="warning"
-                data-testid="bots-global-needs-you"
-                aria-label={gt`${{ count: globalNeedsYou }} need you`}
-              >
-                {globalNeedsYou}
-              </Badge>
-            ) : null}
-            {busy ? <Spinner size="xs" tone="muted" /> : null}
-          </div>
-          <div className="min-w-0 flex-1" />
+      <div className="flex items-center gap-1">
+        <button
+          type="button"
+          aria-expanded={!collapsed}
+          data-testid="bots-collapse-toggle"
+          onClick={() => setCollapsed((value) => !value)}
+          className="flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          <span
+            data-testid="bots-label"
+            className="inline-flex min-w-0 flex-1 items-center gap-1.5 truncate font-medium text-sidebar-foreground/90 text-sm"
+          >
+            <T>Bots</T>
+          </span>
+          {headerAccessory}
+          <ChevronDownIcon
+            aria-hidden
+            className={cn(
+              "size-3 shrink-0 text-sidebar-muted-foreground transition-transform",
+              collapsed && "-rotate-90",
+            )}
+          />
+        </button>
+        {showSearchToggle ? (
           <SharedTooltipTrigger
             render={
               <Button
                 type="button"
-                size="icon-micro"
+                size="icon-xs"
                 variant="ghost-muted"
-                aria-label={gt`Create bot`}
-                data-testid="bots-create-button"
-                disabled={!canCreate}
-                onClick={onCreateBot}
+                aria-label={showSearch ? gt`Hide bot filters` : gt`Search or filter bots`}
+                aria-pressed={showSearch}
+                data-testid="bot-list-search-toggle"
+                onClick={() => {
+                  if (showSearch) setQuery("");
+                  setSearchOpen((open) => !open);
+                }}
               >
-                <PlusIcon />
+                <SearchIcon />
               </Button>
             }
-            label={gt`Create bot`}
+            label={showSearch ? gt`Hide bot filters` : gt`Search or filter bots`}
           />
-        </div>
+        ) : null}
+        <SharedTooltipTrigger
+          render={
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost-muted"
+              aria-label={gt`Create bot`}
+              data-testid="bots-create-button"
+              disabled={!canCreate}
+              onClick={onCreateBot}
+            >
+              <PlusIcon />
+            </Button>
+          }
+          label={gt`Create bot`}
+        />
+      </div>
 
-        {!collapsed ? (
-          <>
-            {showUnavailable || showError ? (
-              <Alert
-                variant={showUnavailable ? "warning" : "error"}
-                size="compact"
-                data-testid="bots-unavailable-banner"
-              >
-                <CircleAlertIcon />
-                <AlertTitle>
-                  {showUnavailable ? <T>Bots unavailable</T> : <T>Could not load bots</T>}
-                </AlertTitle>
-                <AlertDescription>
-                  {showUnavailable
-                    ? gt`Bots are disabled or unavailable on this environment. Native threads still work.`
-                    : error}
-                </AlertDescription>
-                <AlertAction>
-                  <Button
-                    type="button"
-                    size="micro"
-                    variant="ghost-muted"
-                    disabled={environmentId === null}
-                    onClick={onRetry}
-                  >
-                    <RefreshCwIcon />
-                    <T>Retry</T>
-                  </Button>
-                </AlertAction>
-              </Alert>
-            ) : null}
+      {!collapsed ? (
+        <>
+          {showUnavailable || showError ? (
+            <Alert
+              variant={showUnavailable ? "warning" : "error"}
+              size="compact"
+              data-testid="bots-unavailable-banner"
+            >
+              <CircleAlertIcon />
+              <AlertTitle>
+                {showUnavailable ? <T>Bots unavailable</T> : <T>Could not load bots</T>}
+              </AlertTitle>
+              <AlertDescription>{showUnavailable ? <T>Bots disabled</T> : error}</AlertDescription>
+              <AlertAction>
+                <Button
+                  type="button"
+                  size="micro"
+                  variant="ghost-muted"
+                  disabled={environmentId === null}
+                  onClick={onRetry}
+                >
+                  <RefreshCwIcon />
+                  <T>Retry</T>
+                </Button>
+              </AlertAction>
+            </Alert>
+          ) : null}
 
-            {noEnvironment && !loading ? (
-              <p className="px-1 text-2xs text-sidebar-muted-foreground">
-                <T>Connect an environment to use Bots.</T>
-              </p>
-            ) : null}
+          {noEnvironment && !loading ? (
+            <p className="px-1 text-2xs text-sidebar-muted-foreground">
+              <T>Connect an environment</T>
+            </p>
+          ) : null}
 
-            {loading ? (
-              <div className="flex items-center gap-2 px-1 py-1 text-sidebar-muted-foreground text-xs">
-                <Spinner size="xs" tone="muted" />
-                <T>Loading bots…</T>
-              </div>
-            ) : null}
+          {loading ? (
+            <div className="flex items-center gap-2 px-1 py-1 text-sidebar-muted-foreground text-xs">
+              <Spinner size="xs" tone="muted" />
+              <T>Loading bots…</T>
+            </div>
+          ) : null}
 
-            {effectiveBots.length > 0 && !showUnavailable ? (
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center gap-1.5">
-                  <SearchIcon
-                    aria-hidden
-                    className="size-3 shrink-0 text-sidebar-muted-foreground"
-                  />
-                  <Input
-                    size="compact"
-                    value={query}
-                    onChange={(event) => setQuery(event.currentTarget.value)}
-                    placeholder={gt`Search bots`}
-                    aria-label={gt`Search bots`}
-                    data-testid="bot-list-search"
-                    className="min-w-0 flex-1"
-                  />
-                </div>
-                <div data-testid="bots-chips" className="flex min-w-0 flex-col gap-1.5">
-                  {layout.pinned.length > 0 ? (
-                    <div
-                      role="group"
-                      aria-label={gt`Pinned bots`}
-                      data-testid="bot-group-pinned"
-                      className="flex flex-col gap-0.5"
-                    >
-                      <div className="flex items-center gap-1 px-1">
-                        <PinIcon
-                          aria-hidden
-                          className="size-2.5 shrink-0 text-warning-foreground/80"
-                        />
-                        <span className="min-w-0 flex-1 truncate font-medium text-2xs text-sidebar-muted-foreground">
-                          {gt`Pinned`}
+          {effectiveBots.length > 0 && !showUnavailable ? (
+            <div className="flex flex-col gap-1.5">
+              {showSearch ? <BotListSearchInput value={query} onValueChange={setQuery} /> : null}
+              <div data-testid="bots-chips" className="flex min-w-0 flex-col gap-0.5">
+                {searching && matchCount === 0 ? (
+                  <Empty size="compact" className="min-h-0">
+                    <EmptyHeader>
+                      <EmptyTitle>
+                        <span className="font-normal text-sidebar-muted-foreground text-xs">
+                          <T>No matching bots</T>
                         </span>
-                        <span className="text-3xs text-sidebar-muted-foreground/70 tabular-nums">
-                          {layout.pinned.length}
-                        </span>
-                      </div>
-                      <ul aria-label={gt`Pinned bots`} className="flex flex-col gap-0.5">
-                        {layout.pinned.map(renderBotRow)}
-                      </ul>
-                    </div>
-                  ) : null}
-                  {layout.folders.map((group) => {
-                    if (searching && group.bots.length === 0) return null;
-                    const expanded = !group.folder.collapsed;
-                    const showRows = expanded || searching;
-                    return (
+                      </EmptyTitle>
+                    </EmptyHeader>
+                  </Empty>
+                ) : showFolderChrome ? (
+                  <>
+                    {layout.pinned.length > 0 ? (
                       <div
-                        key={group.folder.folderId}
                         role="group"
-                        aria-label={group.folder.name}
-                        data-testid={`bot-folder-group-${group.folder.folderId}`}
+                        aria-label={gt`Pinned bots`}
+                        data-testid="bot-group-pinned"
                         className="flex flex-col gap-0.5"
                       >
                         <div className="flex items-center gap-1 px-1">
-                          <FolderIcon
+                          <PinIcon
                             aria-hidden
-                            className="size-2.5 shrink-0 text-sidebar-muted-foreground opacity-70"
+                            className="size-2.5 shrink-0 text-warning-foreground/80"
                           />
                           <span className="min-w-0 flex-1 truncate font-medium text-2xs text-sidebar-muted-foreground">
-                            {group.folder.name}
+                            {gt`Pinned`}
                           </span>
                           <span className="text-3xs text-sidebar-muted-foreground/70 tabular-nums">
-                            {group.bots.length}
+                            {layout.pinned.length}
                           </span>
-                          <button
-                            type="button"
-                            aria-expanded={expanded}
-                            aria-label={
-                              expanded
-                                ? gt`Collapse ${{ name: group.folder.name }}`
-                                : gt`Expand ${{ name: group.folder.name }}`
-                            }
-                            data-testid={`bot-folder-toggle-${group.folder.folderId}`}
-                            disabled={onToggleFolderCollapsed === undefined}
-                            className="flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground disabled:opacity-40"
-                            onClick={() => onToggleFolderCollapsed?.(group.folder)}
-                          >
-                            <ChevronDownIcon
-                              aria-hidden
-                              className={cn(
-                                "size-2.5 transition-transform",
-                                !expanded && "-rotate-90",
-                              )}
-                            />
-                          </button>
                         </div>
-                        {showRows ? (
-                          group.bots.length > 0 ? (
+                        <ul aria-label={gt`Pinned bots`} className="flex flex-col gap-0.5">
+                          {layout.pinned.map(renderBotRow)}
+                        </ul>
+                      </div>
+                    ) : null}
+                    {layout.folders.map((group) => {
+                      if (searching && group.bots.length === 0) return null;
+                      const expanded = !group.folder.collapsed;
+                      const showRows = expanded || searching;
+                      return (
+                        <div
+                          key={group.folder.folderId}
+                          role="group"
+                          aria-label={group.folder.name}
+                          data-testid={`bot-folder-group-${group.folder.folderId}`}
+                          className="flex flex-col gap-0.5"
+                        >
+                          <div className="flex items-center gap-1 px-1">
+                            <FolderIcon
+                              aria-hidden
+                              className="size-2.5 shrink-0 text-sidebar-muted-foreground opacity-70"
+                            />
+                            <span className="min-w-0 flex-1 truncate font-medium text-2xs text-sidebar-muted-foreground">
+                              {group.folder.name}
+                            </span>
+                            <span className="text-3xs text-sidebar-muted-foreground/70 tabular-nums">
+                              {group.bots.length}
+                            </span>
+                            <Button
+                              type="button"
+                              size="icon-micro"
+                              variant="ghost-muted"
+                              aria-expanded={expanded}
+                              aria-label={
+                                expanded
+                                  ? gt`Collapse ${{ name: group.folder.name }}`
+                                  : gt`Expand ${{ name: group.folder.name }}`
+                              }
+                              data-testid={`bot-folder-toggle-${group.folder.folderId}`}
+                              disabled={onToggleFolderCollapsed === undefined}
+                              onClick={() => onToggleFolderCollapsed?.(group.folder)}
+                              className="size-5 shrink-0"
+                            >
+                              <ChevronDownIcon
+                                aria-hidden
+                                className={cn(
+                                  "size-2.5 transition-transform",
+                                  !expanded && "-rotate-90",
+                                )}
+                              />
+                            </Button>
+                          </div>
+                          {showRows && group.bots.length > 0 ? (
                             <ul
                               aria-label={group.folder.name}
                               data-testid={`bot-group-folder-${group.folder.folderId}`}
@@ -507,93 +556,74 @@ export function BotTopBar({
                             >
                               {group.bots.map(renderBotRow)}
                             </ul>
-                          ) : !searching ? (
-                            <p className="px-2 py-1 text-sidebar-muted-foreground text-2xs">
-                              <T>No bots in this folder</T>
-                            </p>
-                          ) : null
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                  {layout.ungrouped.length > 0 ? (
-                    <div
-                      role="group"
-                      aria-label={gt`Bots`}
-                      data-testid="bot-group-ungrouped"
-                      className="flex flex-col gap-0.5"
-                    >
-                      {layout.pinned.length > 0 || layout.folders.length > 0 ? (
-                        <div className="flex items-center gap-1 px-1">
-                          <span className="min-w-0 flex-1 truncate font-medium text-2xs text-sidebar-muted-foreground">
-                            {gt`Bots`}
-                          </span>
-                          <span className="text-3xs text-sidebar-muted-foreground/70 tabular-nums">
-                            {layout.ungrouped.length}
-                          </span>
+                          ) : null}
                         </div>
-                      ) : null}
-                      <ul aria-label={gt`Bots`} className="flex flex-col gap-0.5">
-                        {layout.ungrouped.map(renderBotRow)}
-                      </ul>
-                    </div>
-                  ) : null}
-                  {searching && matchCount === 0 ? (
-                    <p className="px-1 py-1 text-sidebar-muted-foreground text-xs">
-                      {gt`No bots match “${{ query: query.trim() }}”`}
-                    </p>
-                  ) : null}
-                  {!searching && visibleBots.length === 0 && effectiveBots.length > 0 ? (
-                    <p className="px-1 py-1 text-sidebar-muted-foreground text-xs">
-                      <T>No bots in this folder</T>
-                    </p>
-                  ) : null}
-                </div>
-                <button
-                  type="button"
-                  data-testid="bots-dock-create"
-                  aria-label={gt`Create bot`}
-                  disabled={!canCreate}
-                  onClick={onCreateBot}
-                  className="flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-lg border border-sidebar-border border-dashed px-1.5 py-1 text-sidebar-muted-foreground text-xs transition-colors hover:border-sidebar-foreground/40 hover:text-sidebar-foreground disabled:pointer-events-none disabled:opacity-50"
-                >
-                  <span className="flex size-6 shrink-0 items-center justify-center rounded-full border border-current/40 border-dashed">
-                    <PlusIcon aria-hidden className="size-3" />
-                  </span>
-                  <span className="font-medium">
-                    <T>New Bot</T>
-                  </span>
-                </button>
+                      );
+                    })}
+                    {layout.ungrouped.length > 0 ? (
+                      <div
+                        role="group"
+                        aria-label={gt`Bots`}
+                        data-testid="bot-group-ungrouped"
+                        className="flex flex-col gap-0.5"
+                      >
+                        {layout.pinned.length > 0 || layout.folders.length > 0 ? (
+                          <div className="flex items-center gap-1 px-1">
+                            <span className="min-w-0 flex-1 truncate font-medium text-2xs text-sidebar-muted-foreground">
+                              {gt`Bots`}
+                            </span>
+                            <span className="text-3xs text-sidebar-muted-foreground/70 tabular-nums">
+                              {layout.ungrouped.length}
+                            </span>
+                          </div>
+                        ) : null}
+                        <ul aria-label={gt`Bots`} className="flex flex-col gap-0.5">
+                          {layout.ungrouped.map(renderBotRow)}
+                        </ul>
+                      </div>
+                    ) : null}
+                  </>
+                ) : (
+                  <ul aria-label={gt`Bots`} className="flex flex-col gap-0.5">
+                    {flatBots.map(renderBotRow)}
+                  </ul>
+                )}
               </div>
-            ) : null}
+            </div>
+          ) : null}
 
-            {status === "ready" && sortedBots.length === 0 && !showUnavailable ? (
-              <p className="px-0.5 text-sidebar-muted-foreground text-xs">
-                <T>No bots yet. Create one to start delegating work.</T>
-              </p>
-            ) : null}
+          {status === "ready" && effectiveBots.length === 0 && !showUnavailable ? (
+            <Empty size="compact" className="min-h-0">
+              <EmptyHeader>
+                <EmptyTitle>
+                  <span className="font-normal text-sidebar-muted-foreground text-xs">
+                    <T>No bots</T>
+                  </span>
+                </EmptyTitle>
+              </EmptyHeader>
+            </Empty>
+          ) : null}
 
-            {onHandToBot !== undefined && activeThreadLabel && activeThreadIsBotBound !== true ? (
-              <div className="flex items-center justify-between gap-2 px-0.5">
-                <span className="min-w-0 truncate text-2xs text-sidebar-muted-foreground">
-                  {activeThreadLabel}
-                </span>
-                <Button
-                  type="button"
-                  size="micro"
-                  variant="ghost-muted"
-                  data-testid="hand-to-bot-trigger"
-                  disabled={handToBotDisabled}
-                  onClick={onHandToBot}
-                >
-                  <HandIcon />
-                  <T>Hand to Bot…</T>
-                </Button>
-              </div>
-            ) : null}
-          </>
-        ) : null}
-      </div>
+          {onHandToBot !== undefined && activeThreadLabel && activeThreadIsBotBound !== true ? (
+            <div className="flex items-center justify-between gap-2 px-0.5">
+              <span className="min-w-0 truncate text-2xs text-sidebar-muted-foreground">
+                {activeThreadLabel}
+              </span>
+              <Button
+                type="button"
+                size="micro"
+                variant="ghost-muted"
+                data-testid="hand-to-bot-trigger"
+                disabled={handToBotDisabled}
+                onClick={onHandToBot}
+              >
+                <HandIcon />
+                <T>Hand to Bot…</T>
+              </Button>
+            </div>
+          ) : null}
+        </>
+      ) : null}
     </section>
   );
 }

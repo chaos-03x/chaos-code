@@ -20,8 +20,9 @@ import {
 
 import { readThreadTurnItems } from "~/state/entities";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
-import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { Empty, EmptyHeader, EmptyTitle } from "../ui/empty";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Spinner } from "../ui/spinner";
 import {
@@ -36,7 +37,7 @@ import {
   useBotMascotEventCoordinator,
   useBotMascotReducedMotion,
 } from "./BotMascot";
-import { ChaosBrandMascot } from "./ChaosBrandMascot";
+import { BotStatusDotText, type BotStatusTone } from "./botPanelPrimitives";
 import {
   botChatThreadRef,
   type BotRpcStatus,
@@ -60,6 +61,7 @@ export interface BotWorkerListProps {
   readonly scanning: boolean;
   readonly workerError: string | null;
   readonly busy: boolean;
+  readonly environmentConnecting?: boolean | undefined;
   readonly environmentLabels?: ReadonlyMap<EnvironmentId, string> | undefined;
   /** Wire worker ids per `environmentId:threadId`; defaults to the store's latest scan. */
   readonly workerIds?: Readonly<Record<string, string>> | undefined;
@@ -70,6 +72,10 @@ export interface BotWorkerListProps {
   readonly onHandBack: (worker: BotWorkerSummary, control: BotThreadControlView) => void;
   readonly onStopWorker?: ((worker: BotWorkerSummary) => void) | undefined;
   readonly onOpenThread?: ((worker: BotWorkerSummary) => void) | undefined;
+}
+
+function isTransientEnvironmentNotConnected(message: string): boolean {
+  return message.trim().toLowerCase().includes("selected environment is not connected");
 }
 
 export function filterWorkersByQuery(
@@ -110,6 +116,21 @@ export function workerRunStatusVariant(
       return "error";
     default:
       return "outline";
+  }
+}
+
+function workerRunStatusTone(
+  status: BotWorkerRunStatus | string | null | undefined,
+): BotStatusTone {
+  switch (workerRunStatusVariant(status)) {
+    case "warning":
+      return "warning";
+    case "success":
+      return "success";
+    case "error":
+      return "destructive";
+    default:
+      return "muted";
   }
 }
 
@@ -218,6 +239,7 @@ export function BotWorkerList({
   scanning,
   workerError,
   busy,
+  environmentConnecting,
   environmentLabels,
   workerIds,
   onQueryChange,
@@ -285,7 +307,14 @@ export function BotWorkerList({
     }))
     .filter((group) => group.rows.length > 0);
   const unavailable = disabled || status === "unavailable";
-  const loadError = status === "error" && error !== null;
+  const rawLoadError = status === "error" && error !== null;
+  const loadError =
+    rawLoadError &&
+    !(
+      error !== null &&
+      isTransientEnvironmentNotConnected(error) &&
+      environmentConnecting === true
+    );
   const empty = filtered.length === 0 && !scanning && !unavailable && !loadError;
   const coordinatorEnvironmentId =
     storeEnvironmentId !== null
@@ -479,28 +508,32 @@ export function BotWorkerList({
   return (
     <div data-testid="bot-worker-list" className="flex min-w-0 flex-col gap-2">
       <div className="flex items-center gap-1 px-0.5">
-        <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 text-sidebar-muted-foreground text-xs focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-1 focus-within:ring-ring/70 focus-within:ring-inset">
-          <SearchIcon aria-hidden className="size-3 shrink-0" />
-          <input
+        <InputGroup className="min-w-0 flex-1">
+          <InputGroupAddon>
+            <SearchIcon aria-hidden className="size-3.5 shrink-0" />
+          </InputGroupAddon>
+          <InputGroupInput
             type="search"
+            size="compact"
             value={query}
             onChange={(event) => onQueryChange(event.currentTarget.value)}
             placeholder={gt`Filter workers`}
             aria-label={gt`Filter workers`}
-            className="min-w-0 flex-1 bg-transparent p-0 text-xs text-foreground outline-none placeholder:text-sidebar-muted-foreground"
           />
           {query.length > 0 ? (
-            <Button
-              type="button"
-              size="icon-micro"
-              variant="ghost-muted"
-              aria-label={gt`Clear worker filter`}
-              onClick={() => onQueryChange("")}
-            >
-              <XIcon />
-            </Button>
+            <InputGroupAddon align="inline-end">
+              <Button
+                type="button"
+                size="icon-micro"
+                variant="ghost-muted"
+                aria-label={gt`Clear worker filter`}
+                onClick={() => onQueryChange("")}
+              >
+                <XIcon />
+              </Button>
+            </InputGroupAddon>
           ) : null}
-        </div>
+        </InputGroup>
         <SharedTooltipTrigger
           render={
             <Button
@@ -527,11 +560,7 @@ export function BotWorkerList({
         >
           <CircleAlertIcon />
           <AlertTitle>{unavailable ? gt`Bots unavailable` : gt`Could not load workers`}</AlertTitle>
-          <AlertDescription>
-            {unavailable
-              ? gt`Bots are disabled or unavailable on this environment. Native threads still work.`
-              : error}
-          </AlertDescription>
+          <AlertDescription>{unavailable ? gt`Bots disabled` : error}</AlertDescription>
           <AlertAction>
             <Button type="button" size="micro" variant="ghost-muted" onClick={onRetry}>
               <RefreshCwIcon />
@@ -562,22 +591,18 @@ export function BotWorkerList({
       ) : null}
 
       {empty ? (
-        <div className="flex flex-col items-center gap-2 px-2 py-6 text-center text-xs text-sidebar-muted-foreground">
-          <ChaosBrandMascot size={30} className="opacity-80" />
-          <span>
-            {workers.length === 0
-              ? gt`No Bot-managed workers found`
-              : gt`No workers match this filter`}
-          </span>
-          {workers.length === 0 ? (
-            <span className="text-2xs opacity-80">
-              {gt`Workers appear here after a Bot starts a thread or receives a handoff.`}
-            </span>
-          ) : null}
-        </div>
+        <Empty size="compact" className="min-h-0">
+          <EmptyHeader>
+            <EmptyTitle>
+              <span className="font-normal text-sidebar-muted-foreground text-xs">
+                {workers.length === 0 ? gt`No workers` : gt`No matching workers`}
+              </span>
+            </EmptyTitle>
+          </EmptyHeader>
+        </Empty>
       ) : null}
 
-      {!empty && !unavailable && !loadError
+      {!empty && !unavailable
         ? groupMeta.map(
             ({ botId, bot, rows, mainState, mainActivity, mainAvatarKey, workerMeta }) => {
               const mainSnapshot = coordinatorSnapshot.bots[mainAvatarKey] ?? null;
@@ -619,7 +644,7 @@ export function BotWorkerList({
                         {rows.length}
                       </span>
                     </header>
-                    <ul className="flex min-w-0 flex-col gap-0.5">
+                    <ul className="flex min-w-0 flex-col divide-y divide-border/50">
                       {rows.map((worker) => {
                         const threadId = worker.threadId;
                         if (!hasBotThreadId(threadId)) return null;
@@ -646,6 +671,7 @@ export function BotWorkerList({
                           workerStatus: worker.status,
                         });
                         const runStatusLabel = nativeRunStatusLabel(gt, runStatus, worker.status);
+                        const runStatusTone = workerRunStatusTone(runStatus);
                         const showRunStatusBadge = !(takenOver && runStatusLabel === gt`Running`);
                         const meta = workerModelBranchMeta(worker, bot, environmentLabel);
                         const workerEntry = workerMeta.get(key);
@@ -667,7 +693,7 @@ export function BotWorkerList({
                           <li
                             key={`${worker.botId}:${worker.environmentId}:${threadId}`}
                             data-testid={`worker-row-${threadId}`}
-                            className="group/worker relative flex min-w-0 flex-col gap-0.5 rounded-lg px-2 py-1.5 transition-colors hover:bg-sidebar-row-hover"
+                            className="group/worker relative flex min-w-0 flex-col gap-0.5 px-2 py-1.5 transition-colors hover:bg-sidebar-row-hover"
                           >
                             <div className="flex min-w-0 items-center gap-1.5">
                               {bot !== undefined ? (
@@ -706,32 +732,31 @@ export function BotWorkerList({
                               ) : null}
                               {showRunStatusBadge ? (
                                 <span className="shrink-0 transition-opacity group-focus-within/worker:opacity-0 group-hover/worker:opacity-0">
-                                  <Badge
-                                    size="sm"
-                                    variant={
-                                      takenOver && workerRunStatusVariant(runStatus) === "warning"
-                                        ? "outline"
-                                        : workerRunStatusVariant(runStatus)
+                                  <BotStatusDotText
+                                    tone={
+                                      takenOver && runStatusTone === "warning"
+                                        ? "muted"
+                                        : runStatusTone
                                     }
+                                    dot
                                     data-testid={`worker-run-status-${threadId}`}
                                   >
                                     {runStatusLabel}
-                                  </Badge>
+                                  </BotStatusDotText>
                                 </span>
                               ) : null}
                               {takenOver ? (
                                 <span className="shrink-0 transition-opacity group-focus-within/worker:opacity-0 group-hover/worker:opacity-0">
-                                  <Badge
-                                    size="sm"
-                                    variant="outline"
+                                  <BotStatusDotText
+                                    tone="muted"
                                     data-testid={`worker-control-state-${threadId}`}
                                   >
                                     {workerControlStateLabel(gt, worker.controlState)}
-                                  </Badge>
+                                  </BotStatusDotText>
                                 </span>
                               ) : null}
                             </div>
-                            <div className="pointer-events-none absolute top-1.5 right-1.5 flex items-center gap-0.5 rounded-md bg-sidebar px-1 opacity-0 shadow-xs/20 transition-[opacity,transform] duration-150 group-focus-within/worker:pointer-events-auto group-focus-within/worker:opacity-100 group-hover/worker:pointer-events-auto group-hover/worker:opacity-100">
+                            <div className="pointer-events-none absolute top-1.5 right-1.5 flex items-center gap-0.5 rounded-md bg-sidebar px-1 opacity-0 transition-[opacity,transform] duration-150 group-focus-within/worker:pointer-events-auto group-focus-within/worker:opacity-100 group-hover/worker:pointer-events-auto group-hover/worker:opacity-100">
                               {takenOver ? (
                                 <Button
                                   type="button"

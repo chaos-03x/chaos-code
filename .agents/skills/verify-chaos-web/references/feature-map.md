@@ -20,6 +20,7 @@ an interactive fallback. A flow without a mode is not listed here. Modes may be 
 | bot-memory                        | `bot-memory`                        | 1, 3     |
 | bot-handoff-control               | `bot-handoff-control`               | 2        |
 | bot-automations-groups-connectors | `bot-automations-groups-connectors` | 3-4      |
+| visual-atlas (Light + Dark)       | `visual-atlas`                      | 1-4      |
 | restart continuation              | `restart`                           | 1 (gate) |
 
 ---
@@ -30,19 +31,25 @@ an interactive fallback. A flow without a mode is not listed here. Modes may be 
 surfaces without a single console or page error.
 
 **How to get to it (user POV).** Open the dev server URL. A brand-new home shows `/welcome`; press
-`Start` (or `Start without an agent` when no agent is ready). The sidebar appears with the
-`Projects | Workers` switcher and the Bot strip on top.
+`Start` (or `Start without an agent` when no agent is ready). The unified Native-T3 sidebar shows
+`SidebarThreadHeader` search at the top, then the `Workers` / `Group chats` nav and the Bots strip.
 
 **Driving it.**
 
 1. Sign in with the reusable dev token (`POST /api/auth/browser-session`), then `goto /`.
 2. Wait for `[data-testid="bot-top-bar"]`. If the URL is `/welcome`, click `Start` /
    `Start without an agent` first.
-3. Assert `role=tablist[name="Sidebar view"]` with tabs `Projects` and `Workers`; `Projects` is
-   `aria-selected=true`; clicking `Workers` flips `aria-selected`.
-4. Assert `[data-testid="bots-create-button"]` is visible.
-5. Screenshots: `smoke-00-sidebar-projects`, `smoke-01-sidebar-workers`; both assert no horizontal
-   overflow at 1440px.
+3. Assert the unified sidebar: native `input[aria-label="Search threads"]` is visible and precedes
+   `[data-testid="bot-sidebar-nav"]`; the nav has only borderless `bot-sidebar-nav-workers` and
+   `bot-sidebar-nav-groups` rows (no Search row), legacy `bot-sidebar-nav-search` /
+   `bot-sidebar-projects` are absent, zero legacy `role=tablist[name="Sidebar view"]` tablists and
+   zero `border-dashed` in the sidebar; the Bot top bar is borderless, `bot-list-search-toggle` is
+   hidden on an empty home, and Projects view is active by default.
+4. Click `bot-sidebar-nav-workers`; the row gets `data-active="true"` and `bot-worker-list` renders;
+   click `bot-sidebar-nav-groups` and assert `/bot-group` + `bot-groups-page`, with the row active.
+5. Assert `[data-testid="bots-create-button"]` is visible.
+6. Screenshots: `smoke-00-sidebar-projects`, `smoke-01-sidebar-workers`,
+   `smoke-02-sidebar-groups`; all assert no horizontal overflow at 1440px.
 
 **RPCs.** `environment` probe (`GET /.well-known/t3/environment`), `bots.summaries.list`,
 `bots.templates.list`, `bots.list`. No writes.
@@ -72,11 +79,14 @@ to its bound native thread. Type in the native composer and press Enter.
 **Driving it.**
 
 1. `[data-testid="bots-create-button"]` click; wait for `[data-testid="bot-create-dialog"]`.
-2. Fill `#bot-create-name` (`Chaos Verify <run>`), `#bot-create-timezone` (`Asia/Shanghai` inside
-   the `bot-create-advanced` disclosure).
+2. Fill `#bot-create-name` (`Chaos Verify <run>`). The current dialog detects the device time zone
+   (`Asia/Shanghai` in this stack); if a `#bot-create-timezone` field is present inside
+   `bot-create-advanced`, fill it, otherwise assert the device-zone path.
 3. Submit with `[data-testid="bot-create-submit"]`; if Playwright says "element is not stable",
    press Enter in `#bot-create-name` (the dialog re-renders while templates stream in).
-4. Assert `[data-testid="bot-create-error"]` is absent and a `[data-testid^="bot-chip-"]` appears.
+4. Assert `[data-testid="bot-create-error"]` is absent and a calm one-line
+   `[data-testid^="bot-chip-"]` appears (height ≤ 40px, no legacy `bot-chat-label-*` / "Home chat"
+   sublabel).
 5. Click the chip (only if `aria-pressed` is not already `true`), then
    `[data-testid="bot-chat-open-thread"]` if the composer is not already visible. The URL must be
    `/<environmentId>/<threadId>` (decoded) and `[data-testid="composer-editor"]` must appear.
@@ -132,14 +142,25 @@ name prefills; keep or edit it, set the time zone → `Create Bot`.
 
 **Driving it.**
 
-1. Open the dialog, wait for `[data-testid="bot-create-template-blank"]`; click the
-   `role="radio"` chip `[data-testid="bot-create-template-dependency-updates"]` (expand
-   `bot-create-template-more` if the chip is beyond the first ten).
-2. Assert the chip is `aria-checked=true` and `#bot-create-name` prefilled with `Dependency
-   updates`; then fill a unique name and `Asia/Shanghai`.
-3. Submit, wait for the chip and ready home-chat binding, then open the Bot thread and assert the
-   chat-first surface (`composer-editor` + `bot-home-panel`) and no horizontal overflow.
-4. Open workspace → `Automations`; assert the seeded automation row is visible with a `Paused`
+1. Open the dialog, assert the flat `BotUnderlineTabs` (`role=tablist[name="Create mode"]`) expose
+   `Blank Bot` / `Templates` role=tab, click `bot-create-mode-templates`, assert the flat
+   `BotSegmentedChoice` category group (`aria-pressed`, no `data-slot="toggle-group"`), wait for
+   `bot-create-template-search`, and click the template row
+   `[data-testid="bot-create-template-dependency-updates"]` (rows use `aria-pressed`, not a radio
+   group).
+2. Assert the row is `aria-pressed=true`, flat `bot-template-preview` is visible with
+   `bot-template-first-chat`, `bot-template-skills`, `bot-template-schedules` and
+   `bot-template-integrations` (formatted `GitHub`, not raw `github`, no card shadows), and
+   `bot-create-use-template` is inside `[data-slot="dialog-footer"]` (not inside the preview),
+   with at most one primary CTA. Click `bot-create-use-template`; the dialog must stay open in
+   configure mode (`bot-create-selected-template` visible) with `#bot-create-name` prefilled with
+   `Dependency updates`, footer CTA swapped to `bot-create-submit`, and no `bot-create-use-template`
+   left — if the click submits the form and creates a Bot instead, fail.
+3. Fill a unique name (and `Asia/Shanghai` only if `#bot-create-timezone` exists), submit, wait for
+   the chip and ready home-chat binding, then open the Bot thread and assert the chat-first
+   surface (`composer-editor` + `bot-home-panel`) and no horizontal overflow.
+4. Open the centered `bot-settings-modal` via `bot-home-settings` → sidebar nav
+   `bot-settings-nav-automations`; assert the seeded automation row is visible with a `Paused`
    badge. Screenshots: dialog with the template selected, created chip, thread/Home panel, paused
    automation.
 
@@ -172,7 +193,8 @@ visibly (`bot-create-error`), not half-create.
 conflicted from the Memory & SOUL tab, and each write lands in a verifiable snapshot and revision
 history.
 
-**How to get to it (user POV).** Bot chip → `bot-home-settings` → workspace tab `SOUL & Memory` →
+**How to get to it (user POV).** Bot chip → `bot-home-settings` opens centered
+`bot-settings-modal` → sidebar nav `bot-settings-nav-memory` (`Memory & SOUL`) →
 pick a file (`MEMORY.md` / `SOUL.md`) → edit the textarea → `Save changes`; revision history shows
 each write and offers `Restore`.
 
@@ -272,31 +294,50 @@ accepts that honest outcome instead of pretending delivery completed.
 **What it is.** Stage 3-4 surfaces that work in a single local isolated environment: automations
 on a per-Bot clock, multi-Bot group threads, and chat connectors.
 
-**How to get to it (user POV).** Bot workspace tabs: `Automations`
-(`[data-testid="bot-automations-panel"]`), `Groups` (`[data-testid="bot-groups-panel"]`),
-`Connectors` (`[data-testid="bot-connectors-panel"]`). Create two Bots so the group has two
-members.
+**How to get to it (user POV).** Centered `bot-settings-modal` sections (`bot-home-settings` →
+sidebar nav `bot-settings-nav-<section>`): `Automations` (`[data-testid="bot-automations-panel"]`),
+`Groups` (`[data-testid="bot-groups-panel"]` gateway to `/bot-group`), `Connectors`
+(`[data-testid="bot-connectors-panel"]`). Create two Bots so the group has two members. Close with
+`bot-settings-close`.
 
 **Driving it.**
 
 1. **Automations.** `New automation` → fill `Automation title`, choose preset `Daily` (schedule
    summary `Every day at 9:00 AM`), set `Automation time zone` inside the schedule `Advanced`
    disclosure, fill `Automation prompt` → `Create automation`. Assert the row
-   `bot-automation-<id>` exists with the humanized schedule. `Pause` → assert `enabled = 0`,
-   `status = 'paused'` and button becomes `Resume`; `Resume` → back to `active`. `Run now` →
-   assert a `bot_automation_runs` row created by the Run now trigger reaches `status = 'completed'`.
-2. **Groups.** Create a group (`Group name`, `Group description`), select both Bots, `Create
-   group`; assert `bot_groups` + two active `bot_group_members`. Create a thread (`Group thread
-   title` → `New thread`), send an owner message (`Group message text` → `Send message`), assert
+   `bot-automation-<id>` exists with the humanized schedule. Open `bot-automation-more-<id>` then
+   click `bot-automation-toggle-<id>` (`Pause`) → assert `enabled = 0`, `status = 'paused'` and the
+   row shows `Paused`; reopen the menu and click `Resume` → back to `active`. Open the menu and
+   click `bot-automation-run-<id>` (`Run now`) → assert a `bot_automation_runs` row created by the
+   Run now trigger reaches `status = 'completed'`. Verify the PR watch add form is collapsed until
+   `bot-pr-watch-add-toggle` is clicked, fill `bot-pr-watch-repo`, click `bot-pr-watch-add`; with no
+   connected GitHub connector the server honestly rejects the active watch with its missing-
+   connector message and `bot-pr-watch-add-cancel` collapses the form cleanly. Verify Look Around
+   `bot-proactive-look-schedule-editor` / `bot-proactive-look-focus` / `bot-proactive-look-now`
+   are hidden while `bot-proactive-look-toggle` is OFF and appear when toggled ON; save via
+   `bot-proactive-save` and restore OFF.
+2. **Groups 2B.** Gateway `bot-groups-open` opens `/bot-group` (`bot-groups-page`); `bot-groups-new`
+   opens `bot-group-new-room-form`. Create a group (`bot-group-name-input`, select both Bots via
+   `bot-group-bot-option-<key>`, `bot-group-create-submit`); assert `bot_groups` + two active
+   `bot_group_members`. Create a thread (`bot-group-new-topic-title` → `bot-group-create-topic`),
+   send an owner message (`bot-group-message-input` + `@` mention → `bot-group-send`), assert
    `bot_group_messages` row with `sender_kind = 'user'`, `scope = 'group_room'`, and the message
-   rendered. Press `Stop run` and assert `bot_group_turn_state.turn_generation` advances.
-3. **Connectors.** `Connector account ID` + optional `Connector display name` → `Connect` with no
-   credentials. Assert `connector_accounts.status = 'configured'` (not `paired`) and the row does
-   not show a `Paired` badge. `Disconnect` + confirm → assert `status = 'revoked'` and row shows
-   `Removed`.
-4. Screenshots: automation empty/created/paused/run-completed, groups empty/created/thread/message/
-   stopped, connectors empty/configured/disconnected; every screen also asserts no horizontal
-   overflow.
+   rendered; the empty room shows `Message or @mention a Bot`. Press `bot-group-stop` and assert
+   `bot_group_turn_state.turn_generation` advances.
+3. **Connectors 2A.** The main list is connected-only (`bot-connectors-empty` when empty); open the
+   catalog dialog with `bot-connectors-add` (`bot-app-catalog`), verify chat connectors
+   (`bot-connector-app-{telegram,lark,slack,discord}`) + `bot-app-mcp-catalog` /
+   `bot-app-custom-url`, then click `bot-connector-add-telegram` inside the dialog. Assert the add
+   flow exposes exactly one visible `bot-connector-back` button. With the deterministic fixture fill
+   `bot-connector-account-id` + `bot-connector-display-name` inside `bot-connector-advanced` + token
+   → `bot-connector-submit`; after `bot-telegram-done` the main list shows the row
+   `bot-connector-<accountId>` as a `SettingsItemRow` (`data-slot="settings-row"`)
+   with a switch and `More actions for <name>` menu (`Edit` / `Remove`), badge `Connected` (not
+   `Paired`). Open the menu → `Remove` → Confirm; assert `connector_accounts.status = 'revoked'`
+   and the revoked row disappears from the connected-only list, restoring `bot-connectors-empty`.
+4. Screenshots: automation empty/created/paused/run-completed, groups empty/catalog/thread/message/
+   stopped, connectors empty/catalog/configured/disconnected; every screen also asserts no
+   horizontal overflow.
 
 **RPCs.** `bots.automations.list|upsert|pause|resume|runNow`, `bots.groups.list|create`,
 `bots.groups.thread.new`, `bots.groups.message.send`, `bots.groups.run.stop`,
@@ -320,6 +361,78 @@ machine switching are not exercised by this mode: they need a live group turn dr
 connector transport, or a second connected environment. The panels render and persist without
 them, so a passing UI check here is not a real-platform pass. Say which part was real (rows,
 state, panels) and which part is still unproven instead of claiming the platform integration.
+
+---
+
+## visual-atlas (Light + Dark full-surface evidence)
+
+**What it is.** `--mode visual-atlas` seeds one rich fixture in a throwaway home and captures
+every Native-T3 reference and Web Bot surface in both Light and Dark at 1440×900. It does not
+touch live userdata; fixture rows are written only to that run's isolated `bots.sqlite` (plus real
+app RPCs on its own authenticated socket).
+
+**Seeded fixture.**
+
+- One real git project (`Atlas Workspace`) with two native ordinary threads (`Release readiness
+  review` kept as the native reference; `Audit flaky deploy check` handed off to the main Bot and
+  also correlated as a worker row).
+- Two Bots: `Nova` (pinned, in folder `Release crew`, rich Home) and `Release Sentinel` (in the
+  same folder). Nova's Home chat runs a real showcase turn.
+- Nova fixture state: a Needs-you approval wait + `needs_you` item, a working item (In progress),
+  an open Suggestion, three Archived History segments in `bot_chat_history_segments`, `SOUL.md`,
+  two `MEMORY.md` revisions, an active Monday 09:00 automation, a fixture-backed Connected
+  Telegram connector, a Configured Lark connector, and on-disk group messages / worker row.
+- Group room `Release crew` with both Bots as named active members, a General topic, and three
+  seeded messages (owner + both Bots).
+
+**Captured surfaces (20 files × Light/Dark = 40 PNGs).** Output goes to
+`<artifacts-dir>/views/light/*.png` and `<artifacts-dir>/views/dark/*.png`:
+
+1. `00a-native-sidebar-and-thread.png`
+2. `00b-native-right-panel-details.png`
+3. `01-sidebar-and-bot-home-populated.png`
+4. `02-sidebar-workers.png`
+5. `03-sidebar-groups-directory.png`
+6. `04-create-bot-blank.png`
+7. `05-create-bot-templates.png`
+8. `06-create-bot-configure.png`
+9. `07-hand-to-bot-dialog.png`
+10. `08-settings-modal-switcher.png`
+11. `09-settings-general-model.png`
+12. `10-settings-organization.png`
+13. `11-settings-machine.png`
+14. `12-settings-memory-soul.png`
+15. `13-settings-automations.png`
+16. `14-settings-connectors-list.png`
+17. `15-settings-connectors-catalog.png`
+18. `16-settings-connectors-im-setup.png`
+19. `17-settings-backup-templates.png`
+20. `18-group-room-and-manage.png`
+
+**DOM invariants + gallery.** `<artifacts-dir>/atlas-metrics.json` records per-capture
+`viewportWidth/Height = 1440×900`, exact `documentScrollWidth === 1440` and
+`bodyScrollWidth === 1440`, `botBorderDashedCount === 0`, `settingsGroupInBotHomePanel === 0`,
+`settingsGroupInBotSettingsModal === 0`, flat-panel card count `0`, no startup
+disconnect/Bots-unavailable banners, `dialogOpacity >= 0.99` for dialog/sheet/modal views (after
+opacity + animation + 2×rAF settle), zero console/page/network errors, and fixture summary.
+Per-view assertions cover `08-settings-modal-switcher` (centered `bot-settings-modal` with
+sidebar, default General body, Bot switcher menu listing both seeded Bots, then Escape closes the
+menu while the modal stays open), `11-settings-machine` (`bot-machine-home`, zero
+`bot-home-authority-expected` inputs, `bot-machine-advanced` collapsed), `13-settings-automations`
+(`bot-automation-more-<id>`, collapsed PR watch form, Look Around controls hidden while the
+fixture's Look Around is OFF), and `16-settings-connectors-im-setup` (exactly one visible
+`bot-connector-back`). The modal is closed via `bot-settings-close` before `18-group-room-and-manage`.
+`<artifacts-dir>/index.html` is a standalone gallery with Native-T3 reference (`00a`/`00b`) pinned
+at the top, all Light|Dark pairs with metrics badges, relative links to
+`views/<theme>/...`, and a click-to-zoom lightbox; it titles surface 08
+`08-settings-modal-switcher`.
+
+**Gotchas.** `bot-list-search-toggle` reveals Pinned/folder sidebar groups only while the Bot list
+search is open (click it before the `01` capture). `devReplay`'s `showcase` model provides a rich
+markdown + tool transcript for the screenshots. Clicking the active `Group chats` nav row while on
+`/bot-group` currently keeps the route on `/bot-group` (`mainAppHref` records `/bot-group`), so the
+flow leaves the directory by navigating to the native thread URL afterward. This is recorded as a
+navigation anomaly, not patched from the verification script.
 
 ---
 

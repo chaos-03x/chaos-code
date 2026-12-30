@@ -17,12 +17,12 @@ import { buildThreadRouteParams } from "~/threadRoutes";
 import { workspaceAreaProps } from "~/lib/workspaceFocus";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert";
-import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
 import { SidebarInset } from "../ui/sidebar";
 import { Spinner } from "../ui/spinner";
 import { BotMachineSwitcher } from "./BotMachineSwitcher";
+import { BotStatusDotText } from "./botPanelPrimitives";
 import { botChatDisplayTitle } from "./botChatLabel";
 import { confirmDiscardBotDraft, hasNonProfileBotDraft } from "./botDraftGuard";
 import { BotAvatar } from "./BotTopBar";
@@ -94,23 +94,25 @@ export {
   resolveReconfirmTargetMachineId,
 };
 
-function statusBadge(bot: BotSummary) {
-  if (bot.status === "active")
+function statusText(bot: BotSummary) {
+  if (bot.status === "active") {
     return (
-      <Badge size="sm" variant="success">
+      <BotStatusDotText tone="success" dot>
         <T>Active</T>
-      </Badge>
+      </BotStatusDotText>
     );
-  if (bot.status === "paused")
+  }
+  if (bot.status === "paused") {
     return (
-      <Badge size="sm" variant="warning">
+      <BotStatusDotText tone="warning" dot>
         <T>Paused</T>
-      </Badge>
+      </BotStatusDotText>
     );
+  }
   return (
-    <Badge size="sm" variant="secondary">
+    <BotStatusDotText tone="muted" dot>
       <T>Archived</T>
-    </Badge>
+    </BotStatusDotText>
   );
 }
 
@@ -130,21 +132,21 @@ export function NativeChatThread({
   if (ref !== null) {
     return (
       // prettier-ignore
-      <div className="flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-xs">
+      <div className="flex min-w-0 items-center gap-2 px-2 py-1.5 text-xs">
         <MessagesSquareIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="min-w-0 flex-1 truncate text-muted-foreground">{gt`Chat is ready in its thread.`}</span>
-        <Button size="micro" variant="outline" disabled={disabled} data-testid="bot-chat-open-thread" onClick={onOpen}>{gt`Open thread`}</Button>
+        <Button size="micro" variant="ghost-muted" disabled={disabled} data-testid="bot-chat-open-thread" onClick={onOpen}>{gt`Open thread`}</Button>
       </div>
     );
   }
   const state = chat.locationState ?? null;
   return (
     // prettier-ignore
-    <div className="flex min-w-0 flex-col gap-2 rounded-lg border border-border/70 px-3 py-2 text-xs">
+    <div className="flex min-w-0 flex-col items-start gap-2 px-2 py-1.5 text-xs">
       <span className="text-muted-foreground" data-testid="bot-chat-thread-state">
         {state === "closed" ? gt`This chat is closed.` : state === "preparing" ? gt`Preparing this chat…` : state === "failed" ? gt`This chat could not start.` : gt`This chat is not ready yet.`}
       </span>
-      {chat.status === "open" ? <Button size="micro" variant="outline" disabled={disabled} data-testid="bot-chat-thread-retry" onClick={onRetry}><RefreshCwIcon />{gt`Retry`}</Button> : null}
+      {chat.status === "open" ? <Button size="micro" variant="ghost-muted" disabled={disabled} data-testid="bot-chat-thread-retry" onClick={onRetry}><RefreshCwIcon />{gt`Retry`}</Button> : null}
     </div>
   );
 }
@@ -189,7 +191,7 @@ export function BotPreparingHome() {
         {error !== null ? <Alert variant="error" size="compact" data-testid="bot-preparing-error"><CircleAlertIcon /><AlertDescription>{error}</AlertDescription></Alert> : null}
         <div className="flex flex-wrap items-center justify-center gap-2">
           <Button size="sm" disabled={busy || botId === null} data-testid="bot-chat-thread-retry" onClick={() => void retry()}>{busy ? <Spinner size="xs" /> : <RefreshCwIcon />}{gt`Retry`}</Button>
-          <Button size="sm" variant="outline" data-testid="bot-preparing-settings" onClick={() => useBotsStore.getState().openWorkspace()}>{gt`Open settings`}</Button>
+          <Button size="sm" variant="ghost-muted" data-testid="bot-preparing-settings" onClick={() => useBotsStore.getState().openWorkspace()}>{gt`Open settings`}</Button>
           <Button size="sm" variant="ghost-muted" onClick={leave}><ArrowLeftIcon />{gt`Back to threads`}</Button>
         </div>
       </div>
@@ -267,7 +269,7 @@ export function BotWorkspaceView() {
         <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
           <h2 className="font-medium text-sm">{gt`Bots unavailable`}</h2>
           <p className="max-w-md text-muted-foreground text-xs">{controller.error ?? gt`Bots are disabled or unavailable on this environment. Native threads still work.`}</p>
-          <Button size="sm" variant="outline" onClick={() => void useBotsStore.getState().closeWorkspace()}><ArrowLeftIcon />{gt`Back`}</Button>
+          <Button size="sm" variant="ghost-muted" onClick={() => void useBotsStore.getState().closeWorkspace()}><ArrowLeftIcon />{gt`Back`}</Button>
         </div>
       </SidebarInset>
     );
@@ -326,7 +328,7 @@ export function BotWorkspaceView() {
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <BotAvatar bot={selectedBotSummary} className="size-7 rounded-lg text-sm" />
           <div className="flex min-w-0 flex-1 flex-col">
-            <div className="flex min-w-0 items-center gap-2"><h1 className="truncate font-semibold text-sm">{selectedBot.name}</h1>{statusBadge(selectedBotSummary)}</div>
+            <div className="flex min-w-0 items-center gap-2"><h1 className="truncate font-semibold text-sm">{selectedBot.name}</h1>{statusText(selectedBotSummary)}</div>
             <span className="truncate text-muted-foreground text-xs">{(() => {
               const homeBinding = Object.values(controller.threadBindings).find(
                 (binding) =>

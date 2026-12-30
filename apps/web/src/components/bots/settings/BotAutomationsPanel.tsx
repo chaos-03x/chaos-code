@@ -7,17 +7,23 @@ import {
   localizedBotTimeZoneLabel,
 } from "@t3tools/client-runtime/bots";
 import { useGT, useLocale, useMessages } from "gt-react";
-import { CircleAlertIcon, InboxIcon, RefreshCwIcon, WorkflowIcon } from "lucide-react";
+import { CircleAlertIcon, MoreVertical, PlusIcon, RefreshCwIcon, WorkflowIcon } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
-import { cn } from "~/lib/utils";
 import { useBotDraftDiscard, useBotDraftRegistration } from "../botDraftGuard";
+import {
+  BotPanelList,
+  BotPanelSection,
+  BotStatusDotText,
+  type BotStatusTone,
+} from "../botPanelPrimitives";
 import { Alert, AlertDescription } from "../../ui/alert";
-import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
+import { Empty, EmptyHeader, EmptyTitle } from "../../ui/empty";
 import { Input } from "../../ui/input";
 import { Label } from "../../ui/label";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../../ui/menu";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../../ui/select";
 import { Switch } from "../../ui/switch";
 import { Textarea } from "../../ui/textarea";
@@ -52,14 +58,20 @@ function btn(
   opts?: {
     readonly t?: string;
     readonly d?: boolean;
-    readonly v?: "outline" | "ghost-muted" | "ghost-destructive" | "default";
+    readonly v?:
+      | "ghost"
+      | "ghost-muted"
+      | "ghost-destructive"
+      | "secondary"
+      | "default"
+      | "destructive";
   },
 ): ReactNode {
   return (
     <Button
       key={opts?.t ?? label}
       size="micro"
-      variant={opts?.v ?? "outline"}
+      variant={opts?.v ?? "ghost-muted"}
       disabled={opts?.d === true}
       data-testid={opts?.t}
       onClick={onClick}
@@ -255,13 +267,16 @@ function ProactivePanel({
     setConfirmingUndo(false);
     setNotice(gt`Memory tidy undone.`);
   };
-  const cardClass = "flex flex-col gap-3 rounded-lg border border-border/80 bg-background/50 p-3";
-
+  const undoButton =
+    undoRevisionId === null
+      ? null
+      : btn(gt`Undo last tidy`, () => setConfirmingUndo(true), {
+          v: "ghost-muted",
+          t: "bot-proactive-undo-tidy",
+          d: busy !== null,
+        });
   return (
-    <section
-      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
-      data-testid="bot-proactive-panel"
-    >
+    <section className="flex flex-col gap-2" data-testid="bot-proactive-panel">
       {error !== null ? (
         <Alert variant="error" size="compact" data-testid="bot-proactive-error">
           <CircleAlertIcon />
@@ -269,13 +284,13 @@ function ProactivePanel({
         </Alert>
       ) : null}
       {notice !== null ? (
-        <p className="text-muted-foreground text-xs" data-testid="bot-proactive-notice">
+        <p className="px-2.5 text-muted-foreground text-xs" data-testid="bot-proactive-notice">
           {notice}
         </p>
       ) : null}
-      <div className={cardClass}>
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="font-medium text-xs">{gt`Look Around`}</h3>
+      <BotPanelSection
+        title={gt`Look Around`}
+        actions={
           <Switch
             checked={lookEnabled}
             disabled={busy !== null}
@@ -285,42 +300,53 @@ function ProactivePanel({
               setDirty(true);
             }}
           />
-        </div>
-        <ScheduleEditor
-          key={`look:${botId}`}
-          value={lookSchedule}
-          timeZone={proactiveZone}
-          defaultTimeZone={proactiveZone}
-          kinds={RECURRING_KINDS}
-          testIdPrefix="bot-proactive-look-schedule"
-          disabled={busy !== null}
-          onChange={(next) => {
-            setLookSchedule(next);
-            setDirty(true);
-          }}
-        />
-        <div className="flex flex-col gap-1">
-          <Label htmlFor="bot-proactive-look-focus">{gt`What should it watch for?`}</Label>
-          <Textarea
-            id="bot-proactive-look-focus"
-            rows={2}
-            value={lookFocus}
-            disabled={busy !== null}
-            data-testid="bot-proactive-look-focus"
-            onChange={(event) => {
-              setLookFocus(event.currentTarget.value);
-              setDirty(true);
-            }}
-          />
-        </div>
-        {btn(gt`Look now`, () => void runNow("look_around"), {
-          t: "bot-proactive-look-now",
-          d: busy !== null || (dirty && !valid),
-        })}
-      </div>
-      <div className={cardClass}>
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="font-medium text-xs">{gt`Memory Upkeep`}</h3>
+        }
+        className="flex flex-col gap-2 px-2.5 pb-2"
+      >
+        <p className="text-muted-foreground text-2xs">
+          {gt`Periodically check recent activity and report anything that needs attention.`}
+        </p>
+        {lookEnabled ? (
+          <>
+            <ScheduleEditor
+              key={`look:${botId}`}
+              value={lookSchedule}
+              timeZone={proactiveZone}
+              defaultTimeZone={proactiveZone}
+              kinds={RECURRING_KINDS}
+              testIdPrefix="bot-proactive-look-schedule"
+              disabled={busy !== null}
+              onChange={(next) => {
+                setLookSchedule(next);
+                setDirty(true);
+              }}
+            />
+            <div className="flex flex-col gap-1">
+              <Label htmlFor="bot-proactive-look-focus">{gt`What should it watch for?`}</Label>
+              <Textarea
+                id="bot-proactive-look-focus"
+                rows={2}
+                value={lookFocus}
+                disabled={busy !== null}
+                data-testid="bot-proactive-look-focus"
+                onChange={(event) => {
+                  setLookFocus(event.currentTarget.value);
+                  setDirty(true);
+                }}
+              />
+            </div>
+            <div>
+              {btn(gt`Look now`, () => void runNow("look_around"), {
+                t: "bot-proactive-look-now",
+                d: busy !== null || (dirty && !valid),
+              })}
+            </div>
+          </>
+        ) : null}
+      </BotPanelSection>
+      <BotPanelSection
+        title={gt`Memory Upkeep`}
+        actions={
           <Switch
             checked={tidyEnabled}
             disabled={busy !== null}
@@ -330,41 +356,41 @@ function ProactivePanel({
               setDirty(true);
             }}
           />
-        </div>
-        <div
-          data-testid="bot-proactive-tidy-schedule-wrap"
-          className={cn(!tidyEnabled && "opacity-50 pointer-events-none")}
-        >
-          <ScheduleEditor
-            key={`tidy:${botId}`}
-            value={tidySchedule}
-            timeZone={proactiveZone}
-            defaultTimeZone={proactiveZone}
-            kinds={RECURRING_KINDS}
-            testIdPrefix="bot-proactive-tidy-schedule"
-            disabled={busy !== null || !tidyEnabled}
-            onChange={(next) => {
-              setTidySchedule(next);
-              setDirty(true);
-            }}
-          />
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {btn(gt`Tidy now`, () => void runNow("tidy_up"), {
-            t: "bot-proactive-tidy-now",
-            d: busy !== null || (dirty && !valid),
-          })}
-          {undoRevisionId === null
-            ? null
-            : btn(gt`Undo last tidy`, () => setConfirmingUndo(true), {
-                v: "ghost-muted",
-                t: "bot-proactive-undo-tidy",
-                d: busy !== null,
+        }
+        className="flex flex-col gap-2 px-2.5 pb-2"
+      >
+        <p className="text-muted-foreground text-2xs">{gt`Keeps the bot's memory tidy`}</p>
+        {tidyEnabled ? (
+          <>
+            <div data-testid="bot-proactive-tidy-schedule-wrap">
+              <ScheduleEditor
+                key={`tidy:${botId}`}
+                value={tidySchedule}
+                timeZone={proactiveZone}
+                defaultTimeZone={proactiveZone}
+                kinds={RECURRING_KINDS}
+                testIdPrefix="bot-proactive-tidy-schedule"
+                disabled={busy !== null}
+                onChange={(next) => {
+                  setTidySchedule(next);
+                  setDirty(true);
+                }}
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {btn(gt`Tidy now`, () => void runNow("tidy_up"), {
+                t: "bot-proactive-tidy-now",
+                d: busy !== null || (dirty && !valid),
               })}
-        </div>
+              {undoButton}
+            </div>
+          </>
+        ) : undoRevisionId === null ? null : (
+          <div className="flex flex-wrap items-center gap-2">{undoButton}</div>
+        )}
         {undoRevisionId !== null && confirmingUndo ? (
           <div
-            className="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning/10 p-2.5 text-xs"
+            className="flex flex-col gap-2 border-warning/40 border-l-2 bg-warning/10 p-2.5 text-xs"
             data-testid="bot-proactive-undo-confirm"
           >
             <p className="text-warning-foreground">{gt`Restore MEMORY.md and demoted topic files from before the last tidy?`}</p>
@@ -381,10 +407,10 @@ function ProactivePanel({
             </div>
           </div>
         ) : null}
-      </div>
-      <div className="self-start">
+      </BotPanelSection>
+      <div className="self-start px-2.5">
         {btn(gt`Save proactive settings`, () => void save(), {
-          v: "default",
+          v: "secondary",
           t: "bot-proactive-save",
           d: busy !== null || !dirty || !valid,
         })}
@@ -442,6 +468,13 @@ function runStatusLabel(gt: ReturnType<typeof useGT>, status: string): string {
   return status.startsWith("skipped") ? gt`Skipped` : gt`Needs attention`;
 }
 
+function runStatusTone(status: string): BotStatusTone {
+  if (status === "completed") return "success";
+  if (status === "pending" || status === "dispatching" || status === "dispatched") return "warning";
+  if (status === "cancelled" || status.startsWith("skipped")) return "muted";
+  return "destructive";
+}
+
 function PrWatchSection({
   controller,
   botId,
@@ -455,6 +488,7 @@ function PrWatchSection({
   const [repo, setRepo] = useState("");
   const [branch, setBranch] = useState("");
   const [event, setEvent] = useState("pr.changed");
+  const [addOpen, setAddOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const draftEnvironmentId = environmentId === undefined ? controller.environmentId : environmentId;
@@ -469,8 +503,22 @@ function PrWatchSection({
     setRepo("");
     setBranch("");
     setEvent("pr.changed");
+    setAddOpen(false);
     setError(null);
   });
+  const closeAddForm = () => {
+    setAddOpen(false);
+    setRepo("");
+    setBranch("");
+    setError(null);
+  };
+  const toggleAddForm = () => {
+    if (addOpen) {
+      closeAddForm();
+      return;
+    }
+    setAddOpen(true);
+  };
   const watches = controller.automations.filter(
     (automation) =>
       automation.eventSource === "github" ||
@@ -501,6 +549,7 @@ function PrWatchSection({
     }
     setRepo("");
     setBranch("");
+    setAddOpen(false);
     void useBotsStore.getState().loadAutomations(botId);
   };
   const removeWatch = async (automationId: string) => {
@@ -514,18 +563,25 @@ function PrWatchSection({
     if (!result.ok) setError(result.error.message);
   };
   return (
-    <section
-      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+    <BotPanelSection
       data-testid="bot-pr-watches"
+      title={gt`GitHub PR watch`}
+      actions={
+        <Button
+          type="button"
+          size="xs"
+          variant="secondary"
+          data-testid="bot-pr-watch-add-toggle"
+          disabled={busy !== null}
+          onClick={toggleAddForm}
+        >
+          <PlusIcon aria-hidden />
+          {gt`Add repo`}
+        </Button>
+      }
+      className="flex flex-col gap-2"
     >
-      <div className="flex items-center gap-2">
-        <WorkflowIcon aria-hidden className="size-4 text-muted-foreground" />
-        <h2 className="font-medium text-sm">{gt`GitHub PR watch`}</h2>
-        <Badge size="sm" variant="secondary">
-          {gt`Event trigger`}
-        </Badge>
-      </div>
-      <p className="text-muted-foreground text-2xs">
+      <p className="px-2.5 text-muted-foreground text-2xs">
         {gt`Wake this Bot when a pull request changes, is approved, or CI fails.`}
       </p>
       {error === null ? null : (
@@ -534,14 +590,17 @@ function PrWatchSection({
         </Alert>
       )}
       {watches.length === 0 ? (
-        <p className="text-muted-foreground text-xs">{gt`No watched repositories yet.`}</p>
+        <p className="px-2.5 text-muted-foreground text-xs" data-testid="bot-pr-watches-empty">
+          {gt`No watched repos`}
+        </p>
       ) : (
-        <ul className="flex flex-col gap-2">
+        <BotPanelList>
           {watches.map((watch) => (
             <li
               key={watch.automationId}
               data-testid={`bot-pr-watch-${watch.automationId}`}
-              className="flex flex-wrap items-center gap-2 rounded-lg border border-border/80 bg-background/50 px-2.5 py-2 text-xs"
+              data-slot="settings-row"
+              className="flex flex-wrap items-center gap-2 px-2.5 py-2 text-xs"
             >
               <span className="min-w-0 flex-1 truncate font-medium">{watch.name}</span>
               <Button
@@ -556,55 +615,70 @@ function PrWatchSection({
               </Button>
             </li>
           ))}
-        </ul>
+        </BotPanelList>
       )}
-      <div className="grid gap-2 sm:grid-cols-2">
-        <Input
-          size="compact"
-          value={repo}
-          disabled={busy !== null}
-          placeholder={gt`owner/repository`}
-          data-testid="bot-pr-watch-repo"
-          onChange={(event) => setRepo(event.currentTarget.value)}
-        />
-        <Input
-          size="compact"
-          value={branch}
-          disabled={busy !== null}
-          placeholder={gt`Branch or baseline (optional)`}
-          data-testid="bot-pr-watch-branch"
-          onChange={(event) => setBranch(event.currentTarget.value)}
-        />
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <Select
-          items={eventItems}
-          value={event}
-          onValueChange={(value) => typeof value === "string" && setEvent(value)}
-        >
-          <SelectTrigger size="xs" data-testid="bot-pr-watch-event">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectPopup>
-            {eventItems.map((item) => (
-              <SelectItem key={item.value} value={item.value}>
-                {item.label}
-              </SelectItem>
-            ))}
-          </SelectPopup>
-        </Select>
-        <Button
-          type="button"
-          size="micro"
-          disabled={busy !== null || repo.trim().length === 0}
-          data-testid="bot-pr-watch-add"
-          onClick={() => void addWatch()}
-        >
-          <WorkflowIcon />
-          {gt`Add PR watch`}
-        </Button>
-      </div>
-    </section>
+      {addOpen ? (
+        <div className="flex flex-col gap-2 px-2.5 pt-1" data-testid="bot-pr-watch-add-form">
+          <div className="grid gap-2 sm:grid-cols-2">
+            <Input
+              size="compact"
+              value={repo}
+              disabled={busy !== null}
+              placeholder={gt`owner/repository`}
+              data-testid="bot-pr-watch-repo"
+              onChange={(event) => setRepo(event.currentTarget.value)}
+            />
+            <Input
+              size="compact"
+              value={branch}
+              disabled={busy !== null}
+              placeholder={gt`Branch or baseline (optional)`}
+              data-testid="bot-pr-watch-branch"
+              onChange={(event) => setBranch(event.currentTarget.value)}
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Select
+              items={eventItems}
+              value={event}
+              onValueChange={(value) => typeof value === "string" && setEvent(value)}
+            >
+              <SelectTrigger size="xs" data-testid="bot-pr-watch-event">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectPopup>
+                {eventItems.map((item) => (
+                  <SelectItem key={item.value} value={item.value}>
+                    {item.label}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+            <Button
+              type="button"
+              size="micro"
+              variant="secondary"
+              disabled={busy !== null || repo.trim().length === 0}
+              data-testid="bot-pr-watch-add"
+              onClick={() => void addWatch()}
+            >
+              <WorkflowIcon />
+              {gt`Add PR watch`}
+            </Button>
+            <Button
+              type="button"
+              size="micro"
+              variant="ghost-muted"
+              disabled={busy !== null}
+              data-testid="bot-pr-watch-add-cancel"
+              onClick={closeAddForm}
+            >
+              {gt`Cancel`}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+    </BotPanelSection>
   );
 }
 
@@ -758,19 +832,15 @@ export function BotAutomationsPanel({
     { value: "none", label: gt`No delivery` },
   ];
   const runs = controller.automationRuns.toReversed();
-  const cardClass = "flex flex-col gap-3 rounded-xl border border-border bg-card p-4";
 
   return (
-    <div className="flex flex-col gap-4">
-      <section className={cardClass} data-testid="bot-automations-panel">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <h2 className="font-medium text-sm">{gt`Automations`}</h2>
-            <Badge size="sm" variant="secondary">
-              {controller.automations.length}
-            </Badge>
-          </div>
-          <div className="flex items-center gap-1">
+    <div className="flex flex-col gap-2">
+      <BotPanelSection
+        data-testid="bot-automations-panel"
+        title={gt`Automations`}
+        actions={
+          <>
+            <BotStatusDotText tone="muted">{controller.automations.length}</BotStatusDotText>
             <Button
               type="button"
               size="icon-xs"
@@ -784,46 +854,111 @@ export function BotAutomationsPanel({
             >
               <RefreshCwIcon />
             </Button>
-            <Button
-              type="button"
-              size="micro"
-              variant="default"
-              data-testid="bot-automation-new"
-              disabled={busy !== null}
-              onClick={() => void startNew()}
-            >
-              {gt`New automation`}
-            </Button>
-          </div>
-        </div>
+            {editorOpen ? null : (
+              <Button
+                type="button"
+                size="micro"
+                variant="default"
+                data-testid="bot-automation-new"
+                disabled={busy !== null}
+                onClick={() => void startNew()}
+              >
+                {gt`New automation`}
+              </Button>
+            )}
+          </>
+        }
+        className="flex flex-col gap-2"
+      >
         {error === null ? null : (
           <Alert variant="error" size="compact">
             <AlertDescription>{error}</AlertDescription>
           </Alert>
         )}
         {controller.automations.length === 0 ? (
-          <p className="text-muted-foreground text-sm">
-            {gt`No automations yet. Create one to let this Bot work on a schedule or event.`}
-          </p>
+          <Empty size="compact" className="min-h-0" data-testid="bot-automations-empty">
+            <EmptyHeader>
+              <EmptyTitle>{gt`No automations`}</EmptyTitle>
+            </EmptyHeader>
+          </Empty>
         ) : (
-          <ul className="flex flex-col gap-1.5">
+          <BotPanelList>
             {controller.automations.map((automation) => (
               <li
                 key={automation.automationId}
                 data-testid={`bot-automation-${automation.automationId}`}
-                className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-2.5"
+                data-slot="settings-row"
+                className="flex flex-col gap-1.5 px-2.5 py-2"
               >
-                <div className="flex items-start gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
                   <span className="min-w-0 flex-1 truncate font-medium text-sm">
                     {automation.name}
                   </span>
-                  <Badge size="sm" variant={automation.status === "active" ? "success" : "warning"}>
+                  <BotStatusDotText
+                    tone={
+                      automation.status === "active"
+                        ? "success"
+                        : automation.status === "paused"
+                          ? "warning"
+                          : "muted"
+                    }
+                    dot
+                    className="shrink-0"
+                  >
                     {automation.status === "active"
                       ? gt`Active`
                       : automation.status === "paused"
                         ? gt`Paused`
                         : gt`Archived`}
-                  </Badge>
+                  </BotStatusDotText>
+                  <Menu>
+                    <MenuTrigger
+                      render={
+                        <Button
+                          type="button"
+                          size="icon-sm"
+                          variant="ghost-muted"
+                          aria-label={gt`More actions`}
+                          data-testid={`bot-automation-more-${automation.automationId}`}
+                          className="-my-1 shrink-0"
+                        />
+                      }
+                    >
+                      <MoreVertical />
+                    </MenuTrigger>
+                    <MenuPopup align="end">
+                      <MenuItem
+                        data-testid={`bot-automation-run-${automation.automationId}`}
+                        disabled={busy !== null}
+                        onClick={() => runNow(automation.automationId)}
+                      >
+                        {gt`Run now`}
+                      </MenuItem>
+                      <MenuItem
+                        data-testid={`bot-automation-toggle-${automation.automationId}`}
+                        disabled={busy !== null}
+                        onClick={() => toggle(automation)}
+                      >
+                        {automation.enabled ? gt`Pause` : gt`Resume`}
+                      </MenuItem>
+                      <MenuItem
+                        data-testid={`bot-automation-edit-${automation.automationId}`}
+                        disabled={busy !== null}
+                        onClick={() => void startEditing(automation)}
+                      >
+                        {gt`Edit`}
+                      </MenuItem>
+                      <MenuSeparator />
+                      <MenuItem
+                        variant="destructive"
+                        data-testid={`bot-automation-delete-${automation.automationId}`}
+                        disabled={busy !== null}
+                        onClick={() => removeAutomation(automation)}
+                      >
+                        {gt`Delete`}
+                      </MenuItem>
+                    </MenuPopup>
+                  </Menu>
                 </div>
                 <span
                   data-testid={`bot-automation-schedule-label-${automation.automationId}`}
@@ -838,55 +973,13 @@ export function BotAutomationsPanel({
                     ? ` · ${localizedBotTimeZoneLabel(automation.timeZone, locale)}`
                     : ""}
                 </span>
-                <div className="flex flex-wrap gap-1">
-                  <Button
-                    type="button"
-                    size="micro"
-                    variant="outline"
-                    data-testid={`bot-automation-toggle-${automation.automationId}`}
-                    disabled={busy !== null}
-                    onClick={() => toggle(automation)}
-                  >
-                    {automation.enabled ? gt`Pause` : gt`Resume`}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="micro"
-                    variant="outline"
-                    data-testid={`bot-automation-run-${automation.automationId}`}
-                    disabled={busy !== null}
-                    onClick={() => runNow(automation.automationId)}
-                  >
-                    {gt`Run now`}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="micro"
-                    variant="ghost-muted"
-                    data-testid={`bot-automation-edit-${automation.automationId}`}
-                    disabled={busy !== null}
-                    onClick={() => void startEditing(automation)}
-                  >
-                    {gt`Edit`}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="micro"
-                    variant="ghost-destructive"
-                    data-testid={`bot-automation-delete-${automation.automationId}`}
-                    disabled={busy !== null}
-                    onClick={() => removeAutomation(automation)}
-                  >
-                    {gt`Delete`}
-                  </Button>
-                </div>
               </li>
             ))}
-          </ul>
+          </BotPanelList>
         )}
         {editorOpen ? (
           <div
-            className="flex flex-col gap-2 rounded-lg border border-dashed border-border p-3"
+            className="flex flex-col gap-2 border-border/50 border-t px-2.5 pt-2 pb-1"
             data-testid="bot-automation-editor"
           >
             <span className="font-medium text-xs">
@@ -942,19 +1035,21 @@ export function BotAutomationsPanel({
             </div>
           </div>
         ) : null}
-      </section>
-      <details className={cardClass} data-testid="bot-automation-runs">
+      </BotPanelSection>
+      <details className="flex flex-col gap-2" data-testid="bot-automation-runs">
         <summary className="flex cursor-pointer list-none items-center gap-2 [&::-webkit-details-marker]:hidden">
           <h2 className="font-medium text-sm">{gt`Run history`}</h2>
-          <Badge size="sm" variant="secondary">
-            {runs.length}
-          </Badge>
+          <BotStatusDotText tone="muted">{runs.length}</BotStatusDotText>
           <span className="ml-auto text-muted-foreground text-2xs">{gt`Show history`}</span>
         </summary>
         {runs.length === 0 ? (
-          <p className="text-muted-foreground text-xs">{gt`No runs recorded yet.`}</p>
+          <Empty size="compact" className="min-h-0">
+            <EmptyHeader>
+              <EmptyTitle>{gt`No runs`}</EmptyTitle>
+            </EmptyHeader>
+          </Empty>
         ) : (
-          <ul className="flex flex-col gap-1.5">
+          <BotPanelList>
             {runs.map((run) => {
               const cancellable =
                 run.status === "pending" ||
@@ -974,12 +1069,13 @@ export function BotAutomationsPanel({
                 <li
                   key={run.runId}
                   data-testid={`bot-automation-run-${run.runId}`}
-                  className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 px-2.5 py-1.5 text-xs"
+                  data-slot="settings-row"
+                  className="flex flex-wrap items-center gap-2 px-2.5 py-1.5 text-xs"
                 >
                   <span className="min-w-0 flex-1 truncate font-medium">{name}</span>
-                  <Badge size="sm" variant="outline">
+                  <BotStatusDotText tone={runStatusTone(run.status)} dot>
                     {runStatusLabel(gt, run.status)}
-                  </Badge>
+                  </BotStatusDotText>
                   {cancellable
                     ? btn(gt`Cancel`, () => cancelRun(run), {
                         t: `bot-automation-run-cancel-${run.runId}`,
@@ -989,7 +1085,7 @@ export function BotAutomationsPanel({
                 </li>
               );
             })}
-          </ul>
+          </BotPanelList>
         )}
       </details>
       <PrWatchSection controller={controller} botId={botId} environmentId={draftEnvironmentId} />
@@ -1036,16 +1132,13 @@ export function ItemsPanel({
       });
   };
   return (
-    <div className="flex flex-col gap-4" data-testid="bot-items-panel">
-      <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
-        <div className="flex items-center gap-2">
-          <InboxIcon aria-hidden className="size-4 text-muted-foreground" />
-          <h2 className="font-medium text-sm">{gt`Work items`}</h2>
-          <Badge size="sm" variant="secondary">
-            {items.length}
-          </Badge>
-        </div>
-        <div className="flex flex-col gap-2 rounded-lg border border-dashed border-border p-3">
+    <div className="flex flex-col gap-2" data-testid="bot-items-panel">
+      <BotPanelSection
+        title={gt`Work items`}
+        actions={<BotStatusDotText tone="muted">{items.length}</BotStatusDotText>}
+        className="flex flex-col gap-2"
+      >
+        <div className="flex flex-col gap-2 px-2.5 pt-1">
           {field(newTitle, setNewTitle, {
             d: busy !== null,
             p: gt`What should the Bot track?`,
@@ -1063,7 +1156,7 @@ export function ItemsPanel({
             placeholder={gt`Optional context or acceptance notes`}
             onChange={(event) => setNewDescription(event.currentTarget.value)}
           />
-          <div>
+          <div className="self-start">
             {btn(gt`Create item`, createItem, {
               v: "default",
               d: busy !== null || newTitle.trim().length === 0,
@@ -1071,11 +1164,13 @@ export function ItemsPanel({
           </div>
         </div>
         {items.length === 0 ? (
-          <p className="text-muted-foreground text-sm">
-            {gt`No work items yet. Create one above or ask the Bot to track work.`}
-          </p>
+          <Empty size="compact" className="min-h-0">
+            <EmptyHeader>
+              <EmptyTitle>{gt`No items`}</EmptyTitle>
+            </EmptyHeader>
+          </Empty>
         ) : (
-          <ul className="flex flex-col gap-2">
+          <BotPanelList>
             {items.map((item) => {
               const serverStatus =
                 controller.serverItemStatusById[item.id] ??
@@ -1084,14 +1179,15 @@ export function ItemsPanel({
                 <li
                   key={item.id}
                   data-testid={`bot-item-${item.id}`}
-                  className="flex flex-col gap-1 rounded-lg border border-border/80 bg-background/50 p-3"
+                  data-slot="settings-row"
+                  className="flex flex-col gap-1 px-2.5 py-2"
                 >
                   <div className="flex items-start gap-2">
                     <span className="font-mono text-muted-foreground text-xs">#{item.number}</span>
                     <span className="min-w-0 flex-1 font-medium text-sm">{item.title}</span>
-                    <Badge size="sm" variant="outline">
+                    <BotStatusDotText tone="muted">
                       {botItemStatusLabel(serverStatus)}
-                    </Badge>
+                    </BotStatusDotText>
                   </div>
                   {item.description ? (
                     <span className="whitespace-pre-wrap text-muted-foreground text-xs">
@@ -1101,9 +1197,9 @@ export function ItemsPanel({
                 </li>
               );
             })}
-          </ul>
+          </BotPanelList>
         )}
-      </section>
+      </BotPanelSection>
     </div>
   );
 }

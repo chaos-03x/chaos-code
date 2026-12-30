@@ -3,28 +3,29 @@ import type { BotSummary } from "@t3tools/contracts/bots";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { filterBotsByQuery } from "@t3tools/client-runtime/bots";
 import { T, useGT } from "gt-react";
-import { InboxIcon, SearchIcon } from "lucide-react";
+import { SearchIcon } from "lucide-react";
 import { useState } from "react";
 
-import { cn, randomUUID } from "~/lib/utils";
+import { randomUUID } from "~/lib/utils";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
 import {
   Dialog,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogPanel,
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog";
-import { Input } from "../ui/input";
+import { Empty, EmptyHeader, EmptyTitle } from "../ui/empty";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { Label } from "../ui/label";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Spinner } from "../ui/spinner";
 import { Textarea } from "../ui/textarea";
 import { BotMascot } from "./BotMascot";
+import { BotStatusDotText } from "./botPanelPrimitives";
 import type { BotMachineOption, HandoffFormInput } from "./useBotsController";
 
 export interface HandToBotDialogProps {
@@ -132,12 +133,6 @@ export function HandToBotDialog({
             <DialogTitle>
               <T>Hand to Bot</T>
             </DialogTitle>
-            <DialogDescription>
-              <T>
-                Hand this thread to a Bot. Add a goal to create an inbox item for the Bot to pick
-                up.
-              </T>
-            </DialogDescription>
           </DialogHeader>
           <DialogPanel>
             {shownError !== null ? (
@@ -146,17 +141,7 @@ export function HandToBotDialog({
               </Alert>
             ) : null}
 
-            <div className="flex items-start gap-2 rounded-lg border border-border/70 bg-muted/25 px-3 py-2 text-xs">
-              <InboxIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-              <span className="text-muted-foreground">
-                <T>
-                  The Bot takes over this thread and you can take it back later. Add a goal to
-                  create an inbox item.
-                </T>
-              </span>
-            </div>
-
-            <div className="flex flex-col gap-1 rounded-lg border border-border/70 bg-muted/25 px-3 py-2 text-xs">
+            <div className="flex flex-col gap-1 text-xs">
               <span className="font-medium text-foreground">{sourceLabel}</span>
               <span className="truncate text-muted-foreground">{sourceRefLabel}</span>
             </div>
@@ -175,7 +160,13 @@ export function HandToBotDialog({
                   }
                 }}
               >
-                <SelectTrigger id="handoff-machine" className="w-full" disabled={busy}>
+                <SelectTrigger
+                  id="handoff-machine"
+                  size="sm"
+                  variant="ghost"
+                  className="w-full"
+                  disabled={busy}
+                >
                   <EnvironmentMachineIcon
                     kind={selectedMachine?.machine ?? "server"}
                     className="size-3.5 shrink-0"
@@ -205,10 +196,11 @@ export function HandToBotDialog({
                 ) : null}
               </div>
               {bots.length > 4 ? (
-                <div className="flex h-7 items-center gap-1.5 rounded-md border border-input bg-background px-2 text-muted-foreground focus-within:ring-1 focus-within:ring-ring/70 focus-within:ring-inset">
-                  <SearchIcon aria-hidden className="size-3.5 shrink-0" />
-                  <Input
-                    nativeInput
+                <InputGroup>
+                  <InputGroupAddon>
+                    <SearchIcon aria-hidden />
+                  </InputGroupAddon>
+                  <InputGroupInput
                     type="search"
                     size="compact"
                     value={query}
@@ -216,37 +208,34 @@ export function HandToBotDialog({
                     placeholder={gt`Search bots`}
                     aria-label={gt`Filter bots`}
                   />
-                </div>
+                </InputGroup>
               ) : null}
               {visibleBots.length === 0 ? (
-                <p className="rounded-md border border-dashed border-border px-3 py-4 text-center text-muted-foreground text-xs">
-                  {bots.length === 0 ? (
-                    <T>No bots on this environment yet. Create one first.</T>
-                  ) : (
-                    <T>No bots match this filter.</T>
-                  )}
-                </p>
+                <Empty size="compact" className="min-h-0" data-testid="hand-to-bot-empty">
+                  <EmptyHeader>
+                    <EmptyTitle>
+                      {bots.length === 0 ? gt`No bots yet` : gt`No matching bots`}
+                    </EmptyTitle>
+                  </EmptyHeader>
+                </Empty>
               ) : (
                 <div
                   role="listbox"
                   aria-label={gt`Target Bot`}
-                  className="flex max-h-44 flex-col gap-1 overflow-y-auto rounded-lg border border-border p-1.5"
+                  className="flex max-h-44 flex-col divide-y divide-border/50 overflow-y-auto"
                 >
                   {visibleBots.map((bot) => {
                     const selected = selectedBotId === bot.id;
                     return (
-                      <button
+                      <Button
                         key={bot.id}
                         type="button"
                         role="option"
+                        size="sm-multiline"
+                        variant={selected ? "secondary" : "ghost"}
                         aria-selected={selected}
                         onClick={() => setSelectedBotId(bot.id)}
-                        className={cn(
-                          "flex min-w-0 items-center gap-2 rounded-md border px-2 py-1.5 text-left transition-colors",
-                          selected
-                            ? "border-foreground/25 bg-foreground/[0.06]"
-                            : "border-transparent hover:bg-accent/50",
-                        )}
+                        className="w-full min-w-0 justify-start text-left"
                       >
                         <BotMascot
                           botId={bot.id}
@@ -262,11 +251,11 @@ export function HandToBotDialog({
                           {bot.name}
                         </span>
                         {bot.needsYou > 0 ? (
-                          <span className="rounded-sm bg-warning/16 px-1 text-3xs text-warning-foreground">
+                          <BotStatusDotText tone="warning" className="shrink-0">
                             {bot.needsYou}
-                          </span>
+                          </BotStatusDotText>
                         ) : null}
-                      </button>
+                      </Button>
                     );
                   })}
                 </div>
@@ -291,7 +280,7 @@ export function HandToBotDialog({
           <DialogFooter>
             <Button
               type="button"
-              variant="outline"
+              variant="ghost"
               disabled={submitting}
               onClick={() => onOpenChange(false)}
             >

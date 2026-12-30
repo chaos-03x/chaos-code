@@ -13,13 +13,13 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
-import { cn } from "~/lib/utils";
 import type {
   BotMachineOption,
   BotRecord,
   BotsControllerState,
   BotWorkspaceSection,
 } from "../useBotsController";
+import { BotPanelList, BotPanelRow, BotPanelSection } from "../botPanelPrimitives";
 import { BotAutomationsPanel } from "./BotAutomationsPanel";
 import { BotBackupImportPanel } from "./BotBackupImportPanel";
 import { BotConnectorsPanel } from "./BotConnectorsPanel";
@@ -33,7 +33,7 @@ import { BotMemoryPanel } from "./BotMemoryPanel";
 
 export type BotSettingsGroupId = "bot" | "work" | "maintenance";
 
-const BOT_SETTINGS_GROUPS: ReadonlyArray<{
+export const BOT_SETTINGS_GROUPS: ReadonlyArray<{
   readonly id: BotSettingsGroupId;
   readonly sections: ReadonlyArray<BotWorkspaceSection>;
 }> = [
@@ -42,7 +42,10 @@ const BOT_SETTINGS_GROUPS: ReadonlyArray<{
   { id: "maintenance", sections: ["backup"] },
 ];
 
-function botSettingsGroupLabel(gt: ReturnType<typeof useGT>, group: BotSettingsGroupId): string {
+export function botSettingsGroupLabel(
+  gt: ReturnType<typeof useGT>,
+  group: BotSettingsGroupId,
+): string {
   switch (group) {
     case "bot":
       return gt`Bot`;
@@ -101,7 +104,7 @@ export function botSettingsSectionDescription(
   }
 }
 
-function botSettingsSectionIcon(section: BotWorkspaceSection): LucideIcon {
+export function botSettingsSectionIcon(section: BotWorkspaceSection): LucideIcon {
   switch (section) {
     case "general":
       return UserRoundIcon;
@@ -132,35 +135,26 @@ export function BotSettingsDirectory({
   const gt = useGT();
   return (
     <div
-      className="mx-auto flex w-full max-w-2xl flex-col gap-4"
+      className="mx-auto flex w-full max-w-2xl flex-col gap-2"
       data-testid={`${testIdPrefix}-directory`}
     >
       {BOT_SETTINGS_GROUPS.map((group) => (
-        <section
+        <BotPanelSection
           key={group.id}
           data-testid={`${testIdPrefix}-group-${group.id}`}
-          className="flex min-w-0 flex-col gap-1.5"
+          title={botSettingsGroupLabel(gt, group.id)}
         >
-          <h2 className="px-1 font-medium text-2xs text-muted-foreground uppercase tracking-wide">
-            {botSettingsGroupLabel(gt, group.id)}
-          </h2>
-          <div className="overflow-hidden rounded-xl border border-border bg-card">
-            {group.sections.map((section, index) => {
+          <BotPanelList>
+            {group.sections.map((section) => {
               const Icon = botSettingsSectionIcon(section);
               return (
-                <button
+                <BotPanelRow
                   key={section}
-                  type="button"
+                  multiline
                   data-testid={`${testIdPrefix}-row-${section}`}
                   onClick={() => onSelect(section)}
-                  className={cn(
-                    "flex min-h-14 w-full min-w-0 cursor-pointer items-center gap-3 px-3 py-2.5 text-left outline-none transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:min-h-12",
-                    index > 0 && "border-border/60 border-t",
-                  )}
                 >
-                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted/60 text-muted-foreground">
-                    <Icon aria-hidden className="size-4" />
-                  </span>
+                  <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
                   <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <span className="font-medium text-foreground text-sm leading-tight">
                       {botSettingsSectionLabel(gt, section)}
@@ -173,11 +167,11 @@ export function BotSettingsDirectory({
                     aria-hidden
                     className="size-4 shrink-0 text-muted-foreground/60"
                   />
-                </button>
+                </BotPanelRow>
               );
             })}
-          </div>
-        </section>
+          </BotPanelList>
+        </BotPanelSection>
       ))}
     </div>
   );

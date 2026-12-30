@@ -91,7 +91,11 @@ it("starts with server default and inherited worker placeholders without saving"
   await expect
     .element(screen.getByRole("button", { name: "Worker default model: Inherit current Bot run" }))
     .toBeEnabled();
-  await expect.element(screen.getByRole("button", { name: "Save model defaults" })).toBeDisabled();
+  expect(
+    [...screen.container.querySelectorAll<HTMLButtonElement>("button")].some(
+      (button) => button.textContent?.trim() === "Save model defaults",
+    ),
+  ).toBe(false);
   expect(onSave).not.toHaveBeenCalled();
 });
 
@@ -118,10 +122,7 @@ it("clears one field independently and submits only that nullable field", async 
   await expect
     .element(screen.getByRole("button", { name: "Worker default model: Codex · Plain model" }))
     .toBeVisible();
-  await expect.element(screen.getByRole("button", { name: "Save model defaults" })).toBeEnabled();
-
-  await userEvent.click(screen.getByRole("button", { name: "Save model defaults" }));
-  expect(onSave).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
   expect(onSave).toHaveBeenCalledWith({ botDefaultModelSelection: null });
   expect(onSave.mock.calls[0]?.[0]).not.toHaveProperty("workerDefaultModelSelection");
 
@@ -134,11 +135,10 @@ it("clears one field independently and submits only that nullable field", async 
       })}
     />,
   );
-  await expect.element(screen.getByRole("button", { name: "Save model defaults" })).toBeDisabled();
   expect(onSave).toHaveBeenCalledTimes(1);
 });
 
-it("clears both fields independently and submits both nullable keys", async () => {
+it("clears both fields independently with one auto-save each", async () => {
   const onSave = vi.fn();
   await using screen = await render(
     <BotModelDefaultsEditor
@@ -155,13 +155,10 @@ it("clears both fields independently and submits both nullable keys", async () =
     .element(screen.getByRole("button", { name: "Worker default model: Codex · Plain model" }))
     .toBeVisible();
   await userEvent.click(screen.getByRole("button", { name: "Clear worker default model" }));
-  await userEvent.click(screen.getByRole("button", { name: "Save model defaults" }));
 
-  expect(onSave).toHaveBeenCalledTimes(1);
-  expect(onSave).toHaveBeenCalledWith({
-    botDefaultModelSelection: null,
-    workerDefaultModelSelection: null,
-  });
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
+  expect(onSave.mock.calls[0]?.[0]).toEqual({ botDefaultModelSelection: null });
+  expect(onSave.mock.calls[1]?.[0]).toEqual({ workerDefaultModelSelection: null });
 });
 
 it("picks a worker model from environment context and submits only the worker field", async () => {
@@ -182,9 +179,8 @@ it("picks a worker model from environment context and submits only the worker fi
   await expect
     .element(screen.getByRole("button", { name: "Worker default model: Codex · Plain model" }))
     .toBeVisible();
-  await userEvent.click(screen.getByRole("button", { name: "Save model defaults" }));
 
-  expect(onSave).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
   expect(onSave).toHaveBeenCalledWith({
     workerDefaultModelSelection: plainSelection,
   });
@@ -205,9 +201,8 @@ it("changes effort from the selected model capabilities without dropping the mod
   await userEvent.click(screen.getByRole("button", { name: "Low" }));
   await userEvent.click(page.getByRole("menuitemradio", { name: /^High/ }));
   await expect.element(screen.getByRole("button", { name: "High" })).toBeVisible();
-  await userEvent.click(screen.getByRole("button", { name: "Save model defaults" }));
 
-  expect(onSave).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
   expect(onSave).toHaveBeenCalledWith({
     botDefaultModelSelection: {
       instanceId: codexInstanceId,
@@ -246,7 +241,6 @@ it("preserves and indicates an unknown saved option until the user changes it", 
     .toHaveTextContent(
       "Saved option is unavailable or offline on this environment. It is kept until you change or clear it.",
     );
-  await expect.element(screen.getByRole("button", { name: "Save model defaults" })).toBeDisabled();
   expect(onSave).not.toHaveBeenCalled();
 
   await userEvent.click(
@@ -258,16 +252,15 @@ it("preserves and indicates an unknown saved option until the user changes it", 
   await expect
     .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
     .toBeVisible();
-  await userEvent.click(screen.getByRole("button", { name: "Save model defaults" }));
 
-  expect(onSave).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
   expect(onSave).toHaveBeenCalledWith({
     botDefaultModelSelection: gptSelection,
   });
   expect(onSave.mock.calls[0]?.[0]).not.toHaveProperty("workerDefaultModelSelection");
 });
 
-it("does not save on initial render or while saving, and shows read-only and saving states", async () => {
+it("does not save on initial render and shows read-only while saving", async () => {
   const onSave = vi.fn();
   await using screen = await render(
     <BotModelDefaultsEditor
@@ -280,8 +273,11 @@ it("does not save on initial render or while saving, and shows read-only and sav
   );
 
   expect(onSave).not.toHaveBeenCalled();
-  await expect.element(screen.getByTestId("bot-model-defaults-save")).toHaveTextContent("Saving…");
-  await expect.element(screen.getByTestId("bot-model-defaults-save")).toBeDisabled();
+  expect(
+    [...screen.container.querySelectorAll<HTMLButtonElement>("button")].some(
+      (button) => button.textContent?.trim() === "Save model defaults",
+    ),
+  ).toBe(false);
   await expect
     .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
     .toBeDisabled();
@@ -307,11 +303,10 @@ it("does not save on initial render or while saving, and shows read-only and sav
   await expect
     .element(screen.getByRole("button", { name: "Clear bot default model" }))
     .toBeDisabled();
-  await expect.element(screen.getByRole("button", { name: "Save model defaults" })).toBeDisabled();
   expect(onSave).not.toHaveBeenCalled();
 });
 
-it("adopts changed saved props without saving and disables save while a dirty draft is saving", async () => {
+it("adopts changed saved props without saving and disables controls while saving", async () => {
   const onSave = vi.fn();
   await using screen = await render(
     <BotModelDefaultsEditor
@@ -324,7 +319,7 @@ it("adopts changed saved props without saving and disables save while a dirty dr
   );
 
   await userEvent.click(screen.getByRole("button", { name: "Clear bot default model" }));
-  await expect.element(screen.getByRole("button", { name: "Save model defaults" })).toBeEnabled();
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
   await screen.rerender(
     <BotModelDefaultsEditor
       {...props({
@@ -335,8 +330,9 @@ it("adopts changed saved props without saving and disables save while a dirty dr
       })}
     />,
   );
-  await expect.element(screen.getByTestId("bot-model-defaults-save")).toBeDisabled();
-  await expect.element(screen.getByTestId("bot-model-defaults-save")).toHaveTextContent("Saving…");
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Server default" }))
+    .toBeDisabled();
 
   await screen.rerender(
     <BotModelDefaultsEditor
@@ -353,8 +349,7 @@ it("adopts changed saved props without saving and disables save while a dirty dr
   await expect
     .element(screen.getByRole("button", { name: "Worker default model: Codex · Plain model" }))
     .toBeVisible();
-  await expect.element(screen.getByRole("button", { name: "Save model defaults" })).toBeDisabled();
-  expect(onSave).not.toHaveBeenCalled();
+  expect(onSave).toHaveBeenCalledTimes(1);
 });
 
 it("reports draft dirtiness changes until saved props adopt the draft", async () => {
@@ -379,6 +374,498 @@ it("reports draft dirtiness changes until saved props adopt the draft", async ()
         onDirtyChange,
       })}
     />,
+  );
+  await vi.waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(false));
+});
+
+it("serializes rapid A -> B -> A edits while B is in flight and settles on A", async () => {
+  const pendingSaves: Array<ReturnType<typeof Promise.withResolvers<boolean>>> = [];
+  const onSave = vi.fn(() => {
+    const deferred = Promise.withResolvers<boolean>();
+    pendingSaves.push(deferred);
+    return deferred.promise;
+  });
+  await using screen = await render(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: gptSelection,
+        onSave,
+      })}
+    />,
+  );
+  const botRow = screen.container.querySelector('[data-testid="bot-model-defaults-bot-row"]');
+
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }));
+  await page.getByRole("option", { name: /Plain model/ }).click();
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+  expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: plainSelection });
+
+  await userEvent.click(
+    screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }),
+  );
+  await page.getByRole("option", { name: /GPT-5\.4/ }).click();
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .toBeVisible();
+  expect(onSave).toHaveBeenCalledTimes(1);
+  expect(botRow?.querySelector('[role="status"]')?.textContent ?? "").not.toContain("Saved");
+
+  pendingSaves[0]?.resolve(true);
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
+  expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: gptSelection });
+  expect(botRow?.querySelector('[role="status"]')?.textContent ?? "").not.toContain("Saved");
+
+  pendingSaves[1]?.resolve(true);
+  await vi.waitFor(() =>
+    expect(botRow?.querySelector('[role="status"]')?.textContent).toContain("Saved"),
+  );
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .toBeVisible();
+});
+
+it("does not loop when saved props advance while an earlier edit is still in flight", async () => {
+  const pendingSaves: Array<ReturnType<typeof Promise.withResolvers<boolean>>> = [];
+  const onSave = vi.fn(() => {
+    const deferred = Promise.withResolvers<boolean>();
+    pendingSaves.push(deferred);
+    return deferred.promise;
+  });
+  await using screen = await render(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: gptSelection,
+        onSave,
+      })}
+    />,
+  );
+  const botRow = screen.container.querySelector('[data-testid="bot-model-defaults-bot-row"]');
+
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }));
+  await page.getByRole("option", { name: /Plain model/ }).click();
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+  expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: plainSelection });
+
+  await userEvent.click(
+    screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }),
+  );
+  await page.getByRole("option", { name: /GPT-5\.4/ }).click();
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .toBeVisible();
+  expect(onSave).toHaveBeenCalledTimes(1);
+
+  pendingSaves[0]?.resolve(true);
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: plainSelection,
+        onSave,
+      })}
+    />,
+  );
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
+  expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: gptSelection });
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .toBeVisible();
+  expect(botRow?.querySelector('[role="status"]')?.textContent ?? "").not.toContain("Saved");
+
+  pendingSaves[1]?.resolve(true);
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: gptSelection,
+        onSave,
+      })}
+    />,
+  );
+  await vi.waitFor(() =>
+    expect(botRow?.querySelector('[role="status"]')?.textContent).toContain("Saved"),
+  );
+});
+
+it("does not let an intermediate B prop overwrite A after A commits locally", async () => {
+  const pendingSaves: Array<ReturnType<typeof Promise.withResolvers<boolean>>> = [];
+  const onSave = vi.fn(() => {
+    const deferred = Promise.withResolvers<boolean>();
+    pendingSaves.push(deferred);
+    return deferred.promise;
+  });
+  const onDirtyChange = vi.fn();
+  await using screen = await render(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: gptSelection,
+        onSave,
+        onDirtyChange,
+      })}
+    />,
+  );
+
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }));
+  await page.getByRole("option", { name: /Plain model/ }).click();
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }))
+    .toBeVisible();
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: plainSelection,
+        onSave,
+        onDirtyChange,
+      })}
+    />,
+  );
+
+  await userEvent.click(
+    screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }),
+  );
+  await page.getByRole("option", { name: /GPT-5\.4/ }).click();
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .toBeVisible();
+  expect(onSave).toHaveBeenCalledTimes(1);
+
+  pendingSaves[0]?.resolve(true);
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
+  expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: gptSelection });
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: plainSelection,
+        onSave,
+        onDirtyChange,
+      })}
+    />,
+  );
+  pendingSaves[1]?.resolve(true);
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .toBeVisible();
+  await vi.waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(true));
+
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: plainSelection,
+        onSave,
+        onDirtyChange,
+      })}
+    />,
+  );
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .toBeVisible();
+  expect(onSave).toHaveBeenCalledTimes(2);
+  await vi.waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(true));
+
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: gptSelection,
+        onSave,
+        onDirtyChange,
+      })}
+    />,
+  );
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .toBeVisible();
+  await vi.waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(false));
+});
+
+it("keeps a failed A visible and retryable after B commits while A is queued", async () => {
+  const pendingSaves: Array<ReturnType<typeof Promise.withResolvers<boolean>>> = [];
+  const onSave = vi.fn(() => {
+    const deferred = Promise.withResolvers<boolean>();
+    pendingSaves.push(deferred);
+    return deferred.promise;
+  });
+  const onDirtyChange = vi.fn();
+  await using screen = await render(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: gptSelection,
+        onSave,
+        onDirtyChange,
+      })}
+    />,
+  );
+  const botRow = screen.container.querySelector('[data-testid="bot-model-defaults-bot-row"]');
+
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }));
+  await page.getByRole("option", { name: /Plain model/ }).click();
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+  await userEvent.click(
+    screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }),
+  );
+  await page.getByRole("option", { name: /GPT-5\.4/ }).click();
+
+  pendingSaves[0]?.resolve(true);
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: plainSelection,
+        onSave,
+        onDirtyChange,
+      })}
+    />,
+  );
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
+  expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: gptSelection });
+
+  pendingSaves[1]?.resolve(false);
+  await vi.waitFor(() =>
+    expect(botRow?.querySelector('[role="status"]')?.textContent).toContain("Not saved"),
+  );
+  expect(botRow?.querySelector('[role="status"]')?.textContent).not.toContain("Saved");
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .toBeVisible();
+  await vi.waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(true));
+
+  const retryButton = [...(botRow?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
+    (button) => button.textContent?.trim() === "Try again",
+  );
+  expect(retryButton).not.toBeUndefined();
+  await userEvent.click(retryButton!);
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(3));
+  expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: gptSelection });
+  pendingSaves[2]?.resolve(true);
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: gptSelection,
+        onSave,
+        onDirtyChange,
+      })}
+    />,
+  );
+  await vi.waitFor(() =>
+    expect(botRow?.querySelector('[role="status"]')?.textContent).toContain("Saved"),
+  );
+  await vi.waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(false));
+});
+
+it("saves back to the old value after the saved prop changes externally", async () => {
+  const onSave = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  await using screen = await render(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: gptSelection,
+        onSave,
+      })}
+    />,
+  );
+  const botRow = screen.container.querySelector('[data-testid="bot-model-defaults-bot-row"]');
+
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: plainSelection,
+        onSave,
+      })}
+    />,
+  );
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }))
+    .toBeVisible();
+
+  await userEvent.click(
+    screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }),
+  );
+  await page.getByRole("option", { name: /GPT-5\.4/ }).click();
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+  expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: gptSelection });
+  await vi.waitFor(() =>
+    expect(botRow?.querySelector('[role="status"]')?.textContent).toContain("Not saved"),
+  );
+
+  const retryButton = [...(botRow?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
+    (button) => button.textContent?.trim() === "Try again",
+  );
+  expect(retryButton).not.toBeUndefined();
+  await userEvent.click(retryButton!);
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
+  expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: gptSelection });
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: gptSelection,
+        onSave,
+      })}
+    />,
+  );
+  await vi.waitFor(() =>
+    expect(botRow?.querySelector('[role="status"]')?.textContent).toContain("Saved"),
+  );
+});
+
+it("sends a new save for B after A -> B -> A commits while the parent still publishes intermediate B props", async () => {
+  const pendingSaves: Array<ReturnType<typeof Promise.withResolvers<boolean>>> = [];
+  const onSave = vi.fn(() => {
+    const deferred = Promise.withResolvers<boolean>();
+    pendingSaves.push(deferred);
+    return deferred.promise;
+  });
+  await using screen = await render(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: gptSelection,
+        onSave,
+      })}
+    />,
+  );
+  const botRow = screen.container.querySelector('[data-testid="bot-model-defaults-bot-row"]');
+
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }));
+  await page.getByRole("option", { name: /Plain model/ }).click();
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+  expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: plainSelection });
+
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: plainSelection,
+        onSave,
+      })}
+    />,
+  );
+  await userEvent.click(
+    screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }),
+  );
+  await page.getByRole("option", { name: /GPT-5\.4/ }).click();
+  expect(onSave).toHaveBeenCalledTimes(1);
+
+  pendingSaves[0]?.resolve(true);
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
+  expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: gptSelection });
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: plainSelection,
+        onSave,
+      })}
+    />,
+  );
+  pendingSaves[1]?.resolve(true);
+  await vi.waitFor(() =>
+    expect(botRow?.querySelector('[role="status"]')?.textContent).toContain("Saved"),
+  );
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .toBeVisible();
+
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }));
+  await page.getByRole("option", { name: /Plain model/ }).click();
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(3));
+  expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: plainSelection });
+  pendingSaves[2]?.resolve(true);
+});
+
+it("keeps a failed A retryable and dirty when B fails and intermediate B props arrive", async () => {
+  const pendingSaves: Array<ReturnType<typeof Promise.withResolvers<boolean>>> = [];
+  const onSave = vi.fn(() => {
+    const deferred = Promise.withResolvers<boolean>();
+    pendingSaves.push(deferred);
+    return deferred.promise;
+  });
+  const onDirtyChange = vi.fn();
+  await using screen = await render(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: gptSelection,
+        onSave,
+        onDirtyChange,
+      })}
+    />,
+  );
+  const botRow = screen.container.querySelector('[data-testid="bot-model-defaults-bot-row"]');
+
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }));
+  await page.getByRole("option", { name: /Plain model/ }).click();
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+  expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: plainSelection });
+  await userEvent.click(
+    screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }),
+  );
+  await page.getByRole("option", { name: /GPT-5\.4/ }).click();
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .toBeVisible();
+  expect(onSave).toHaveBeenCalledTimes(1);
+
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: plainSelection,
+        onSave,
+        onDirtyChange,
+      })}
+    />,
+  );
+  pendingSaves[0]?.resolve(false);
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
+  expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: gptSelection });
+  pendingSaves[1]?.resolve(false);
+  await vi.waitFor(() =>
+    expect(botRow?.querySelector('[role="status"]')?.textContent).toContain("Not saved"),
+  );
+  await vi.waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(true));
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .toBeVisible();
+
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: plainSelection,
+        onSave,
+        onDirtyChange,
+      })}
+    />,
+  );
+  expect(botRow?.querySelector('[role="status"]')?.textContent).toContain("Not saved");
+  expect(botRow?.querySelector('[role="status"]')?.textContent).not.toContain("Saved");
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: gptSelection,
+        onSave,
+        onDirtyChange,
+      })}
+    />,
+  );
+  await vi.waitFor(() =>
+    expect(botRow?.querySelector('[role="status"]')?.textContent).toContain("Not saved"),
+  );
+  await vi.waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(true));
+  await expect
+    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .toBeVisible();
+
+  const retryButton = [...(botRow?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
+    (button) => button.textContent?.trim() === "Try again",
+  );
+  expect(retryButton).not.toBeUndefined();
+  await userEvent.click(retryButton!);
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(3));
+  expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: gptSelection });
+  pendingSaves[2]?.resolve(true);
+  await screen.rerender(
+    <BotModelDefaultsEditor
+      {...props({
+        botDefaultModelSelection: gptSelection,
+        onSave,
+        onDirtyChange,
+      })}
+    />,
+  );
+  await vi.waitFor(() =>
+    expect(botRow?.querySelector('[role="status"]')?.textContent).toContain("Saved"),
   );
   await vi.waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(false));
 });

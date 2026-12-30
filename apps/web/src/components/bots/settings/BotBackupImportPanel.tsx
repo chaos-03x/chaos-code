@@ -12,7 +12,12 @@ import { ChevronDownIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
-import { Badge } from "../../ui/badge";
+import {
+  BotPanelList,
+  BotPanelSection,
+  BotSegmentedChoice,
+  BotStatusDotText,
+} from "../botPanelPrimitives";
 import { Button } from "../../ui/button";
 import { Checkbox } from "../../ui/checkbox";
 import { Input } from "../../ui/input";
@@ -36,14 +41,20 @@ function confirmAction(message: string): Promise<boolean> {
 type BtnOpts = {
   readonly t?: string;
   readonly d?: boolean;
-  readonly v?: "outline" | "ghost-muted" | "ghost-destructive" | "default" | "destructive-outline";
+  readonly v?:
+    | "ghost"
+    | "ghost-muted"
+    | "ghost-destructive"
+    | "secondary"
+    | "default"
+    | "destructive";
 };
 function btn(label: string, onClick: () => void, opts?: BtnOpts): ReactNode {
   return (
     <Button
       key={opts?.t ?? label}
       size="micro"
-      variant={opts?.v ?? "outline"}
+      variant={opts?.v ?? "ghost-muted"}
       disabled={opts?.d === true}
       data-testid={opts?.t}
       onClick={onClick}
@@ -307,11 +318,19 @@ export function ScheduleEditor(props: {
   return (
     // prettier-ignore
     <div className="flex flex-col gap-2" data-testid={`${prefix}-editor`}>
-      <div className="flex flex-wrap gap-1">
-        {kinds.map((kind) => (
-          <Button key={kind} size="micro" variant={draft.kind === kind ? "default" : "outline"} data-testid={`${prefix}-preset-${kind}`} disabled={disabled} onClick={() => draft.kind !== kind && update(presetFor(kind, draft))}>{labels[kind]}</Button>
-        ))}
-      </div>
+      <BotSegmentedChoice
+        ariaLabel={gt`Schedule type`}
+        value={draft.kind}
+        disabled={disabled}
+        onValueChange={(kind) => {
+          if (draft.kind !== kind) update(presetFor(kind, draft));
+        }}
+        options={kinds.map((kind) => ({
+          value: kind,
+          label: labels[kind],
+          dataTestId: `${prefix}-preset-${kind}`,
+        }))}
+      />
       {hasTime ? (
         <div className="flex flex-wrap items-center gap-2">
           <Label>{gt`At`}</Label>
@@ -334,11 +353,10 @@ export function ScheduleEditor(props: {
             const selected = draft.days.includes(day);
             const last = selected && draft.days.length <= 1;
             return (
-              // oxlint-disable-next-line t3code/no-native-title-tooltip -- explains why the last selected day cannot be removed
-              <button key={day} type="button" disabled={disabled || last} title={last ? gt`At least one day is required` : undefined} data-testid={`${prefix}-day-${day}`} className={`h-7 cursor-pointer rounded-md border px-2 text-xs ${selected ? "bg-primary text-primary-foreground" : "border-border"}`} onClick={() => {
+              <Button key={day} type="button" size="micro" variant={selected ? "secondary" : "ghost-muted"} aria-pressed={selected} disabled={disabled || last} title={last ? gt`At least one day is required` : undefined} data-testid={`${prefix}-day-${day}`} onClick={() => {
                 if (last) return;
                 update({ ...draft, days: selected ? draft.days.filter((entry) => entry !== day) : [...draft.days, day].sort((a, b) => a - b) });
-              }}>{weekdays[day]}</button>
+              }}>{weekdays[day]}</Button>
             );
           })}
         </div>
@@ -370,7 +388,7 @@ export function ScheduleEditor(props: {
         </div>
       ) : null}
       {draft.kind === "custom" && onTimeZoneChange === undefined ? null : (
-        <details className="group rounded-lg border border-border/70 px-2.5 py-1.5 text-xs" data-testid={`${prefix}-advanced`}>
+        <details className="group text-xs" data-testid={`${prefix}-advanced`}>
           <summary className="flex cursor-pointer list-none items-center gap-1.5 text-muted-foreground [&::-webkit-details-marker]:hidden"><span className="min-w-0 flex-1">{gt`Advanced`}</span><ChevronDownIcon aria-hidden className="size-3.5 shrink-0 transition-transform group-open:rotate-180" /></summary>
           <div className="mt-2 flex flex-col gap-2">
             {draft.kind === "custom" ? null : (
@@ -627,17 +645,15 @@ export function BotBackupImportPanel({
     value: entry.id,
     label: entry.name,
   }));
-  const cardClass = "flex flex-col gap-3 rounded-xl border border-border bg-card p-4";
 
   return (
-    <div className="flex flex-col gap-4" data-testid="bot-backup-panel">
+    <div className="flex flex-col gap-2" data-testid="bot-backup-panel">
       {error !== null ? (
-        <p className="text-destructive text-xs" data-testid="bot-backup-error">
+        <p className="px-2.5 text-destructive text-xs" data-testid="bot-backup-error">
           {error}
         </p>
       ) : null}
-      <section className={cardClass}>
-        <h2 className="font-medium text-sm">{gt`Backup & verify`}</h2>
+      <BotPanelSection title={gt`Backup & verify`} className="flex flex-col gap-2 px-2.5 pb-2">
         <div className="grid gap-2 sm:grid-cols-2">
           {field(outputDir, setOutputDir, {
             d: busy !== null,
@@ -685,8 +701,20 @@ export function BotBackupImportPanel({
               : gt`A backup was verified at another path. Verify this exact path before restoring.`}
           </p>
         ) : null}
-        <div className="flex flex-col gap-2 rounded-lg border border-border/80 bg-background/50 p-3">
-          <h3 className="font-medium text-xs">{gt`Restore backup`}</h3>
+      </BotPanelSection>
+
+      <details
+        className="group border-border/65 border-t px-2 pt-2 pb-2.5"
+        data-testid="bot-backup-restore-disclosure"
+      >
+        <summary className="flex min-h-8 cursor-pointer list-none items-center gap-1.5 px-2.5 text-muted-foreground [&::-webkit-details-marker]:hidden">
+          <span className="min-w-0 flex-1 font-medium text-2xs">{gt`Restore from backup`}</span>
+          <ChevronDownIcon
+            aria-hidden
+            className="size-3.5 shrink-0 transition-transform group-open:rotate-180"
+          />
+        </summary>
+        <div className="flex flex-col gap-2 px-2.5 pt-1 pb-2">
           <p className="text-muted-foreground text-2xs" data-testid="bot-backup-restore-notice">
             {gt`Pauses background work, saves a rollback copy, and holds restored outbound actions for review.`}
           </p>
@@ -704,21 +732,23 @@ export function BotBackupImportPanel({
           </label>
           {!verificationMatchesPath ? (
             <p className="text-muted-foreground text-2xs" data-testid="bot-backup-verify-first">
-              {gt`Verify the exact backup path above before restoring.`}
+              {gt`Verify path first`}
             </p>
           ) : null}
-          {btn(gt`Restore backup`, () => setConfirmingRestore(true), {
-            v: "destructive-outline",
-            t: "bot-backup-restore-open",
-            d:
-              busy !== null ||
-              trimmedBackupDir.length === 0 ||
-              !restoreConfirmed ||
-              !verificationMatchesPath,
-          })}
+          <div className="self-start">
+            {btn(gt`Restore backup`, () => setConfirmingRestore(true), {
+              v: "ghost-destructive",
+              t: "bot-backup-restore-open",
+              d:
+                busy !== null ||
+                trimmedBackupDir.length === 0 ||
+                !restoreConfirmed ||
+                !verificationMatchesPath,
+            })}
+          </div>
           {confirmingRestore && verificationMatchesPath ? (
             <div
-              className="flex flex-col gap-2 rounded-lg border border-destructive/40 bg-destructive/5 p-3"
+              className="flex flex-col gap-2 border-destructive/40 border-l-2 pl-2.5"
               data-testid="bot-backup-restore-confirm"
             >
               <p className="font-medium text-xs">{gt`Confirm restore from this exact path?`}</p>
@@ -727,7 +757,7 @@ export function BotBackupImportPanel({
               </p>
               <div className="flex flex-wrap gap-1.5">
                 {btn(gt`Confirm restore`, restoreBackup, {
-                  v: "destructive-outline",
+                  v: "destructive",
                   t: "bot-backup-restore-confirm-button",
                   d: busy !== null,
                 })}
@@ -746,94 +776,105 @@ export function BotBackupImportPanel({
             >{gt`Backup restored.`}</p>
           ) : null}
         </div>
-      </section>
+      </details>
 
-      <section className={cardClass}>
-        <h2 className="font-medium text-sm">{gt`Selective import`}</h2>
-        <div className="flex flex-wrap gap-2">
-          {field(sourceDir, setSourceDir, {
-            d: busy !== null,
-            p: gt`Import source directory`,
-            c: "min-w-48 flex-1",
-          })}
-          {btn(gt`Preview import plan`, previewImport, {
-            d: busy !== null || sourceDir.trim().length === 0,
-          })}
-        </div>
-        {plan === null ? null : (
-          <div className="flex flex-col gap-2 text-xs" data-testid="bot-import-plan">
-            <span className="font-medium">
-              {gt`${{ count: plan.items.length }} items · ${{ excluded: plan.excluded.length }} excluded`}
-            </span>
-            <div className="flex flex-col gap-1">
-              {plan.items.map((item) => (
-                <label
-                  key={item.id}
-                  className="flex cursor-pointer items-start gap-2 rounded-md border border-border/60 px-2 py-1.5"
-                  data-testid={`bot-import-item-${item.id}`}
-                >
-                  <Checkbox
-                    checked={!deselected.includes(item.id)}
-                    disabled={busy !== null}
-                    onCheckedChange={() => toggleImportItem(item.id)}
-                  />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate font-medium">{item.sourcePath}</span>
-                    <span className="block truncate text-muted-foreground text-2xs">
-                      {gt`${{ kind: item.kind }} · ${{ bytes: item.bytes }} bytes · sha256:${{ sha: item.sha256 }}`}
+      <details
+        className="group border-border/65 border-t px-2 pt-2 pb-2.5"
+        data-testid="bot-backup-import-disclosure"
+      >
+        <summary className="flex min-h-8 cursor-pointer list-none items-center gap-1.5 px-2.5 text-muted-foreground [&::-webkit-details-marker]:hidden">
+          <span className="min-w-0 flex-1 font-medium text-2xs">{gt`Selective import`}</span>
+          <ChevronDownIcon
+            aria-hidden
+            className="size-3.5 shrink-0 transition-transform group-open:rotate-180"
+          />
+        </summary>
+        <div className="flex flex-col gap-2 px-2.5 pt-1 pb-2">
+          <div className="flex flex-wrap gap-2">
+            {field(sourceDir, setSourceDir, {
+              d: busy !== null,
+              p: gt`Import source directory`,
+              c: "min-w-48 flex-1",
+            })}
+            {btn(gt`Preview import plan`, previewImport, {
+              d: busy !== null || sourceDir.trim().length === 0,
+            })}
+          </div>
+          {plan === null ? null : (
+            <div className="flex flex-col gap-2 text-xs" data-testid="bot-import-plan">
+              <span className="font-medium">
+                {gt`${{ count: plan.items.length }} items · ${{ excluded: plan.excluded.length }} excluded`}
+              </span>
+              <BotPanelList>
+                {plan.items.map((item) => (
+                  <label
+                    key={item.id}
+                    data-slot="settings-row"
+                    className="flex cursor-pointer items-start gap-2 px-2 py-1.5"
+                    data-testid={`bot-import-item-${item.id}`}
+                  >
+                    <Checkbox
+                      checked={!deselected.includes(item.id)}
+                      disabled={busy !== null}
+                      onCheckedChange={() => toggleImportItem(item.id)}
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate font-medium">{item.sourcePath}</span>
+                      <span className="block truncate text-muted-foreground text-2xs">
+                        {gt`${{ kind: item.kind }} · ${{ bytes: item.bytes }} bytes · sha256:${{ sha: item.sha256 }}`}
+                      </span>
                     </span>
-                  </span>
-                </label>
+                  </label>
+                ))}
+              </BotPanelList>
+              {plan.excluded.slice(0, 6).map((item) => (
+                <span key={item.path} className="truncate text-muted-foreground">
+                  {gt`Excluded`}: {item.path} · {item.reason}
+                </span>
+              ))}
+              {plan.warnings.map((warning) => (
+                <span key={warning} className="text-warning-foreground">
+                  {warning}
+                </span>
               ))}
             </div>
-            {plan.excluded.slice(0, 6).map((item) => (
-              <span key={item.path} className="truncate text-muted-foreground">
-                {gt`Excluded`}: {item.path} · {item.reason}
-              </span>
-            ))}
-            {plan.warnings.map((warning) => (
-              <span key={warning} className="text-warning-foreground">
-                {warning}
-              </span>
-            ))}
-          </div>
-        )}
-        <div className="flex flex-wrap items-center gap-2">
-          {importBotItems.length === 0
-            ? null
-            : picker(
-                importBotItems,
-                importBotId ?? botId,
-                (next) => setImportBotId(next as BotId),
-                { t: "bot-import-target" },
-              )}
-          {btn(
-            gt`Apply import (${selectedIds.length}/${plan === null ? 0 : plan.items.length})`,
-            applyImport,
-            {
-              v: "default",
-              d:
-                busy !== null ||
-                plan === null ||
-                plan.sourceDir !== sourceDir.trim() ||
-                selectedIds.length === 0,
-            },
           )}
+          <div className="flex flex-wrap items-center gap-2">
+            {importBotItems.length === 0
+              ? null
+              : picker(
+                  importBotItems,
+                  importBotId ?? botId,
+                  (next) => setImportBotId(next as BotId),
+                  { t: "bot-import-target" },
+                )}
+            {btn(
+              gt`Apply import (${selectedIds.length}/${plan === null ? 0 : plan.items.length})`,
+              applyImport,
+              {
+                d:
+                  busy !== null ||
+                  plan === null ||
+                  plan.sourceDir !== sourceDir.trim() ||
+                  selectedIds.length === 0,
+              },
+            )}
+          </div>
+          {controller.importApplyResult !== null ? (
+            <p className="text-muted-foreground text-xs" data-testid="bot-import-applied">
+              {gt`Applied ${{ applied: controller.importApplyResult.applied.length }} · skipped ${{ skipped: controller.importApplyResult.skipped.length }}`}
+            </p>
+          ) : null}
         </div>
-        {controller.importApplyResult !== null ? (
-          <p className="text-muted-foreground text-xs" data-testid="bot-import-applied">
-            {gt`Applied ${{ applied: controller.importApplyResult.applied.length }} · skipped ${{ skipped: controller.importApplyResult.skipped.length }}`}
-          </p>
-        ) : null}
-      </section>
+      </details>
 
-      <section className={cardClass}>
-        <div className="flex items-center gap-2">
-          <h2 className="font-medium text-sm">{gt`Personal templates`}</h2>
-          <Badge size="sm" variant="secondary">
-            {controller.customTemplates.length}
-          </Badge>
-        </div>
+      <BotPanelSection
+        title={gt`Personal templates`}
+        actions={
+          <BotStatusDotText tone="muted">{controller.customTemplates.length}</BotStatusDotText>
+        }
+        className="flex flex-col gap-2 px-2.5 pb-2"
+      >
         <div className="grid gap-2 sm:grid-cols-2">
           {field(templateName, setTemplateName, {
             d: templateBusy !== null,
@@ -846,22 +887,22 @@ export function BotBackupImportPanel({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {btn(gt`Save current Bot as personal template`, () => void saveTemplate(), {
-            v: "default",
             t: "bot-template-save",
             d: templateBusy !== null || templateName.trim().length === 0,
           })}
         </div>
         {controller.customTemplates.length === 0 ? (
-          <p className="text-muted-foreground text-xs" data-testid="bot-template-empty">
-            {gt`No personal templates yet.`}
+          <p className="px-2.5 text-muted-foreground text-xs" data-testid="bot-template-empty">
+            {gt`No templates`}
           </p>
         ) : (
-          <ul className="flex flex-col gap-2">
+          <BotPanelList>
             {controller.customTemplates.map((template) => (
               <li
                 key={template.templateId}
                 data-testid={`bot-custom-template-${template.templateId}`}
-                className="flex flex-wrap items-center gap-2 rounded-lg border border-border/80 bg-background/50 p-3 text-xs"
+                data-slot="settings-row"
+                className="flex flex-wrap items-center gap-2 px-2 py-2 text-xs"
               >
                 <span className="min-w-0 flex-1 truncate font-medium">
                   {template.name} · {template.description ?? template.category ?? ""}
@@ -873,9 +914,9 @@ export function BotBackupImportPanel({
                 })}
               </li>
             ))}
-          </ul>
+          </BotPanelList>
         )}
-      </section>
+      </BotPanelSection>
     </div>
   );
 }

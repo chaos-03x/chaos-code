@@ -34,12 +34,13 @@ import {
   UsersIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState, type ComponentProps } from "react";
+import { useEffect, useState } from "react";
 
 import { readThreadTurnItems } from "~/state/entities";
 import { cn } from "~/lib/utils";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
+import { Empty, EmptyHeader, EmptyTitle } from "../ui/empty";
 import { Input } from "../ui/input";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -60,12 +61,8 @@ import { ChaosBrandMascot } from "./ChaosBrandMascot";
 import { workerDisplayStatus } from "./BotWorkerList";
 import { botChatDisplayTitle } from "./botChatLabel";
 import { confirmDiscardBotDraft, hasNonProfileBotDraft } from "./botDraftGuard";
+import { BotPanelList, BotPanelSection } from "./botPanelPrimitives";
 import { openBotGroup } from "./groups/botGroupNavigation";
-import {
-  BotSettingsContent,
-  BotSettingsDirectory,
-  botSettingsSectionLabel,
-} from "./settings/BotSettingsContent";
 import {
   botChatThreadRef,
   botThreadBindingBelongsToHome,
@@ -193,30 +190,6 @@ function groupIncludesBot(group: BotGroupView, botId: BotId): boolean {
   return true;
 }
 
-function CompactActionPill({
-  variant = "default",
-  className,
-  ...props
-}: ComponentProps<"button"> & {
-  readonly variant?: "default" | "outline";
-}) {
-  return (
-    <button
-      type="button"
-      {...props}
-      className={cn(
-        "h-8 px-3 shrink-0 whitespace-nowrap",
-        "min-w-16 [&_svg]:size-3.5",
-        "relative inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-md border font-medium text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-64",
-        variant === "outline"
-          ? "border-input bg-popover text-foreground shadow-xs/5 hover:bg-accent/50"
-          : "border-primary bg-primary text-primary-foreground shadow-xs hover:bg-primary/90",
-        className,
-      )}
-    />
-  );
-}
-
 export interface BotHomePanelProps {
   readonly threadRef: ScopedThreadRef;
   readonly controller?: BotsControllerState | undefined;
@@ -269,11 +242,6 @@ export function BotHomePanel({
   const binding = findBotThreadBinding(controller.threadBindings, threadRef);
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [groupsOpen, setGroupsOpen] = useState(false);
-  const [dockView, setDockView] = useState<"overview" | "settings">("overview");
-  const [settingsSection, setSettingsSection] = useState<BotWorkspaceSection | null>(null);
-  const [settingsParent, setSettingsParent] = useState<"overview" | "directory">("overview");
-  const overviewScrollRef = useRef<HTMLDivElement | null>(null);
-  const overviewScrollTopRef = useRef(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [showAllNeeds, setShowAllNeeds] = useState(false);
@@ -295,13 +263,6 @@ export function BotHomePanel({
     void useBotsStore.getState().loadGroups();
   }, []);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores the overview scroll position when the settings drill-in returns
-  useEffect(() => {
-    if (dockView !== "overview") return;
-    const node = overviewScrollRef.current;
-    if (node !== null) node.scrollTop = overviewScrollTopRef.current;
-  }, [dockView]);
-
   const boundBotId = binding?.botId ?? null;
   const boundThreadKey = `${String(threadRef.environmentId)}:${String(threadRef.threadId)}`;
   const noticeScope = `${boundBotId ?? ""}:${boundThreadKey}`;
@@ -322,9 +283,6 @@ export function BotHomePanel({
     setGroupsOpen(false);
     setMenuOpen(false);
     setResetConfirmOpen(false);
-    setDockView("overview");
-    setSettingsSection(null);
-    setSettingsParent("overview");
   }
   if (
     currentBoundKey !== null &&
@@ -552,7 +510,7 @@ export function BotHomePanel({
           <Button
             type="button"
             size="micro"
-            variant="outline"
+            variant="ghost-muted"
             data-testid="bot-home-close-tab"
             onClick={() => onCloseTab?.()}
           >
@@ -687,30 +645,24 @@ export function BotHomePanel({
     );
   };
 
-  const openSettings = (section?: BotWorkspaceSection) => {
+  const openSettings = (section: BotWorkspaceSection = "general") => {
     void (async () => {
       if (!(await discardDraftConfirmed())) return;
       if (onOpenSettings !== undefined) {
         onOpenSettings();
         return;
       }
-      setSettingsSection(section ?? null);
-      setSettingsParent("overview");
-      setDockView("settings");
-    })();
-  };
-
-  const backFromSettings = () => {
-    void (async () => {
-      if (!(await discardDraftConfirmed())) return;
-      if (settingsSection !== null && settingsParent === "directory") {
-        setSettingsSection(null);
-        setSettingsParent("overview");
-        return;
+      const store = useBotsStore.getState();
+      if (store.controller.selectedBotId !== botId) {
+        await store.selectBot(botId);
+      } else if (store.controller.selectedBot === null) {
+        await store.refreshSelectedBot();
       }
-      setDockView("overview");
-      setSettingsSection(null);
-      setSettingsParent("overview");
+      const latest = useBotsStore.getState();
+      if (latest.controller.selectedBot === null) {
+        await latest.refreshSelectedBot();
+      }
+      useBotsStore.getState().openSettingsDrawer(section);
     })();
   };
 
@@ -718,15 +670,6 @@ export function BotHomePanel({
     void (async () => {
       if (!(await discardDraftConfirmed())) return;
       onCloseTab?.();
-    })();
-  };
-
-  const selectSettingsSection = (section: BotWorkspaceSection) => {
-    if (section === settingsSection) return;
-    void (async () => {
-      if (!(await discardDraftConfirmed())) return;
-      setSettingsSection(section);
-      setSettingsParent("directory");
     })();
   };
 
@@ -968,107 +911,6 @@ export function BotHomePanel({
   };
   const touchButtonClass = "min-h-11 sm:min-h-0";
   const machineResetKey = `${String(homeMachineId)}|${coordinator?.status ?? ""}|${coordinator?.pendingSwitchId ?? ""}`;
-  const reloadSettings = async () => {
-    await useBotsStore.getState().reload();
-    const selected = useBotsStore.getState().controller.selectedBotId;
-    if (selected !== null) await useBotsStore.getState().refreshSelectedBot();
-  };
-  if (dockView === "settings") {
-    const selectedRecord = controller.selectedBot?.botId === botId ? controller.selectedBot : null;
-    return (
-      <section
-        data-testid="bot-home-panel"
-        data-dock-view="settings"
-        data-settings-level={settingsSection === null ? "directory" : "section"}
-        aria-label={gt`Bot settings`}
-        className="flex h-full min-h-0 w-full min-w-0 flex-col bg-background text-foreground"
-      >
-        <header className="flex min-h-14 shrink-0 items-center gap-2 border-border/60 border-b bg-background px-2.5 py-2">
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost-muted"
-            data-testid="bot-settings-back"
-            aria-label={
-              settingsSection === null || settingsParent !== "directory"
-                ? gt`Back to Bot overview`
-                : gt`Back to settings`
-            }
-            onClick={backFromSettings}
-          >
-            <ArrowLeftIcon />
-            {gt`Back`}
-          </Button>
-          <BotMascot
-            botId={botId}
-            mascot={bot.mascot ?? null}
-            name={bot.name}
-            status={bot.status}
-            size={26}
-            className="shrink-0"
-          />
-          <div className="flex min-w-0 flex-1 flex-col">
-            <span className="truncate font-semibold text-sm leading-tight">
-              {settingsSection === null
-                ? gt`Settings`
-                : botSettingsSectionLabel(gt, settingsSection)}
-            </span>
-            <span className="truncate text-muted-foreground text-2xs">{bot.name}</span>
-          </div>
-        </header>
-        {controller.notice !== null ? (
-          <div className="px-3 pt-2">
-            <Alert variant="info" size="compact" data-testid="bot-home-notice">
-              <CircleAlertIcon />
-              <AlertDescription>{controller.notice}</AlertDescription>
-              <AlertAction>
-                <Button
-                  type="button"
-                  size="icon-micro"
-                  variant="ghost-muted"
-                  aria-label={gt`Dismiss notice`}
-                  onClick={() => useBotsStore.getState().setNotice(null)}
-                >
-                  <XIcon />
-                </Button>
-              </AlertAction>
-            </Alert>
-          </div>
-        ) : null}
-        <div
-          className="min-h-0 flex-1 overflow-y-auto px-3 py-3"
-          data-testid={
-            settingsSection === null
-              ? "bot-settings-body-directory"
-              : `bot-settings-body-${settingsSection}`
-          }
-        >
-          {selectedRecord !== null ? (
-            settingsSection === null ? (
-              <BotSettingsDirectory
-                testIdPrefix="bot-dock-settings"
-                onSelect={selectSettingsSection}
-              />
-            ) : (
-              <BotSettingsContent
-                controller={controller}
-                bot={selectedRecord}
-                environmentId={controller.environmentId}
-                section={settingsSection}
-                machines={machineOptions}
-                onReload={reloadSettings}
-              />
-            )
-          ) : (
-            <div className="flex items-center gap-2 py-4 text-muted-foreground text-xs">
-              <Spinner size="xs" tone="muted" />
-              <span>{gt`Loading Bot…`}</span>
-            </div>
-          )}
-        </div>
-      </section>
-    );
-  }
   return (
     <section
       data-testid="bot-home-panel"
@@ -1140,7 +982,7 @@ export function BotHomePanel({
                   aria-label={gt`Bot settings`}
                   data-testid="bot-home-settings"
                   className="shrink-0"
-                  onClick={() => openSettings()}
+                  onClick={() => openSettings("general")}
                 >
                   <SettingsIcon />
                 </Button>
@@ -1216,8 +1058,10 @@ export function BotHomePanel({
                   </div>
                 ) : (
                   <div className="flex flex-col">
-                    <button
+                    <Button
                       type="button"
+                      variant="ghost-muted"
+                      size="xs-multiline"
                       role="menuitem"
                       data-testid="bot-home-archived-history"
                       aria-expanded={archivedOpen}
@@ -1226,7 +1070,7 @@ export function BotHomePanel({
                         setMenuOpen(false);
                         toggleArchivedHistory();
                       }}
-                      className="flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2 text-left text-foreground text-xs outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 sm:min-h-10"
+                      className="w-full justify-start text-left"
                     >
                       <ArchiveIcon
                         aria-hidden
@@ -1240,15 +1084,17 @@ export function BotHomePanel({
                           {gt`Keep the record and hide it from Chats`}
                         </span>
                       </span>
-                    </button>
+                    </Button>
                     <div role="separator" className="mx-1 my-1 h-px bg-border" />
-                    <button
+                    <Button
                       type="button"
+                      variant="ghost-destructive"
+                      size="xs-multiline"
                       role="menuitem"
                       data-testid="bot-home-reset-home"
                       disabled={busy !== null || homeChat === null}
                       onClick={() => setResetConfirmOpen(true)}
-                      className="flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2 text-left text-destructive text-xs outline-none hover:bg-destructive/8 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 sm:min-h-10"
+                      className="w-full justify-start text-left"
                     >
                       <RotateCcwIcon aria-hidden className="size-3.5 shrink-0" />
                       <span className="flex min-w-0 flex-1 flex-col gap-px">
@@ -1257,7 +1103,7 @@ export function BotHomePanel({
                           {gt`Clear the home chat and restore the greeting`}
                         </span>
                       </span>
-                    </button>
+                    </Button>
                   </div>
                 )}
               </PopoverPopup>
@@ -1278,7 +1124,7 @@ export function BotHomePanel({
             <Button
               type="button"
               size="micro"
-              variant="outline"
+              variant="secondary"
               data-testid="bot-home-recovering-review"
               onClick={() => openSettings("machine")}
             >
@@ -1287,13 +1133,7 @@ export function BotHomePanel({
           </div>
         ) : null}
 
-        <div
-          ref={overviewScrollRef}
-          onScroll={(event) => {
-            overviewScrollTopRef.current = event.currentTarget.scrollTop;
-          }}
-          className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-5"
-        >
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-5">
           {controller.notice !== null || actionError !== null || suggestionNotice !== null ? (
             <div className="flex flex-col gap-2 py-2">
               {controller.notice !== null ? (
@@ -1321,7 +1161,7 @@ export function BotHomePanel({
                     <Button
                       type="button"
                       size="micro"
-                      variant="outline"
+                      variant="ghost-muted"
                       data-testid="bot-home-action-retry"
                       disabled={busy !== null}
                       onClick={() => {
@@ -1345,7 +1185,7 @@ export function BotHomePanel({
                     <Button
                       type="button"
                       size="micro"
-                      variant="outline"
+                      variant="ghost-muted"
                       data-testid="bot-home-suggestion-open-chat"
                       onClick={() => openStartedSuggestionChat(suggestionNotice.startedThreadId)}
                     >
@@ -1390,7 +1230,7 @@ export function BotHomePanel({
                     {gt`Hi, I'm ${{ name: bot.name }}`}
                   </p>
                   <p className="mt-1 max-w-72 text-muted-foreground text-xs leading-relaxed">
-                    {gt`Nothing needs you right now. Send a message to get started.`}
+                    {gt`Nothing needs you`}
                   </p>
                 </div>
               ) : null}
@@ -1419,22 +1259,26 @@ export function BotHomePanel({
                               className="flex min-w-0 flex-col gap-1.5"
                             >
                               <div className="group relative flex min-w-0 items-center gap-2 rounded-xl px-2 py-2">
-                                <button
+                                <Button
                                   type="button"
+                                  variant="ghost-muted"
+                                  size="xs-multiline"
                                   data-testid={`bot-wait-open-${wait.waitId}`}
                                   disabled={isBusy}
                                   onClick={() => openChatById(wait.chatId)}
-                                  className="flex min-h-11 min-w-0 flex-1 flex-col gap-0.5 text-left outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring sm:min-h-0"
+                                  className="min-w-0 flex-1 justify-start text-left"
                                 >
-                                  <span className="line-clamp-2 font-medium text-xs leading-snug">
-                                    {wait.reason}
-                                  </span>
-                                  {kindLabel !== null ? (
-                                    <span className="text-2xs text-muted-foreground">
-                                      {kindLabel}
+                                  <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+                                    <span className="line-clamp-2 font-medium text-xs leading-snug">
+                                      {wait.reason}
                                     </span>
-                                  ) : null}
-                                </button>
+                                    {kindLabel !== null ? (
+                                      <span className="text-2xs text-muted-foreground">
+                                        {kindLabel}
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                </Button>
                                 <div className="relative z-10 flex shrink-0 items-center gap-1">
                                   {isApproval ? (
                                     <>
@@ -1454,7 +1298,7 @@ export function BotHomePanel({
                                       <Button
                                         type="button"
                                         size="xs"
-                                        variant="default"
+                                        variant="secondary"
                                         data-testid={`bot-wait-approve-${wait.waitId}`}
                                         className={touchButtonClass}
                                         disabled={isBusy}
@@ -1471,9 +1315,12 @@ export function BotHomePanel({
                                       </Button>
                                     </>
                                   ) : (
-                                    <CompactActionPill
-                                      variant="default"
+                                    <Button
+                                      type="button"
+                                      size="xs"
+                                      variant="secondary"
                                       data-testid={`bot-wait-answer-${wait.waitId}`}
+                                      className={touchButtonClass}
                                       disabled={isBusy}
                                       onClick={() => {
                                         setAnsweringWaitId(answering ? null : wait.waitId);
@@ -1481,7 +1328,7 @@ export function BotHomePanel({
                                       }}
                                     >
                                       {gt`Answer`}
-                                    </CompactActionPill>
+                                    </Button>
                                   )}
                                 </div>
                               </div>
@@ -1532,28 +1379,35 @@ export function BotHomePanel({
                             className="flex min-w-0 flex-col gap-1.5"
                           >
                             <div className="group relative flex min-w-0 items-center gap-2 rounded-xl px-2 py-2">
-                              <button
+                              <Button
                                 type="button"
+                                variant="ghost-muted"
+                                size="xs-multiline"
                                 onClick={() => openChatById(need.chatId)}
-                                className="flex min-h-11 min-w-0 flex-1 flex-col gap-0.5 text-left outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring sm:min-h-0"
+                                className="min-w-0 flex-1 justify-start text-left"
                               >
-                                <span className="line-clamp-2 font-medium text-xs leading-snug">
-                                  {need.title}
-                                </span>
-                                {kindLabel !== null ? (
-                                  <span className="text-2xs text-muted-foreground">
-                                    {kindLabel}
+                                <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+                                  <span className="line-clamp-2 font-medium text-xs leading-snug">
+                                    {need.title}
                                   </span>
-                                ) : null}
-                              </button>
+                                  {kindLabel !== null ? (
+                                    <span className="text-2xs text-muted-foreground">
+                                      {kindLabel}
+                                    </span>
+                                  ) : null}
+                                </span>
+                              </Button>
                               <div className="relative z-10 flex shrink-0 items-center">
-                                <CompactActionPill
-                                  variant="default"
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  variant="secondary"
                                   data-testid={`bot-need-open-${need.id}`}
+                                  className={touchButtonClass}
                                   onClick={() => openChatById(need.chatId)}
                                 >
                                   {gt`Open`}
-                                </CompactActionPill>
+                                </Button>
                               </div>
                             </div>
                           </li>
@@ -1616,15 +1470,17 @@ export function BotHomePanel({
                                   {suggestion.ask}
                                 </p>
                                 {askCanExpand ? (
-                                  <button
+                                  <Button
                                     type="button"
+                                    size="micro"
+                                    variant="link"
                                     aria-expanded={askExpanded}
                                     data-testid={`bot-suggestion-ask-toggle-${suggestion.suggestionId}`}
-                                    className="w-fit text-primary text-2xs underline-offset-2 hover:underline"
+                                    className="w-fit"
                                     onClick={() => toggleSuggestionAsk(suggestion.suggestionId)}
                                   >
                                     {askExpanded ? gt`Show less` : gt`Show more`}
-                                  </button>
+                                  </Button>
                                 ) : null}
                               </div>
                             ) : null}
@@ -1641,9 +1497,12 @@ export function BotHomePanel({
                               </a>
                             ) : null}
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <CompactActionPill
-                                variant="outline"
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="secondary"
                                 data-testid={`bot-suggestion-start-${suggestion.suggestionId}`}
+                                className={touchButtonClass}
                                 disabled={isBusy}
                                 onClick={() => void actOnSuggestion(suggestion, "accept")}
                               >
@@ -1653,7 +1512,7 @@ export function BotHomePanel({
                                   <PlayIcon className="size-3.5" />
                                 )}
                                 {gt`Start`}
-                              </CompactActionPill>
+                              </Button>
                               <Button
                                 type="button"
                                 size="micro"
@@ -1738,11 +1597,13 @@ export function BotHomePanel({
                             key={`${worker.botId}:${key}`}
                             className="group relative flex min-w-0 items-center gap-1 rounded-xl pr-1 hover:bg-accent/50"
                           >
-                            <button
+                            <Button
                               type="button"
+                              variant="ghost-muted"
+                              size="xs-multiline"
                               data-testid={`bot-home-worker-${threadId}`}
                               onClick={() => openThreadRef(threadRef)}
-                              className="flex min-h-11 min-w-0 flex-1 items-center gap-2 px-2 py-2 text-left outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
+                              className="min-w-0 flex-1 justify-start text-left"
                             >
                               <BotMascot
                                 botId={botId}
@@ -1765,13 +1626,15 @@ export function BotHomePanel({
                                   {meta}
                                 </span>
                               </span>
-                            </button>
+                            </Button>
                             <div className="relative z-10 flex shrink-0 items-center gap-0.5">
-                              <button
+                              <Button
                                 type="button"
+                                size="icon-sm"
+                                variant="ghost-muted"
                                 data-testid={`bot-home-worker-stop-${threadId}`}
                                 aria-label={gt`Stop ${{ title }}`}
-                                className="inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border/60 bg-muted/40 text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-64 sm:size-7 sm:border-transparent sm:bg-transparent sm:hover:bg-muted"
+                                className="size-11 sm:size-7"
                                 disabled={busy !== null}
                                 onClick={() => void stopHomeWorker(worker)}
                               >
@@ -1780,7 +1643,7 @@ export function BotHomePanel({
                                 ) : (
                                   <SquareIcon aria-hidden className="size-2.5 fill-current" />
                                 )}
-                              </button>
+                              </Button>
                               <ChevronRightIcon
                                 aria-hidden
                                 className="size-3.5 shrink-0 text-muted-foreground/60"
@@ -1800,11 +1663,13 @@ export function BotHomePanel({
                             key={item.id}
                             className="group relative flex min-w-0 items-center gap-1 rounded-xl pr-2 hover:bg-accent/50"
                           >
-                            <button
+                            <Button
                               type="button"
+                              variant="ghost-muted"
+                              size="xs-multiline"
                               data-testid={`bot-home-item-${item.id}`}
                               onClick={() => openItem(item.chatId)}
-                              className="flex min-h-11 min-w-0 flex-1 items-center gap-2 px-2 py-2 text-left outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
+                              className="min-w-0 flex-1 justify-start text-left"
                             >
                               <span
                                 aria-hidden="true"
@@ -1820,7 +1685,7 @@ export function BotHomePanel({
                                   {meta}
                                 </span>
                               </span>
-                            </button>
+                            </Button>
                             <ChevronRightIcon
                               aria-hidden
                               className="size-3.5 shrink-0 text-muted-foreground/60"
@@ -1886,11 +1751,13 @@ export function BotHomePanel({
                               data-testid={`bot-home-recent-report-${threadId}`}
                               className="group relative flex min-w-0 items-center gap-1 rounded-xl pr-2 text-muted-foreground hover:bg-accent/40"
                             >
-                              <button
+                              <Button
                                 type="button"
+                                variant="ghost-muted"
+                                size="xs-multiline"
                                 data-testid={`bot-home-recent-report-open-${threadId}`}
                                 onClick={() => openThreadRef(threadRef)}
-                                className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-xl px-2 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:min-h-9"
+                                className="min-w-0 flex-1 justify-start text-left"
                               >
                                 <BotMascot
                                   botId={botId}
@@ -1915,7 +1782,7 @@ export function BotHomePanel({
                                   aria-hidden
                                   className="size-3.5 shrink-0 text-muted-foreground/60"
                                 />
-                              </button>
+                              </Button>
                             </li>
                           );
                         },
@@ -1943,8 +1810,10 @@ export function BotHomePanel({
                             key={`waiting:${worker.botId}:${key}`}
                             data-testid={`bot-home-waiting-worker-${threadId}`}
                           >
-                            <button
+                            <Button
                               type="button"
+                              variant="ghost-muted"
+                              size="xs-multiline"
                               data-testid={`bot-home-waiting-worker-open-${threadId}`}
                               onClick={() =>
                                 openThreadRef({
@@ -1952,7 +1821,7 @@ export function BotHomePanel({
                                   threadId,
                                 })
                               }
-                              className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-xl px-2 py-2 text-left text-muted-foreground text-xs outline-none hover:bg-accent/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:min-h-9"
+                              className="w-full min-w-0 justify-start text-left"
                             >
                               <ClockIcon
                                 aria-hidden
@@ -1965,7 +1834,7 @@ export function BotHomePanel({
                                 aria-hidden
                                 className="size-3.5 shrink-0 text-muted-foreground/60"
                               />
-                            </button>
+                            </Button>
                           </li>
                         );
                       })}
@@ -2009,11 +1878,13 @@ export function BotHomePanel({
                   <ul className="flex flex-col gap-0.5">
                     {homeChat !== null ? (
                       <li data-testid="bot-home-chat-home">
-                        <button
+                        <Button
                           type="button"
+                          variant="ghost-muted"
+                          size="xs-multiline"
                           disabled={busy !== null}
                           onClick={() => void openHomeChat()}
-                          className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-xl px-2 py-2 text-left text-xs outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-60 sm:min-h-9"
+                          className="w-full min-w-0 justify-start text-left"
                         >
                           <MessageSquareIcon
                             aria-hidden
@@ -2023,18 +1894,20 @@ export function BotHomePanel({
                             {botChatDisplayTitle(homeChat.title) ?? gt`Home chat`}
                           </span>
                           <span className="shrink-0 text-2xs text-primary">{gt`Current`}</span>
-                        </button>
+                        </Button>
                       </li>
                     ) : null}
                     {sideChats.map((chat) => {
                       const ready = botChatThreadRef(chat) !== null;
                       return (
                         <li key={chat.chatId} data-testid={`bot-home-chat-${chat.chatId}`}>
-                          <button
+                          <Button
                             type="button"
+                            variant="ghost-muted"
+                            size="xs-multiline"
                             disabled={busy !== null}
                             onClick={() => void retrySideChat(chat)}
-                            className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-xl px-2 py-2 text-left text-xs outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-60 sm:min-h-9"
+                            className="w-full min-w-0 justify-start text-left"
                           >
                             <MessageSquareIcon
                               aria-hidden
@@ -2051,44 +1924,53 @@ export function BotHomePanel({
                                 {gt`Retry`}
                               </span>
                             ) : null}
-                          </button>
+                          </Button>
                         </li>
                       );
                     })}
                   </ul>
                   {archivedOpen ? (
-                    <ul
+                    <BotPanelSection
                       data-testid="bot-home-chat-history"
-                      className="mx-1 mt-1 flex max-h-56 flex-col divide-y divide-border/60 overflow-y-auto rounded-lg border border-border/60"
+                      title={gt`Archived History`}
+                      className="mt-1"
                     >
-                      {historySegments.length === 0 ? (
-                        <li className="px-2 py-2 text-muted-foreground text-xs">
-                          {gt`No archived history yet.`}
-                        </li>
-                      ) : (
-                        historySegments.map((segment, index) => (
-                          <li
-                            key={`${segment.chatId}:${segment.generation}:${segment.originEventId}:${segment.originSeq}`}
-                            data-testid={`bot-home-history-segment-${index}`}
-                            className="flex min-w-0 flex-col gap-0.5 px-2 py-1.5 text-xs"
-                          >
-                            <span className="text-3xs text-muted-foreground uppercase tracking-wide">
-                              {historyRoleLabel(gt, segment.role)}
-                            </span>
-                            <span className="whitespace-pre-wrap break-words">{segment.text}</span>
-                          </li>
-                        ))
-                      )}
-                    </ul>
+                      <BotPanelList className="max-h-56 overflow-y-auto">
+                        {historySegments.length === 0 ? (
+                          <Empty size="compact" className="min-h-0">
+                            <EmptyHeader>
+                              <EmptyTitle>{gt`No archive`}</EmptyTitle>
+                            </EmptyHeader>
+                          </Empty>
+                        ) : (
+                          historySegments.map((segment, index) => (
+                            <div
+                              key={`${segment.chatId}:${segment.generation}:${segment.originEventId}:${segment.originSeq}`}
+                              data-testid={`bot-home-history-segment-${index}`}
+                              className="flex min-w-0 flex-col gap-0.5 px-2.5 py-1.5 text-xs"
+                            >
+                              <span className="text-3xs text-muted-foreground uppercase tracking-wide">
+                                {historyRoleLabel(gt, segment.role)}
+                              </span>
+                              <span className="whitespace-pre-wrap break-words">
+                                {segment.text}
+                              </span>
+                            </div>
+                          ))
+                        )}
+                      </BotPanelList>
+                    </BotPanelSection>
                   ) : null}
                   {groupsForBot.length > 0 ? (
                     <div className="mt-1 flex flex-col gap-0.5">
-                      <button
+                      <Button
                         type="button"
+                        variant="ghost-muted"
+                        size="xs-multiline"
                         data-testid="bot-home-groups-toggle"
                         aria-expanded={groupsOpen}
                         onClick={() => setGroupsOpen((value) => !value)}
-                        className="flex min-h-11 w-full items-center gap-2 rounded-xl px-2 text-left text-muted-foreground text-xs outline-none hover:bg-accent/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:min-h-8"
+                        className="w-full justify-start text-left"
                       >
                         <UsersIcon aria-hidden className="size-3.5 shrink-0" />
                         <span className="min-w-0 flex-1">{gt`Group chats`}</span>
@@ -2102,16 +1984,18 @@ export function BotHomePanel({
                             groupsOpen && "rotate-90",
                           )}
                         />
-                      </button>
+                      </Button>
                       {groupsOpen ? (
                         <ul className="flex flex-col gap-0.5">
                           {groupsForBot.map((group) => (
                             <li key={group.id}>
-                              <button
+                              <Button
                                 type="button"
+                                variant="ghost-muted"
+                                size="xs-multiline"
                                 data-testid={`bot-home-group-${group.id}`}
                                 onClick={() => openGroup(group.id)}
-                                className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-xl px-2 py-2 text-left text-xs outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:min-h-9"
+                                className="w-full min-w-0 justify-start text-left"
                               >
                                 <UsersIcon
                                   aria-hidden
@@ -2123,7 +2007,7 @@ export function BotHomePanel({
                                 <span className="shrink-0 text-2xs text-muted-foreground">
                                   {gt`Open group chat`}
                                 </span>
-                              </button>
+                              </Button>
                             </li>
                           ))}
                         </ul>
@@ -2133,11 +2017,13 @@ export function BotHomePanel({
                 </section>
                 <section className="flex flex-col gap-1 py-3" data-testid="bot-home-manage">
                   <h2 className="px-2 pb-1 font-medium text-muted-foreground text-xs">{gt`Manage`}</h2>
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost-muted"
+                    size="xs-multiline"
                     data-testid="bot-home-connectors"
                     onClick={() => openSettings("connectors")}
-                    className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-xl px-2 py-2 text-left text-xs outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:min-h-9"
+                    className="w-full min-w-0 justify-start text-left"
                   >
                     <PlugIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
                     <span className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -2152,7 +2038,7 @@ export function BotHomePanel({
                       aria-hidden
                       className="size-3.5 shrink-0 text-muted-foreground/60"
                     />
-                  </button>
+                  </Button>
                 </section>
               </div>
             </>

@@ -7,7 +7,7 @@ import {
 } from "@t3tools/shared/model";
 import { T, useGT } from "gt-react";
 import { XIcon } from "lucide-react";
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import {
   isProviderInstancePickerReady,
@@ -17,10 +17,16 @@ import {
 import { ProviderModelPicker } from "../../chat/ProviderModelPicker";
 import { getDisplayModelName, type ModelEsque } from "../../chat/providerIconUtils";
 import { TraitsPicker } from "../../chat/TraitsPicker";
-import { SETTINGS_PICKER_TRIGGER_CLASSNAME } from "../../settings/settingsLayout";
-import { Badge } from "../../ui/badge";
+import { SaveMark, useSaveFeedback, type SaveStatus } from "../../settings/SaveFeedback";
 import { Button } from "../../ui/button";
-import { Spinner } from "../../ui/spinner";
+import {
+  BOT_PANEL_PICKER_TRIGGER_CLASSNAME,
+  BotPanelFieldRow,
+  BotPanelList,
+  BotPanelSection,
+  BotStatusDotText,
+} from "../botPanelPrimitives";
+import { useSerializedFieldSave } from "./useSerializedFieldSave";
 
 export interface BotModelDefaultsSaveInput {
   readonly botDefaultModelSelection?: ModelSelection | null;
@@ -28,6 +34,7 @@ export interface BotModelDefaultsSaveInput {
 }
 
 export interface BotModelDefaultsEditorProps {
+  readonly scopeKey?: string | undefined;
   readonly botDefaultModelSelection: ModelSelection | null;
   readonly workerDefaultModelSelection: ModelSelection | null;
   /** Provider/model options for the Bot's linked execution environment. */
@@ -36,15 +43,22 @@ export interface BotModelDefaultsEditorProps {
   readonly editable?: boolean | undefined;
   readonly saving?: boolean | undefined;
   /** Receives only the fields changed since the last saved props, with null clearing a field. */
-  readonly onSave: (changes: BotModelDefaultsSaveInput) => void | Promise<void>;
+  readonly onSave: (changes: BotModelDefaultsSaveInput) => void | boolean | Promise<boolean>;
   readonly onDirtyChange?: ((dirty: boolean) => void) | undefined;
 }
 
+interface FieldDraftState<T> {
+  readonly lastProp: T;
+  readonly saved: T;
+  readonly draft: T;
+  readonly awaitingProp: boolean;
+  readonly supersededProps: ReadonlyArray<T>;
+}
+
 interface DraftState {
-  readonly savedBot: ModelSelection | null;
-  readonly savedWorker: ModelSelection | null;
-  readonly bot: ModelSelection | null;
-  readonly worker: ModelSelection | null;
+  readonly scopeKey: string;
+  readonly bot: FieldDraftState<ModelSelection | null>;
+  readonly worker: FieldDraftState<ModelSelection | null>;
 }
 
 function sameSelection(left: ModelSelection | null, right: ModelSelection | null): boolean {
@@ -52,21 +66,89 @@ function sameSelection(left: ModelSelection | null, right: ModelSelection | null
   return modelSelectionsEqual(left, right);
 }
 
+function createFieldDraft<T>(value: T): FieldDraftState<T> {
+  return {
+    lastProp: value,
+    saved: value,
+    draft: value,
+    awaitingProp: false,
+    supersededProps: [],
+  };
+}
+
+function addSupersededProp<T>(
+  superseded: ReadonlyArray<T>,
+  value: T,
+  same: (left: T, right: T) => boolean,
+): ReadonlyArray<T> {
+  if (superseded.some((entry) => same(entry, value))) return superseded;
+  const next = [...superseded, value];
+  return next.length > 8 ? next.slice(next.length - 8) : next;
+}
+
+function reconcileFieldDraft<T>(
+  state: FieldDraftState<T>,
+  prop: T,
+  pending: boolean,
+  same: (left: T, right: T) => boolean,
+): FieldDraftState<T> {
+  if (pending) {
+    return same(state.lastProp, prop) ? state : { ...state, lastProp: prop };
+  }
+  if (state.awaitingProp && same(prop, state.saved)) {
+    return {
+      lastProp: prop,
+      saved: state.saved,
+      draft: state.draft,
+      awaitingProp: false,
+      supersededProps: [],
+    };
+  }
+  if (state.supersededProps.some((entry) => same(entry, prop))) {
+    return same(state.lastProp, prop) ? state : { ...state, lastProp: prop };
+  }
+  if (state.awaitingProp) {
+    return {
+      lastProp: prop,
+      saved: prop,
+      draft: same(state.draft, state.saved) ? prop : state.draft,
+      awaitingProp: false,
+      supersededProps: [],
+    };
+  }
+  if (same(state.lastProp, prop)) return state;
+  return {
+    lastProp: prop,
+    saved: prop,
+    draft: same(state.draft, state.saved) ? prop : state.draft,
+    awaitingProp: false,
+    supersededProps: [],
+  };
+}
+
 function reconcileDraft(
   state: DraftState,
-  savedBot: ModelSelection | null,
-  savedWorker: ModelSelection | null,
+  scopeKey: string,
+  propBot: ModelSelection | null,
+  propWorker: ModelSelection | null,
+  preserve?: { readonly bot: boolean; readonly worker: boolean },
 ): DraftState {
-  if (sameSelection(state.savedBot, savedBot) && sameSelection(state.savedWorker, savedWorker)) {
-    return state;
+  if (state.scopeKey !== scopeKey) {
+    return {
+      scopeKey,
+      bot: createFieldDraft(propBot),
+      worker: createFieldDraft(propWorker),
+    };
   }
-  return {
-    savedBot,
-    savedWorker,
-    // Keep an in-progress edit when the saved value changes elsewhere.
-    bot: sameSelection(state.bot, state.savedBot) ? savedBot : state.bot,
-    worker: sameSelection(state.worker, state.savedWorker) ? savedWorker : state.worker,
-  };
+  const bot = reconcileFieldDraft(state.bot, propBot, preserve?.bot === true, sameSelection);
+  const worker = reconcileFieldDraft(
+    state.worker,
+    propWorker,
+    preserve?.worker === true,
+    sameSelection,
+  );
+  if (bot === state.bot && worker === state.worker) return state;
+  return { scopeKey, bot, worker };
 }
 
 function findModelOption(
@@ -84,12 +166,13 @@ function findModelOption(
 function ModelDefaultRow(props: {
   readonly field: "bot" | "worker";
   readonly label: string;
-  readonly description: ReactNode;
   readonly emptyLabel: string;
   readonly selection: ModelSelection | null;
   readonly instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
   readonly modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
   readonly disabled: boolean;
+  readonly status: SaveStatus;
+  readonly onRetry: () => void;
   readonly onSelect: (selection: ModelSelection) => void;
   readonly onClear: () => void;
 }) {
@@ -158,70 +241,78 @@ function ModelDefaultRow(props: {
       role="group"
       aria-labelledby={labelId}
       aria-disabled={props.disabled || undefined}
-      data-testid={`bot-model-defaults-${props.field}-row`}
-      className="flex flex-col gap-2 py-3 first:pt-0 last:pb-0"
+      className="px-2.5"
     >
-      <div className="flex min-w-0 flex-col gap-0.5">
-        <h3 id={labelId} className="font-medium text-foreground text-sm">
-          {props.label}
-        </h3>
-        <p className="text-muted-foreground text-xs leading-snug">{props.description}</p>
-      </div>
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <ProviderModelPicker
-          // Options come from the caller; keep the picker presentation-only and avoid its catalog refresh command.
-          environmentId={null}
-          activeInstanceId={pickerInstanceId}
-          model={pickerModel}
-          lockedProvider={null}
-          instanceEntries={props.instanceEntries}
-          modelOptionsByInstance={props.modelOptionsByInstance}
-          size="sm"
-          disabled={pickerDisabled}
-          popupAlign="end"
-          triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-          triggerAriaLabel={rowAriaLabel}
-          {...(triggerLabel === undefined ? {} : { triggerLabel })}
-          onInstanceModelChange={(instanceId, model) =>
-            props.onSelect(pickModelSelection(selection, instanceId, model))
-          }
-        />
-        {selection !== null && entry !== null && option !== null ? (
-          <TraitsPicker
-            provider={entry.driverKind}
-            instanceId={selection.instanceId}
-            models={entry.models}
-            model={selection.model}
-            modelOptions={selection.options ?? []}
-            allowPromptInjectedEffort={false}
-            disabled={props.disabled || unavailable}
-            size="sm"
-            triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-            onModelOptionsChange={(nextOptions) =>
-              props.onSelect(
-                createModelSelection(selection.instanceId, selection.model, nextOptions),
-              )
-            }
-          />
-        ) : null}
-        {selection !== null ? (
-          <Button
-            variant="ghost-muted"
-            size="icon-micro"
-            aria-label={
-              props.field === "bot" ? gt`Clear bot default model` : gt`Clear worker default model`
-            }
-            disabled={props.disabled}
-            data-testid={`bot-model-defaults-${props.field}-clear`}
-            onClick={() => props.onClear()}
-          >
-            <XIcon aria-hidden="true" />
-          </Button>
-        ) : null}
-      </div>
+      <BotPanelFieldRow
+        data-testid={`bot-model-defaults-${props.field}-row`}
+        className={props.status === "idle" ? undefined : "flex-col items-stretch gap-1"}
+        label={
+          <span id={labelId} role="heading" aria-level={3} className="min-w-0 truncate">
+            {props.label}
+          </span>
+        }
+        status={<SaveMark status={props.status} onRetry={props.onRetry} />}
+        controlClassName="shrink flex-wrap justify-end"
+        control={
+          <>
+            <ProviderModelPicker
+              // Options come from the caller; keep the picker presentation-only and avoid its catalog refresh command.
+              environmentId={null}
+              activeInstanceId={pickerInstanceId}
+              model={pickerModel}
+              lockedProvider={null}
+              instanceEntries={props.instanceEntries}
+              modelOptionsByInstance={props.modelOptionsByInstance}
+              size="sm"
+              disabled={pickerDisabled}
+              popupAlign="end"
+              triggerClassName={BOT_PANEL_PICKER_TRIGGER_CLASSNAME}
+              triggerAriaLabel={rowAriaLabel}
+              {...(triggerLabel === undefined ? {} : { triggerLabel })}
+              onInstanceModelChange={(instanceId, model) =>
+                props.onSelect(pickModelSelection(selection, instanceId, model))
+              }
+            />
+            {selection !== null && entry !== null && option !== null ? (
+              <TraitsPicker
+                provider={entry.driverKind}
+                instanceId={selection.instanceId}
+                models={entry.models}
+                model={selection.model}
+                modelOptions={selection.options ?? []}
+                allowPromptInjectedEffort={false}
+                disabled={props.disabled || unavailable}
+                size="sm"
+                triggerClassName={BOT_PANEL_PICKER_TRIGGER_CLASSNAME}
+                onModelOptionsChange={(nextOptions) =>
+                  props.onSelect(
+                    createModelSelection(selection.instanceId, selection.model, nextOptions),
+                  )
+                }
+              />
+            ) : null}
+            {selection !== null ? (
+              <Button
+                variant="ghost-muted"
+                size="icon-micro"
+                aria-label={
+                  props.field === "bot"
+                    ? gt`Clear bot default model`
+                    : gt`Clear worker default model`
+                }
+                disabled={props.disabled}
+                data-testid={`bot-model-defaults-${props.field}-clear`}
+                onClick={() => props.onClear()}
+              >
+                <XIcon aria-hidden="true" />
+              </Button>
+            ) : null}
+          </>
+        }
+      />
       {unavailable ? (
         <p
-          className="text-warning-foreground text-xs leading-snug"
+          className="pb-1.5 text-warning-foreground text-xs leading-snug"
           data-testid={`bot-model-defaults-${props.field}-unavailable`}
         >
           <T>
@@ -232,7 +323,7 @@ function ModelDefaultRow(props: {
       ) : null}
       {!unavailable && !hasSelectableEnvironmentModel ? (
         <p
-          className="text-muted-foreground text-xs leading-snug"
+          className="pb-1.5 text-muted-foreground text-xs leading-snug"
           data-testid={`bot-model-defaults-${props.field}-no-options`}
         >
           <T>No models are available on this environment.</T>
@@ -243,6 +334,7 @@ function ModelDefaultRow(props: {
 }
 
 export function BotModelDefaultsEditor({
+  scopeKey = "model-defaults",
   botDefaultModelSelection,
   workerDefaultModelSelection,
   instanceEntries,
@@ -254,48 +346,194 @@ export function BotModelDefaultsEditor({
 }: BotModelDefaultsEditorProps) {
   const gt = useGT();
   const headingId = useId();
+  const botSave = useSaveFeedback();
+  const workerSave = useSaveFeedback();
+  const aliveRef = useRef(true);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks whether queued saves may still apply after unmount
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
   const [stored, setStored] = useState<DraftState>(() => ({
-    savedBot: botDefaultModelSelection,
-    savedWorker: workerDefaultModelSelection,
-    bot: botDefaultModelSelection,
-    worker: workerDefaultModelSelection,
+    scopeKey,
+    bot: createFieldDraft(botDefaultModelSelection),
+    worker: createFieldDraft(workerDefaultModelSelection),
   }));
-  const draft = reconcileDraft(stored, botDefaultModelSelection, workerDefaultModelSelection);
+  const commitBaseline = (field: "bot" | "worker", committed: ModelSelection | null) => {
+    setStored((previous) => {
+      if (previous.scopeKey !== scopeKey) return previous;
+      const current = previous[field];
+      const supersededProps = addSupersededProp(
+        addSupersededProp(
+          addSupersededProp(current.supersededProps, current.saved, sameSelection),
+          current.lastProp,
+          sameSelection,
+        ),
+        current.draft,
+        sameSelection,
+      );
+      const nextField: FieldDraftState<ModelSelection | null> = {
+        ...current,
+        saved: committed,
+        awaitingProp: true,
+        supersededProps,
+      };
+      return field === "bot" ? { ...previous, bot: nextField } : { ...previous, worker: nextField };
+    });
+  };
+  const botField = useSerializedFieldSave<ModelSelection | null>({
+    scopeKey: `${scopeKey}:bot`,
+    initial: stored.bot.saved,
+    same: sameSelection,
+    isScopeCurrent: () => aliveRef.current,
+    save: async (value) => {
+      const changes: BotModelDefaultsSaveInput = { botDefaultModelSelection: value };
+      const saved = await Promise.resolve(onSave(changes))
+        .then((result) => result !== false)
+        .catch(() => false);
+      return saved ? { ok: true, saved: value } : { ok: false };
+    },
+    onCommitted: (committed) => commitBaseline("bot", committed),
+  });
+  const workerField = useSerializedFieldSave<ModelSelection | null>({
+    scopeKey: `${scopeKey}:worker`,
+    initial: stored.worker.saved,
+    same: sameSelection,
+    isScopeCurrent: () => aliveRef.current,
+    save: async (value) => {
+      const changes: BotModelDefaultsSaveInput = { workerDefaultModelSelection: value };
+      const saved = await Promise.resolve(onSave(changes))
+        .then((result) => result !== false)
+        .catch(() => false);
+      return saved ? { ok: true, saved: value } : { ok: false };
+    },
+    onCommitted: (committed) => commitBaseline("worker", committed),
+  });
+  const trackFieldSave = (
+    feedback: ReturnType<typeof useSaveFeedback>,
+    pending: Promise<boolean>,
+  ): Promise<boolean> => {
+    const guarded = pending.then((saved) => {
+      if (!aliveRef.current) {
+        feedback.track(undefined);
+        return false;
+      }
+      return saved;
+    });
+    feedback.track(guarded);
+    return guarded;
+  };
+  const botPending = botField.hasPending();
+  const workerPending = workerField.hasPending();
+  const draft = reconcileDraft(
+    stored,
+    scopeKey,
+    botDefaultModelSelection,
+    workerDefaultModelSelection,
+    {
+      bot: botPending,
+      worker: workerPending,
+    },
+  );
   if (draft !== stored) setStored(draft);
 
   const controlsDisabled = !editable || saving;
-  const botDirty = !sameSelection(draft.bot, botDefaultModelSelection);
-  const workerDirty = !sameSelection(draft.worker, workerDefaultModelSelection);
-  const dirty = botDirty || workerDirty;
+  const botFieldUncertain = botField.uncertain;
+  const workerFieldUncertain = workerField.uncertain;
+  const botDirty =
+    botFieldUncertain ||
+    !sameSelection(draft.bot.draft, draft.bot.saved) ||
+    !sameSelection(draft.bot.draft, botDefaultModelSelection);
+  const workerDirty =
+    workerFieldUncertain ||
+    !sameSelection(draft.worker.draft, draft.worker.saved) ||
+    !sameSelection(draft.worker.draft, workerDefaultModelSelection);
+  const dirty =
+    botDirty ||
+    workerDirty ||
+    botPending ||
+    workerPending ||
+    botFieldUncertain ||
+    workerFieldUncertain;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reports the unsaved model defaults draft to the surrounding screen's leave guard
   useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
 
-  const updateBot = (next: ModelSelection | null) => {
-    setStored((previous) => ({
-      ...reconcileDraft(previous, botDefaultModelSelection, workerDefaultModelSelection),
-      bot: next,
-    }));
+  const update = (field: "bot" | "worker", next: ModelSelection | null) => {
+    if (controlsDisabled) return;
+    const current = field === "bot" ? draft.bot.draft : draft.worker.draft;
+    if (sameSelection(current, next)) return;
+    setStored((previous) => {
+      const reconciled = reconcileDraft(
+        previous,
+        scopeKey,
+        botDefaultModelSelection,
+        workerDefaultModelSelection,
+        {
+          bot: botField.hasPending(),
+          worker: workerField.hasPending(),
+        },
+      );
+      return field === "bot"
+        ? {
+            ...reconciled,
+            bot: {
+              ...reconciled.bot,
+              draft: next,
+              supersededProps: addSupersededProp(
+                addSupersededProp(
+                  reconciled.bot.supersededProps,
+                  reconciled.bot.draft,
+                  sameSelection,
+                ),
+                next,
+                sameSelection,
+              ),
+            },
+          }
+        : {
+            ...reconciled,
+            worker: {
+              ...reconciled.worker,
+              draft: next,
+              supersededProps: addSupersededProp(
+                addSupersededProp(
+                  reconciled.worker.supersededProps,
+                  reconciled.worker.draft,
+                  sameSelection,
+                ),
+                next,
+                sameSelection,
+              ),
+            },
+          };
+    });
+    const queue = field === "bot" ? botField : workerField;
+    const feedback = field === "bot" ? botSave : workerSave;
+    const shouldTrack = queue.needsSave(next);
+    const pending = queue.request(next);
+    if (shouldTrack) trackFieldSave(feedback, pending);
   };
-  const updateWorker = (next: ModelSelection | null) => {
-    setStored((previous) => ({
-      ...reconcileDraft(previous, botDefaultModelSelection, workerDefaultModelSelection),
-      worker: next,
-    }));
+  const retry = (field: "bot" | "worker") => {
+    if (controlsDisabled) return;
+    const current = field === "bot" ? draft.bot.draft : draft.worker.draft;
+    const queue = field === "bot" ? botField : workerField;
+    const feedback = field === "bot" ? botSave : workerSave;
+    if (!queue.needsSave(current)) return;
+    const pending = queue.request(current);
+    trackFieldSave(feedback, pending);
   };
-  const handleSave = () => {
-    if (!editable || saving || !dirty) return;
-    const changes: BotModelDefaultsSaveInput = {
-      ...(botDirty ? { botDefaultModelSelection: draft.bot } : {}),
-      ...(workerDirty ? { workerDefaultModelSelection: draft.worker } : {}),
-    };
-    const pending = onSave(changes);
-    if (pending !== undefined) {
-      // The caller owns error reporting; an async save rejection must not become an unhandled event error.
-      void pending.catch(() => undefined);
-    }
-  };
+  const botStatus =
+    botDirty || botPending || botFieldUncertain || botSave.status !== "failed"
+      ? botSave.status
+      : "idle";
+  const workerStatus =
+    workerDirty || workerPending || workerFieldUncertain || workerSave.status !== "failed"
+      ? workerSave.status
+      : "idle";
 
   return (
     <section
@@ -304,68 +542,48 @@ export function BotModelDefaultsEditor({
       aria-disabled={!editable || undefined}
       data-testid="bot-model-defaults-editor"
       data-read-only={!editable ? "true" : undefined}
-      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+      className="flex flex-col border-border/65 [section:not(:has(>div:last-child:empty))~&]:border-t"
     >
-      <div className="flex items-center justify-between gap-2">
-        <h2 id={headingId} className="font-medium text-sm">
-          <T>Model defaults</T>
-        </h2>
-        {!editable ? (
-          <Badge variant="outline" size="sm" data-testid="bot-model-defaults-read-only">
-            <T>Read only</T>
-          </Badge>
-        ) : null}
-      </div>
-      <div className="flex flex-col divide-y divide-border/60">
-        <ModelDefaultRow
-          field="bot"
-          label={gt`Bot default model`}
-          description={
-            <T>Used by new Bot chats, automations and group runs. Unset uses the server default.</T>
-          }
-          emptyLabel={gt`Server default`}
-          selection={draft.bot}
-          instanceEntries={instanceEntries}
-          modelOptionsByInstance={modelOptionsByInstance}
-          disabled={controlsDisabled}
-          onSelect={updateBot}
-          onClear={() => updateBot(null)}
-        />
-        <ModelDefaultRow
-          field="worker"
-          label={gt`Worker default model`}
-          description={
-            <T>
-              Used by Workers this Bot starts. Unset inherits the model of the Bot run that starts
-              them.
-            </T>
-          }
-          emptyLabel={gt`Inherit current Bot run`}
-          selection={draft.worker}
-          instanceEntries={instanceEntries}
-          modelOptionsByInstance={modelOptionsByInstance}
-          disabled={controlsDisabled}
-          onSelect={updateWorker}
-          onClear={() => updateWorker(null)}
-        />
-      </div>
-      <div className="flex flex-wrap items-center gap-2 border-border/60 border-t pt-3">
-        <Button
-          variant="default"
-          size="sm"
-          disabled={controlsDisabled || !dirty}
-          data-testid="bot-model-defaults-save"
-          onClick={handleSave}
-        >
-          {saving ? <Spinner size="xs" aria-hidden="true" /> : null}
-          {saving ? gt`Saving…` : gt`Save model defaults`}
-        </Button>
-        {dirty && editable && !saving ? (
-          <span className="text-muted-foreground text-xs">
-            <T>Unsaved changes</T>
-          </span>
-        ) : null}
-      </div>
+      <BotPanelSection
+        headingId={headingId}
+        title={gt`Model defaults`}
+        actions={
+          !editable ? (
+            <BotStatusDotText tone="muted" data-testid="bot-model-defaults-read-only">
+              <T>Read only</T>
+            </BotStatusDotText>
+          ) : undefined
+        }
+      >
+        <BotPanelList>
+          <ModelDefaultRow
+            field="bot"
+            label={gt`Bot default model`}
+            emptyLabel={gt`Server default`}
+            selection={draft.bot.draft}
+            instanceEntries={instanceEntries}
+            modelOptionsByInstance={modelOptionsByInstance}
+            disabled={controlsDisabled}
+            status={botStatus}
+            onRetry={() => retry("bot")}
+            onSelect={(next) => update("bot", next)}
+            onClear={() => update("bot", null)}
+          />
+          <ModelDefaultRow
+            field="worker"
+            label={gt`Worker default model`}
+            emptyLabel={gt`Inherit current Bot run`}
+            selection={draft.worker.draft}
+            instanceEntries={instanceEntries}
+            modelOptionsByInstance={modelOptionsByInstance}
+            disabled={controlsDisabled}
+            status={workerStatus}
+            onRetry={() => retry("worker")}
+            onSelect={(next) => update("worker", next)}
+            onClear={() => update("worker", null)}
+          />
+        </BotPanelList>
+      </BotPanelSection>
     </section>
   );
 }
