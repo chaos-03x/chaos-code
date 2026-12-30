@@ -2,29 +2,20 @@ import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { BotId } from "@t3tools/contracts/botMcp";
 import {
-  BOT_MASCOT_GLAZES,
-  BOT_MASCOT_MATERIALS,
-  BOT_MASCOT_SHAPES,
   brandStarCMascotAppearance,
-  isBrandStarCMascot,
   parseBotMascot,
   serializeBotMascot,
   type BotMascotAppearance,
-  type BotMascotGlazeId,
-  type BotMascotMaterial,
-  type BotMascotShapeId,
 } from "@t3tools/client-runtime/bots";
 import { atomCommandFailureMessage } from "@t3tools/client-runtime/state/runtime";
 import { useAtomValue } from "@effect/atom-react";
 import { useGT } from "gt-react-native";
-import { useState } from "react";
-import { Pressable, View } from "react-native";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { View } from "react-native";
 
-import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
-import { SymbolView } from "../../../components/ui/AppSymbol";
-import { Button } from "../../../components/ui/Button";
-import { Notice } from "../../../components/ui/Notice";
-import { cn } from "../../../lib/cn";
+import { ListInputRow } from "../../../components/ui/ListInputRow";
+import { ListRow } from "../../../components/ui/ListRow";
+import { ListSection } from "../../../components/ui/ListSection";
 import { buildModelOptions } from "../../../lib/modelOptions";
 import {
   botModelDefaultsEnvironment,
@@ -38,15 +29,10 @@ import { useEnvironmentServerConfig } from "../../../state/entities";
 import { useEnvironmentScope } from "../../../state/session";
 import { useAtomCommand } from "../../../state/use-atom-command";
 import { useWorkspaceEnvironments } from "../../../state/workspace";
-import {
-  botSoulGoal,
-  resolveBotReconfirmTargetEnvironmentId,
-  withBotSoulGoal,
-  type BotRpcFailure,
-} from "../botLogic";
+import { botSoulGoal, resolveBotReconfirmTargetEnvironmentId, withBotSoulGoal } from "../botLogic";
 import { useBotDraftGuard } from "../botDraftGuard";
+import { BotCreateAppearanceSheet, mascotAppearanceSummary } from "../BotCreateAppearance";
 import { BotMascot } from "../BotMascot";
-import { ChaosBrandMascot } from "../ChaosBrandMascot";
 import {
   useBotHome,
   useBotMemory,
@@ -55,7 +41,14 @@ import {
   type BotRecordView,
   type MobileBotMemoryReturn,
 } from "../useMobileBots";
-import { BotCard, type BotProfileUpdateInput } from "./botSectionPrimitives";
+import {
+  BotNotice,
+  InlineSaveMark,
+  useSaveFeedback,
+  useSerializedFieldSave,
+  type BotProfileUpdateInput,
+  type SaveStatus,
+} from "./botSectionPrimitives";
 import { BotSectionFrame, BotSectionState } from "./BotSectionFrame";
 import { BotModelDefaultsEditor, type BotModelDefaultsSaveInput } from "./BotModelDefaultsEditor";
 
@@ -63,53 +56,33 @@ type BotProfileSettingsUpdateInput = BotProfileUpdateInput & {
   readonly mascot?: string | null | undefined;
 };
 
-function mascotShapeLabel(shape: BotMascotShapeId, gt: ReturnType<typeof useGT>): string {
-  switch (shape) {
-    case "cube":
-      return gt`Mochi Cube`;
-    case "dumpling":
-      return gt`Dumpling Dome`;
-    case "cloud":
-      return gt`Cloud Pebble`;
-    case "drop":
-      return gt`Pudgy Drop`;
-    case "onigiri":
-      return gt`Chubby Onigiri`;
-    case "bear":
-      return gt`Bear-Ear Pebble`;
-    case "poop":
-      return gt`Swirl Poop`;
-  }
+type SoulLoadState = "loading" | "loaded" | "missing" | "error";
+
+function statusForDraft(
+  status: SaveStatus,
+  matchesCommitted: boolean,
+  uncertain: boolean,
+): SaveStatus {
+  if (status === "failed" && matchesCommitted && !uncertain) return "idle";
+  if (status === "saved" && (!matchesCommitted || uncertain)) return "idle";
+  return status;
 }
 
-function mascotGlazeLabel(glaze: BotMascotGlazeId, gt: ReturnType<typeof useGT>): string {
-  switch (glaze) {
-    case "ivory":
-      return gt`Warm Ivory`;
-    case "celadon":
-      return gt`Mint Celadon`;
-    case "apricot":
-      return gt`Butter Apricot`;
-    case "sky":
-      return gt`Sky Celadon`;
-    case "lavender":
-      return gt`Soft Lavender`;
-    case "peach":
-      return gt`Peach Blush`;
-    case "tangerine":
-      return gt`Tangerine Glaze`;
-    case "obsidian":
-      return gt`Matte Obsidian`;
-  }
-}
-
-function mascotMaterialLabel(material: BotMascotMaterial, gt: ReturnType<typeof useGT>): string {
-  switch (material) {
-    case "ceramic":
-      return gt`Ceramic`;
-    case "plush":
-      return gt`Plush`;
-  }
+function SavedListInputRow(props: {
+  readonly status: SaveStatus;
+  readonly onRetry: () => void;
+  readonly children: ReactNode;
+}) {
+  return (
+    <View>
+      {props.children}
+      {props.status === "idle" ? null : (
+        <View className="-mt-1 flex-row justify-end px-4 pb-2">
+          <InlineSaveMark status={props.status} onRetry={props.onRetry} />
+        </View>
+      )}
+    </View>
+  );
 }
 
 function ProfileForm(props: {
@@ -126,13 +99,26 @@ function ProfileForm(props: {
   readonly refreshing: boolean;
 }) {
   const gt = useGT();
+  const botId = String(props.bot.botId);
+  const scopeKey = `${String(props.environmentId)}:${botId}`;
+  const aliveRef = useRef(true);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks whether queued saves may still apply after unmount
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  const nameSave = useSaveFeedback();
+  const mascotSave = useSaveFeedback();
+  const purposeSave = useSaveFeedback();
   const [name, setName] = useState(props.bot.name);
   const [savedName, setSavedName] = useState(props.bot.name);
-  const [appearance, setAppearance] = useState<BotMascotAppearance>(() =>
-    parseBotMascot(props.bot.mascot, String(props.bot.botId)),
-  );
-  const [mascotValue, setMascotValue] = useState<string | null>(props.bot.mascot);
-  const [savedMascot, setSavedMascot] = useState<string | null>(props.bot.mascot);
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [mascot, setMascot] = useState(props.bot.mascot ?? "");
+  const [savedMascot, setSavedMascot] = useState(props.bot.mascot ?? "");
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [purpose, setPurpose] = useState(() => botSoulGoal(props.soul.file?.content ?? null));
   const [savedPurpose, setSavedPurpose] = useState(() =>
     botSoulGoal(props.soul.file?.content ?? null),
@@ -141,11 +127,214 @@ function ProfileForm(props: {
     props.soul.file?.revision ?? null,
   );
   const [reloadPending, setReloadPending] = useState(false);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [conflict, setConflict] = useState<string | null>(null);
-  const [partialNotice, setPartialNotice] = useState<string | null>(null);
-  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [purposeError, setPurposeError] = useState<string | null>(null);
+  const soulWaitersRef = useRef<Array<{ readonly revision: number; readonly resolve: () => void }>>(
+    [],
+  );
+  const soulRef = useRef(props.soul);
+  const soulContentRef = useRef<string | null>(props.soul.file?.content ?? null);
+  const requiredSoulRevisionRef = useRef<number | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs external SOUL.md props into the save queue references and releases revision waiters
+  useEffect(() => {
+    soulRef.current = props.soul;
+    soulContentRef.current = props.soul.file?.content ?? null;
+    const revision = props.soul.file?.revision ?? null;
+    if (revision === null) return;
+    const ready = soulWaitersRef.current.filter((waiter) => waiter.revision <= revision);
+    if (ready.length === 0) return;
+    soulWaitersRef.current = soulWaitersRef.current.filter((waiter) => !ready.includes(waiter));
+    for (const waiter of ready) waiter.resolve();
+  }, [props.soul]);
+
+  const soulLoadState: SoulLoadState =
+    props.soul.file !== null
+      ? props.soul.file.content === null
+        ? "missing"
+        : "loaded"
+      : props.soul.error !== null
+        ? "error"
+        : "loading";
+  const purposeBaselineReady = soulLoadState === "loaded" || soulLoadState === "missing";
+
+  const waitForSoulRevision = async (expected: number): Promise<void> => {
+    if (soulRef.current.file !== null && soulRef.current.file.revision >= expected) return;
+    await new Promise<void>((resolve) => {
+      soulWaitersRef.current = [...soulWaitersRef.current, { revision: expected, resolve }];
+    });
+  };
+
+  const nameField = useSerializedFieldSave<string>({
+    scopeKey: `${scopeKey}:name`,
+    initial: savedName,
+    same: (left, right) => left === right,
+    isScopeCurrent: (expected) => aliveRef.current && expected === `${scopeKey}:name`,
+    save: async (value) => {
+      const result = await props.onUpdateProfile({ name: value });
+      if (result === null) return { ok: false, kind: "stale" };
+      if (!result.ok) return { ok: false, message: result.error.message };
+      const savedBot = (result.value as { readonly bot?: { readonly name?: string } } | null)?.bot;
+      return { ok: true, saved: (savedBot?.name ?? value).trim() };
+    },
+    onCommitted: (committed, sent) => {
+      setSavedName(committed);
+      setName((current) => (current.trim() === sent ? committed : current));
+    },
+    onSaved: () => {
+      props.onProfileSaved();
+    },
+    onFailed: (_sent, failure) => {
+      if (failure.kind === "stale") return;
+      setNameError(failure.message ?? gt`Could not save profile.`);
+    },
+  });
+
+  const mascotField = useSerializedFieldSave<string>({
+    scopeKey: `${scopeKey}:mascot`,
+    initial: savedMascot.trim(),
+    same: (left, right) => left === right,
+    isScopeCurrent: (expected) => aliveRef.current && expected === `${scopeKey}:mascot`,
+    save: async (value) => {
+      const result = await props.onUpdateProfile({ mascot: value.length === 0 ? null : value });
+      if (result === null) return { ok: false, kind: "stale" };
+      if (!result.ok) return { ok: false, message: result.error.message };
+      const savedBot = (
+        result.value as { readonly bot?: { readonly mascot?: string | null } } | null
+      )?.bot;
+      const canonical = savedBot?.mascot ?? (value.length === 0 ? null : value);
+      return { ok: true, saved: (canonical ?? "").trim() };
+    },
+    onCommitted: (committed, sent) => {
+      setSavedMascot(committed);
+      setMascot((current) => (current.trim() === sent ? committed : current));
+    },
+    onSaved: () => {
+      props.onProfileSaved();
+    },
+  });
+
+  const purposeField = useSerializedFieldSave<string>({
+    scopeKey: `${scopeKey}:purpose`,
+    initial: savedPurpose,
+    same: (left, right) => left === right,
+    isScopeCurrent: (expected) => aliveRef.current && expected === `${scopeKey}:purpose`,
+    save: async (value) => {
+      if (!purposeBaselineReady) return { ok: false, kind: "stale" };
+      const requiredRevision = requiredSoulRevisionRef.current;
+      if (requiredRevision !== null) await waitForSoulRevision(requiredRevision);
+      const currentSoul = soulRef.current;
+      if (currentSoul.file === null && currentSoul.error !== null) {
+        return { ok: false, kind: "stale" };
+      }
+      const result = await currentSoul.save(withBotSoulGoal(soulContentRef.current, value));
+      if (result === null) return { ok: false, kind: "stale" };
+      if (!result.ok) {
+        if (result.error.conflict !== null) {
+          return { ok: false, kind: "conflict", message: result.error.message };
+        }
+        return { ok: false, message: result.error.message };
+      }
+      soulContentRef.current = result.value.content;
+      requiredSoulRevisionRef.current = result.value.revision;
+      return { ok: true, saved: value };
+    },
+    onCommitted: (committed) => {
+      setSavedPurpose(committed);
+    },
+    onSaved: (committed) => {
+      setSavedPurpose(committed);
+      setConflict(null);
+      setPurposeError(null);
+    },
+    onFailed: (_sent, failure) => {
+      if (failure.kind === "stale") return;
+      if (failure.kind === "conflict") {
+        setConflict(failure.message ?? gt`SOUL.md changed elsewhere.`);
+      } else {
+        setPurposeError(failure.message ?? gt`Could not save this Bot's purpose.`);
+      }
+    },
+  });
+
+  const soulRevision = props.soul.file?.revision ?? null;
+  if (soulRevision !== syncedRevision) {
+    setSyncedRevision(soulRevision);
+    const goal = botSoulGoal(props.soul.file?.content ?? null);
+    if (reloadPending || purpose === savedPurpose) {
+      setPurpose(goal);
+      setSavedPurpose(goal);
+      purposeField.reset(goal);
+    }
+    if (reloadPending) setReloadPending(false);
+  }
+
+  const trackFieldSave = (
+    feedback: ReturnType<typeof useSaveFeedback>,
+    pending: Promise<boolean>,
+  ): Promise<boolean> => {
+    const guarded = pending.then((saved) => {
+      if (!aliveRef.current) {
+        feedback.track(undefined);
+        return false;
+      }
+      return saved;
+    });
+    feedback.track(guarded);
+    return guarded;
+  };
+
+  const commitName = (raw?: string): void => {
+    const nextName = (raw ?? name).trim();
+    if (nextName.length === 0) {
+      setNameError(gt`Name is required.`);
+      return;
+    }
+    setNameError(null);
+    if (!nameField.needsSave(nextName)) return;
+    void trackFieldSave(nameSave, nameField.request(nextName));
+  };
+
+  const commitMascot = (raw?: string): void => {
+    const nextMascot = (raw ?? mascot).trim();
+    if (!mascotField.needsSave(nextMascot)) return;
+    void trackFieldSave(mascotSave, mascotField.request(nextMascot));
+  };
+
+  const commitPurpose = (raw?: string): void => {
+    if (!purposeBaselineReady) return;
+    const latestPurpose = raw ?? purpose;
+    if (!purposeField.needsSave(latestPurpose)) {
+      setPurposeError(null);
+      setConflict(null);
+      return;
+    }
+    setPurposeError(null);
+    setConflict(null);
+    void trackFieldSave(purposeSave, purposeField.request(latestPurpose));
+  };
+
+  const reloadPurpose = () => {
+    setReloadPending(true);
+    setConflict(null);
+    setPurposeError(null);
+    props.soul.refresh();
+  };
+
+  const appearance = parseBotMascot(mascot, botId);
+  const shapePickerKind = appearance.kind === "brand" ? "ceramic" : appearance.kind;
+  const customEmoji = appearance.customEmoji ?? "";
+  const chooseAppearance = (next: BotMascotAppearance) => {
+    const normalized: BotMascotAppearance = {
+      kind: next.kind,
+      ...(next.preset === undefined ? {} : { preset: next.preset }),
+      shape: next.shape,
+      glaze: next.glaze,
+    };
+    const serialized = serializeBotMascot(normalized);
+    setMascot(serialized);
+    commitMascot(serialized);
+  };
+
   const sourceModelDefaults = botModelDefaultsFromRecord(props.bot);
   const [savedModelDefaultsState, setSavedModelDefaultsState] = useState(() => ({
     botId: props.bot.botId,
@@ -219,144 +408,26 @@ function ProfileForm(props: {
     saveCapabilities: saveConfig?.environment.capabilities,
     executionCapabilities: executionConfig?.environment.capabilities,
   });
-  const isBrandStarC = isBrandStarCMascot(appearance);
-  const shapePickerKind = appearance.kind === "brand" ? "ceramic" : appearance.kind;
-  const soulRevision = props.soul.file?.revision ?? null;
+
   const profileDirty =
     name.trim() !== savedName ||
-    (mascotValue ?? "") !== (savedMascot ?? "") ||
-    purpose !== savedPurpose;
+    mascot.trim() !== savedMascot.trim() ||
+    purpose !== savedPurpose ||
+    nameField.uncertain ||
+    mascotField.uncertain ||
+    purposeField.uncertain ||
+    nameField.pending ||
+    mascotField.pending ||
+    purposeField.pending;
   const guarded = useBotDraftGuard({
     dirty: profileDirty || modelDefaultsDirty,
-    busy: busy !== null || modelDefaultsSaving,
+    busy: nameField.pending || mascotField.pending || purposeField.pending || modelDefaultsSaving,
     busyTitle: gt`Saving changes`,
     busyMessage: gt`Wait for the save to finish before leaving.`,
   });
 
-  if (soulRevision !== syncedRevision) {
-    setSyncedRevision(soulRevision);
-    const goal = botSoulGoal(props.soul.file?.content ?? null);
-    if (reloadPending || purpose === savedPurpose) {
-      setPurpose(goal);
-      setSavedPurpose(goal);
-    }
-    if (reloadPending) setReloadPending(false);
-  }
-
-  const selectAppearance = (next: BotMascotAppearance) => {
-    const normalized: BotMascotAppearance = {
-      kind: next.kind,
-      ...(next.preset === undefined ? {} : { preset: next.preset }),
-      shape: next.shape,
-      glaze: next.glaze,
-    };
-    setAppearance(normalized);
-    setMascotValue(serializeBotMascot(normalized));
-    setSavedNotice(null);
-  };
-
-  const chooseStarC = () => {
-    selectAppearance(brandStarCMascotAppearance());
-  };
-
-  const chooseMaterial = (material: BotMascotMaterial) => {
-    selectAppearance({ kind: material, shape: appearance.shape, glaze: appearance.glaze });
-  };
-
-  const chooseShape = (shape: BotMascotShapeId) => {
-    selectAppearance({ kind: shapePickerKind, shape, glaze: appearance.glaze });
-  };
-
-  const chooseGlaze = (glaze: BotMascotGlazeId) => {
-    selectAppearance({ kind: shapePickerKind, shape: appearance.shape, glaze });
-  };
-
-  const reloadPurpose = () => {
-    if (busy !== null) return;
-    setReloadPending(true);
-    setConflict(null);
-    setError(null);
-    setPartialNotice(null);
-    setSavedNotice(null);
-    props.soul.refresh();
-  };
-
-  const saveAll = async () => {
-    if (busy !== null || !profileDirty) return;
-    const nextName = name.trim();
-    if (nextName.length === 0) {
-      setError(gt`Name is required.`);
-      return;
-    }
-    setBusy("save");
-    setError(null);
-    setConflict(null);
-    setPartialNotice(null);
-    setSavedNotice(null);
-    const nextMascot = mascotValue;
-    const profileChanged = nextName !== savedName || (nextMascot ?? "") !== (savedMascot ?? "");
-    const purposeChanged = purpose !== savedPurpose;
-    let profileSaved = false;
-    let purposeSaved = false;
-    let purposeFailure: BotRpcFailure | null = null;
-    if (profileChanged) {
-      const result = await props.onUpdateProfile({ name: nextName, mascot: nextMascot });
-      if (result === null) {
-        setBusy(null);
-        return;
-      }
-      if (!result.ok) {
-        setError(gt`Could not save profile. ${{ message: result.error.message }}`);
-        setBusy(null);
-        return;
-      }
-      profileSaved = true;
-      const savedBot = (
-        result.value as {
-          readonly bot?: { readonly name?: string; readonly mascot?: string | null };
-        } | null
-      )?.bot;
-      const resolvedName = savedBot?.name ?? nextName;
-      const resolvedMascot = savedBot?.mascot === undefined ? nextMascot : savedBot.mascot;
-      setSavedName(resolvedName);
-      setName(resolvedName);
-      setSavedMascot(resolvedMascot);
-      setMascotValue(resolvedMascot);
-      if (resolvedMascot !== null) {
-        setAppearance(parseBotMascot(resolvedMascot, String(props.bot.botId)));
-      }
-      props.onProfileSaved();
-    }
-    if (purposeChanged) {
-      const result = await props.soul.save(
-        withBotSoulGoal(props.soul.file?.content ?? null, purpose),
-      );
-      if (result === null) {
-        setBusy(null);
-        return;
-      }
-      if (!result.ok) purposeFailure = result.error;
-      else {
-        purposeSaved = true;
-        setSavedPurpose(purpose);
-      }
-    }
-    setBusy(null);
-    if (purposeFailure !== null) {
-      if (purposeFailure.conflict !== null) setConflict(purposeFailure.message);
-      else setError(purposeFailure.message);
-      if (profileSaved) {
-        setPartialNotice(
-          gt`Profile saved, but the purpose was not. Your purpose draft is kept below.`,
-        );
-      }
-      return;
-    }
-    if (profileSaved || purposeSaved) setSavedNotice(gt`Changes saved.`);
-  };
-
-  const saveModelDefaults = async (changes: BotModelDefaultsSaveInput) => {
-    if (modelDefaultsSaving || busy !== null || !modelDefaultsEditable) return;
+  const saveModelDefaults = async (changes: BotModelDefaultsSaveInput): Promise<boolean> => {
+    if (!modelDefaultsEditable) return false;
     setModelDefaultsSaving(true);
     setModelDefaultsError(null);
     const result = await updateBotModelDefaults({
@@ -366,12 +437,12 @@ function ProfileForm(props: {
     setModelDefaultsSaving(false);
     if (result._tag !== "Success") {
       setModelDefaultsError(atomCommandFailureMessage(result));
-      return;
+      return false;
     }
     const receiptDefaults = botModelDefaultsFromUpdateValue(result.value);
     if (receiptDefaults === null) {
       setModelDefaultsError(gt`The environment did not return the saved model defaults.`);
-      return;
+      return false;
     }
     setSavedModelDefaultsState({
       botId: props.bot.botId,
@@ -379,9 +450,29 @@ function ProfileForm(props: {
       values: receiptDefaults,
     });
     props.onModelDefaultsSaved();
+    return true;
   };
 
   const conflictMessage = conflict ?? props.soul.conflict?.message ?? null;
+  const emojiStatus = statusForDraft(
+    mascotSave.status,
+    mascot.trim() === savedMascot.trim(),
+    mascotField.uncertain,
+  );
+  const avatarStatus = emojiStatus;
+  const nameStatus = statusForDraft(
+    nameSave.status,
+    name.trim() === savedName,
+    nameField.uncertain,
+  );
+  const purposeStatus = statusForDraft(
+    purposeSave.status,
+    purpose === savedPurpose,
+    purposeField.uncertain,
+  );
+  const avatarDetail =
+    customEmoji.length > 0 ? gt`Custom emoji` : mascotAppearanceSummary(appearance, gt);
+  const purposeDisabled = !purposeBaselineReady;
 
   return (
     <BotSectionFrame
@@ -393,226 +484,163 @@ function ProfileForm(props: {
         disabled: props.refreshing,
       }}
     >
-      {error !== null ? <Notice tone="danger" message={error} /> : null}
-      {partialNotice !== null ? <Notice tone="warning" message={partialNotice} /> : null}
+      {props.soul.error !== null && conflictMessage === null ? (
+        <BotNotice tone="danger" message={props.soul.error} />
+      ) : null}
       {conflictMessage !== null ? (
-        <View className="gap-2 rounded-2xl border border-danger-border bg-danger p-3">
-          <Text className="text-sm font-t3-medium text-danger-foreground">
-            {gt`Version conflict`}
-          </Text>
-          <Text className="text-xs text-danger-foreground">
-            {gt`This file changed elsewhere. Your purpose draft was kept and was not overwritten.`}
-          </Text>
-          <Text selectable className="text-xs text-danger-foreground">
-            {conflictMessage}
-          </Text>
-          <Button
-            label={gt`Reload latest`}
-            tone="secondary"
-            disabled={busy !== null}
-            onPress={reloadPurpose}
-          />
-        </View>
-      ) : null}
-      {savedNotice !== null ? <Notice message={savedNotice} /> : null}
-      {props.soul.error !== null && conflictMessage === null && error === null ? (
-        <Notice tone="danger" message={props.soul.error} />
-      ) : null}
-      <BotCard title={gt`Profile`} subtitle={gt`Avatar, name and purpose`}>
-        <View className="flex-row items-center gap-3">
-          <View className="size-14 items-center justify-center rounded-2xl border border-border-subtle bg-grouped-card">
-            <BotMascot
-              mascot={mascotValue}
-              botId={String(props.bot.botId)}
-              size={44}
-              state="idle"
-              badge={false}
-              testID="bot-settings-mascot-preview"
-            />
-          </View>
-          <View className="min-w-0 flex-1 gap-1">
-            <Text className="text-xs text-foreground-muted">{gt`Name`}</Text>
-            <AppTextInput
-              accessibilityLabel={gt`Name`}
-              value={name}
-              onChangeText={(value) => {
-                setName(value);
-                setSavedNotice(null);
-              }}
-              maxLength={64}
-            />
-          </View>
-        </View>
         <View className="gap-2">
-          <Text className="text-xs font-t3-bold uppercase text-foreground-muted">{gt`Mascot`}</Text>
-          <Pressable
-            testID="bot-settings-mascot-star-c"
-            accessibilityRole="radio"
-            accessibilityLabel={gt`Chaos · Star-C`}
-            accessibilityState={{ selected: isBrandStarC }}
-            onPress={chooseStarC}
-            className={cn(
-              "min-h-11 min-w-11 flex-row items-center gap-2.5 rounded-xl border px-3 py-2 active:opacity-75",
-              isBrandStarC ? "border-primary bg-subtle" : "border-border-subtle bg-card",
-            )}
-          >
-            <ChaosBrandMascot size={28} />
-            <Text
-              className={cn(
-                "min-w-0 flex-1 text-sm font-t3-medium",
-                isBrandStarC ? "text-foreground" : "text-foreground-muted",
-              )}
-            >
-              {gt`Chaos · Star-C`}
-            </Text>
-            <SymbolView
-              name={isBrandStarC ? "checkmark.circle.fill" : "circle"}
-              size={16}
-              tintColorClassName={isBrandStarC ? "accent-primary" : "accent-icon-muted"}
-            />
-          </Pressable>
-          <View className="flex-row gap-2">
-            {BOT_MASCOT_MATERIALS.map((material) => {
-              const selected = !isBrandStarC && appearance.kind === material;
-              const label = mascotMaterialLabel(material, gt);
-              return (
-                <Pressable
-                  key={material}
-                  testID={`bot-settings-mascot-material-${material}`}
-                  accessibilityRole="radio"
-                  accessibilityLabel={label}
-                  accessibilityState={{ selected }}
-                  onPress={() => chooseMaterial(material)}
-                  className={cn(
-                    "min-h-11 min-w-11 flex-1 items-center justify-center rounded-xl border px-3 py-2 active:opacity-75",
-                    selected ? "border-primary bg-subtle" : "border-border-subtle bg-card",
-                  )}
-                >
-                  <Text
-                    className={cn(
-                      "text-sm font-t3-medium",
-                      selected ? "text-foreground" : "text-foreground-muted",
-                    )}
-                  >
-                    {label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          <View className="flex-row flex-wrap gap-2">
-            {BOT_MASCOT_SHAPES.map((shape) => {
-              const selected = !isBrandStarC && appearance.shape === shape.id;
-              const label = mascotShapeLabel(shape.id, gt);
-              return (
-                <Pressable
-                  key={shape.id}
-                  testID={`bot-settings-mascot-shape-${shape.id}`}
-                  accessibilityRole="radio"
-                  accessibilityLabel={label}
-                  accessibilityState={{ selected }}
-                  onPress={() => chooseShape(shape.id)}
-                  className={cn(
-                    "min-h-11 min-w-11 flex-1 basis-[30%] flex-row items-center justify-center gap-1.5 rounded-xl border px-1.5 py-1 active:opacity-75",
-                    selected ? "border-primary bg-subtle" : "border-border-subtle bg-card",
-                  )}
-                >
-                  <BotMascot
-                    appearance={{
-                      kind: shapePickerKind,
-                      shape: shape.id,
-                      glaze: appearance.glaze,
-                    }}
-                    size={24}
-                    state="idle"
-                    badge={false}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    className={cn(
-                      "min-w-0 text-[10px] font-t3-medium",
-                      selected ? "text-foreground" : "text-foreground-muted",
-                    )}
-                  >
-                    {label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          <View className="flex-row flex-wrap gap-2">
-            {BOT_MASCOT_GLAZES.map((glaze) => {
-              const selected = !isBrandStarC && appearance.glaze === glaze.id;
-              const label = mascotGlazeLabel(glaze.id, gt);
-              return (
-                <Pressable
-                  key={glaze.id}
-                  testID={`bot-settings-mascot-glaze-${glaze.id}`}
-                  accessibilityRole="radio"
-                  accessibilityLabel={label}
-                  accessibilityState={{ selected }}
-                  onPress={() => chooseGlaze(glaze.id)}
-                  className={cn(
-                    "min-h-11 min-w-11 flex-1 basis-[22%] flex-row items-center justify-center gap-1.5 rounded-xl border px-1.5 py-1.5 active:opacity-75",
-                    selected ? "border-primary bg-subtle" : "border-border-subtle bg-card",
-                  )}
-                >
-                  <View
-                    className="size-3.5 rounded-full border border-border-subtle"
-                    style={{ backgroundColor: glaze.hex }}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    className={cn(
-                      "min-w-0 flex-1 text-[10px] font-t3-medium",
-                      selected ? "text-foreground" : "text-foreground-muted",
-                    )}
-                  >
-                    {label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-        <View className="gap-1">
-          <Text className="text-xs text-foreground-muted">{gt`Purpose`}</Text>
-          <AppTextInput
-            accessibilityLabel={gt`Purpose`}
-            placeholder={gt`For example, keeps releases moving and drafts release notes after each ship`}
-            value={purpose}
-            onChangeText={(value) => {
-              setPurpose(value);
-              setSavedNotice(null);
-            }}
-            multiline
-            textAlignVertical="top"
-            className="min-h-20"
+          <BotNotice
+            tone="danger"
+            title={gt`Version conflict`}
+            message={gt`This file changed elsewhere. Your purpose draft was kept and was not overwritten. ${{ conflict: conflictMessage }}`}
           />
-          <Text className="text-xs text-foreground-muted">
-            {gt`What is this bot responsible for? You can change it later.`}
-          </Text>
+          <ListSection separated>
+            <ListRow icon="arrow.clockwise" label={gt`Reload latest`} onPress={reloadPurpose} />
+          </ListSection>
         </View>
-        <Button
-          label={busy === "save" ? gt`Saving…` : gt`Save changes`}
-          tone="primary"
-          loading={busy === "save"}
-          disabled={busy !== null || !profileDirty || name.trim().length === 0}
-          onPress={() => {
-            void saveAll();
+      ) : null}
+      {purposeError !== null ? <BotNotice tone="danger" message={purposeError} /> : null}
+      {nameError !== null ? <BotNotice tone="danger" message={nameError} /> : null}
+      {modelDefaultsError !== null ? (
+        <BotNotice tone="danger" message={modelDefaultsError} />
+      ) : null}
+      <ListSection
+        title={gt`Profile`}
+        separated
+        footer={gt`An emoji takes precedence as the avatar; clear it to restore the appearance. Changes save automatically.`}
+      >
+        <View testID="bot-settings-avatar-row">
+          <ListRow
+            leading={
+              <BotMascot
+                mascot={mascot}
+                botId={botId}
+                size={28}
+                state="idle"
+                badge={false}
+                testID="bot-settings-mascot-preview"
+              />
+            }
+            label={gt`Avatar`}
+            mark={
+              <InlineSaveMark
+                status={avatarStatus}
+                onRetry={() => commitMascot()}
+                testID="bot-settings-avatar-status"
+              />
+            }
+            detail={avatarDetail}
+            onPress={() => setAppearanceOpen(true)}
+          />
+        </View>
+        <SavedListInputRow
+          status={nameStatus}
+          onRetry={() => {
+            commitName();
           }}
-        />
-      </BotCard>
-      {modelDefaultsError !== null ? <Notice tone="danger" message={modelDefaultsError} /> : null}
+        >
+          <ListInputRow
+            label={gt`Name`}
+            value={name}
+            placeholder={gt`Name`}
+            onChangeText={(value) => {
+              nameSave.track(undefined);
+              setName(value.slice(0, 64));
+              setNameError(null);
+            }}
+            onEndEditing={(value) => commitName(value)}
+            onSubmit={(value) => commitName(value)}
+            returnKeyType="done"
+          />
+        </SavedListInputRow>
+        <SavedListInputRow
+          status={emojiStatus}
+          onRetry={() => {
+            commitMascot();
+          }}
+        >
+          <ListInputRow
+            label={gt`Custom emoji`}
+            value={customEmoji}
+            placeholder={gt`Optional emoji`}
+            onChangeText={(value) => {
+              mascotSave.track(undefined);
+              if (value.trim().length === 0) {
+                const current = parseBotMascot(mascot, botId);
+                setMascot(
+                  serializeBotMascot({
+                    kind: current.kind,
+                    ...(current.preset === undefined ? {} : { preset: current.preset }),
+                    shape: current.shape,
+                    glaze: current.glaze,
+                  }),
+                );
+                return;
+              }
+              setMascot(value);
+            }}
+            onEndEditing={(value) => {
+              if (value.trim().length === 0) commitMascot();
+              else commitMascot(value);
+            }}
+            onSubmit={(value) => {
+              if (value.trim().length === 0) commitMascot();
+              else commitMascot(value);
+            }}
+            returnKeyType="done"
+          />
+        </SavedListInputRow>
+        <SavedListInputRow
+          status={purposeStatus}
+          onRetry={() => {
+            commitPurpose();
+          }}
+        >
+          <ListInputRow
+            label={gt`Purpose`}
+            value={purpose}
+            placeholder={gt`What is this bot responsible for?`}
+            multiline
+            disabled={purposeDisabled}
+            onChangeText={(value) => {
+              purposeSave.track(undefined);
+              setPurpose(value);
+            }}
+            onEndEditing={(value) => commitPurpose(value)}
+          />
+        </SavedListInputRow>
+      </ListSection>
       <BotModelDefaultsEditor
+        scopeKey={scopeKey}
         botDefaultModelSelection={savedModelDefaults.botDefaultModelSelection}
         workerDefaultModelSelection={savedModelDefaults.workerDefaultModelSelection}
         modelOptions={modelOptions}
-        editable={modelDefaultsEditable && busy === null}
+        editable={modelDefaultsEditable}
         saving={modelDefaultsSaving}
         onSave={saveModelDefaults}
         onDirtyChange={setModelDefaultsDirty}
       />
+      {appearanceOpen ? (
+        <BotCreateAppearanceSheet
+          appearance={appearance}
+          previewState="idle"
+          onChooseStarC={() => chooseAppearance(brandStarCMascotAppearance(botId))}
+          onChooseMaterial={(material) =>
+            chooseAppearance({
+              kind: material,
+              shape: appearance.shape,
+              glaze: appearance.glaze,
+            })
+          }
+          onChooseShape={(shape) =>
+            chooseAppearance({ kind: shapePickerKind, shape, glaze: appearance.glaze })
+          }
+          onChooseGlaze={(glaze) =>
+            chooseAppearance({ kind: shapePickerKind, shape: appearance.shape, glaze })
+          }
+          onClose={() => setAppearanceOpen(false)}
+        />
+      ) : null}
     </BotSectionFrame>
   );
 }

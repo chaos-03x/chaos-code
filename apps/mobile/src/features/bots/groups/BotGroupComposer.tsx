@@ -201,7 +201,7 @@ export function BotGroupComposer(props: {
         </View>
       )}
       {props.sendError !== null ? (
-        <View className="mx-3 gap-1 rounded-2xl border border-border-subtle bg-card p-3">
+        <View className="mx-3 gap-2">
           <Notice tone="danger" message={props.sendError} />
           <Button
             label={gt`Retry sending`}

@@ -1,11 +1,14 @@
 import { useGT } from "gt-react-native";
 import { useState } from "react";
-import { Pressable, View } from "react-native";
+import { View } from "react-native";
 
-import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
-import { SymbolView } from "../../../components/ui/AppSymbol";
-import { Button } from "../../../components/ui/Button";
-import { Notice } from "../../../components/ui/Notice";
+import { AppText as Text } from "../../../components/ui/AppText";
+import { ListActionRow } from "../../../components/ui/ListActionRow";
+import { ListChoiceRow } from "../../../components/ui/ListChoiceRow";
+import { ListInputRow } from "../../../components/ui/ListInputRow";
+import { ListRow } from "../../../components/ui/ListRow";
+import { ListRowLayout } from "../../../components/ui/ListRowLayout";
+import { ListSection } from "../../../components/ui/ListSection";
 import { BotMascot } from "../BotMascot";
 
 export interface MobileBotGroupBotOption {
@@ -28,52 +31,32 @@ export function BotGroupBotPicker(props: {
 }) {
   const gt = useGT();
   if (props.bots.length === 0) {
-    return <Text className="text-xs text-foreground-muted">{props.emptyMessage}</Text>;
+    return <ListRowLayout label={props.emptyMessage} />;
   }
   return (
-    <View className="gap-2">
-      {props.bots.map((bot) => {
-        const selected = props.selectedKeys.includes(bot.key);
-        return (
-          <Pressable
-            key={bot.key}
-            accessibilityRole="button"
-            accessibilityLabel={`${bot.name}, ${bot.machineLabel}`}
-            accessibilityState={{ selected, disabled: Boolean(props.disabled) }}
-            disabled={props.disabled}
-            onPress={() => props.onToggle(bot)}
-            testID={`bot-group-bot-option-${bot.key}`}
-            className={`min-h-12 flex-row items-center gap-2 rounded-2xl border px-3 py-2 active:opacity-70 ${
-              selected ? "border-primary bg-primary/10" : "border-border-subtle bg-card"
-            }`}
-          >
+    <>
+      {props.bots.map((bot, index) => (
+        <ListChoiceRow
+          key={bot.key}
+          multiple
+          label={bot.name}
+          description={`${bot.machineLabel}${bot.connected ? "" : ` · ${gt`offline`}`}`}
+          leading={
             <BotMascot
               botId={bot.botId}
               mascot={bot.mascot}
               state={bot.status === "active" ? "idle" : "paused"}
-              size={28}
+              size={24}
+              badge={false}
             />
-            <View className="min-w-0 flex-1 gap-0.5">
-              <Text numberOfLines={1} className="text-sm font-t3-medium text-foreground">
-                {bot.name}
-              </Text>
-              <Text numberOfLines={1} className="text-xs text-foreground-muted">
-                {bot.machineLabel}
-                {bot.connected ? "" : ` · ${gt`offline`}`}
-              </Text>
-            </View>
-            {selected ? (
-              <SymbolView
-                name="checkmark.circle.fill"
-                size={16}
-                tintColorClassName="accent-icon"
-                type="monochrome"
-              />
-            ) : null}
-          </Pressable>
-        );
-      })}
-    </View>
+          }
+          selected={props.selectedKeys.includes(bot.key)}
+          disabled={Boolean(props.disabled)}
+          separated={index > 0}
+          onPress={() => props.onToggle(bot)}
+        />
+      ))}
+    </>
   );
 }
 
@@ -114,64 +97,56 @@ export function BotGroupAdvancedMemberForm(props: {
     setHandle("");
   };
   return (
-    <View className="gap-2 rounded-2xl bg-subtle p-3">
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={gt`Advanced: cross-machine reference`}
-        accessibilityState={{ expanded: open }}
+    <ListSection separated>
+      <ListRow
+        icon="link"
+        label={gt`Advanced: cross-machine reference`}
+        description={gt`Add a member by Bot ID when it is not listed above.`}
         onPress={() => setOpen((value) => !value)}
-        className="min-h-11 flex-row items-center justify-between gap-2 active:opacity-70"
-      >
-        <Text className="text-xs font-t3-medium text-foreground">
-          {gt`Advanced: cross-machine reference`}
-        </Text>
-        <SymbolView
-          name={open ? "chevron.up" : "chevron.down"}
-          size={12}
-          tintColorClassName="accent-icon-muted"
-          type="monochrome"
-        />
-      </Pressable>
+      />
       {open ? (
-        <View className="gap-2">
-          <Text className="text-xs text-foreground-muted">
-            {gt`Add a member by Bot ID when it is not listed above.`}
-          </Text>
-          <AppTextInput
-            accessibilityLabel={gt`Member Bot ID`}
+        <>
+          <ListInputRow
+            label={gt`Bot ID`}
+            keyboard="verbatim"
             placeholder={gt`Bot ID`}
-            autoCapitalize="none"
-            autoCorrect={false}
             value={botId}
             onChangeText={setBotId}
           />
-          <AppTextInput
-            accessibilityLabel={gt`Member machine ID`}
+          <ListInputRow
+            label={gt`Machine`}
+            keyboard="verbatim"
             placeholder={gt`Machine ID (optional)`}
-            autoCapitalize="none"
-            autoCorrect={false}
             value={machineId}
             onChangeText={setMachineId}
           />
-          <AppTextInput
-            accessibilityLabel={gt`Member handle`}
+          <ListInputRow
+            label={gt`Handle`}
+            keyboard="verbatim"
             placeholder={gt`Handle (optional)`}
-            autoCapitalize="none"
-            autoCorrect={false}
             value={handle}
             onChangeText={setHandle}
           />
-          <Button
-            label={gt`Add member`}
+          <ListActionRow
             icon="plus"
-            tone="secondary"
+            label={gt`Add member`}
             loading={props.busy}
             disabled={props.disabled || props.busy}
             onPress={() => void submit()}
           />
-          {error === null ? null : <Notice tone="danger" message={error} />}
-        </View>
+          {error === null ? null : (
+            <View className="px-4 pb-3">
+              <Text
+                textRole="footnote"
+                accessibilityRole="alert"
+                className="text-danger-foreground"
+              >
+                {error}
+              </Text>
+            </View>
+          )}
+        </>
       ) : null}
-    </View>
+    </ListSection>
   );
 }

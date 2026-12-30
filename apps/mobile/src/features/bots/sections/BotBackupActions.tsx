@@ -1,13 +1,15 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
-import { Pressable, View } from "react-native";
+import { View } from "react-native";
 
-import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
-import { SymbolView } from "../../../components/ui/AppSymbol";
-import { Button } from "../../../components/ui/Button";
+import { AppText as Text } from "../../../components/ui/AppText";
+import { ListActionRow } from "../../../components/ui/ListActionRow";
+import { ListChoiceRow } from "../../../components/ui/ListChoiceRow";
+import { ListInputRow } from "../../../components/ui/ListInputRow";
+import { ListRow } from "../../../components/ui/ListRow";
+import { ListSection } from "../../../components/ui/ListSection";
 import * as Dialog from "../../../components/ui/Dialog";
-import { Notice } from "../../../components/ui/Notice";
 import { useWorkspaceEnvironments } from "../../../state/workspace";
 import { useReportBotDraftDirty } from "../botDraftGuard";
 import {
@@ -18,7 +20,7 @@ import {
   botMachineLabel,
 } from "../botLogic";
 import type { MobileBotHomeReturn } from "../useMobileBots";
-import { BotCard, errorMessage } from "./botSectionPrimitives";
+import { BotNotice, errorMessage } from "./botSectionPrimitives";
 
 type MaintenanceFlow = "create" | "verify" | "import" | "restore";
 type Feedback = {
@@ -44,36 +46,6 @@ function importKindLabel(kind: string, gt: ReturnType<typeof useGT>): string {
       return words.length === 0 ? gt`Item` : words;
     }
   }
-}
-
-function FlowHeader(props: {
-  readonly title: string;
-  readonly description: string;
-  readonly expanded: boolean;
-  readonly disabled: boolean;
-  readonly onPress: () => void;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={props.title}
-      accessibilityState={{ expanded: props.expanded, disabled: props.disabled }}
-      disabled={props.disabled}
-      onPress={props.onPress}
-      className="min-h-11 flex-row items-center gap-3 rounded-xl border border-border-subtle px-3 py-2.5 active:opacity-70"
-    >
-      <View className="min-w-0 flex-1 gap-0.5">
-        <Text className="text-sm font-t3-medium text-foreground">{props.title}</Text>
-        <Text className="text-xs text-foreground-muted">{props.description}</Text>
-      </View>
-      <SymbolView
-        name={props.expanded ? "chevron.up" : "chevron.down"}
-        size={14}
-        tintColorClassName="accent-chevron"
-        type="monochrome"
-      />
-    </Pressable>
-  );
 }
 
 /**
@@ -297,10 +269,10 @@ export function BotServerMaintenanceCard(props: {
   const renderFeedback = (flow: MaintenanceFlow) => {
     if (feedback === null || feedback.flow !== flow) return null;
     if (feedback.tone === "error") {
-      return <Notice tone="danger" message={feedback.message} />;
+      return <BotNotice tone="danger" message={feedback.message} />;
     }
     return (
-      <Notice
+      <BotNotice
         message={feedback.message}
         onDismiss={() => {
           setFeedback(null);
@@ -310,124 +282,176 @@ export function BotServerMaintenanceCard(props: {
   };
 
   return (
-    <BotCard
-      title={gt`Server backup & restore`}
-      subtitle={gt`Maintenance flows that run on ${{ host: hostLabel }}`}
-    >
-      <Text className="text-xs text-foreground-muted">
+    <View className="gap-4">
+      <Text className="px-1 text-xs text-foreground-muted">
         {gt`Folder paths below are on ${{ host: hostLabel }}, not on this phone.`}
       </Text>
-      <View className="gap-2">
-        <FlowHeader
-          title={gt`Create a backup`}
+      <ListSection
+        title={gt`Server backup & restore`}
+        separated
+        footer={gt`Runs on ${{ host: hostLabel }}.`}
+      >
+        <ListRow
+          icon="archivebox"
+          label={gt`Create a backup`}
           description={gt`Save this bot's database and files to a folder on ${{ host: hostLabel }}.`}
-          expanded={activeFlow === "create"}
+          detail={activeFlow === "create" ? gt`Hide` : gt`Show`}
           disabled={busy !== null}
           onPress={() => toggleFlow("create")}
         />
         {activeFlow === "create" ? (
-          <View className="gap-2 rounded-xl bg-subtle p-3">
-            <AppTextInput
+          <>
+            <ListInputRow
+              label={gt`Path`}
               accessibilityLabel={gt`Backup output directory`}
               placeholder={gt`Backup folder path`}
-              autoCapitalize="none"
-              autoCorrect={false}
+              keyboard="verbatim"
               value={outputDir}
+              disabled={busy !== null}
               onChangeText={setOutputDir}
             />
-            <Button
+            <ListActionRow
+              icon="checkmark"
               label={gt`Create backup`}
               loading={busy === "create"}
               disabled={busy !== null || outputDir.trim().length === 0}
               onPress={() => void create()}
             />
             {props.manifest === null ? null : (
-              <Text selectable className="text-xs text-foreground-muted">
+              <Text selectable className="px-4 pb-3 text-xs text-foreground-muted">
                 {gt`Manifest ${{ digest: props.manifest.manifestDigest.slice(0, 12) }} · ${{ blobs: props.manifest.blobs.length }} blobs · ${{ bytes: props.manifest.db.bytes }} db bytes`}
               </Text>
             )}
             {renderFeedback("create")}
-          </View>
+          </>
         ) : null}
-
-        <FlowHeader
-          title={gt`Verify a backup`}
+        <ListRow
+          icon="checkmark"
+          label={gt`Verify a backup`}
           description={gt`Check that a backup folder on ${{ host: hostLabel }} is complete and undamaged.`}
-          expanded={activeFlow === "verify"}
+          detail={activeFlow === "verify" ? gt`Hide` : gt`Show`}
           disabled={busy !== null}
           onPress={() => toggleFlow("verify")}
         />
         {activeFlow === "verify" ? (
-          <View className="gap-2 rounded-xl bg-subtle p-3">
-            <AppTextInput
+          <>
+            <ListInputRow
+              label={gt`Path`}
               accessibilityLabel={gt`Backup directory to verify`}
               placeholder={gt`Backup folder path`}
-              autoCapitalize="none"
-              autoCorrect={false}
+              keyboard="verbatim"
               value={verifyDir}
+              disabled={busy !== null}
               onChangeText={setVerifyDir}
             />
-            <Button
+            <ListActionRow
+              icon="checkmark"
               label={gt`Verify backup`}
-              tone="secondary"
               loading={busy === "verify"}
               disabled={busy !== null || verifyDir.trim().length === 0}
               onPress={() => void verify()}
             />
             {props.verification === null ? null : (
-              <Text selectable className="text-xs text-foreground-muted">
+              <Text selectable className="px-4 pb-3 text-xs text-foreground-muted">
                 {gt`Verified · ${{ digest: props.verification.manifest.manifestDigest.slice(0, 12) }} · ${{ files: props.verification.manifest.blobs.length + 1 }} files · schema v${{ schema: props.verification.manifest.db.schemaVersion }}`}
               </Text>
             )}
             {renderFeedback("verify")}
-          </View>
+          </>
         ) : null}
+      </ListSection>
 
-        <FlowHeader
-          title={gt`Import from another bot`}
+      <ListSection title={gt`Restore from backup`} separated>
+        <ListRow
+          icon="arrow.uturn.backward"
+          label={gt`Restore backup (maintenance mode)`}
+          description={gt`Replaces this bot's live data on ${{ host: hostLabel }} with a verified backup.`}
+          detail={activeFlow === "restore" ? gt`Hide` : gt`Show`}
+          disabled={busy !== null}
+          onPress={() => toggleFlow("restore")}
+        />
+        {activeFlow === "restore" ? (
+          <>
+            <View className="px-4 pb-2">
+              <BotNotice
+                message={gt`Pauses background ticks, saves a rollback copy, and freezes restored pending outbound actions for review before anything sends again.`}
+              />
+            </View>
+            <ListInputRow
+              label={gt`Path`}
+              accessibilityLabel={gt`Backup directory to restore`}
+              placeholder={gt`Backup folder path`}
+              keyboard="verbatim"
+              value={restoreDir}
+              disabled={busy !== null}
+              onChangeText={(value) => {
+                setRestoreDir(value);
+                setRestoreVerified(null);
+                setFeedback(null);
+              }}
+            />
+            {verifiedCurrent && restoreVerified !== null ? (
+              <Text selectable className="px-4 pb-3 text-xs text-foreground">
+                {gt`Verified backup: ${{ path: restoreVerified.path }} · ${{ digest: restoreVerified.digest.slice(0, 12) }} · ${{ blobs: String(restoreVerified.blobs) }} blobs · schema v${{ schema: String(restoreVerified.schemaVersion) }}`}
+              </Text>
+            ) : (
+              <Text className="px-4 pb-3 text-xs text-foreground-muted">
+                {gt`Verify this exact folder before restoring it.`}
+              </Text>
+            )}
+            <ListActionRow
+              icon="checkmark"
+              label={gt`Verify backup folder`}
+              loading={busy === "restore-verify"}
+              disabled={busy !== null || trimmedRestoreDir.length === 0}
+              onPress={() => void restoreVerify()}
+            />
+            <ListActionRow
+              icon="arrow.uturn.backward"
+              label={gt`Restore backup`}
+              tone="danger"
+              loading={busy === "restore" || busy === "restore-verify"}
+              disabled={busy !== null || trimmedRestoreDir.length === 0}
+              onPress={() => {
+                void restorePressed();
+              }}
+            />
+            {renderFeedback("restore")}
+          </>
+        ) : null}
+      </ListSection>
+
+      <ListSection title={gt`Selective import`} separated>
+        <ListRow
+          icon="doc.text"
+          label={gt`Import from another bot`}
           description={gt`Preview and choose items from another bot folder on ${{ host: hostLabel }}.`}
-          expanded={activeFlow === "import"}
+          detail={activeFlow === "import" ? gt`Hide` : gt`Show`}
           disabled={busy !== null}
           onPress={() => toggleFlow("import")}
         />
         {activeFlow === "import" ? (
-          <View className="gap-2 rounded-xl bg-subtle p-3">
-            <AppTextInput
+          <>
+            <ListInputRow
+              label={gt`Source`}
               accessibilityLabel={gt`Bot directory to import`}
               placeholder={gt`Source bot folder path`}
-              autoCapitalize="none"
-              autoCorrect={false}
+              keyboard="verbatim"
               value={sourceDir}
+              disabled={busy !== null}
               onChangeText={setSourceDir}
             />
-            <View className="flex-row flex-wrap gap-2">
-              <Button
-                label={gt`Preview import plan`}
-                tone="secondary"
-                loading={busy === "plan"}
-                disabled={busy !== null || sourceDir.trim().length === 0}
-                onPress={() => void planImport()}
-              />
-              {props.plan === null ? null : (
-                <Button
-                  label={gt`Apply import`}
-                  loading={busy === "apply"}
-                  disabled={
-                    busy !== null ||
-                    !botImportApplyReady(props.plan, sourceDir) ||
-                    selectedIds.length === 0
-                  }
-                  onPress={() => applyImport()}
-                />
-              )}
-            </View>
+            <ListActionRow
+              icon="magnifyingglass"
+              label={gt`Preview import plan`}
+              loading={busy === "plan"}
+              disabled={busy !== null || sourceDir.trim().length === 0}
+              onPress={() => void planImport()}
+            />
             {props.plan === null ? null : (
-              <View className="gap-1.5">
-                <Text selectable className="text-xs text-foreground-muted">
-                  {gt`${{ items: props.plan.items.length }} items · ${{ schedules: props.plan.items.filter((item) => item.kind === "schedule").length }} schedules · ${{ excluded: props.plan.excluded.length }} skipped · ${{ warnings: props.plan.warnings.length }} warnings`}
-                </Text>
-                <Text selectable className="text-xs text-foreground-muted">
-                  {gt`${{ selected: String(selectedIds.length) }} of ${{ total: String(planItems.length) }} selected`}
+              <>
+                <Text selectable className="px-4 py-2 text-xs text-foreground-muted">
+                  {gt`${{ items: props.plan.items.length }} items · ${{ schedules: props.plan.items.filter((item) => item.kind === "schedule").length }} schedules · ${{ excluded: props.plan.excluded.length }} skipped · ${{ warnings: props.plan.warnings.length }} warnings · ${{ selected: String(selectedIds.length) }} of ${{ total: String(planItems.length) }} selected`}
                 </Text>
                 {planItems.map((item, index) => {
                   const included = selectedIds.includes(item.id);
@@ -439,112 +463,51 @@ export function BotServerMaintenanceCard(props: {
                         ? item.name
                         : itemKind;
                   return (
-                    <Pressable
+                    <ListChoiceRow
                       key={item.id}
-                      accessibilityRole="button"
-                      accessibilityLabel={gt`Import item ${{ label: itemLabel }} ${{ index: String(index + 1) }}`}
-                      accessibilityState={{ selected: included }}
+                      label={itemLabel}
+                      description={`${itemKind} · ${String(index + 1)}`}
+                      multiple
+                      selected={included}
+                      disabled={busy !== null}
                       onPress={() => toggleImportItem(item.id)}
-                      className="min-h-11 flex-row items-center gap-2 rounded-xl border border-border-subtle px-2.5 py-2 active:opacity-70"
-                    >
-                      <View className="size-5 items-center justify-center rounded-md border border-border-strong bg-card">
-                        {included ? (
-                          <SymbolView
-                            name="checkmark"
-                            size={12}
-                            tintColorClassName="accent-primary"
-                          />
-                        ) : null}
-                      </View>
-                      <View className="min-w-0 flex-1">
-                        <Text numberOfLines={1} className="text-xs font-t3-medium text-foreground">
-                          {itemLabel}
-                        </Text>
-                        <Text numberOfLines={1} className="text-xs text-foreground-muted">
-                          {itemKind}
-                        </Text>
-                      </View>
-                    </Pressable>
+                    />
                   );
                 })}
                 {props.plan.warnings.map((warning) => (
-                  <Text key={warning} selectable className="text-xs text-foreground-muted">
+                  <Text
+                    key={warning}
+                    selectable
+                    className="px-4 py-2 text-xs text-foreground-muted"
+                  >
                     {warning}
                   </Text>
                 ))}
-              </View>
+                <Text className="px-4 py-2 text-xs text-foreground-muted">
+                  {gt`Schedules are imported paused and never run automatically; credentials and webhooks are not imported.`}
+                </Text>
+                <ListActionRow
+                  icon="checkmark"
+                  label={gt`Apply import`}
+                  loading={busy === "apply"}
+                  disabled={
+                    busy !== null ||
+                    !botImportApplyReady(props.plan, sourceDir) ||
+                    selectedIds.length === 0
+                  }
+                  onPress={() => applyImport()}
+                />
+              </>
             )}
             {props.applyResult === null ? null : (
-              <Text selectable className="text-xs text-foreground-muted">
+              <Text selectable className="px-4 py-2 text-xs text-foreground-muted">
                 {gt`Applied ${{ applied: props.applyResult.applied.length }} · skipped ${{ skipped: props.applyResult.skipped.length }} · ${{ warnings: props.applyResult.warnings.length }} warnings`}
               </Text>
             )}
             {renderFeedback("import")}
-          </View>
+          </>
         ) : null}
-
-        <FlowHeader
-          title={gt`Restore backup (maintenance mode)`}
-          description={gt`Replaces this bot's live data on ${{ host: hostLabel }} with a verified backup.`}
-          expanded={activeFlow === "restore"}
-          disabled={busy !== null}
-          onPress={() => toggleFlow("restore")}
-        />
-        {activeFlow === "restore" ? (
-          <View className="gap-2 rounded-xl bg-subtle p-3">
-            <Notice
-              message={gt`Pauses background ticks, saves a rollback copy, and freezes restored pending outbound actions for review before anything sends again.`}
-            />
-            <AppTextInput
-              accessibilityLabel={gt`Backup directory to restore`}
-              placeholder={gt`Backup folder path`}
-              autoCapitalize="none"
-              autoCorrect={false}
-              editable={busy === null}
-              value={restoreDir}
-              onChangeText={(value) => {
-                setRestoreDir(value);
-                setRestoreVerified(null);
-                setFeedback(null);
-              }}
-            />
-            {verifiedCurrent && restoreVerified !== null ? (
-              <View className="gap-1 rounded-xl border border-border-subtle bg-card p-3">
-                <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-                  {gt`Verified backup`}
-                </Text>
-                <Text selectable className="text-xs text-foreground">
-                  {gt`${{ path: restoreVerified.path }} · ${{ digest: restoreVerified.digest.slice(0, 12) }} · ${{ blobs: String(restoreVerified.blobs) }} blobs · schema v${{ schema: String(restoreVerified.schemaVersion) }}`}
-                </Text>
-              </View>
-            ) : (
-              <Text className="text-xs text-foreground-muted">
-                {gt`Verify this exact folder before restoring it.`}
-              </Text>
-            )}
-            <View className="flex-row flex-wrap gap-2">
-              <Button
-                label={gt`Verify backup folder`}
-                accessibilityLabel={gt`Verify backup folder to restore`}
-                tone="secondary"
-                loading={busy === "restore-verify"}
-                disabled={busy !== null || trimmedRestoreDir.length === 0}
-                onPress={() => void restoreVerify()}
-              />
-              <Button
-                label={gt`Restore backup`}
-                tone="danger"
-                loading={busy === "restore" || busy === "restore-verify"}
-                disabled={busy !== null || trimmedRestoreDir.length === 0}
-                onPress={() => {
-                  void restorePressed();
-                }}
-              />
-            </View>
-            {renderFeedback("restore")}
-          </View>
-        ) : null}
-      </View>
-    </BotCard>
+      </ListSection>
+    </View>
   );
 }

@@ -2,7 +2,7 @@ import { useGT, useMessages } from "gt-react-native";
 import { useNavigation } from "@react-navigation/native";
 import { useAtomValue } from "@effect/atom-react";
 import { useState } from "react";
-import { Pressable, View } from "react-native";
+import { View } from "react-native";
 import { atomCommandFailureMessage } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
@@ -16,12 +16,14 @@ import type { BotSummary } from "@t3tools/contracts/bots";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import * as Dialog from "../../components/ui/Dialog";
-import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
+import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
+import { ListChoiceRow } from "../../components/ui/ListChoiceRow";
+import { ListInputRow } from "../../components/ui/ListInputRow";
+import { ListSection } from "../../components/ui/ListSection";
 import { Notice } from "../../components/ui/Notice";
 import { Sheet } from "../../components/ui/Sheet";
 import { SheetScrollView } from "../../components/ui/SheetScrollView";
-import { cn } from "../../lib/cn";
 import { serverEnvironment } from "../../state/server";
 import { shellEnvironment } from "../../state/shell";
 import {
@@ -153,16 +155,27 @@ export function ThreadHeader(props: {
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
   const actions: AppBarAction[] = [];
-  const botHomeTarget = props.botHomeTarget;
-  if (
-    botHomeTarget != null &&
+  const botHomeTarget =
+    props.botHomeTarget != null &&
     canOperate &&
-    botHomeTarget.environmentId === String(environmentId)
-  ) {
+    props.botHomeTarget.environmentId === String(environmentId)
+      ? props.botHomeTarget
+      : null;
+  if (botHomeTarget !== null) {
+    const botEnvironmentId = String(environmentId);
     actions.push({
       accessibilityLabel: gt`Open bot workspace`,
       icon: "robot",
       onPress: () => navigation.navigate("BotHome", botHomeTarget),
+    });
+    actions.push({
+      accessibilityLabel: gt`Bot settings`,
+      icon: "gearshape",
+      onPress: () =>
+        navigation.navigate("BotSettings", {
+          botId: botHomeTarget.botId,
+          environmentId: botEnvironmentId,
+        }),
     });
   }
   if (canHandToBot && handoffThreadKey !== null && threadHandoff.bots.length > 0) {
@@ -179,6 +192,7 @@ export function ThreadHeader(props: {
       selected: filesVisible,
       disabled: !props.gitControls.canOpenFiles,
       separateBackground: false,
+      ...(botHomeTarget !== null ? { overflowOnly: true } : {}),
       onPress: filesVisible ? toggleAuxiliaryPane : props.onOpenFilesInspector,
     });
   }
@@ -311,48 +325,37 @@ function BotHandoffSheet(props: {
         <Text className="text-sm text-foreground-muted">
           {gt`Choose a Bot to take over this thread.`}
         </Text>
-        <View className="gap-2">
+        <ListSection separated>
           {props.bots.map((bot) => {
             const selected = String(bot.id) === selectedBotId;
             return (
-              <Pressable
+              <ListChoiceRow
                 key={String(bot.id)}
-                accessibilityRole="button"
-                accessibilityLabel={bot.name}
-                accessibilityState={{ selected, disabled: submitting }}
+                label={bot.name}
+                selected={selected}
                 disabled={submitting}
                 onPress={() => {
                   setSelectedBotId(String(bot.id));
                   setError(null);
                 }}
-                className={cn(
-                  "min-h-11 flex-row items-center gap-2 rounded-xl border px-3 py-2 active:opacity-75",
-                  selected ? "border-primary bg-subtle" : "border-border bg-card",
-                )}
-              >
-                <Text className="min-w-0 flex-1 text-sm font-t3-medium text-foreground">
-                  {bot.name}
-                </Text>
-              </Pressable>
+              />
             );
           })}
-        </View>
-        <View className="gap-1.5">
-          <Text className="text-sm font-t3-medium text-foreground-muted">
-            {gt`Goal (optional)`}
-          </Text>
-          <TextInput
+        </ListSection>
+        <ListSection>
+          <ListInputRow
+            label={gt`Goal`}
             accessibilityLabel={gt`Goal (optional)`}
             placeholder={gt`What should the Bot do?`}
             value={goal}
+            disabled={submitting}
+            multiline
             onChangeText={(next) => {
               setGoal(next);
               setError(null);
             }}
-            editable={!submitting}
-            multiline
           />
-        </View>
+        </ListSection>
         {error !== null ? <Notice tone="danger" message={error} /> : null}
         <Button
           label={submitting ? gt`Handing off…` : gt`Hand to Bot`}

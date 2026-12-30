@@ -4,8 +4,9 @@ import {
   brandStarCMascotAppearance,
   defaultBotMascotAppearance,
   environmentSupportsBots,
-  filterTemplatesByCategoryAndQuery,
   parseBotMascot,
+  resolveBotTemplateCopy,
+  resolveBotTemplatePreview,
   serializeBotMascot,
   type BotMascotAppearance,
   type BotMascotGlazeId,
@@ -15,19 +16,28 @@ import {
 import type { BotTemplateSummary } from "@t3tools/contracts/bots";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import { useGT } from "gt-react-native";
+import { useGT, useMessages } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { Pressable, ScrollView, View, type TextInputInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
-import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
+import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { Button } from "../../components/ui/Button";
-import { Chip } from "../../components/ui/Chip";
 import { EmptyState } from "../../components/ui/EmptyState";
+import { ListChoiceRow } from "../../components/ui/ListChoiceRow";
+import { ListInputRow } from "../../components/ui/ListInputRow";
+import { ListRow } from "../../components/ui/ListRow";
+import { ListRowLayout } from "../../components/ui/ListRowLayout";
+import { ListSection } from "../../components/ui/ListSection";
 import { Menu } from "../../components/ui/Menu";
 import { Notice } from "../../components/ui/Notice";
+import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
+import { SearchField } from "../../components/ui/SearchField";
+import { SegmentedControl } from "../../components/ui/SegmentedControl";
+import { Sheet } from "../../components/ui/Sheet";
+import { SheetScrollView } from "../../components/ui/SheetScrollView";
 import { cn } from "../../lib/cn";
 import { buildModelOptions, groupByProvider } from "../../lib/modelOptions";
 import { useProjects, useEnvironmentServerConfig, useServerConfigs } from "../../state/entities";
@@ -77,14 +87,61 @@ function categoryLabel(category: BotTemplateCategoryFilter, gt: ReturnType<typeo
   }
 }
 
+function CategoryPill(props: {
+  readonly label: string;
+  readonly selected: boolean;
+  readonly onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={props.label}
+      accessibilityState={{ selected: props.selected }}
+      hitSlop={6}
+      onPress={props.onPress}
+      className={cn(
+        "min-h-8 items-center justify-center rounded-full px-3 active:opacity-70",
+        props.selected ? "bg-subtle-strong" : "bg-subtle",
+      )}
+    >
+      <Text
+        textRole="footnote"
+        className={cn(
+          props.selected ? "font-t3-bold text-foreground" : "font-t3-medium text-foreground-muted",
+        )}
+      >
+        {props.label}
+      </Text>
+    </Pressable>
+  );
+}
+
 function PickerRow(props: {
   readonly label: string;
   readonly value: string;
   readonly actions: MenuAction[];
   readonly onSelect: (actionId: string) => void;
+  readonly icon?: "bolt.circle" | "desktopcomputer" | "folder";
   readonly accessibilityLabel?: string;
 }) {
   const gt = useGT();
+  const content = (
+    <ListRowLayout
+      icon={props.icon}
+      label={props.label}
+      detail={props.value}
+      accessory={
+        <SymbolView
+          name="chevron.right"
+          size={16}
+          tintColorClassName="accent-chevron"
+          type="monochrome"
+          weight="semibold"
+        />
+      }
+    />
+  );
+  if (props.actions.length === 0) return content;
   return (
     <Menu
       actions={props.actions}
@@ -95,23 +152,180 @@ function PickerRow(props: {
         accessibilityLabel={
           props.accessibilityLabel ?? gt`${{ label: props.label }}, ${{ value: props.value }}`
         }
-        className="min-h-14 flex-row items-center gap-3 rounded-xl bg-subtle px-3 py-2 active:opacity-70"
+        className="bg-grouped-card active:opacity-70"
       >
-        <Text className="shrink-0 text-sm text-foreground-muted">{props.label}</Text>
-        <Text
-          numberOfLines={1}
-          className="min-w-0 flex-1 text-right font-t3-medium text-foreground"
-        >
-          {props.value}
-        </Text>
-        <SymbolView
-          name="chevron.down"
-          size={14}
-          tintColorClassName="accent-chevron"
-          type="monochrome"
-        />
+        {content}
       </Pressable>
     </Menu>
+  );
+}
+
+function TemplatePreviewSheet(props: {
+  readonly template: BotTemplateSummaryWithPreview;
+  readonly personal: boolean;
+  readonly category: BotTemplateCategoryFilter;
+  readonly onClose: () => void;
+  readonly onUse: () => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const insets = useSafeAreaInsets();
+  const details = botTemplatePreview(props.template);
+  const preview = resolveBotTemplatePreview(
+    props.template.id,
+    {
+      name: props.template.name,
+      line: props.template.line,
+      firstChat: details.firstChat,
+      needsSetup: details.needsSetup,
+      skills: details.skills,
+      schedules: details.schedules,
+    },
+    m,
+  );
+  const copy = props.personal ? null : resolveBotTemplateCopy(props.template.id, m);
+  const events = copy?.events ?? [];
+
+  return (
+    <Sheet title={preview.name} fullHeight onClose={props.onClose}>
+      <View className="flex-1">
+        <SheetScrollView
+          className="flex-1"
+          contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 14 }}
+        >
+          <View testID="bot-template-preview" className="gap-4">
+            <ListSection
+              footer={
+                props.personal
+                  ? gt`Uses this Bot's saved SOUL, memory, skills and paused schedules. Review it after creating.`
+                  : undefined
+              }
+            >
+              <View className="min-h-18 flex-row items-start gap-3 px-4 py-3">
+                <BotMascot
+                  botId={props.template.id}
+                  mascot={props.template.mascot}
+                  state="idle"
+                  size={40}
+                  badge={false}
+                />
+                <View className="min-w-0 flex-1 gap-1">
+                  <View className="flex-row flex-wrap items-center gap-2">
+                    <Text textRole="body" className="min-w-0 flex-1 text-foreground">
+                      {preview.name}
+                    </Text>
+                    <Text textRole="footnote" className="text-foreground-muted">
+                      {props.personal ? gt`Personal` : categoryLabel(props.category, gt)}
+                    </Text>
+                  </View>
+                  {preview.line.trim().length > 0 ? (
+                    <Text textRole="footnote" className="text-foreground-muted">
+                      {preview.line}
+                    </Text>
+                  ) : null}
+                </View>
+              </View>
+            </ListSection>
+
+            {preview.firstChat !== null ? (
+              <ListSection title={gt`First chat`}>
+                <View className="px-4 py-3">
+                  <Text textRole="footnote" className="text-foreground">
+                    {preview.firstChat}
+                  </Text>
+                </View>
+              </ListSection>
+            ) : null}
+
+            {preview.needsSetup !== null ? (
+              <Notice tone="warning" message={gt`Setup needed: ${{ setup: preview.needsSetup }}`} />
+            ) : null}
+
+            <ListSection
+              title={gt`Trigger events`}
+              trailing={
+                events.length > 0 ? (
+                  <Text textRole="footnote" className="text-foreground-muted">
+                    {String(events.length)}
+                  </Text>
+                ) : undefined
+              }
+              separated
+            >
+              {events.length > 0 ? (
+                events.map((event) => (
+                  <ListRowLayout key={event.id} icon="bolt.circle" label={event.name} />
+                ))
+              ) : (
+                <ListRowLayout label={gt`No event triggers`} />
+              )}
+            </ListSection>
+
+            <ListSection title={gt`Skills`} separated>
+              {preview.skills.length > 0 ? (
+                preview.skills.map((skill) => (
+                  <ListRowLayout key={skill.id} icon="bolt.circle" label={skill.label} />
+                ))
+              ) : (
+                <ListRowLayout label={gt`No extra skills`} />
+              )}
+            </ListSection>
+
+            <ListSection title={gt`Integrations`} separated>
+              {details.integrations.length > 0 ? (
+                details.integrations.map((integration) => (
+                  <ListRowLayout key={integration} icon="link" label={integration} />
+                ))
+              ) : (
+                <ListRowLayout label={gt`No integrations needed`} />
+              )}
+            </ListSection>
+
+            <ListSection
+              title={gt`Paused schedules`}
+              trailing={
+                preview.schedules.length > 0 ? (
+                  <Text textRole="footnote" className="text-foreground-muted">
+                    {String(preview.schedules.length)}
+                  </Text>
+                ) : undefined
+              }
+              footer={gt`Schedules stay paused until you enable them.`}
+              separated
+            >
+              {preview.schedules.length > 0 ? (
+                preview.schedules.map((schedule) => (
+                  <ListRowLayout
+                    key={schedule.id ?? `${schedule.when}|${schedule.what}`}
+                    icon="clock"
+                    label={schedule.what}
+                    description={schedule.when}
+                  />
+                ))
+              ) : details.scheduleFallbackCount > 0 ? (
+                <ListRowLayout
+                  label={gt`${{ count: String(details.scheduleFallbackCount) }} paused schedules (preview unavailable on this server)`}
+                />
+              ) : (
+                <ListRowLayout label={gt`No schedules`} />
+              )}
+            </ListSection>
+          </View>
+        </SheetScrollView>
+        <View
+          className="border-t border-border-subtle bg-sheet-solid px-4 pt-3"
+          style={{ paddingBottom: Math.max(insets.bottom, 16) }}
+        >
+          <Button
+            label={gt`Use template`}
+            accessibilityLabel={gt`Use ${{ name: preview.name }} template`}
+            tone="primary"
+            fullWidth
+            onPress={props.onUse}
+          />
+        </View>
+      </View>
+    </Sheet>
   );
 }
 
@@ -119,6 +333,7 @@ export type BotCreateScreenParams = { readonly environmentId?: string };
 
 export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenParams | undefined>) {
   const gt = useGT();
+  const m = useMessages();
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
   const params = normalizeBotCreateRouteParams(route.params);
@@ -161,23 +376,25 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
   const [mode, setMode] = useState<CreateMode>("blank");
   const [mascot, setMascot] = useState<string | null>(null);
   const [mascotTouched, setMascotTouched] = useState(false);
+  const [customEmoji, setCustomEmoji] = useState("");
   const [appearance, setAppearance] = useState<BotMascotAppearance>(() =>
     defaultBotMascotAppearance("new-bot"),
   );
   const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const [projectsOpen, setProjectsOpen] = useState(false);
   const [name, setName] = useState("");
   const [nameTouched, setNameTouched] = useState(false);
   const [purpose, setPurpose] = useState("");
   const [purposeTouched, setPurposeTouched] = useState(false);
   const [modelSelection, setModelSelection] = useState<ModelSelection | null>(null);
   const [projectIds, setProjectIds] = useState<ReadonlyArray<ProjectId>>([]);
-  const [showAdvanced, setShowAdvanced] = useState(false);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
   const [selectedTemplateKind, setSelectedTemplateKind] = useState<TemplateKind | null>(null);
   const [previewTemplateId, setPreviewTemplateId] = useState<string | null>(null);
   const [previewTemplateKind, setPreviewTemplateKind] = useState<TemplateKind | null>(null);
   const [category, setCategory] = useState<BotTemplateCategoryFilter>("all");
   const [query, setQuery] = useState("");
+  const searchRef = useRef<TextInputInstance | null>(null);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [errorUncertain, setErrorUncertain] = useState(false);
@@ -206,31 +423,49 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
   const customSummaries: ReadonlyArray<BotTemplateSummary> = (customTemplates ?? []).map(
     botCustomTemplateSummary,
   );
-  const allTemplates: ReadonlyArray<BotTemplateSummaryWithPreview> = [
-    ...((templates ?? []) as ReadonlyArray<BotTemplateSummaryWithPreview>),
-    ...customSummaries,
-  ];
-  const visibleBuiltinTemplates = filterTemplatesByCategoryAndQuery(
-    templates ?? [],
-    category,
-    query,
-  ) as ReadonlyArray<BotTemplateSummaryWithPreview>;
-  const visibleCustomTemplates = filterTemplatesByCategoryAndQuery(
-    customSummaries,
-    category,
-    query,
-  ) as ReadonlyArray<BotTemplateSummaryWithPreview>;
+  const normalizeTemplate = (template: BotTemplateSummaryWithPreview) => {
+    const details = botTemplatePreview(template);
+    const preview = resolveBotTemplatePreview(
+      template.id,
+      {
+        name: template.name,
+        line: template.line,
+        firstChat: details.firstChat,
+        needsSetup: details.needsSetup,
+        skills: details.skills,
+        schedules: details.schedules,
+      },
+      m,
+    );
+    return { template, preview };
+  };
+  const queryText = query.trim().toLowerCase();
+  const builtinEntries = ((templates ?? []) as ReadonlyArray<BotTemplateSummaryWithPreview>)
+    .map(normalizeTemplate)
+    .filter(({ template, preview }) => {
+      if (category !== "all" && template.category !== category) return false;
+      if (queryText.length === 0) return true;
+      return [preview.name, preview.line, preview.firstChat ?? "", template.id].some((value) =>
+        value.toLowerCase().includes(queryText),
+      );
+    });
+  const customEntries = (customSummaries as ReadonlyArray<BotTemplateSummaryWithPreview>)
+    .map(normalizeTemplate)
+    .filter(({ template, preview }) => {
+      if (category !== "all" && template.category !== category) return false;
+      if (queryText.length === 0) return true;
+      return [preview.name, preview.line, preview.firstChat ?? "", template.id].some((value) =>
+        value.toLowerCase().includes(queryText),
+      );
+    });
   const selectedBuiltinTemplate =
     selectedTemplateKind === "builtin" && selectedTemplateId !== null
-      ? (allTemplates.find(
-          (template) =>
-            template.id === selectedTemplateId &&
-            (templates ?? []).some((t) => t.id === template.id),
-        ) ?? null)
+      ? (builtinEntries.find(({ template }) => template.id === selectedTemplateId)?.template ??
+        null)
       : null;
   const selectedCustomTemplate =
     selectedTemplateKind === "custom" && selectedTemplateId !== null
-      ? (customSummaries.find((template) => template.id === selectedTemplateId) ?? null)
+      ? (customEntries.find(({ template }) => template.id === selectedTemplateId)?.template ?? null)
       : null;
   const selectedTemplateName =
     selectedBuiltinTemplate?.name ?? selectedCustomTemplate?.name ?? null;
@@ -238,14 +473,26 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     selectedBuiltinTemplate?.line ?? selectedCustomTemplate?.line ?? null;
   const previewBuiltinTemplate =
     previewTemplateKind === "builtin" && previewTemplateId !== null
-      ? (((templates ?? []).find((template) => template.id === previewTemplateId) as
-          | BotTemplateSummaryWithPreview
-          | undefined) ?? null)
+      ? (builtinEntries.find(({ template }) => template.id === previewTemplateId)?.template ?? null)
       : null;
   const previewCustomTemplate =
     previewTemplateKind === "custom" && previewTemplateId !== null
-      ? (customSummaries.find((template) => template.id === previewTemplateId) ?? null)
+      ? (customEntries.find(({ template }) => template.id === previewTemplateId)?.template ?? null)
       : null;
+  const previewTemplate =
+    previewBuiltinTemplate !== null
+      ? {
+          template: previewBuiltinTemplate,
+          personal: false,
+          category: previewBuiltinTemplate.category as BotTemplateCategoryFilter,
+        }
+      : previewCustomTemplate !== null
+        ? {
+            template: previewCustomTemplate,
+            personal: true,
+            category: "personal" as BotTemplateCategoryFilter,
+          }
+        : null;
 
   const modelConfig =
     serverConfig !== null && Array.isArray(serverConfig.providers) ? serverConfig : null;
@@ -296,7 +543,11 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     templatesDisabled,
   });
   const previewState = name.trim().length > 0 ? "greeting" : "idle";
-  const avatarSummary = mascotAppearanceSummary(appearance, gt);
+  const trimmedCustomEmoji = customEmoji.trim();
+  const previewMascot =
+    trimmedCustomEmoji.length > 0 ? customEmoji : serializeBotMascot(appearance);
+  const avatarSummary =
+    trimmedCustomEmoji.length > 0 ? gt`Custom emoji` : mascotAppearanceSummary(appearance, gt);
   const dirty =
     name.trim().length > 0 ||
     purpose.trim().length > 0 ||
@@ -334,6 +585,7 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
       glaze: next.glaze,
     };
     setAppearance(normalized);
+    setCustomEmoji("");
     setMascot(serializeBotMascot(normalized));
     setMascotTouched(true);
   };
@@ -365,11 +617,14 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     if (prefill.name !== undefined) setName(prefill.name);
     if (prefill.mascot !== undefined) {
       setMascot(prefill.mascot);
-      setAppearance(
-        prefill.mascot === null
-          ? defaultBotMascotAppearance("new-bot")
-          : parseBotMascot(prefill.mascot, prefill.name ?? name ?? "new-bot"),
-      );
+      if (prefill.mascot === null) {
+        setAppearance(defaultBotMascotAppearance("new-bot"));
+        setCustomEmoji("");
+      } else {
+        const parsed = parseBotMascot(prefill.mascot, prefill.name ?? name ?? "new-bot");
+        setAppearance(parsed);
+        setCustomEmoji(parsed.customEmoji ?? "");
+      }
     }
     if (prefill.purpose !== undefined) setPurpose(prefill.purpose);
   };
@@ -389,11 +644,17 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     setError(null);
   };
 
+  const closePreview = () => {
+    setPreviewTemplateId(null);
+    setPreviewTemplateKind(null);
+  };
+
   const applyPreviewTemplate = () => {
     if (previewTemplateKind === "builtin" && previewBuiltinTemplate !== null) {
       setSelectedTemplateId(previewBuiltinTemplate.id);
       setSelectedTemplateKind("builtin");
       applyTemplatePrefill(previewBuiltinTemplate);
+      closePreview();
       setMode("configure");
       return;
     }
@@ -401,13 +662,9 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
       setSelectedTemplateId(previewCustomTemplate.id);
       setSelectedTemplateKind("custom");
       applyTemplatePrefill(previewCustomTemplate);
+      closePreview();
       setMode("configure");
     }
-  };
-
-  const backToTemplates = () => {
-    setMode("templates");
-    setError(null);
   };
 
   const selectModelAction = (actionId: string) => {
@@ -440,10 +697,17 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     setCreating(true);
     setError(null);
     setErrorUncertain(false);
+    const serializedAppearance = serializeBotMascot(appearance);
+    const mascotPayload =
+      trimmedCustomEmoji.length > 0
+        ? trimmedCustomEmoji
+        : mascotTouched || mascot === null
+          ? serializedAppearance
+          : mascot;
     const result = await createBot({
       name: name.trim().length === 0 ? null : name,
       templateId: mode === "configure" ? selectedTemplateId : null,
-      mascot: mascotTouched || mascot === null ? serializeBotMascot(appearance) : mascot,
+      mascot: mascotPayload,
       purpose,
       modelSelection,
       defaultMachine: effectiveMachine,
@@ -506,11 +770,11 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
   if (targetEnvironmentId === null) {
     return (
       <SettingsScreen title={gt`New bot`}>
-        <ScrollView
+        <ScreenScrollView
           contentInsetAdjustmentBehavior="automatic"
           showsVerticalScrollIndicator={false}
           className="flex-1"
-          contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
+          contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 24) + 40 }}
         >
           <View className="items-center py-6">
             <ChaosBrandMascot size={72} testID="chaos-brand-mascot-empty" />
@@ -518,8 +782,9 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
           <EmptyState
             title={gt`No environment connected`}
             detail={gt`Connect to an environment first, then create a bot there.`}
+            variant="plain"
           />
-        </ScrollView>
+        </ScreenScrollView>
       </SettingsScreen>
     );
   }
@@ -532,157 +797,112 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
       {templatesDisabled ? (
         <Notice message={gt`Bots are disabled on this server. Creating a bot is unavailable.`} />
       ) : null}
-      <View className="gap-3 rounded-[18px] border border-border bg-card p-4">
-        <View className="flex-row items-center gap-3">
-          <View className="size-14 items-center justify-center rounded-2xl border border-border-subtle bg-grouped-card">
-            <BotMascot
-              appearance={appearance}
-              state={previewState}
-              allowBlush={previewState === "greeting"}
-              size={48}
-              badge
-              accessibilityLabel={gt`Bot mascot preview`}
-              testID="bot-create-mascot"
+      {selectedTemplateName !== null ? (
+        <ListSection>
+          <View className="min-h-14 flex-row items-center gap-3 px-4 py-2.5">
+            <SymbolView
+              name="bolt.circle"
+              size={18}
+              tintColorClassName="accent-icon-muted"
+              type="monochrome"
             />
-          </View>
-          <View className="min-w-0 flex-1 gap-1">
-            <Text className="text-xs text-foreground-muted">{gt`Name`}</Text>
-            <AppTextInput
-              accessibilityLabel={gt`Bot name`}
-              placeholder={gt`e.g. Release helper`}
-              value={name}
-              onChangeText={(value) => {
-                setName(value);
-                setNameTouched(true);
-              }}
-              maxLength={64}
-            />
-          </View>
-        </View>
-        <Pressable
-          testID="bot-create-change-avatar"
-          accessibilityRole="button"
-          accessibilityLabel={gt`Change avatar`}
-          accessibilityHint={avatarSummary}
-          onPress={() => setAppearanceOpen(true)}
-          className="min-h-11 min-w-11 android:min-h-[48px] flex-row items-center gap-3 rounded-xl bg-subtle px-3 py-2 active:opacity-70"
-        >
-          <View className="min-w-0 flex-1 gap-0.5">
-            <View className="flex-row flex-wrap items-center gap-2">
-              <Text className="text-sm font-t3-medium text-foreground">{gt`Change avatar`}</Text>
-              <Text className="text-xs text-foreground-muted">{gt`Optional`}</Text>
-            </View>
-            <Text className="text-xs text-foreground-muted">{avatarSummary}</Text>
-          </View>
-          <SymbolView
-            name="chevron.right"
-            size={14}
-            tintColorClassName="accent-chevron"
-            type="monochrome"
-          />
-        </Pressable>
-        <View className="gap-1">
-          <Text className="text-xs text-foreground-muted">{gt`Purpose`}</Text>
-          <AppTextInput
-            accessibilityLabel={gt`Purpose`}
-            placeholder={gt`For example, keeps releases moving and drafts release notes after each ship`}
-            value={purpose}
-            onChangeText={(value) => {
-              setPurpose(value);
-              setPurposeTouched(true);
-            }}
-            multiline
-            textAlignVertical="top"
-            className="min-h-20"
-          />
-          <Text className="text-xs text-foreground-muted">
-            {gt`What is this bot responsible for? You can change it later.`}
-          </Text>
-        </View>
-        <View className="gap-2">
-          <PickerRow
-            label={gt`Model`}
-            value={modelLabel}
-            actions={modelActions}
-            onSelect={selectModelAction}
-          />
-          {machineActions.length >= 2 ? (
-            <PickerRow
-              label={gt`Run on`}
-              value={machineLabel}
-              actions={machineActions}
-              onSelect={(actionId) => setDefaultMachine(actionId)}
-            />
-          ) : null}
-        </View>
-      </View>
-
-      <View className="overflow-hidden rounded-[18px] border border-border bg-card">
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={gt`Advanced`}
-          accessibilityState={{ expanded: showAdvanced }}
-          onPress={() => setShowAdvanced((open) => !open)}
-          className="min-h-12 flex-row items-center justify-between gap-3 px-4 py-3 active:opacity-70"
-        >
-          <Text className="font-t3-medium text-foreground">{gt`Advanced`}</Text>
-          <SymbolView
-            name={showAdvanced ? "chevron.up" : "chevron.down"}
-            size={14}
-            tintColorClassName="accent-chevron"
-            type="monochrome"
-          />
-        </Pressable>
-        {showAdvanced ? (
-          <View className="gap-4 border-t border-border-subtle px-4 pb-4 pt-3">
-            <View className="gap-1.5">
-              <Text className="text-xs text-foreground-muted">{gt`Focus projects (optional)`}</Text>
-              <Text className="text-xs text-foreground-muted">
-                {gt`Leave empty to work across all projects. Bound projects get priority context and set the default working folder.`}
+            <View className="min-w-0 flex-1 gap-0.5">
+              <Text textRole="body" className="text-foreground">
+                {gt`Applied template: ${{ name: selectedTemplateName }}`}
               </Text>
-              {projects.length === 0 ? (
-                <Text className="text-xs text-foreground-muted">
-                  {gt`No projects available on this environment yet.`}
+              {selectedTemplateLine !== null && selectedTemplateLine.trim().length > 0 ? (
+                <Text textRole="footnote" className="text-foreground-muted">
+                  {selectedTemplateLine}
                 </Text>
-              ) : (
-                <View className="flex-row flex-wrap gap-2">
-                  {projects.map((project) => {
-                    const checked = projectIds.includes(project.id);
-                    return (
-                      <Pressable
-                        key={String(project.id)}
-                        accessibilityRole="checkbox"
-                        accessibilityLabel={project.title}
-                        accessibilityState={{ checked }}
-                        onPress={() => toggleProject(project.id)}
-                        className={cn(
-                          "max-w-full min-h-11 flex-row items-center gap-1.5 rounded-xl border px-3 py-2 active:opacity-75",
-                          checked ? "border-primary bg-subtle" : "border-border-subtle bg-card",
-                        )}
-                      >
-                        <SymbolView
-                          name={checked ? "checkmark.circle.fill" : "circle"}
-                          size={15}
-                          tintColorClassName={checked ? "accent-primary" : "accent-icon-muted"}
-                        />
-                        <Text
-                          numberOfLines={1}
-                          className={cn(
-                            "shrink text-sm font-t3-medium",
-                            checked ? "text-foreground" : "text-foreground-muted",
-                          )}
-                        >
-                          {project.title}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              )}
+              ) : null}
             </View>
           </View>
-        ) : null}
-      </View>
+        </ListSection>
+      ) : null}
+
+      <ListSection
+        title={gt`Basics`}
+        footer={gt`A custom emoji takes precedence over the avatar. You can change these later.`}
+        separated
+      >
+        <View testID="bot-create-change-avatar">
+          <ListRow
+            leading={
+              <BotMascot
+                mascot={previewMascot}
+                state={previewState}
+                allowBlush={previewState === "greeting"}
+                size={28}
+                badge={false}
+                accessibilityLabel={gt`Bot mascot preview`}
+                testID="bot-create-mascot"
+              />
+            }
+            label={gt`Avatar`}
+            detail={avatarSummary}
+            onPress={() => setAppearanceOpen(true)}
+          />
+        </View>
+        <ListInputRow
+          label={gt`Name`}
+          accessibilityLabel={gt`Bot name`}
+          placeholder={gt`e.g. Release helper`}
+          value={name}
+          onChangeText={(value) => {
+            setName(value.slice(0, 64));
+            setNameTouched(true);
+          }}
+        />
+        <ListInputRow
+          label={gt`Custom emoji`}
+          placeholder={gt`Optional emoji`}
+          value={customEmoji}
+          onChangeText={(value) => {
+            const next = value.slice(0, 32);
+            setCustomEmoji(next);
+            setMascotTouched(true);
+            const trimmed = next.trim();
+            setMascot(trimmed.length === 0 ? serializeBotMascot(appearance) : next);
+          }}
+        />
+        <ListInputRow
+          label={gt`Purpose`}
+          placeholder={gt`For example, keeps releases moving and drafts release notes after each ship`}
+          value={purpose}
+          multiline
+          onChangeText={(value) => {
+            setPurpose(value);
+            setPurposeTouched(true);
+          }}
+        />
+      </ListSection>
+
+      <ListSection
+        title={gt`Model & host`}
+        footer={gt`Leave empty to work across all projects. Bound projects get priority context and set the default working folder.`}
+        separated
+      >
+        <PickerRow
+          icon="bolt.circle"
+          label={gt`Model`}
+          value={modelLabel}
+          actions={modelActions}
+          onSelect={selectModelAction}
+        />
+        <PickerRow
+          icon="desktopcomputer"
+          label={gt`Host`}
+          value={machineLabel}
+          actions={machineActions}
+          onSelect={(actionId) => setDefaultMachine(actionId)}
+        />
+        <ListRow
+          icon="folder"
+          label={gt`Watched projects`}
+          detail={projectIds.length > 0 ? String(projectIds.length) : gt`All`}
+          onPress={() => setProjectsOpen(true)}
+        />
+      </ListSection>
 
       <Button
         label={creating ? gt`Creating bot…` : gt`Create bot`}
@@ -697,185 +917,6 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
     </>
   );
 
-  const previewSection = (() => {
-    if (previewBuiltinTemplate !== null) {
-      const template = previewBuiltinTemplate;
-      const details = botTemplatePreview(template);
-      return (
-        <View
-          testID="bot-template-preview"
-          className="gap-3 rounded-[18px] border border-border bg-card p-4"
-        >
-          <View className="flex-row items-start gap-2.5">
-            <BotMascot botId={template.id} mascot={template.mascot} state="idle" size={44} />
-            <View className="min-w-0 flex-1 gap-1">
-              <View className="min-w-0 flex-row flex-wrap items-center gap-2">
-                <Text className="min-w-0 flex-1 text-base font-t3-bold text-foreground">
-                  {template.name}
-                </Text>
-                <Chip size="small" label={categoryLabel(template.category, gt)} />
-              </View>
-              <Text className="text-xs text-foreground-muted">{template.line}</Text>
-            </View>
-          </View>
-          {details.firstChat !== null ? (
-            <View className="gap-1">
-              <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-                {gt`First chat`}
-              </Text>
-              <Text className="rounded-xl border border-border-subtle bg-subtle px-3 py-2 text-xs text-foreground">
-                {details.firstChat}
-              </Text>
-            </View>
-          ) : null}
-          {details.needsSetup !== null ? (
-            <Notice tone="warning" message={gt`Setup needed: ${{ setup: details.needsSetup }}`} />
-          ) : null}
-          <View className="gap-1">
-            <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-              {gt`Skills`}
-            </Text>
-            {details.skills.length > 0 ? (
-              <View className="flex-row flex-wrap gap-2">
-                {details.skills.map((skill) => (
-                  <Chip key={skill} size="small" label={skill} />
-                ))}
-              </View>
-            ) : (
-              <Text className="text-xs text-foreground-muted">{gt`No extra skills.`}</Text>
-            )}
-          </View>
-          <View className="gap-1">
-            <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-              {gt`Paused schedules`}
-            </Text>
-            {details.schedules.length > 0 ? (
-              <View className="gap-1.5">
-                {details.schedules.map((schedule) => (
-                  <View
-                    key={`${schedule.when}|${schedule.what}`}
-                    className="gap-0.5 rounded-xl border border-border-subtle bg-subtle px-3 py-2"
-                  >
-                    <Text className="text-xs font-t3-medium text-foreground">{schedule.what}</Text>
-                    <Text className="text-xs text-foreground-muted">{schedule.when}</Text>
-                  </View>
-                ))}
-              </View>
-            ) : details.scheduleFallbackCount > 0 ? (
-              <Text className="text-xs text-foreground-muted">
-                {gt`${{ count: String(details.scheduleFallbackCount) }} paused schedules (preview unavailable on this server)`}
-              </Text>
-            ) : (
-              <Text className="text-xs text-foreground-muted">{gt`No schedules.`}</Text>
-            )}
-          </View>
-          <View className="gap-1">
-            <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-              {gt`Integrations`}
-            </Text>
-            {details.integrations.length > 0 ? (
-              <View className="flex-row flex-wrap gap-2">
-                {details.integrations.map((integration) => (
-                  <Chip key={integration} size="small" label={integration} />
-                ))}
-              </View>
-            ) : (
-              <Text className="text-xs text-foreground-muted">{gt`No integrations needed.`}</Text>
-            )}
-          </View>
-          <Button
-            label={gt`Use template`}
-            tone="primary"
-            accessibilityLabel={gt`Use ${{ name: template.name }} template`}
-            onPress={applyPreviewTemplate}
-          />
-        </View>
-      );
-    }
-    if (previewCustomTemplate !== null) {
-      const template = previewCustomTemplate;
-      const details = botTemplatePreview(template);
-      return (
-        <View
-          testID="bot-template-preview"
-          className="gap-3 rounded-[18px] border border-border bg-card p-4"
-        >
-          <View className="flex-row items-start gap-2.5">
-            <BotMascot botId={template.id} mascot={template.mascot} state="idle" size={44} />
-            <View className="min-w-0 flex-1 gap-1">
-              <View className="min-w-0 flex-row flex-wrap items-center gap-2">
-                <Text className="min-w-0 flex-1 text-base font-t3-bold text-foreground">
-                  {template.name}
-                </Text>
-                <Chip size="small" label={gt`Personal`} />
-              </View>
-              {template.line.trim().length > 0 ? (
-                <Text className="text-xs text-foreground-muted">{template.line}</Text>
-              ) : null}
-            </View>
-          </View>
-          <Text className="text-xs text-foreground-muted">
-            {gt`Uses this Bot's saved SOUL, memory, skills and paused schedules. Review it after creating.`}
-          </Text>
-          {details.skills.length > 0 ? (
-            <View className="gap-1">
-              <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-                {gt`Skills`}
-              </Text>
-              <View className="flex-row flex-wrap gap-2">
-                {details.skills.map((skill) => (
-                  <Chip key={skill} size="small" label={skill} />
-                ))}
-              </View>
-            </View>
-          ) : null}
-          {details.schedules.length > 0 || details.scheduleFallbackCount > 0 ? (
-            <View className="gap-1">
-              <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-                {gt`Paused schedules`}
-              </Text>
-              {details.schedules.length > 0 ? (
-                <View className="gap-1.5">
-                  {details.schedules.map((schedule) => (
-                    <View
-                      key={`${schedule.when}|${schedule.what}`}
-                      className="gap-0.5 rounded-xl border border-border-subtle bg-subtle px-3 py-2"
-                    >
-                      <Text className="text-xs font-t3-medium text-foreground">
-                        {schedule.what}
-                      </Text>
-                      <Text className="text-xs text-foreground-muted">{schedule.when}</Text>
-                    </View>
-                  ))}
-                </View>
-              ) : (
-                <Text className="text-xs text-foreground-muted">
-                  {gt`${{ count: String(details.scheduleFallbackCount) }} paused schedules (preview unavailable on this server)`}
-                </Text>
-              )}
-            </View>
-          ) : null}
-          <Button
-            label={gt`Use template`}
-            tone="primary"
-            accessibilityLabel={gt`Use ${{ name: template.name }} template`}
-            onPress={applyPreviewTemplate}
-          />
-        </View>
-      );
-    }
-    return (
-      <View
-        testID="bot-template-preview-empty"
-        className="items-center justify-center rounded-[18px] border border-dashed border-border px-4 py-8"
-      >
-        <Text className="text-center text-xs text-foreground-muted">
-          {gt`Select a template to preview its skills, paused schedules and integrations.`}
-        </Text>
-      </View>
-    );
-  })();
-
   return (
     <SettingsScreen
       title={gt`New bot`}
@@ -886,97 +927,30 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
         disabled: templatesLoading,
       }}
     >
-      <ScrollView
+      <ScreenScrollView
         contentInsetAdjustmentBehavior="automatic"
         showsVerticalScrollIndicator={false}
         className="flex-1"
         keyboardShouldPersistTaps="handled"
-        contentContainerClassName="gap-5 px-5 pt-4"
-        contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
+        contentContainerClassName="gap-4 px-4 pt-3"
+        contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 24) + 40 }}
       >
-        <View className="gap-3">
-          <View
-            className="flex-row gap-2 border-b border-border-subtle"
-            accessibilityRole="tablist"
-          >
-            <Pressable
-              accessibilityRole="tab"
-              accessibilityLabel={gt`Blank Bot`}
-              accessibilityState={{ selected: mode === "blank" }}
-              onPress={chooseBlankMode}
-              className={cn(
-                "min-h-11 flex-row items-center border-b-2 px-2 active:opacity-70",
-                mode === "blank" ? "border-primary" : "border-transparent",
-              )}
-            >
-              <Text
-                className={cn(
-                  "text-sm font-t3-medium",
-                  mode === "blank" ? "text-foreground" : "text-foreground-muted",
-                )}
-              >
-                {gt`Blank Bot`}
-              </Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="tab"
-              accessibilityLabel={gt`Templates`}
-              accessibilityState={{ selected: mode !== "blank" }}
-              onPress={chooseTemplatesMode}
-              className={cn(
-                "min-h-11 flex-row items-center border-b-2 px-2 active:opacity-70",
-                mode !== "blank" ? "border-primary" : "border-transparent",
-              )}
-            >
-              <Text
-                className={cn(
-                  "text-sm font-t3-medium",
-                  mode !== "blank" ? "text-foreground" : "text-foreground-muted",
-                )}
-              >
-                {gt`Templates`}
-              </Text>
-            </Pressable>
-          </View>
-          {mode === "blank" ? (
-            <Text className="px-1 text-xs text-foreground-muted">
-              {gt`Start with just a name and purpose, without preset skills or schedules.`}
-            </Text>
-          ) : null}
-          {mode === "templates" ? (
-            <Text className="px-1 text-xs text-foreground-muted">
-              {gt`Preview a template before you use it.`}
-            </Text>
-          ) : null}
-        </View>
+        <SegmentedControl<"blank" | "templates">
+          options={[
+            { value: "blank", label: gt`Blank Bot` },
+            { value: "templates", label: gt`Templates` },
+          ]}
+          selected={mode === "blank" ? "blank" : "templates"}
+          onSelect={(value) => {
+            if (value === "blank") chooseBlankMode();
+            else chooseTemplatesMode();
+          }}
+        />
 
-        {mode === "blank" ? configureForm : null}
-
-        {mode === "configure" ? (
-          <>
-            <View className="flex-row items-center justify-between gap-2">
-              <Button
-                label={gt`Templates`}
-                tone="secondary"
-                size="compact"
-                disabled={creating}
-                onPress={backToTemplates}
-              />
-              <Text className="min-w-0 flex-1 text-right text-xs text-foreground-muted">
-                {selectedTemplateName === null
-                  ? gt`Configure your Bot before creating it.`
-                  : gt`Using ${{ name: selectedTemplateName }}`}
-              </Text>
-            </View>
-            {selectedTemplateLine !== null ? (
-              <Text className="px-1 text-xs text-foreground-muted">{selectedTemplateLine}</Text>
-            ) : null}
-            {configureForm}
-          </>
-        ) : null}
+        {mode === "blank" || mode === "configure" ? configureForm : null}
 
         {mode === "templates" ? (
-          <>
+          <View className="gap-4">
             {error !== null ? (
               <Notice tone={errorUncertain ? "warning" : "danger"} message={error} />
             ) : null}
@@ -986,126 +960,109 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
               />
             ) : null}
             <View className="gap-2">
-              <AppTextInput
+              <SearchField
+                inputRef={searchRef}
+                autoFocus={false}
                 accessibilityLabel={gt`Search templates`}
+                clearAccessibilityLabel={gt`Clear search`}
                 placeholder={gt`Search templates`}
                 value={query}
                 onChangeText={setQuery}
-                autoCapitalize="none"
-                autoCorrect={false}
               />
               <ScrollView
                 horizontal
                 showsHorizontalScrollIndicator={false}
-                contentContainerStyle={{ gap: 8, paddingVertical: 2 }}
+                contentContainerStyle={{ gap: 6, paddingVertical: 2 }}
               >
                 {BOT_TEMPLATE_CATEGORIES.map((option) => (
-                  <Chip
+                  <CategoryPill
                     key={option}
-                    size="small"
                     label={categoryLabel(option, gt)}
                     selected={category === option}
                     onPress={() => setCategory(option)}
                   />
                 ))}
               </ScrollView>
-              {templatesLoading && (templates ?? []).length === 0 ? (
-                <View className="items-center py-6">
-                  <AppActivityIndicator colorClassName="accent-icon-muted" />
-                </View>
-              ) : templatesError !== null && !templatesDisabled ? (
-                <Notice tone="danger" message={templatesError} />
-              ) : null}
-              {visibleBuiltinTemplates.map((template) => {
-                const previewing =
-                  previewTemplateKind === "builtin" && previewTemplateId === template.id;
-                return (
-                  <Pressable
+            </View>
+            {templatesLoading && (templates ?? []).length === 0 ? (
+              <View className="items-center py-6">
+                <AppActivityIndicator colorClassName="accent-icon-muted" />
+              </View>
+            ) : templatesError !== null && !templatesDisabled ? (
+              <Notice tone="danger" message={templatesError} />
+            ) : null}
+            {builtinEntries.length > 0 ? (
+              <ListSection
+                title={gt`Built-in templates`}
+                trailing={
+                  <Text textRole="footnote" className="text-foreground-muted">
+                    {String(builtinEntries.length)}
+                  </Text>
+                }
+                separated
+              >
+                {builtinEntries.map(({ template, preview }) => (
+                  <ListRow
                     key={template.id}
-                    testID={`bot-create-template-${template.id}`}
-                    accessibilityRole="button"
-                    accessibilityLabel={template.name}
-                    accessibilityState={{ selected: previewing }}
+                    leading={
+                      <BotMascot
+                        botId={template.id}
+                        mascot={template.mascot}
+                        state="idle"
+                        size={24}
+                        badge={false}
+                      />
+                    }
+                    label={preview.name}
+                    description={preview.line}
                     onPress={() => {
                       setPreviewTemplateKind("builtin");
                       setPreviewTemplateId(template.id);
                     }}
-                    className={cn(
-                      "min-h-14 flex-row items-center gap-3 rounded-xl border px-3 py-2 active:opacity-75",
-                      previewing ? "border-primary bg-subtle" : "border-border-subtle bg-card",
-                    )}
-                  >
-                    <BotMascot
-                      botId={template.id}
-                      mascot={template.mascot}
-                      state="idle"
-                      size={30}
-                    />
-                    <View className="min-w-0 flex-1 gap-0.5">
-                      <Text numberOfLines={1} className="text-sm font-t3-medium text-foreground">
-                        {template.name}
-                      </Text>
-                      <Text numberOfLines={1} className="text-xs text-foreground-muted">
-                        {template.line}
-                      </Text>
-                    </View>
-                  </Pressable>
-                );
-              })}
-              {visibleCustomTemplates.length > 0 ? (
-                <Text className="px-1 pt-1 text-xs font-t3-bold uppercase text-foreground-muted">
-                  {gt`Personal templates`}
-                </Text>
-              ) : null}
-              {visibleCustomTemplates.map((template) => {
-                const previewing =
-                  previewTemplateKind === "custom" && previewTemplateId === template.id;
-                return (
-                  <Pressable
+                  />
+                ))}
+              </ListSection>
+            ) : null}
+            {customEntries.length > 0 ? (
+              <ListSection title={gt`Personal templates`} separated>
+                {customEntries.map(({ template, preview }) => (
+                  <ListRow
                     key={template.id}
-                    testID={`bot-create-custom-template-${template.id}`}
-                    accessibilityRole="button"
-                    accessibilityLabel={template.name}
-                    accessibilityState={{ selected: previewing }}
+                    leading={
+                      <BotMascot
+                        botId={template.id}
+                        mascot={template.mascot}
+                        state="idle"
+                        size={24}
+                        badge={false}
+                      />
+                    }
+                    label={preview.name}
+                    description={preview.line.trim().length > 0 ? preview.line : gt`Personal`}
                     onPress={() => {
                       setPreviewTemplateKind("custom");
                       setPreviewTemplateId(template.id);
                     }}
-                    className={cn(
-                      "min-h-14 flex-row items-center gap-3 rounded-xl border px-3 py-2 active:opacity-75",
-                      previewing ? "border-primary bg-subtle" : "border-border-subtle bg-card",
-                    )}
-                  >
-                    <BotMascot
-                      botId={template.id}
-                      mascot={template.mascot}
-                      state="idle"
-                      size={30}
-                    />
-                    <View className="min-w-0 flex-1 gap-0.5">
-                      <Text numberOfLines={1} className="text-sm font-t3-medium text-foreground">
-                        {template.name}
-                      </Text>
-                      {template.line.length > 0 ? (
-                        <Text numberOfLines={1} className="text-xs text-foreground-muted">
-                          {template.line}
-                        </Text>
-                      ) : null}
-                    </View>
-                  </Pressable>
-                );
-              })}
-              {!templatesLoading &&
-              visibleBuiltinTemplates.length === 0 &&
-              visibleCustomTemplates.length === 0 ? (
-                <Text className="px-1 text-sm text-foreground-muted">
-                  {gt`No templates match this search.`}
-                </Text>
-              ) : null}
-            </View>
-            {previewSection}
-          </>
+                  />
+                ))}
+              </ListSection>
+            ) : null}
+            {!templatesLoading &&
+            !templatesDisabled &&
+            builtinEntries.length === 0 &&
+            customEntries.length === 0 ? (
+              <EmptyState
+                title={gt`No templates match this search.`}
+                detail={gt`Try another search or category.`}
+                variant="plain"
+              />
+            ) : null}
+            <Text textRole="footnote" className="px-4 text-foreground-muted">
+              {gt`Template schedules start paused until you enable them.`}
+            </Text>
+          </View>
         ) : null}
+
         {appearanceOpen ? (
           <BotCreateAppearanceSheet
             appearance={appearance}
@@ -1117,7 +1074,43 @@ export function BotCreateScreen({ route }: StaticScreenProps<BotCreateScreenPara
             onClose={() => setAppearanceOpen(false)}
           />
         ) : null}
-      </ScrollView>
+        {projectsOpen ? (
+          <Sheet title={gt`Watched projects`} onClose={() => setProjectsOpen(false)}>
+            <SheetScrollView contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12 }}>
+              <ListSection
+                footer={gt`Leave empty to work across all projects. Bound projects get priority context and set the default working folder.`}
+                separated
+              >
+                {projects.length === 0 ? (
+                  <ListRowLayout label={gt`No projects available on this environment yet.`} />
+                ) : (
+                  projects.map((project) => {
+                    const checked = projectIds.includes(project.id);
+                    return (
+                      <ListChoiceRow
+                        key={String(project.id)}
+                        multiple
+                        label={project.title}
+                        selected={checked}
+                        onPress={() => toggleProject(project.id)}
+                      />
+                    );
+                  })
+                )}
+              </ListSection>
+            </SheetScrollView>
+          </Sheet>
+        ) : null}
+        {previewTemplate !== null ? (
+          <TemplatePreviewSheet
+            template={previewTemplate.template}
+            personal={previewTemplate.personal}
+            category={previewTemplate.category}
+            onClose={closePreview}
+            onUse={applyPreviewTemplate}
+          />
+        ) : null}
+      </ScreenScrollView>
     </SettingsScreen>
   );
 }

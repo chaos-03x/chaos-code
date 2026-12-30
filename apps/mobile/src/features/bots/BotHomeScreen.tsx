@@ -9,15 +9,18 @@ import {
 } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react-native";
 import { useMemo, useState } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
-import { AppText as Text } from "../../components/ui/AppText";
-import { SymbolView } from "../../components/ui/AppSymbol";
-import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
 import { EmptyState } from "../../components/ui/EmptyState";
+import { ListActionRow } from "../../components/ui/ListActionRow";
+import { ListRow } from "../../components/ui/ListRow";
+import { ListRowLayout } from "../../components/ui/ListRowLayout";
+import { ListSection } from "../../components/ui/ListSection";
 import { Notice } from "../../components/ui/Notice";
+import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { useOpenThread } from "../threads/thread-inspector-navigation";
@@ -48,7 +51,6 @@ import {
   WaitingSection,
 } from "./sections/BotHomeItemsSection";
 import { NeedsYouSection, TopSummaryCard } from "./sections/BotHomeOverviewSection";
-import { OrcaSection } from "./sections/botSectionPrimitives";
 import { SuggestionsSection } from "./sections/BotSuggestionsSection";
 import { useBotFocusAndForeground } from "./useBotFocusAndForeground";
 import {
@@ -90,12 +92,10 @@ function roomIsForCurrentBot(
 function WorkSection(props: { readonly onAddItem: () => void }) {
   const gt = useGT();
   return (
-    <OrcaSection title={gt`Work`}>
-      <View className="gap-2 rounded-[18px] border border-border bg-card px-4 py-3">
-        <Text className="text-sm text-foreground-muted">{gt`No active work.`}</Text>
-        <Button label={gt`Add work item`} icon="plus" tone="secondary" onPress={props.onAddItem} />
-      </View>
-    </OrcaSection>
+    <ListSection title={gt`Work`} separated>
+      <ListRowLayout label={gt`No active work.`} />
+      <ListActionRow icon="plus" label={gt`Add work item`} onPress={props.onAddItem} />
+    </ListSection>
   );
 }
 
@@ -111,6 +111,8 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
   const active = useBotFocusAndForeground();
   const home = useBotHome(environmentId, botId, active);
   const [newItemOpen, setNewItemOpen] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
 
   const openSettings = () => {
     if (params.botId === null) return;
@@ -127,6 +129,88 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
       ...(params.environmentId === null ? {} : { environmentId: String(params.environmentId) }),
       section,
       ...(groupId === undefined ? {} : { groupId }),
+    });
+  };
+
+  const toggleStatus = async () => {
+    if (home.bot === null || actionBusy) return;
+    setActionBusy(true);
+    setActionError(null);
+    const result = await home.setBotStatus(home.bot.status === "active" ? "paused" : "active");
+    setActionBusy(false);
+    if (result !== null && !result.ok) setActionError(result.error.message);
+  };
+
+  const resetHomeChat = () => {
+    if (home.bot === null || actionBusy) return;
+    Dialog.confirm({
+      title: gt`Reset home chat?`,
+      message: gt`The current home chat is archived and a fresh home chat opens.`,
+      confirmText: gt`Reset`,
+      destructive: true,
+      onConfirm: () => {
+        void (async () => {
+          setActionBusy(true);
+          setActionError(null);
+          const result = await home.resetHomeChat();
+          setActionBusy(false);
+          if (result !== null && !result.ok) setActionError(result.error.message);
+        })();
+      },
+    });
+  };
+
+  const duplicateBot = () => {
+    const bot = home.bot;
+    if (bot === null || actionBusy) return;
+    Dialog.confirm({
+      title: gt`Duplicate bot?`,
+      message: gt`Create a copy of ${{ name: bot.name }} without its memory.`,
+      confirmText: gt`Duplicate`,
+      onConfirm: () => {
+        void (async () => {
+          setActionBusy(true);
+          setActionError(null);
+          const result = await home.copyBot({ name: `${bot.name} copy`, includeMemory: false });
+          setActionBusy(false);
+          if (result === null) return;
+          if (!result.ok) {
+            setActionError(result.error.message);
+            return;
+          }
+          navigation.navigate("BotHome", {
+            botId: String(result.value.bot.botId),
+            ...(params.environmentId === null
+              ? {}
+              : { environmentId: String(params.environmentId) }),
+          });
+        })();
+      },
+    });
+  };
+
+  const deleteBot = () => {
+    const bot = home.bot;
+    if (bot === null || actionBusy) return;
+    Dialog.confirm({
+      title: gt`Delete bot?`,
+      message: gt`Delete ${{ name: bot.name }}? This removes its home chat, items, memory and worker bindings.`,
+      confirmText: gt`Delete`,
+      destructive: true,
+      onConfirm: () => {
+        void (async () => {
+          setActionBusy(true);
+          setActionError(null);
+          const result = await home.deleteBot();
+          setActionBusy(false);
+          if (result === null) return;
+          if (!result.ok) {
+            setActionError(result.error.message);
+            return;
+          }
+          navigation.goBack();
+        })();
+      },
     });
   };
 
@@ -187,12 +271,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
       : String(home.homeChat.threadId);
   const homeChatSection = {
     homeChat: home.homeChat,
-    homeHistory: home.chatHistoryChatId === home.homeChat?.chatId ? (home.chatHistory ?? []) : [],
-    historyLoading: home.chatHistoryLoading === true,
-    historyError: home.chatHistoryError ?? null,
-    onLoadHistory: home.loadChatHistory,
     onOpenHomeChat: home.openHomeChat,
-    onResetHomeChat: home.resetHomeChat,
   };
   const mainTurnActivity = useBotMascotTurnItemActivity({
     environmentId: mainThreadEnvironmentId,
@@ -349,7 +428,6 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
       onMove: home.moveBot,
       onReconfirm: home.reconfirmCoordinator,
       onCancelSwitch: home.cancelSwitch,
-      onSetStatus: home.setBotStatus,
     },
     needs: {
       now: home.now,
@@ -400,6 +478,46 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
       },
     },
   };
+  const bot = home.bot;
+  const botMenuItems = [
+    {
+      id: "refresh",
+      title: gt`Refresh`,
+      icon: "arrow.clockwise",
+      disabled: home.loading,
+      onPress: home.refresh,
+    },
+    {
+      id: "status",
+      title: bot?.status === "active" ? gt`Pause` : gt`Resume`,
+      icon: bot?.status === "active" ? "pause.fill" : "play.fill",
+      disabled: actionBusy || bot === null || bot.status === "archived",
+      onPress: () => void toggleStatus(),
+    },
+    {
+      id: "reset-home",
+      title: gt`Reset home chat`,
+      icon: "arrow.clockwise",
+      disabled: actionBusy || bot === null,
+      onPress: resetHomeChat,
+    },
+    {
+      id: "duplicate",
+      title: gt`Duplicate`,
+      icon: "square.on.square",
+      disabled: actionBusy || bot === null,
+      onPress: duplicateBot,
+    },
+    {
+      id: "delete",
+      title: gt`Delete`,
+      icon: "trash",
+      destructive: true,
+      disabled: actionBusy || bot === null,
+      onPress: deleteBot,
+    },
+  ];
+  const shownError = actionError ?? home.error;
 
   return (
     <BotMascotCoordinatorContext.Provider value={coordinatorLookup}>
@@ -412,20 +530,30 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
         style={{ flex: 1 }}
       >
         <SettingsScreen
-          title={gt`Bot`}
-          refresh={{
-            accessibilityLabel: gt`Refresh bot`,
-            onPress: home.refresh,
-            disabled: home.loading,
-          }}
+          title={bot?.name ?? gt`Bot`}
+          actions={[
+            {
+              accessibilityLabel: gt`Bot settings`,
+              icon: "gearshape",
+              disabled: params.botId === null,
+              onPress: openSettings,
+            },
+          ]}
+          menus={[
+            {
+              title: gt`More actions`,
+              icon: "ellipsis",
+              items: botMenuItems,
+            },
+          ]}
         >
-          <ScrollView
+          <ScreenScrollView
             contentInsetAdjustmentBehavior="automatic"
             showsVerticalScrollIndicator={false}
             className="flex-1"
             keyboardShouldPersistTaps="handled"
-            contentContainerClassName="gap-3 px-4 pt-2"
-            contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
+            contentContainerClassName="gap-4 px-4 pt-3"
+            contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 24) + 40 }}
             onScrollBeginDrag={() => notifyBotMascotScrollActivity()}
             onMomentumScrollBegin={() => notifyBotMascotScrollActivity()}
           >
@@ -438,12 +566,12 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
               <Notice message={gt`Bots are disabled on this server.`} />
             ) : (
               <>
-                {home.error !== null ? <Notice tone="danger" message={home.error} /> : null}
-                {home.loading && home.bot === null ? (
+                {shownError !== null ? <Notice tone="danger" message={shownError} /> : null}
+                {home.loading && bot === null ? (
                   <View className="items-center py-8">
                     <AppActivityIndicator colorClassName="accent-icon-muted" />
                   </View>
-                ) : home.bot === null ? (
+                ) : bot === null ? (
                   <EmptyState
                     title={gt`Could not load this bot`}
                     detail={gt`Refresh to try again.`}
@@ -452,7 +580,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                   />
                 ) : (
                   <>
-                    <TopSummaryCard {...sections.overview} bot={home.bot} />
+                    <TopSummaryCard {...sections.overview} bot={bot} />
                     <HomeChatCard {...homeChatSection} />
                     {hasActiveSections ? (
                       <>
@@ -470,7 +598,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                           workers={coordinatorWorkers}
                           workerIds={home.workerIds ?? {}}
                           actions={coordinatorActions}
-                          mascot={home.bot.mascot ?? null}
+                          mascot={bot.mascot ?? null}
                           environments={environments}
                           activeMachineId={activeMachineId}
                           onOpenWorker={sections.items.onOpenWorker}
@@ -483,74 +611,18 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
 
                     <ChatsSection {...sections.chats} />
 
-                    <View className="gap-2 pt-1">
-                      <Text className="px-1 text-xs font-t3-bold uppercase text-foreground-muted">
-                        {gt`Manage`}
-                      </Text>
-                      <View className="overflow-hidden rounded-[18px] border border-border bg-card">
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={gt`Connectors`}
-                          onPress={() => openSection("connectors")}
-                          className="min-h-14 flex-row items-center gap-3 px-4 py-3 active:opacity-70"
-                        >
-                          <View className="size-7 items-center justify-center rounded-lg bg-subtle">
-                            <SymbolView
-                              name="link"
-                              size={16}
-                              tintColorClassName="accent-icon-muted"
-                              type="monochrome"
-                            />
-                          </View>
-                          <View className="min-w-0 flex-1 gap-0.5">
-                            <Text className="text-sm font-t3-medium text-foreground">
-                              {gt`Connectors`}
-                            </Text>
-                            <Text numberOfLines={2} className="text-xs text-foreground-muted">
-                              {(home.connectorAccounts ?? []).length > 0
-                                ? gt`${{ count: String((home.connectorAccounts ?? []).length) }} connected`
-                                : gt`Connect chat apps and services`}
-                            </Text>
-                          </View>
-                          <SymbolView
-                            name="chevron.right"
-                            size={13}
-                            tintColorClassName="accent-chevron"
-                            type="monochrome"
-                          />
-                        </Pressable>
-                        <View className="border-t border-border-subtle" />
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={gt`Bot settings`}
-                          onPress={openSettings}
-                          className="min-h-14 flex-row items-center gap-3 px-4 py-3 active:opacity-70"
-                        >
-                          <View className="size-7 items-center justify-center rounded-lg bg-subtle">
-                            <SymbolView
-                              name="gearshape"
-                              size={16}
-                              tintColorClassName="accent-icon-muted"
-                              type="monochrome"
-                            />
-                          </View>
-                          <View className="min-w-0 flex-1 gap-0.5">
-                            <Text className="text-sm font-t3-medium text-foreground">
-                              {gt`Bot settings`}
-                            </Text>
-                            <Text numberOfLines={2} className="text-xs text-foreground-muted">
-                              {gt`Profile, memory, automations, backup and diagnostics`}
-                            </Text>
-                          </View>
-                          <SymbolView
-                            name="chevron.right"
-                            size={13}
-                            tintColorClassName="accent-chevron"
-                            type="monochrome"
-                          />
-                        </Pressable>
-                      </View>
-                    </View>
+                    <ListSection title={gt`Manage`} separated>
+                      <ListRow
+                        icon="link"
+                        label={gt`Connectors`}
+                        description={
+                          (home.connectorAccounts ?? []).length > 0
+                            ? gt`${{ count: String((home.connectorAccounts ?? []).length) }} connected`
+                            : gt`Connect chat apps and services`
+                        }
+                        onPress={() => openSection("connectors")}
+                      />
+                    </ListSection>
                     <NewItemSheet
                       open={newItemOpen}
                       onClose={() => setNewItemOpen(false)}
@@ -560,7 +632,7 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
                 )}
               </>
             )}
-          </ScrollView>
+          </ScreenScrollView>
         </SettingsScreen>
       </BotMascotTransferHost>
     </BotMascotCoordinatorContext.Provider>

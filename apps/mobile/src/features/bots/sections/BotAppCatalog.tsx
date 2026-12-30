@@ -20,20 +20,19 @@ import {
   type McpCatalogScope,
 } from "@t3tools/client-runtime/mcp-catalog";
 import { useGT, useMessages } from "gt-react-native";
-import { useState, type ReactNode } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { useRef, useState } from "react";
+import { ScrollView, View, type TextInputInstance } from "react-native";
 
-import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
-import { SymbolView, type AppSymbolName } from "../../../components/ui/AppSymbol";
+import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { Chip } from "../../../components/ui/Chip";
+import { ListActionRow } from "../../../components/ui/ListActionRow";
+import { ListChoiceRow } from "../../../components/ui/ListChoiceRow";
+import { ListRow } from "../../../components/ui/ListRow";
+import { ListSection } from "../../../components/ui/ListSection";
+import { SearchField } from "../../../components/ui/SearchField";
 import { tryOpenExternalUrl } from "../../../lib/openExternalUrl";
-import {
-  BOT_CONNECTORS_CATEGORY,
-  BOT_CONNECTORS_CATEGORY_LABEL,
-  filterBotApps,
-  type BotAppDefinition,
-} from "../botApps";
+import { BOT_CONNECTORS_CATEGORY, BOT_CONNECTORS_CATEGORY_LABEL, filterBotApps } from "../botApps";
 import { botConnectorAccountPresentation, type BotConnectorAccountSummary } from "../botLogic";
 
 type CatalogCategory = "all" | typeof BOT_CONNECTORS_CATEGORY | McpCatalogCategory;
@@ -52,6 +51,7 @@ export function BotAppCatalog(props: {
 }) {
   const gt = useGT();
   const m = useMessages();
+  const searchRef = useRef<TextInputInstance | null>(null);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<CatalogCategory>("all");
   const [picked, setPicked] = useState<{
@@ -77,143 +77,84 @@ export function BotAppCatalog(props: {
   })).filter(({ entries }) => entries.length > 0);
   const noMatch = connectorApps.length === 0 && remoteEntries.length === 0 && !showCustom;
 
-  if (picked !== null) {
+  if (picked !== null && picked.entry.variable !== undefined) {
     const variable = picked.entry.variable;
-    if (variable !== undefined) {
-      const selectedValue = picked.values[variable.key] ?? variable.defaultValue;
-      const updateChoice = (key: string, value: string) =>
-        setPicked((current) =>
-          current === null ? current : { ...current, values: { ...current.values, [key]: value } },
-        );
-      return (
-        <View className="gap-4" testID="bot-app-variable-setup">
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={gt`All apps`}
-            onPress={() => setPicked(null)}
-            className="min-h-11 flex-row items-center gap-1.5 self-start active:opacity-70"
-          >
-            <SymbolView
-              name="chevron.left"
-              size={13}
-              tintColorClassName="accent-chevron"
-              type="monochrome"
-            />
-            <Text className="text-sm font-t3-medium text-foreground">{gt`All apps`}</Text>
-          </Pressable>
-          <View className="gap-1">
-            <Text className="text-base font-t3-bold text-foreground">{picked.entry.name}</Text>
-            <Text className="text-sm text-foreground-muted">{m(picked.entry.line)}</Text>
-            <Text className="text-xs text-foreground-muted">
-              {m(mcpCatalogAuthLabel(picked.entry))}
-            </Text>
-          </View>
-          <View className="gap-2">
-            <Text className="px-1 text-xs font-t3-bold uppercase text-foreground-muted">
-              {m(variable.label)}
-            </Text>
-            <View className="overflow-hidden rounded-xl border border-border-subtle bg-card">
-              {variable.choices.map((choice, index) => {
-                const selected = selectedValue === choice.value;
-                return (
-                  <Pressable
-                    key={choice.value}
-                    accessibilityRole="radio"
-                    accessibilityLabel={m(choice.label)}
-                    accessibilityState={{ selected }}
-                    onPress={() => updateChoice(variable.key, choice.value)}
-                    className={
-                      index > 0
-                        ? "min-h-11 flex-row items-center gap-3 border-border-subtle border-t px-3 py-2.5 active:opacity-75"
-                        : "min-h-11 flex-row items-center gap-3 px-3 py-2.5 active:opacity-75"
-                    }
-                  >
-                    <View className="size-5 items-center justify-center">
-                      {selected ? (
-                        <SymbolView
-                          name="checkmark"
-                          size={16}
-                          tintColorClassName="accent-primary-text"
-                          type="monochrome"
-                        />
-                      ) : null}
-                    </View>
-                    <Text className="flex-1 text-sm text-foreground">{m(choice.label)}</Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
-          <View className="gap-1 rounded-xl border border-border-subtle bg-card p-3">
-            <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-              {m(MCP_CATALOG_SERVER_URL_LABEL)}
-            </Text>
-            <Text selectable className="text-xs text-foreground">
-              {mcpCatalogUrl(picked.entry, picked.values)}
-            </Text>
-          </View>
-          <View className="gap-1">
-            <Text className="text-xs text-foreground-muted">
-              {m(mcpCatalogAuthDetail(picked.entry))}
-            </Text>
-            {picked.entry.authNote === undefined ? null : (
-              <Text className="text-xs text-foreground-muted">{m(picked.entry.authNote)}</Text>
-            )}
-            <Text className="text-xs text-foreground-muted">
-              {m(mcpCatalogScopeCopy(props.scope))}
-            </Text>
-            <Text className="text-xs text-foreground-muted">
-              {m(MCP_CATALOG_SHARED_GRANT_NOTE)}
-            </Text>
-          </View>
-          <Button
-            label={m(MCP_CATALOG_SETUP_GUIDE_LABEL)}
-            icon="globe"
-            tone="secondary"
-            onPress={() => void tryOpenExternalUrl(picked.entry.docsUrl, "external-link")}
-            fullWidth
-          />
-          <Button
-            label={gt`Continue`}
-            disabled={!props.mcpEnabled}
-            onPress={() => {
-              const current = picked;
-              setPicked(null);
-              props.onAddCatalog(current.entry, current.values);
-            }}
-            fullWidth
-          />
-        </View>
+    const selectedValue = picked.values[variable.key] ?? variable.defaultValue;
+    const updateChoice = (key: string, value: string) =>
+      setPicked((current) =>
+        current === null ? current : { ...current, values: { ...current.values, [key]: value } },
       );
-    }
+    return (
+      <View className="gap-4" testID="bot-app-variable-setup">
+        <ListSection separated>
+          <ListActionRow icon="chevron.left" label={gt`All apps`} onPress={() => setPicked(null)} />
+        </ListSection>
+        <ListSection
+          title={picked.entry.name}
+          footer={gt`${{ auth: m(mcpCatalogAuthDetail(picked.entry)) }} · ${{ shared: m(MCP_CATALOG_SHARED_GRANT_NOTE) }}`}
+        >
+          <Text className="px-4 py-3 text-sm text-foreground-muted">{m(picked.entry.line)}</Text>
+        </ListSection>
+        <ListSection title={m(variable.label)} separated>
+          {variable.choices.map((choice) => (
+            <ListChoiceRow
+              key={choice.value}
+              label={m(choice.label)}
+              selected={selectedValue === choice.value}
+              onPress={() => updateChoice(variable.key, choice.value)}
+            />
+          ))}
+        </ListSection>
+        <ListSection
+          title={m(MCP_CATALOG_SERVER_URL_LABEL)}
+          footer={gt`${{ scope: m(mcpCatalogScopeCopy(props.scope)) }} · ${{ shared: m(MCP_CATALOG_SHARED_GRANT_NOTE) }}`}
+        >
+          <Text selectable className="px-4 py-3 text-xs text-foreground">
+            {mcpCatalogUrl(picked.entry, picked.values)}
+          </Text>
+          {picked.entry.authNote === undefined ? null : (
+            <Text className="px-4 pb-3 text-xs text-foreground-muted">
+              {m(picked.entry.authNote)}
+            </Text>
+          )}
+        </ListSection>
+        <ListSection>
+          <ListActionRow
+            icon="globe"
+            label={m(MCP_CATALOG_SETUP_GUIDE_LABEL)}
+            onPress={() => void tryOpenExternalUrl(picked.entry.docsUrl, "external-link")}
+          />
+        </ListSection>
+        <Button
+          label={gt`Continue`}
+          tone="primary"
+          fullWidth
+          disabled={!props.mcpEnabled}
+          onPress={() => {
+            const current = picked;
+            setPicked(null);
+            props.onAddCatalog(current.entry, current.values);
+          }}
+        />
+      </View>
+    );
   }
 
   return (
     <View className="gap-3" testID="bot-app-catalog">
-      <View className="gap-1">
-        <Text className="text-base font-t3-bold text-foreground">{gt`Add app`}</Text>
-        <Text className="px-1 text-xs text-foreground-muted">
-          {m(mcpCatalogScopeCopy(props.scope))}
-        </Text>
-        <Text className="px-1 text-xs text-foreground-muted">
-          {m(MCP_CATALOG_SHARED_GRANT_NOTE)}
-        </Text>
-      </View>
-      <AppTextInput
+      <SearchField
+        inputRef={searchRef}
+        autoFocus={false}
         accessibilityLabel={gt`Search apps`}
+        clearAccessibilityLabel={gt`Clear search`}
         placeholder={gt`Search apps`}
         value={query}
         onChangeText={setQuery}
-        autoCapitalize="none"
-        autoCorrect={false}
-        spellCheck={false}
-        clearButtonMode="while-editing"
-        className="min-h-10 rounded-xl py-2"
       />
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
-        contentContainerStyle={{ gap: 8 }}
+        contentContainerStyle={{ gap: 8, paddingHorizontal: 0 }}
       >
         <Chip
           label={m(MCP_CATALOG_ALL_LABEL)}
@@ -239,47 +180,41 @@ export function BotAppCatalog(props: {
           {gt`Connect an environment to add MCP apps.`}
         </Text>
       ) : null}
-      <View className="gap-4">
-        {showChatConnectors && connectorApps.length > 0 ? (
-          <View className="gap-2">
-            <Text className="px-1 text-xs font-t3-bold uppercase text-foreground-muted">
-              {m(BOT_CONNECTORS_CATEGORY_LABEL)}
-            </Text>
-            {connectorApps.map((app) => (
-              <LocalConnectorCard
+      {showChatConnectors && connectorApps.length > 0 ? (
+        <ListSection title={m(BOT_CONNECTORS_CATEGORY_LABEL)} separated>
+          {connectorApps.map((app) => {
+            const accounts = props.accounts.filter(
+              (account) => account.platform === app.connectorPlatform,
+            );
+            const connectedCount = accounts.filter(
+              (account) => botConnectorAccountPresentation(account, m).connected,
+            ).length;
+            return (
+              <ListRow
                 key={app.id}
-                app={app}
-                accounts={props.accounts.filter(
-                  (account) => account.platform === app.connectorPlatform,
-                )}
+                icon="bubble.left"
+                label={app.name}
+                description={m(app.description)}
+                detail={
+                  connectedCount > 0
+                    ? gt`${{ count: String(connectedCount) }} connected`
+                    : gt`Not connected`
+                }
                 onPress={() => props.onOpenConnector(app.connectorPlatform)}
               />
-            ))}
-          </View>
-        ) : null}
-        {showCustom ? (
-          <BotAppCard
-            testID="bot-app-custom-url"
-            icon="plus"
-            label={m(MCP_CATALOG_CUSTOM_LABEL)}
-            description={m(MCP_CATALOG_CUSTOM_LINE)}
-            disabled={!props.mcpEnabled}
-            onPress={props.onAddCustomUrl}
-          />
-        ) : null}
-        {groups.map(({ info, entries }) => (
-          <View key={info.id} className="gap-2">
-            <Text className="px-1 text-xs font-t3-bold uppercase text-foreground-muted">
-              {m(info.label)}
-            </Text>
-            {entries.map((entry) => (
-              <BotAppCard
+            );
+          })}
+        </ListSection>
+      ) : null}
+      {groups.length > 0 ? (
+        <ListSection title={gt`MCP apps`} separated>
+          {groups.flatMap(({ entries }) =>
+            entries.map((entry) => (
+              <ListRow
                 key={entry.id}
-                testID={`bot-app-${entry.id}`}
                 icon="globe"
                 label={entry.name}
-                description={m(entry.line)}
-                detail={m(mcpCatalogAuthLabel(entry))}
+                description={`${m(entry.line)} · ${m(mcpCatalogAuthLabel(entry))}`}
                 disabled={!props.mcpEnabled}
                 onPress={() => {
                   if (entry.variable === undefined) {
@@ -289,112 +224,30 @@ export function BotAppCatalog(props: {
                   setPicked({ entry, values: mcpCatalogDefaultVariables(entry) });
                 }}
               />
-            ))}
-          </View>
-        ))}
-        {noMatch ? (
-          <Text className="py-6 text-center text-sm text-foreground-muted">
-            {m(MCP_CATALOG_NO_MATCH)}
-          </Text>
-        ) : null}
-      </View>
+            )),
+          )}
+        </ListSection>
+      ) : null}
+      {showCustom ? (
+        <ListSection title={gt`Custom`}>
+          <ListRow
+            icon="plus"
+            label={m(MCP_CATALOG_CUSTOM_LABEL)}
+            description={m(MCP_CATALOG_CUSTOM_LINE)}
+            disabled={!props.mcpEnabled}
+            onPress={props.onAddCustomUrl}
+          />
+        </ListSection>
+      ) : null}
+      {noMatch ? (
+        <View className="items-center py-6">
+          <Text className="text-sm text-foreground-muted">{m(MCP_CATALOG_NO_MATCH)}</Text>
+        </View>
+      ) : null}
+      <Text className="px-1 text-xs text-foreground-muted">
+        {m(mcpCatalogScopeCopy(props.scope))}
+      </Text>
+      <Text className="px-1 text-xs text-foreground-muted">{m(MCP_CATALOG_SHARED_GRANT_NOTE)}</Text>
     </View>
-  );
-}
-
-function LocalConnectorCard(props: {
-  readonly app: BotAppDefinition;
-  readonly accounts: ReadonlyArray<BotConnectorAccountSummary>;
-  readonly onPress: () => void;
-}) {
-  const gt = useGT();
-  const m = useMessages();
-  const presented = props.accounts.map((account) => ({
-    account,
-    presentation: botConnectorAccountPresentation(account, m),
-  }));
-  const connectedCount = presented.filter(({ presentation }) => presentation.connected).length;
-  return (
-    <BotAppCard
-      testID={`bot-connector-app-${props.app.connectorPlatform}`}
-      icon="bubble.left"
-      label={props.app.name}
-      description={m(props.app.description)}
-      detail={
-        connectedCount > 0 ? gt`${{ count: String(connectedCount) }} connected` : gt`Not connected`
-      }
-      onPress={props.onPress}
-    >
-      {presented.map(({ account, presentation }) => (
-        <View key={account.accountId} className="gap-0.5">
-          <Text className="text-xs text-foreground-muted">
-            {`${account.displayName} · ${presentation.label}`}
-          </Text>
-          {presentation.details.length === 0 ? null : (
-            <Text className="text-xs text-foreground-muted">
-              {presentation.details.join(" · ")}
-            </Text>
-          )}
-        </View>
-      ))}
-    </BotAppCard>
-  );
-}
-
-function BotAppCard(props: {
-  readonly testID?: string;
-  readonly icon: AppSymbolName;
-  readonly label: string;
-  readonly description: string;
-  readonly detail?: string | undefined;
-  readonly disabled?: boolean | undefined;
-  readonly onPress: () => void;
-  readonly children?: ReactNode;
-}) {
-  return (
-    <Pressable
-      testID={props.testID}
-      accessibilityRole="button"
-      accessibilityLabel={props.label}
-      accessibilityState={{ disabled: Boolean(props.disabled) }}
-      disabled={props.disabled}
-      onPress={props.onPress}
-      className={
-        props.disabled
-          ? "min-h-14 flex-row items-center gap-3 rounded-xl border border-border-subtle bg-card px-3 py-3 opacity-45"
-          : "min-h-14 flex-row items-center gap-3 rounded-xl border border-border-subtle bg-card px-3 py-3 active:opacity-75"
-      }
-    >
-      <View className="size-9 items-center justify-center rounded-lg bg-subtle">
-        <SymbolView
-          name={props.icon}
-          size={17}
-          tintColorClassName="accent-icon-muted"
-          type="monochrome"
-        />
-      </View>
-      <View className="min-w-0 flex-1 gap-0.5">
-        <View className="flex-row items-center gap-2">
-          <Text numberOfLines={1} className="shrink text-sm font-t3-medium text-foreground">
-            {props.label}
-          </Text>
-          {props.detail === undefined ? null : (
-            <Text numberOfLines={1} className="shrink text-xs text-foreground-muted">
-              {props.detail}
-            </Text>
-          )}
-        </View>
-        <Text numberOfLines={2} className="text-xs text-foreground-muted">
-          {props.description}
-        </Text>
-        {props.children}
-      </View>
-      <SymbolView
-        name="chevron.right"
-        size={13}
-        tintColorClassName="accent-chevron"
-        type="monochrome"
-      />
-    </Pressable>
   );
 }

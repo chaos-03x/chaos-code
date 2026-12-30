@@ -24,7 +24,7 @@ export function BotOrganizationSection(props: {
   const bot = home.bot;
   return (
     <BotSectionFrame
-      title={gt`Folders & pinning`}
+      title={gt`Organization`}
       guardBack={guarded}
       refresh={{
         accessibilityLabel: gt`Refresh folders and pinning`,

@@ -148,6 +148,32 @@ function callsFor(method: string) {
   return mocks.calls.filter((call) => call.method === method);
 }
 
+vi.mock("uniwind", () => ({
+  useResolveClassNames: () => ({}),
+  withUniwind: (component: unknown) => component,
+}));
+
+vi.mock("react-native-gesture-handler", async () => {
+  const React = await import("react");
+  const Slot = (props: { readonly children?: ReactNode }) =>
+    React.createElement(React.Fragment, null, props.children);
+  const gesture = {
+    manualActivation: () => gesture,
+    enabled: () => gesture,
+    cancelsTouchesInView: () => gesture,
+    runOnJS: () => gesture,
+    onBegin: () => gesture,
+    onFinalize: () => gesture,
+  };
+  return {
+    GestureDetector: Slot,
+    Gesture: { Hover: () => gesture, Pan: () => gesture, Native: () => gesture },
+    PointerType: { MOUSE: "mouse", STYLUS: "stylus", TOUCH: "touch" },
+    useNativeGesture: () => gesture,
+    usePanGesture: () => gesture,
+  };
+});
+
 vi.mock("react-native", async () => {
   const React = await import("react");
   const Slot = React.forwardRef(
@@ -255,6 +281,7 @@ vi.mock("react-native", async () => {
     readonly accessibilityState?: {
       readonly expanded?: boolean;
       readonly selected?: boolean;
+      readonly checked?: boolean;
       readonly disabled?: boolean;
       readonly busy?: boolean;
     };
@@ -279,6 +306,10 @@ vi.mock("react-native", async () => {
           accessibilityState?.selected === undefined
             ? undefined
             : String(accessibilityState.selected),
+        "aria-checked":
+          accessibilityState?.checked === undefined
+            ? undefined
+            : String(accessibilityState.checked),
         "aria-disabled": disabled ? "true" : undefined,
         "aria-busy":
           accessibilityState?.busy === undefined ? undefined : String(accessibilityState.busy),
@@ -288,6 +319,44 @@ vi.mock("react-native", async () => {
       },
       children,
     );
+  const TextInput = React.forwardRef(
+    (
+      props: {
+        readonly accessibilityLabel?: string;
+        readonly placeholder?: string;
+        readonly value?: string;
+        readonly onChangeText?: (value: string) => void;
+        readonly onSubmitEditing?: (event?: unknown) => void;
+        readonly editable?: boolean;
+        readonly autoFocus?: boolean;
+        readonly testID?: string;
+        readonly className?: string;
+      },
+      ref: React.Ref<unknown>,
+    ) => {
+      const inputRef = React.useRef<HTMLInputElement | null>(null);
+      React.useImperativeHandle(ref, () => ({
+        focus: () => inputRef.current?.focus(),
+        blur: () => inputRef.current?.blur(),
+      }));
+      return (
+        <input
+          ref={inputRef}
+          autoFocus={props.autoFocus}
+          aria-label={props.accessibilityLabel}
+          data-testid={props.testID}
+          data-class={props.className}
+          placeholder={props.placeholder}
+          value={props.value ?? ""}
+          readOnly={props.editable === false}
+          onChange={(event) => props.onChangeText?.(event.currentTarget.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") props.onSubmitEditing?.();
+          }}
+        />
+      );
+    },
+  );
   return {
     AccessibilityInfo: {
       announceForAccessibility() {},
@@ -317,6 +386,7 @@ vi.mock("react-native", async () => {
       }),
     View: Slot,
     ScrollView,
+    TextInput,
     Text: ({ children }: { readonly children?: ReactNode }) =>
       React.createElement("span", null, children),
     Pressable,
@@ -328,6 +398,7 @@ vi.mock("react-native", async () => {
       },
     },
     Platform: { OS: "ios" },
+    ActivityIndicator: () => null,
     useWindowDimensions: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }),
     Alert: { alert() {}, prompt() {} },
     StyleSheet: {
@@ -702,6 +773,7 @@ vi.mock("@react-navigation/native", () => {
   mocks.navigation = navigation;
   return {
     useIsFocused: () => mocks.navigationFocused,
+    useRoute: () => ({ name: "Settings" }),
     usePreventRemove: (
       prevented: boolean,
       callback: (event: { readonly data: { readonly action: unknown } }) => void,
@@ -733,6 +805,8 @@ vi.mock("../../components/ui/AppActivityIndicator", () => ({
 vi.mock("../../components/ui/AppText", async () => {
   const React = await import("react");
   return {
+    PLAIN_INPUT_CLASS_NAME: "",
+    PLAIN_INPUT_LINE_STYLE: undefined,
     AppText: ({ children }: { readonly children?: ReactNode }) =>
       React.createElement("span", null, children),
     AppTextInput: (props: {
@@ -743,17 +817,35 @@ vi.mock("../../components/ui/AppText", async () => {
       readonly secureTextEntry?: boolean;
       readonly editable?: boolean;
       readonly onBlur?: () => void;
+      readonly onEndEditing?: (event: { readonly nativeEvent: { readonly text: string } }) => void;
+      readonly onSubmitEditing?: (event: {
+        readonly nativeEvent: { readonly text: string };
+      }) => void;
       readonly multiline?: boolean;
+      readonly valid?: boolean;
     }) =>
       React.createElement("input", {
         "aria-label": props.accessibilityLabel,
+        "data-valid": props.valid === false ? "false" : undefined,
+        "data-multiline": props.multiline === true ? "true" : undefined,
         placeholder: props.placeholder,
         value: props.value ?? "",
         type: props.secureTextEntry ? "password" : "text",
         readOnly: props.editable === false,
-        onBlur: props.onBlur,
+        onBlur: () => {
+          props.onBlur?.();
+          props.onEndEditing?.({ nativeEvent: { text: props.value ?? "" } });
+        },
         onChange: (event: { readonly currentTarget: { readonly value: string } }) =>
           props.onChangeText?.(event.currentTarget.value),
+        onKeyDown: (event: {
+          readonly key: string;
+          readonly currentTarget: { readonly value: string };
+        }) => {
+          if (event.key === "Enter") {
+            props.onSubmitEditing?.({ nativeEvent: { text: event.currentTarget.value } });
+          }
+        },
       }),
   };
 });
@@ -893,6 +985,40 @@ vi.mock("../../components/ui/EmptyState", async () => {
   };
 });
 
+vi.mock("../../components/ui/ListSection", async () => {
+  const React = await import("react");
+  return {
+    ListSection: (props: {
+      readonly title?: string;
+      readonly titleIcon?: ReactNode;
+      readonly trailing?: ReactNode;
+      readonly children?: ReactNode;
+      readonly footer?: string;
+      readonly problem?: string;
+    }) =>
+      React.createElement(
+        "div",
+        { "data-class": "gap-2 rounded-[18px]" },
+        props.title === undefined
+          ? null
+          : React.createElement(
+              "div",
+              { "data-class": "flex-row items-center justify-between gap-3" },
+              React.createElement("span", null, props.title),
+              props.trailing ?? null,
+            ),
+        props.trailing !== undefined && props.title === undefined ? props.trailing : null,
+        props.children,
+        props.problem === undefined
+          ? null
+          : React.createElement("span", { role: "alert" }, props.problem),
+        props.footer === undefined
+          ? null
+          : React.createElement("span", { "data-list-footer": "true" }, props.footer),
+      ),
+  };
+});
+
 vi.mock("../../components/ui/Menu", async () => {
   const React = await import("react");
   return {
@@ -928,16 +1054,18 @@ vi.mock("../../components/ui/Notice", async () => {
   const React = await import("react");
   return {
     Notice: ({
+      title,
       message,
       onDismiss,
     }: {
+      readonly title?: string;
       readonly message: string;
       readonly onDismiss?: () => void;
     }) =>
       React.createElement(
         "div",
         { role: "alert" },
-        message,
+        title === undefined ? message : `${title} ${message}`,
         onDismiss === undefined
           ? null
           : React.createElement("button", { type: "button", onClick: onDismiss }, "Dismiss"),
@@ -945,11 +1073,110 @@ vi.mock("../../components/ui/Notice", async () => {
   };
 });
 
+vi.mock("../../components/ui/SegmentedControl", async () => {
+  const React = await import("react");
+  return {
+    SegmentedControl: (props: {
+      readonly options: ReadonlyArray<{
+        readonly value: string | number;
+        readonly label: string;
+        readonly accessibilityLabel?: string;
+      }>;
+      readonly selected: string | number;
+      readonly onSelect: (value: string | number) => void;
+    }) =>
+      React.createElement(
+        "div",
+        { role: "tablist" },
+        props.options.map((option) =>
+          React.createElement(
+            "button",
+            {
+              key: String(option.value),
+              type: "button",
+              "aria-label": option.accessibilityLabel ?? option.label,
+              "aria-selected": String(option.value === props.selected),
+              onClick: () => props.onSelect(option.value),
+            },
+            option.label,
+          ),
+        ),
+      ),
+  };
+});
+
+vi.mock("../../components/ui/ScreenScrollView", async () => {
+  const React = await import("react");
+  return {
+    ScreenScrollView: (props: {
+      readonly children?: ReactNode;
+      readonly testID?: string;
+      readonly contentContainerStyle?: unknown;
+      readonly onScrollBeginDrag?: () => void;
+      readonly onMomentumScrollBegin?: () => void;
+    }) =>
+      React.createElement(
+        "div",
+        {
+          "data-testid": props.testID,
+          "data-content-style":
+            props.contentContainerStyle === undefined
+              ? undefined
+              : JSON.stringify(props.contentContainerStyle),
+        },
+        props.children,
+      ),
+  };
+});
+
 vi.mock("../../components/ui/Sheet", async () => {
   const React = await import("react");
   return {
-    Sheet: (props: { readonly title: string; readonly children?: ReactNode }) =>
-      React.createElement("div", { "aria-label": props.title }, props.children),
+    Sheet: (props: {
+      readonly title: string;
+      readonly open?: boolean;
+      readonly onClose?: () => void;
+      readonly onCloseRequest?: () => void;
+      readonly children?: ReactNode;
+    }) => {
+      const open = props.open !== false;
+      const onCloseRef = React.useRef(props.onClose);
+      onCloseRef.current = props.onClose;
+      const wasOpen = React.useRef(open);
+      React.useEffect(() => {
+        if (!open) {
+          if (wasOpen.current) {
+            wasOpen.current = false;
+            onCloseRef.current?.();
+          }
+          return;
+        }
+        wasOpen.current = true;
+        return () => {
+          if (!wasOpen.current) return;
+          wasOpen.current = false;
+          onCloseRef.current?.();
+        };
+      }, [open]);
+      if (!open) return null;
+      return React.createElement(
+        "div",
+        { "aria-label": props.title },
+        React.createElement(
+          "button",
+          {
+            type: "button",
+            "aria-label": `Close ${props.title}`,
+            onClick: () => {
+              if (props.onCloseRequest !== undefined) props.onCloseRequest();
+              else props.onClose?.();
+            },
+          },
+          `Close ${props.title}`,
+        ),
+        props.children,
+      );
+    },
   };
 });
 
@@ -1115,14 +1342,98 @@ vi.mock("../threads/thread-inspector-navigation", () => ({
 
 vi.mock("../settings/components/SettingsScreen", async () => {
   const React = await import("react");
+  type MenuItem = {
+    readonly id: string;
+    readonly title?: string;
+    readonly disabled?: boolean;
+    readonly onPress?: () => void;
+    readonly items?: ReadonlyArray<MenuItem>;
+  };
+  const renderMenuItem = (item: MenuItem): ReactNode[] => [
+    React.createElement(
+      "button",
+      {
+        key: item.id,
+        type: "button",
+        "aria-label": item.title,
+        disabled: item.disabled,
+        onClick: item.onPress,
+      },
+      item.title ?? "",
+    ),
+    ...(item.items ?? []).flatMap(renderMenuItem),
+  ];
   return {
     SettingsScreen: ({
       title,
+      actions = [],
+      menus = [],
+      refresh,
       children,
     }: {
       readonly title?: string;
+      readonly actions?: ReadonlyArray<{
+        readonly accessibilityLabel: string;
+        readonly disabled?: boolean;
+        readonly onPress?: () => void;
+      }>;
+      readonly menus?: ReadonlyArray<{
+        readonly title: string;
+        readonly items: ReadonlyArray<MenuItem>;
+      }>;
+      readonly refresh?: {
+        readonly accessibilityLabel: string;
+        readonly disabled?: boolean;
+        readonly onPress?: () => void;
+      };
       readonly children?: ReactNode;
-    }) => React.createElement("div", { "data-screen-title": title }, children),
+    }) =>
+      React.createElement(
+        "div",
+        { "data-screen-title": title },
+        title === undefined
+          ? null
+          : React.createElement("span", { "data-testid": "screen-title" }, title),
+        refresh === undefined
+          ? null
+          : React.createElement(
+              "button",
+              {
+                key: refresh.accessibilityLabel,
+                type: "button",
+                "aria-label": refresh.accessibilityLabel,
+                disabled: refresh.disabled,
+                onClick: refresh.onPress,
+              },
+              refresh.accessibilityLabel,
+            ),
+        actions.map((action) =>
+          React.createElement(
+            "button",
+            {
+              key: action.accessibilityLabel,
+              type: "button",
+              "aria-label": action.accessibilityLabel,
+              disabled: action.disabled,
+              onClick: action.onPress,
+            },
+            action.accessibilityLabel,
+          ),
+        ),
+        menus.flatMap((menu) => [
+          React.createElement(
+            "button",
+            {
+              key: menu.title,
+              type: "button",
+              "aria-label": menu.title,
+            },
+            menu.title,
+          ),
+          ...menu.items.flatMap(renderMenuItem),
+        ]),
+        children,
+      ),
   };
 });
 
@@ -1238,7 +1549,7 @@ import { BotSectionScreen, BotSettingsScreen } from "./BotSettingsScreen";
 import { BotStrip } from "./BotStrip";
 import { BotGroupDirectoryContent } from "./groups/BotGroupDirectoryContent";
 import { BotGroupRoomView } from "./groups/BotGroupRoomView";
-import { BotHomeChatModeControl } from "./groups/BotHomeChatModeControl";
+import { BotProfileSection } from "./sections/BotProfileSection";
 import { botCreateFailureKind, defaultAutomationTimeZone, deviceTimeZone } from "./botLogic";
 import { makeThreadShellFixture } from "../../test-fixtures";
 import { getBotOfferStore as getThreadBotOfferStore } from "../threads/BotOfferCardRpc";
@@ -1704,7 +2015,9 @@ async function focusEditor(target: Element | null | undefined) {
 async function blurEditor(target: Element | null | undefined) {
   expect(target).toBeDefined();
   await act(async () => {
-    (target as HTMLElement).blur();
+    const element = target as HTMLElement;
+    element.focus?.();
+    element.blur();
   });
   await flushMicrotasks();
 }
@@ -1745,6 +2058,14 @@ function byLabel(root: ParentNode, label: string): HTMLElement {
     (element) => element.getAttribute("aria-label") === label,
   );
   expect(match, `control with aria-label "${label}"`).toBeDefined();
+  return match!;
+}
+
+function byLabelPrefix(root: ParentNode, prefix: string): HTMLElement {
+  const match = allInteractive(root).find((element) =>
+    element.getAttribute("aria-label")?.startsWith(prefix),
+  );
+  expect(match, `control with aria-label starting with "${prefix}"`).toBeDefined();
   return match!;
 }
 
@@ -4290,27 +4611,27 @@ function rowForText(
 }
 
 function ancestorWithClass(root: ParentNode, text: string, classFragment: string): HTMLElement {
-  const span = [...root.querySelectorAll("span")].find((element) => element.textContent === text);
-  expect(span, `text "${text}"`).toBeDefined();
-  let node = span!.parentElement;
-  while (node !== null) {
-    if (
-      node instanceof HTMLElement &&
-      (node.getAttribute("data-class") ?? "").includes(classFragment)
-    ) {
-      return node;
+  const spans = [...root.querySelectorAll("span")].filter(
+    (element) => element.textContent === text,
+  );
+  expect(spans.length, `text "${text}"`).toBeGreaterThan(0);
+  for (const span of spans) {
+    let node = span.parentElement;
+    while (node !== null) {
+      if (
+        node instanceof HTMLElement &&
+        (node.getAttribute("data-class") ?? "").includes(classFragment)
+      ) {
+        return node;
+      }
+      node = node.parentElement;
     }
-    node = node.parentElement;
   }
   throw new Error(`No container with class "${classFragment}" found for "${text}"`);
 }
 
 function cardForText(root: ParentNode, text: string): HTMLElement {
   return ancestorWithClass(root, text, "rounded-[18px]");
-}
-
-function subCardForText(root: ParentNode, text: string): HTMLElement {
-  return ancestorWithClass(root, text, "rounded-xl border border-border-subtle p-3");
 }
 
 async function mountBotHome() {
@@ -4454,12 +4775,6 @@ describe("mobile bots strip render behavior", () => {
       { name: "BotHome", params: { botId: "bot-beta", environmentId: String(ENVIRONMENT_ID) } },
     ]);
 
-    await click(byLabel(mounted.host, "Open bot workspace for Alpha"));
-    expect(mocks.navigations.at(-1)).toEqual({
-      name: "BotHome",
-      params: { botId: "bot-alpha", environmentId: String(ENVIRONMENT_ID) },
-    });
-
     await click(byLabel(mounted.host, "Work"));
     expect(mounted.host.textContent).toContain("Alpha");
     expect(mounted.host.textContent).not.toContain("Beta");
@@ -4477,9 +4792,8 @@ describe("mobile bots strip render behavior", () => {
       allInteractive(mounted.host).some((element) => element.getAttribute("aria-label") === "All"),
     ).toBe(false);
     expect(byLabel(mounted.host, "Alpha").getAttribute("data-class")).toContain("min-h-11");
-    expect(
-      byLabel(mounted.host, "Open bot workspace for Alpha").getAttribute("data-class"),
-    ).toContain("min-h-11");
+    expect(byLabel(mounted.host, "Bots").getAttribute("data-class")).toContain("min-h-11");
+    expect(byLabel(mounted.host, "Group chats").getAttribute("data-class")).toContain("min-h-12");
 
     configureComponentMocks({ botList: { bots: [], folders: [] } });
     const empty = await mount(createElement(BotStrip, { environmentId: ENVIRONMENT_ID }));
@@ -4487,6 +4801,32 @@ describe("mobile bots strip render behavior", () => {
       "min-h-11",
     );
     expect(empty.host.querySelector('[data-testid="chaos-brand-mascot-empty"]')).not.toBeNull();
+  });
+
+  it("keeps Group chats reachable when Bots is collapsed without a Home thread/group segmented control", async () => {
+    configureComponentMocks({
+      botList: { bots: [makeBotSummary({ name: "Alpha" })], folders: [] },
+    });
+    const mounted = await mount(createElement(BotStrip, { environmentId: ENVIRONMENT_ID }));
+    expect(byLabel(mounted.host, "Bots").getAttribute("aria-expanded")).toBe("true");
+    expect(mounted.host.textContent).toContain("Alpha");
+
+    await click(byLabel(mounted.host, "Bots"));
+    expect(byLabel(mounted.host, "Bots").getAttribute("aria-expanded")).toBe("false");
+    expect(mounted.host.textContent).not.toContain("Alpha");
+    expect(byLabel(mounted.host, "Group chats")).toBeDefined();
+    expect(mounted.host.querySelector('[role="tablist"]')).toBeNull();
+    expect(
+      allInteractive(mounted.host).some(
+        (element) => element.getAttribute("aria-label") === "Threads",
+      ),
+    ).toBe(false);
+
+    await click(byLabel(mounted.host, "Group chats"));
+    expect(mocks.navigations.at(-1)).toEqual({
+      name: "BotGroups",
+      params: { environmentId: String(ENVIRONMENT_ID) },
+    });
   });
 
   it("aggregates bots across all Bot-capable Chaos environments and opens each on its own environment", async () => {
@@ -4588,8 +4928,6 @@ describe("mobile bots strip render behavior", () => {
     expect(mounted.host.textContent).toContain("Beta");
     expect(mounted.host.textContent).toContain("Shared");
     expect(mounted.host.textContent).not.toContain("Official Server");
-    expect(mounted.host.textContent).toContain("Studio Mac");
-    expect(mounted.host.textContent).toContain("Laptop");
     expect(
       allInteractive(mounted.host).filter(
         (element) => element.getAttribute("aria-label") === "Shared",
@@ -4687,30 +5025,30 @@ describe("BotCreateScreen render behavior", () => {
     // Blank is the default path and needs no template choice.
     expect(byLabel(mounted.host, "Blank Bot").getAttribute("aria-selected")).toBe("true");
     expect(mounted.host.textContent).toContain("Purpose");
-    expect(mounted.host.textContent).toContain(
-      "What is this bot responsible for? You can change it later.",
+    expect(inputByLabel(mounted.host, "Purpose")?.getAttribute("placeholder")).toBe(
+      "For example, keeps releases moving and drafts release notes after each ship",
     );
     expect(mounted.host.textContent).toContain(
-      "Start with just a name and purpose, without preset skills or schedules.",
+      "A custom emoji takes precedence over the avatar. You can change these later.",
     );
-    expect(mounted.host.textContent).toContain("Model");
-    expect(mounted.host.textContent).toContain("Run on");
-    expect(byLabel(mounted.host, "Change avatar")).toBeDefined();
-    expect(mounted.host.textContent).toContain("Optional");
+    expect(mounted.host.textContent).toContain("Model & host");
+    expect(mounted.host.textContent).toContain("Host");
+    expect(rowForText(mounted.host, "Host", { mustContain: "Studio Mac" })).toBeDefined();
+    expect(byLabelPrefix(mounted.host, "Avatar")).toBeDefined();
+    expect(inputByLabel(mounted.host, "Custom emoji")?.getAttribute("placeholder")).toContain(
+      "Optional emoji",
+    );
     expect(mounted.host.textContent).not.toContain("Mascot material");
     expect(mounted.host.textContent).not.toContain("Chaos · Star-C");
     expect(mounted.host.textContent).not.toContain("Focus projects (optional)");
     expect(mounted.host.textContent).not.toContain("Time zone");
     expect(inputByLabel(mounted.host, "Search templates")).toBeNull();
-
-    const advanced = byLabel(mounted.host, "Advanced");
-    expect(advanced.getAttribute("aria-expanded")).toBe("false");
     expect(inputByLabel(mounted.host, "Bot time zone")).toBeNull();
-    await click(advanced);
-    expect(byLabel(mounted.host, "Advanced").getAttribute("aria-expanded")).toBe("true");
-    expect(mounted.host.textContent).toContain("Focus projects (optional)");
-    expect(mounted.host.textContent).not.toContain("Time zone");
-    expect(inputByLabel(mounted.host, "Bot time zone")).toBeNull();
+    expect(
+      allInteractive(mounted.host).some(
+        (element) => element.getAttribute("aria-label") === "Advanced",
+      ),
+    ).toBe(false);
 
     const createButton = byText(mounted.host, "Create bot");
     expect(isDisabledControl(createButton)).toBe(true);
@@ -4724,38 +5062,36 @@ describe("BotCreateScreen render behavior", () => {
     expect(inputByLabel(mounted.host, "Bot name")).toBeNull();
     expect(buttonsByText(mounted.host, "Create bot")).toHaveLength(0);
     await changeInput(searchInput, "dependency");
-    expect(byLabel(mounted.host, "Dependency updates")).toBeDefined();
+    expect(byLabelPrefix(mounted.host, "Dependency updates")).toBeDefined();
     await changeInput(searchInput, "no-such-template");
     expect(mounted.host.textContent).toContain("No templates match this search.");
     await changeInput(searchInput, "");
     await click(byLabel(mounted.host, "Coding"));
-    await click(byLabel(mounted.host, "Dependency updates"));
+    await click(byLabelPrefix(mounted.host, "Dependency updates"));
 
     const preview = mounted.host.querySelector(
       '[data-testid="bot-template-preview"]',
     ) as HTMLElement;
     expect(preview).not.toBeNull();
-    expect(preview.textContent).toContain("Keeps dependencies current");
     expect(preview.textContent).toContain(
-      "Asks which repos to cover, then reviews open pull requests.",
+      "Checks for outdated and vulnerable packages and proposes upgrades.",
     );
     expect(preview.textContent).toContain(
-      "Setup needed: Connect GitHub before it can open pull requests.",
+      "Lists outdated and vulnerable packages in a repo you pick, most urgent first. After you agree, an agent opens one pull request per group.",
     );
-    expect(preview.textContent).toContain("dependency-upgrade");
-    expect(preview.textContent).toContain("pr-review");
+    expect(preview.textContent).not.toContain("Setup needed:");
+    expect(preview.textContent).toContain("Dependency upgrade");
     expect(preview.textContent).toContain("GitHub");
     expect(preview.textContent).toContain("Linear");
-    expect(preview.textContent).toContain("Weekly dependency report");
+    expect(preview.textContent).toContain("New advisories and major versions");
     expect(preview.textContent).toContain("Mondays at 9 AM");
-    expect(preview.textContent).toContain("Friday release check");
     // Preview alone must not change the form or select the template.
     expect(inputByLabel(mounted.host, "Bot name")).toBeNull();
 
-    await click(byLabel(preview, "Use Dependency updates template"));
+    await click(byLabel(mounted.host, "Use Dependency updates template"));
     expect(inputByLabel(mounted.host, "Bot name")?.value).toBe("Mine");
     expect(inputByLabel(mounted.host, "Purpose")?.value).toBe("Keeps dependencies current");
-    expect(mounted.host.textContent).toContain("Using Dependency updates");
+    expect(mounted.host.textContent).toContain("Applied template: Dependency updates");
 
     await click(byText(mounted.host, "Create bot"));
     await mounted.flush();
@@ -4805,16 +5141,12 @@ describe("BotCreateScreen render behavior", () => {
 
     await changeInput(nameInput, "Draft name");
     await changeInput(purposeInput, "Draft purpose");
-    await click(byLabel(mounted.host, "Change avatar"));
-    expect(mounted.host.textContent).toContain("Custom appearance");
-    expect(mounted.host.textContent).toContain("Official Chaos brand mascot");
-    expect(byLabel(mounted.host, "Chaos · Star-C").getAttribute("data-class")).not.toContain(
-      "w-[48%]",
-    );
+    await click(byLabelPrefix(mounted.host, "Avatar"));
+    expect(mounted.host.textContent).toContain("Pick a material, silhouette and glaze.");
+    expect(byLabel(mounted.host, "Ceramic").getAttribute("aria-selected")).toBe("true");
+    expect(byLabel(mounted.host, "Chaos · Star-C").getAttribute("aria-selected")).toBe("false");
 
     const gridLabels = [
-      "Ceramic",
-      "Plush",
       "Mochi Cube",
       "Dumpling Dome",
       "Cloud Pebble",
@@ -4835,22 +5167,24 @@ describe("BotCreateScreen render behavior", () => {
       const control = byLabel(mounted.host, label);
       expect(control.getAttribute("role")).toBe("radio");
       expect(control.textContent?.trim()).toBe(label);
-      expect(control.getAttribute("data-class")).toContain("w-[48%]");
-      expect(control.getAttribute("data-class")).toContain("min-h-11");
-      expect(control.getAttribute("data-class")).toContain("min-w-11");
-      expect(control.getAttribute("data-class")).toContain("android:min-h-[48px]");
+      expect(control.getAttribute("data-class")).toContain("min-h-14");
+    }
+    for (const label of ["Chaos · Star-C", "Ceramic", "Plush"]) {
+      const control = byLabel(mounted.host, label);
+      expect(control.textContent?.trim()).toBe(label);
+      expect(control.getAttribute("aria-selected")).toMatch(/true|false/);
     }
 
     await click(byLabel(mounted.host, "Plush"));
     await click(byLabel(mounted.host, "Cloud Pebble"));
     await click(byLabel(mounted.host, "Tangerine Glaze"));
     await click(byText(mounted.host, "Done"));
-    expect(mounted.host.textContent).not.toContain("Custom appearance");
+    expect(mounted.host.textContent).not.toContain("Pick a material, silhouette and glaze.");
     expect(mounted.host.textContent).toContain("Plush · Cloud Pebble · Tangerine Glaze");
     expect(inputByLabel(mounted.host, "Bot name")?.value).toBe("Draft name");
     expect(inputByLabel(mounted.host, "Purpose")?.value).toBe("Draft purpose");
 
-    await click(byLabel(mounted.host, "Change avatar"));
+    await click(byLabelPrefix(mounted.host, "Avatar"));
     expect(byLabel(mounted.host, "Plush").getAttribute("aria-selected")).toBe("true");
     expect(byLabel(mounted.host, "Cloud Pebble").getAttribute("aria-selected")).toBe("true");
     expect(byLabel(mounted.host, "Tangerine Glaze").getAttribute("aria-selected")).toBe("true");
@@ -4861,7 +5195,9 @@ describe("BotCreateScreen render behavior", () => {
   });
 
   it("previews old-host templates without new optional fields and shows the paused schedule fallback", async () => {
-    configureComponentMocks({ templates: [makeTemplate()] });
+    configureComponentMocks({
+      templates: [makeTemplate({ id: "legacy-template", name: "Dependency updates" })],
+    });
     const mounted = await mount(
       createElement(BotCreateScreen, {
         route: {
@@ -4872,7 +5208,7 @@ describe("BotCreateScreen render behavior", () => {
       } as unknown as Parameters<typeof BotCreateScreen>[0]),
     );
     await click(byLabel(mounted.host, "Templates"));
-    await click(byLabel(mounted.host, "Dependency updates"));
+    await click(byLabelPrefix(mounted.host, "Dependency updates"));
     const preview = mounted.host.querySelector(
       '[data-testid="bot-template-preview"]',
     ) as HTMLElement;
@@ -4939,56 +5275,42 @@ describe("BotCreateScreen render behavior", () => {
       } as unknown as Parameters<typeof BotCreateScreen>[0]),
     );
 
-    expect(mounted.host.textContent).not.toContain("Mascot material");
-    expect(byLabel(mounted.host, "Change avatar")).toBeDefined();
-    await click(byLabel(mounted.host, "Change avatar"));
-    expect(mounted.host.textContent).toContain("Mascot material");
-    expect(mounted.host.textContent).toContain("Custom appearance");
+    expect(mounted.host.textContent).not.toContain("Pick a material, silhouette and glaze.");
+    expect(byLabelPrefix(mounted.host, "Avatar")).toBeDefined();
+    await click(byLabelPrefix(mounted.host, "Avatar"));
+    expect(mounted.host.textContent).toContain("Mascot");
+    expect(mounted.host.textContent).toContain("Pick a material, silhouette and glaze.");
+    expect(byLabel(mounted.host, "Ceramic").getAttribute("aria-selected")).toBe("true");
+    expect(byLabel(mounted.host, "Chaos · Star-C").getAttribute("aria-selected")).toBe("false");
 
-    const preset = byLabel(mounted.host, "Chaos · Star-C");
-    expect(preset.getAttribute("role")).toBe("radio");
-    expect(preset.getAttribute("data-testid")).toBe("bot-create-mascot-star-c");
-    expect(preset.getAttribute("aria-selected")).toBe("false");
-    expect(preset.getAttribute("data-class")).toContain("min-h-11");
-    expect(preset.getAttribute("data-class")).toContain("min-w-11");
-    const ceramic = byLabel(mounted.host, "Ceramic");
-    expect(ceramic.getAttribute("data-class")).toContain("w-[48%]");
-    expect(ceramic.getAttribute("data-class")).toContain("min-h-11");
-    expect(ceramic.getAttribute("data-class")).toContain("min-w-11");
-    expect(
-      Boolean(preset.compareDocumentPosition(ceramic) & Node.DOCUMENT_POSITION_FOLLOWING),
-    ).toBe(true);
-
-    await click(preset);
+    await click(byLabel(mounted.host, "Chaos · Star-C"));
     expect(byLabel(mounted.host, "Chaos · Star-C").getAttribute("aria-selected")).toBe("true");
     expect(byLabel(mounted.host, "Ceramic").getAttribute("aria-selected")).toBe("false");
+    expect(mounted.host.textContent).toContain("Official Chaos brand mascot");
+    expect(
+      allInteractive(mounted.host).some(
+        (element) => element.getAttribute("aria-label") === "Cloud Pebble",
+      ),
+    ).toBe(false);
 
     await click(byLabel(mounted.host, "Plush"));
     expect(byLabel(mounted.host, "Chaos · Star-C").getAttribute("aria-selected")).toBe("false");
     expect(byLabel(mounted.host, "Plush").getAttribute("aria-selected")).toBe("true");
-
-    await click(byLabel(mounted.host, "Chaos · Star-C"));
     await click(byLabel(mounted.host, "Cloud Pebble"));
-    expect(byLabel(mounted.host, "Chaos · Star-C").getAttribute("aria-selected")).toBe("false");
-    expect(byLabel(mounted.host, "Ceramic").getAttribute("aria-selected")).toBe("true");
-
-    await click(byLabel(mounted.host, "Chaos · Star-C"));
-    await click(byLabel(mounted.host, "Mint Celadon"));
-    expect(byLabel(mounted.host, "Chaos · Star-C").getAttribute("aria-selected")).toBe("false");
+    expect(byLabel(mounted.host, "Cloud Pebble").getAttribute("aria-selected")).toBe("true");
 
     await click(byLabel(mounted.host, "Chaos · Star-C"));
     expect(byLabel(mounted.host, "Chaos · Star-C").getAttribute("aria-selected")).toBe("true");
     await click(byText(mounted.host, "Done"));
-    expect(mounted.host.textContent).not.toContain("Custom appearance");
+    expect(mounted.host.textContent).not.toContain("Pick a material, silhouette and glaze.");
     expect(mounted.host.textContent).toContain("Chaos · Star-C");
 
-    await click(byLabel(mounted.host, "Change avatar"));
+    await click(byLabelPrefix(mounted.host, "Avatar"));
     expect(byLabel(mounted.host, "Chaos · Star-C").getAttribute("aria-selected")).toBe("true");
     await click(byText(mounted.host, "Done"));
 
     await changeInput(inputByLabel(mounted.host, "Bot name"), "Star bot");
-    await click(byLabel(mounted.host, "Advanced"));
-    expect(mounted.host.textContent).toContain("Focus projects (optional)");
+    expect(rowForText(mounted.host, "Watched projects")).toBeDefined();
     expect(mounted.host.textContent).not.toContain("Time zone");
     expect(inputByLabel(mounted.host, "Bot time zone")).toBeNull();
 
@@ -5067,7 +5389,7 @@ describe("BotCreateScreen render behavior", () => {
       } as unknown as Parameters<typeof BotCreateScreen>[0]),
     );
 
-    expect(rowForText(mounted.host, "Run on", { mustContain: "Studio Mac" })).toBeDefined();
+    expect(rowForText(mounted.host, "Host", { mustContain: "Studio Mac" })).toBeDefined();
     expect(mounted.host.textContent).toContain("Laptop");
     expect(mounted.host.textContent).not.toContain("Official Server");
     expect(mounted.host.textContent).not.toContain("Disabled Mac");
@@ -5075,7 +5397,7 @@ describe("BotCreateScreen render behavior", () => {
     expect(mocks.botTemplatesEnvironmentIds.at(-1)).toBe(ENVIRONMENT_ID);
 
     await click(byText(mounted.host, "Laptop"));
-    expect(rowForText(mounted.host, "Run on", { mustContain: "Laptop" })).toBeDefined();
+    expect(rowForText(mounted.host, "Host", { mustContain: "Laptop" })).toBeDefined();
     expect(mocks.mobileBotsEnvironmentIds.at(-1)).toBe(OTHER_ENVIRONMENT_ID);
     expect(mocks.botTemplatesEnvironmentIds.at(-1)).toBe(OTHER_ENVIRONMENT_ID);
 
@@ -5133,7 +5455,7 @@ describe("BotCreateScreen render behavior", () => {
       } as unknown as Parameters<typeof BotCreateScreen>[0]),
     );
 
-    expect(mounted.host.textContent).not.toContain("Run on");
+    expect(rowForText(mounted.host, "Host", { mustContain: "Studio Mac" })).toBeDefined();
     expect(mounted.host.textContent).not.toContain("Official Server");
     expect(mocks.mobileBotsEnvironmentIds.at(-1)).toBe(ENVIRONMENT_ID);
     expect(mocks.botTemplatesEnvironmentIds.at(-1)).toBe(ENVIRONMENT_ID);
@@ -5599,7 +5921,7 @@ describe("BotHomeScreen render behavior", () => {
     expect(mounted.host.textContent).toContain("Needs you");
     expect(mounted.host.textContent).toContain("Chats & group chats");
     expect(byLabel(mounted.host, "Bot settings")).toBeDefined();
-    expect(byLabel(mounted.host, "Run on: Studio Mac")).toBeDefined();
+    expect(byLabel(mounted.host, "Run on, Studio Mac")).toBeDefined();
 
     const approvalRow = rowForText(mounted.host, "Approve deploy?", { minButtons: 1 });
     expect(buttonsByText(approvalRow, "Review")).toHaveLength(1);
@@ -5667,7 +5989,7 @@ describe("BotHomeScreen render behavior", () => {
     await click(byText(recovering.host, "Confirm on Studio Mac"));
     expect(reconfirmCoordinator).toHaveBeenCalledWith(String(ENVIRONMENT_ID));
     await click(byLabel(recovering.host, "More actions"));
-    await click(byText(recovering.host, "Pause Bot"));
+    await click(byText(recovering.host, "Pause"));
     expect(setBotStatus).toHaveBeenCalledWith("paused");
 
     configureComponentMocks({
@@ -5693,7 +6015,7 @@ describe("BotHomeScreen render behavior", () => {
     await click(byText(paused.host, "Cancel switch"));
     expect(cancelSwitch).toHaveBeenCalledWith("switch-1");
     await click(byLabel(paused.host, "More actions"));
-    await click(byText(paused.host, "Resume Bot"));
+    await click(byText(paused.host, "Resume"));
     expect(setBotStatus).toHaveBeenCalledWith("active");
 
     configureComponentMocks({
@@ -5721,7 +6043,7 @@ describe("BotHomeScreen render behavior", () => {
     expect(active.host.textContent).not.toContain(
       "1 active workers may be interrupted when you move this bot.",
     );
-    await click(byLabel(active.host, "Run on: Studio Mac"));
+    await click(byLabel(active.host, "Run on, Studio Mac"));
     expect(active.host.textContent).toContain(
       "1 active workers may be interrupted when you move this bot.",
     );
@@ -5774,26 +6096,26 @@ describe("BotHomeScreen render behavior", () => {
       },
     });
     const mounted = await mountBotSection("backup");
-    const maintenanceCard = cardForText(mounted.host, "Server backup & restore");
-    expect(maintenanceCard.textContent).toContain("Maintenance flows that run on Studio Mac");
-    expect(maintenanceCard.textContent).toContain(
+    const maintenanceCard = mounted.host;
+    expect(mounted.host.textContent).toContain(
       "Folder paths below are on Studio Mac, not on this phone.",
     );
+    expect(maintenanceCard.textContent).toContain("Runs on Studio Mac.");
     for (const header of [
       "Create a backup",
       "Verify a backup",
       "Import from another bot",
       "Restore backup (maintenance mode)",
     ]) {
-      expect(byLabel(maintenanceCard, header).getAttribute("aria-expanded")).toBe("false");
+      expect(byLabelPrefix(maintenanceCard, header)).toBeDefined();
     }
     expect(inputByLabel(maintenanceCard, "Backup output directory")).toBeNull();
     expect(inputByLabel(maintenanceCard, "Backup directory to verify")).toBeNull();
     expect(inputByLabel(maintenanceCard, "Bot directory to import")).toBeNull();
     expect(inputByLabel(maintenanceCard, "Backup directory to restore")).toBeNull();
 
-    await click(byLabel(maintenanceCard, "Create a backup"));
-    expect(byLabel(maintenanceCard, "Create a backup").getAttribute("aria-expanded")).toBe("true");
+    await click(byLabelPrefix(maintenanceCard, "Create a backup"));
+    expect(inputByLabel(maintenanceCard, "Backup output directory")).not.toBeNull();
     expect(isDisabledControl(byText(maintenanceCard, "Create backup"))).toBe(true);
     await changeInput(inputByLabel(maintenanceCard, "Backup output directory"), "/backups/one");
     await click(byText(maintenanceCard, "Create backup"));
@@ -5802,15 +6124,15 @@ describe("BotHomeScreen render behavior", () => {
       "Wrote backup dddddddddddd · 2 blobs · 4126 bytes.",
     );
 
-    await click(byLabel(maintenanceCard, "Verify a backup"));
-    expect(byLabel(maintenanceCard, "Create a backup").getAttribute("aria-expanded")).toBe("false");
+    await click(byLabelPrefix(maintenanceCard, "Verify a backup"));
+    expect(inputByLabel(maintenanceCard, "Backup output directory")).toBeNull();
     expect(isDisabledControl(byText(maintenanceCard, "Verify backup"))).toBe(true);
     await changeInput(inputByLabel(maintenanceCard, "Backup directory to verify"), "/backups/one");
     await click(byText(maintenanceCard, "Verify backup"));
     expect(verifyBackup).toHaveBeenCalledWith("/backups/one");
     expect(maintenanceCard.textContent).toContain("Verified dddddddddddd · 2 blobs · schema v12.");
 
-    await click(byLabel(maintenanceCard, "Import from another bot"));
+    await click(byLabelPrefix(maintenanceCard, "Import from another bot"));
     const importInput = inputByLabel(maintenanceCard, "Bot directory to import");
     expect(isDisabledControl(byText(maintenanceCard, "Preview import plan"))).toBe(true);
     await changeInput(importInput, "/bots/beta");
@@ -5819,10 +6141,10 @@ describe("BotHomeScreen render behavior", () => {
     expect(isDisabledControl(byText(maintenanceCard, "Apply import"))).toBe(true);
     expect(maintenanceCard.textContent).toContain("Read the import plan; nothing was written.");
     expect(maintenanceCard.textContent).toContain("1 of 1 selected");
-    expect(maintenanceCard.querySelector('[aria-label="Import item SOUL 1"]')).not.toBeNull();
+    expect(byLabel(maintenanceCard, "SOUL")).toBeDefined();
     await changeInput(importInput, "/bots/alpha");
     expect(isDisabledControl(byText(maintenanceCard, "Apply import"))).toBe(false);
-    const importItem = byLabel(maintenanceCard, "Import item SOUL 1");
+    const importItem = byLabel(maintenanceCard, "SOUL");
     await click(importItem);
     expect(isDisabledControl(byText(maintenanceCard, "Apply import"))).toBe(true);
     await click(importItem);
@@ -5841,7 +6163,7 @@ describe("BotHomeScreen render behavior", () => {
     expect(maintenanceCard.textContent).toContain("Imported 1 · updated 0 · skipped 0.");
 
     const confirmCountBeforeRestore = mocks.confirmRequests.length;
-    await click(byLabel(maintenanceCard, "Restore backup (maintenance mode)"));
+    await click(byLabelPrefix(maintenanceCard, "Restore backup (maintenance mode)"));
     expect(maintenanceCard.textContent).toContain(
       "Pauses background ticks, saves a rollback copy, and freezes restored pending outbound actions for review before anything sends again.",
     );
@@ -5921,15 +6243,10 @@ describe("BotHomeScreen render behavior", () => {
 
     const startButton = byText(mounted.host, "Start");
     const dismissButton = byText(mounted.host, "Dismiss");
-    expect(Number.parseFloat((startButton as HTMLElement).style.minHeight)).toBeGreaterThanOrEqual(
-      44,
-    );
-    expect(
-      Number.parseFloat((dismissButton as HTMLElement).style.minHeight),
-    ).toBeGreaterThanOrEqual(44);
+    expect(startButton.querySelector('[data-class*="min-h-14"]')).not.toBeNull();
+    expect(dismissButton.querySelector('[data-class*="min-h-14"]')).not.toBeNull();
 
-    const link = mounted.host.querySelector('[role="link"]');
-    expect(link?.getAttribute("aria-label")).toBe("Open example.com");
+    const link = byText(mounted.host, "Open example.com");
     await click(link);
     expect((globalThis as { __openedUrls?: string[] }).__openedUrls).toEqual([
       "https://www.example.com/docs",
@@ -5939,7 +6256,7 @@ describe("BotHomeScreen render behavior", () => {
     expect(acceptSuggestion).toHaveBeenCalledWith("s1");
     expect(mounted.host.textContent).toContain('Started "Inspect failing build"');
     const openChat = byLabel(mounted.host, "Open chat");
-    expect(openChat.getAttribute("data-class")).toContain("min-h-11");
+    expect(openChat.querySelector('[data-class*="min-h-14"]')).not.toBeNull();
     await click(openChat);
     expect(mocks.threadOpens).toEqual([
       { environmentId: String(ENVIRONMENT_ID), threadId: String(THREAD_ID) },
@@ -5987,54 +6304,40 @@ describe("BotHomeScreen render behavior", () => {
     expect(proactiveCard.textContent).toContain("Every day at 3:00 AM UTC");
     expect(buttonsByText(proactiveCard, "Event")).toHaveLength(0);
     expect(buttonsByText(proactiveCard, "Once")).toHaveLength(0);
-    expect(byLabel(proactiveCard, "Edit Look Around schedule")).toBeDefined();
-    expect(byLabel(proactiveCard, "Edit Memory Upkeep schedule")).toBeDefined();
-    expect(
-      allInteractive(proactiveCard).some(
-        (element) => element.getAttribute("aria-label") === "Save Look Around",
-      ),
-    ).toBe(false);
-    expect(
-      allInteractive(proactiveCard).some(
-        (element) => element.getAttribute("aria-label") === "Save Memory Upkeep",
-      ),
-    ).toBe(false);
-    expect(inputByLabel(proactiveCard, "Look Around focus")).toBeNull();
+    const saveButtons = () =>
+      allInteractive(proactiveCard).filter(
+        (element) => element.getAttribute("aria-label") === "Save settings",
+      );
+    expect(saveButtons()).toHaveLength(1);
+    expect(isDisabledControl(saveButtons()[0]!)).toBe(true);
+    const focusInput = inputByLabel(proactiveCard, "Look Around focus");
+    expect(focusInput).not.toBeNull();
 
     await click(byText(proactiveCard, "Look now"));
     expect(runProactiveNow).toHaveBeenCalledWith("look_around");
     await click(byText(proactiveCard, "Tidy now"));
     expect(runProactiveNow).toHaveBeenCalledWith("tidy_up");
 
-    await click(byLabel(proactiveCard, "Edit Look Around schedule"));
-    expect(byLabel(proactiveCard, "Hide Look Around schedule").getAttribute("aria-expanded")).toBe(
-      "true",
-    );
-    expect(isDisabledControl(byLabel(proactiveCard, "Save Look Around"))).toBe(true);
-    expect(
-      allInteractive(proactiveCard).some(
-        (element) => element.getAttribute("aria-label") === "Save Memory Upkeep",
-      ),
-    ).toBe(false);
-    await changeInput(inputByLabel(proactiveCard, "Look Around focus"), " Docs ");
-    expect(isDisabledControl(byLabel(proactiveCard, "Save Look Around"))).toBe(false);
-    await click(byLabel(proactiveCard, "Save Look Around"));
+    await changeInput(focusInput, " Docs ");
+    expect(isDisabledControl(saveButtons()[0]!)).toBe(false);
+    await click(saveButtons()[0]!);
     expect(saveProactive).toHaveBeenCalledWith({
       lookAround: { enabled: true, schedule: "0 9 * * *", focus: "Docs" },
     });
-    expect(proactiveCard.textContent).toContain("Look Around saved.");
+    expect(mounted.host.textContent).toContain("Look Around saved.");
 
-    await click(byLabel(proactiveCard, "Edit Memory Upkeep schedule"));
-    expect(isDisabledControl(byLabel(proactiveCard, "Save Memory Upkeep"))).toBe(true);
+    await changeInput(focusInput, "PRs and reviews");
+    expect(isDisabledControl(saveButtons()[0]!)).toBe(true);
     const tidySwitch = byLabel(proactiveCard, "Memory Upkeep");
     expect(tidySwitch.getAttribute("role")).toBe("switch");
     await click(tidySwitch);
-    expect(isDisabledControl(byLabel(proactiveCard, "Save Memory Upkeep"))).toBe(false);
-    await click(byLabel(proactiveCard, "Save Memory Upkeep"));
+    expect(proactiveCard.textContent).not.toContain("Tidy now");
+    expect(isDisabledControl(saveButtons()[0]!)).toBe(false);
+    await click(saveButtons()[0]!);
     expect(saveProactive).toHaveBeenLastCalledWith({
       tidyUp: { enabled: false, schedule: "0 3 * * *" },
     });
-    expect(proactiveCard.textContent).toContain("Memory Upkeep saved.");
+    expect(mounted.host.textContent).toContain("Memory Upkeep saved.");
 
     await click(byText(proactiveCard, "Undo last tidy"));
     expect(mocks.confirmRequests.at(-1)?.title).toBe("Undo last tidy?");
@@ -6044,14 +6347,22 @@ describe("BotHomeScreen render behavior", () => {
     await flushMicrotasks();
     expect(undoLastTidy).toHaveBeenCalled();
 
-    const lookCard = subCardForText(proactiveCard, "Look Around");
-    await click(byLabel(lookCard, "Weekly"));
-    expect(isDisabledControl(byLabel(lookCard, "Mon"))).toBe(true);
-    await click(byLabel(lookCard, "Tue"));
-    expect(isDisabledControl(byLabel(lookCard, "Mon"))).toBe(false);
-    await click(byLabel(lookCard, "Mon"));
-    expect(isDisabledControl(byLabel(lookCard, "Tue"))).toBe(true);
-    expect(byLabel(lookCard, "Mon").getAttribute("aria-selected")).toBe("false");
+    await click(byLabelPrefix(proactiveCard, "Frequency"));
+    const frequencySheet = mounted.host.querySelector<HTMLElement>(
+      '[aria-label="Choose frequency"]',
+    );
+    expect(frequencySheet).not.toBeNull();
+    await click(byLabel(frequencySheet!, "Weekly"));
+    await click(byLabelPrefix(proactiveCard, "Time"));
+    const timeSheet = mounted.host.querySelector<HTMLElement>('[aria-label="Choose time"]');
+    expect(timeSheet).not.toBeNull();
+    expect(isDisabledControl(byLabel(timeSheet!, "Mon"))).toBe(true);
+    await click(byLabel(timeSheet!, "Tue"));
+    expect(isDisabledControl(byLabel(timeSheet!, "Mon"))).toBe(false);
+    await click(byLabel(timeSheet!, "Mon"));
+    expect(isDisabledControl(byLabel(timeSheet!, "Tue"))).toBe(true);
+    expect(byLabel(timeSheet!, "Mon").getAttribute("aria-checked")).toBe("false");
+    expect(byLabel(timeSheet!, "Tue").getAttribute("aria-checked")).toBe("true");
   });
 
   it("walks through BotFather, keeps Telegram secrets write-only and preserves legacy Lark setup", async () => {
@@ -6097,25 +6408,19 @@ describe("BotHomeScreen render behavior", () => {
     const mounted = await mountBotSection("connectors");
     expect(mounted.host.textContent).not.toContain("GitHub PR Watch");
     expect(mounted.host.textContent).toContain("Add app");
-    expect(byLabel(mounted.host, "Telegram")).toBeDefined();
-    expect(byLabel(mounted.host, "Lark")).toBeDefined();
+    expect(mounted.host.textContent).toContain("Connected");
+    expect(mounted.host.textContent).toContain("Release bot");
+    expect(mounted.host.textContent).toContain("Telegram · Connected");
+    expect(mounted.host.textContent).not.toContain("lark-42");
     expect(mounted.host.textContent).not.toContain("QR");
-    await click(byLabel(mounted.host, "Telegram"));
-    const currentCard = () => cardForText(mounted.host, "Connectors");
-    expect(currentCard().textContent).toContain("Release bot");
-    expect(currentCard().textContent).toContain("Telegram · Connected");
-    expect(currentCard().textContent).not.toContain("lark-42");
-    expect(currentCard().querySelector('[data-testid="bot-telegram-walkthrough"]')).not.toBeNull();
-    expect(currentCard().textContent).toContain("@BotFather");
-    expect(inputByLabel(currentCard(), "Telegram bot token")).toBeNull();
 
-    const pairedRow = rowForText(currentCard(), "Release bot", {
+    const pairedRow = rowForText(mounted.host, "Release bot", {
       mustContain: "Telegram · Connected",
     });
     expect(buttonsByText(pairedRow, "Disconnect")).toHaveLength(1);
-    expect(
-      Number.parseFloat((buttonsByText(pairedRow, "Disconnect")[0] as HTMLElement).style.minHeight),
-    ).toBeGreaterThanOrEqual(44);
+    const accountMenu = byLabel(mounted.host, "More actions for Release bot");
+    expect(accountMenu.getAttribute("data-class")).toContain("min-h-11");
+    expect(accountMenu.getAttribute("data-class")).toContain("min-w-11");
 
     await click(buttonsByText(pairedRow, "Disconnect")[0]);
     expect(mocks.confirmRequests.at(-1)?.title).toBe("Disconnect Release bot?");
@@ -6128,17 +6433,23 @@ describe("BotHomeScreen render behavior", () => {
       accountId: "telegram-1",
     });
 
-    await click(byText(currentCard(), "I have the token"));
-    expect(currentCard().textContent).toContain("Paste the token from @BotFather in Telegram.");
-    const tokenInput = inputByLabel(currentCard(), "Telegram bot token");
+    await click(byLabel(mounted.host, "Add app"));
+    await click(byLabelPrefix(mounted.host, "Telegram"));
+    expect(mounted.host.querySelector('[data-testid="bot-telegram-walkthrough"]')).not.toBeNull();
+    expect(mounted.host.textContent).toContain("@BotFather");
+    expect(inputByLabel(mounted.host, "Telegram bot token")).toBeNull();
+
+    await click(byText(mounted.host, "I have the token"));
+    expect(mounted.host.textContent).toContain("Paste the token from @BotFather");
+    const tokenInput = inputByLabel(mounted.host, "Telegram bot token");
     expect(tokenInput?.type).toBe("password");
-    expect(isDisabledControl(byText(currentCard(), "Connect"))).toBe(true);
+    expect(isDisabledControl(byText(mounted.host, "Connect"))).toBe(true);
     expect(
-      Number.parseFloat((byText(currentCard(), "Connect") as HTMLElement).style.minHeight),
+      Number.parseFloat((byText(mounted.host, "Connect") as HTMLElement).style.minHeight),
     ).toBeGreaterThanOrEqual(44);
-    await changeInput(inputByLabel(currentCard(), "Connector account ID"), "acct-1");
+    await changeInput(inputByLabel(mounted.host, "Connector account ID"), "acct-1");
     await changeInput(tokenInput, "123:abc");
-    await click(byText(currentCard(), "Connect"));
+    await click(byText(mounted.host, "Connect"));
     expect(connectConnector).toHaveBeenCalledWith(
       expect.objectContaining({
         botId: String(BOT_ID),
@@ -6147,72 +6458,65 @@ describe("BotHomeScreen render behavior", () => {
         credentials: { botToken: "123:abc" },
       }),
     );
-    expect(currentCard().textContent).toContain("Bad token");
-    expect(inputByLabel(currentCard(), "Telegram bot token")?.value).toBe("123:abc");
+    expect(mounted.host.textContent).toContain("Bad token");
+    expect(inputByLabel(mounted.host, "Telegram bot token")?.value).toBe("123:abc");
 
-    await click(byText(currentCard(), "Connect"));
+    await click(byText(mounted.host, "Connect"));
     await flushMicrotasks();
-    expect(currentCard().textContent).toContain("Pair your Telegram account");
-    expect(currentCard().textContent).toContain("Without a pairing code or allowed sender IDs");
-    expect(inputByLabel(currentCard(), "Telegram bot token")).toBeNull();
-    expect(inputByLabel(currentCard(), "Connector account ID")).toBeNull();
+    expect(mounted.host.textContent).toContain("Pair your Telegram account");
+    expect(mounted.host.textContent).toContain("Without a pairing code or allowed sender IDs");
+    expect(inputByLabel(mounted.host, "Telegram bot token")).toBeNull();
+    expect(inputByLabel(mounted.host, "Connector account ID")).toBeNull();
     expect(mounted.host.textContent).not.toContain("123:abc");
-    await click(byText(currentCard(), "Done"));
-    expect(byLabel(mounted.host, "Lark")).toBeDefined();
-    expect(byLabel(mounted.host, "Telegram")).toBeDefined();
+    await click(byText(mounted.host, "Done"));
+    expect(mounted.host.querySelector('[data-testid="bot-telegram-connect"]')).toBeNull();
+    expect(byLabel(mounted.host, "Add app")).toBeDefined();
 
-    await click(byLabel(mounted.host, "Lark"));
-    const larkCard = currentCard();
-    expect(larkCard.textContent).toContain("lark-42");
-    expect(larkCard.textContent).toContain("Lark · Removed");
-    const revokedRow = rowForText(larkCard, "lark-42", {
-      minButtons: 0,
-      mustContain: "Lark · Removed",
-    });
-    expect(buttonsByText(revokedRow, "Disconnect")).toHaveLength(0);
-    expect(larkCard.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
-    expect(inputByLabel(larkCard, "Lark App ID")).toBeNull();
-    await click(buttonsByText(larkCard, "Set up manually")[0]);
-    await click(byLabel(larkCard, "Webhook (legacy)"));
-    expect(inputByLabel(larkCard, "Lark App ID")?.type).toBe("text");
-    expect(inputByLabel(larkCard, "Lark App secret")?.type).toBe("password");
-    expect(inputByLabel(larkCard, "Lark verification token")?.type).toBe("password");
-    expect(inputByLabel(larkCard, "Lark App ID")?.placeholder).toBe("App ID (required)");
-    expect(inputByLabel(larkCard, "Lark App secret")?.placeholder).toBe("App secret (required)");
-    expect(inputByLabel(larkCard, "Lark verification token")?.placeholder).toBe(
+    await click(byLabel(mounted.host, "Add app"));
+    await click(byLabelPrefix(mounted.host, "Lark"));
+    expect(mounted.host.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
+    expect(inputByLabel(mounted.host, "Lark App ID")).toBeNull();
+    await click(byText(mounted.host, "Set up manually"));
+    const manual = () => {
+      const node = mounted.host.querySelector<HTMLElement>('[data-testid="bot-lark-manual-setup"]');
+      expect(node).not.toBeNull();
+      return node!;
+    };
+    await click(byLabel(manual(), "Webhook (legacy)"));
+    expect(inputByLabel(manual(), "Lark App ID")?.type).toBe("text");
+    expect(inputByLabel(manual(), "Lark App secret")?.type).toBe("password");
+    expect(inputByLabel(manual(), "Lark verification token")?.type).toBe("password");
+    expect(inputByLabel(manual(), "Lark App ID")?.placeholder).toBe("App ID (required)");
+    expect(inputByLabel(manual(), "Lark App secret")?.placeholder).toBe("App secret (required)");
+    expect(inputByLabel(manual(), "Lark verification token")?.placeholder).toBe(
       "Verification token (required)",
     );
-    expect(inputByLabel(larkCard, "Connector display name")).toBeNull();
-    expect(inputByLabel(larkCard, "Lark signing secret")).toBeNull();
-    expect(larkCard.textContent).not.toContain("Lark webhook URL");
+    expect(inputByLabel(manual(), "Connector display name")).toBeNull();
+    expect(inputByLabel(manual(), "Lark signing secret")).toBeNull();
+    expect(manual().textContent).not.toContain("Lark webhook URL");
 
-    const advanced = byLabel(larkCard, "Advanced connector options");
-    expect(advanced.getAttribute("aria-expanded")).toBe("false");
-    await click(advanced);
-    expect(byLabel(larkCard, "Advanced connector options").getAttribute("aria-expanded")).toBe(
-      "true",
-    );
-    expect(inputByLabel(larkCard, "Connector display name")).not.toBeNull();
-    expect(inputByLabel(larkCard, "Pairing code")).not.toBeNull();
-    expect(inputByLabel(larkCard, "Allowed sender IDs")).not.toBeNull();
-    expect(inputByLabel(larkCard, "Lark signing secret")?.type).toBe("password");
+    await click(byLabel(manual(), "Advanced"));
+    expect(inputByLabel(manual(), "Connector display name")).not.toBeNull();
+    expect(inputByLabel(manual(), "Pairing code")).not.toBeNull();
+    expect(inputByLabel(manual(), "Allowed sender IDs")).not.toBeNull();
+    expect(inputByLabel(manual(), "Lark signing secret")?.type).toBe("password");
 
-    await changeInput(inputByLabel(larkCard, "Connector account ID"), "main lark/bot");
-    expect(larkCard.textContent).toContain(
+    await changeInput(inputByLabel(manual(), "Connector account ID"), "main lark/bot");
+    expect(manual().textContent).toContain(
       "https://host.test/bot-connectors/lark/webhook/main%20lark%2Fbot",
     );
-    await click(byLabel(larkCard, "Copy webhook URL"));
+    await click(byLabel(manual(), "Copy webhook URL"));
     expect(mocks.clipboardWrites).toContain(
       "https://host.test/bot-connectors/lark/webhook/main%20lark%2Fbot",
     );
-    expect(byLabel(larkCard, "Webhook URL copied")).toBeDefined();
-    expect(larkCard.textContent).toContain("Copied");
+    expect(byLabel(manual(), "Copied")).toBeDefined();
+    expect(manual().textContent).toContain("Copied");
 
     const beforeValidation = connectConnector.mock.calls.length;
-    await click(byText(larkCard, "Connect"));
-    expect(larkCard.textContent).toContain("Enter the Lark app ID.");
-    expect(larkCard.textContent).toContain("Enter the Lark app secret.");
-    expect(larkCard.textContent).toContain("Enter the Lark verification token.");
+    await click(byText(manual(), "Connect"));
+    expect(manual().textContent).toContain("Enter the Lark app ID.");
+    expect(manual().textContent).toContain("Enter the Lark app secret.");
+    expect(manual().textContent).toContain("Enter the Lark verification token.");
     expect(connectConnector).toHaveBeenCalledTimes(beforeValidation);
   });
 
@@ -6223,81 +6527,95 @@ describe("BotHomeScreen render behavior", () => {
     }));
     configureComponentMocks({ home: { connectConnector } });
     const mounted = await mountBotSection("connectors");
-    if (mounted !== null) {
-      expect(mocks.catalogOptions).toMatchObject({
-        scope: { kind: "environment", label: "Studio Mac" },
-        environmentIds: [ENVIRONMENT_ID],
-      });
-      expect(mounted.host.textContent).toContain(
-        "Environment scope: every agent in Studio Mac gets this server.",
-      );
-      expect(mounted.host.textContent).toContain("shared by server name and address");
-      expect(byLabel(mounted.host, "GitHub")).toBeDefined();
-      expect(mounted.host.querySelector('[data-testid="bot-app-vercel"]')).not.toBeNull();
-      expect(mounted.host.querySelector('[data-testid="bot-app-custom-url"]')).not.toBeNull();
-      expect(mounted.host.querySelector('[data-testid="bot-connector-app-slack"]')).not.toBeNull();
-      expect(
-        mounted.host.querySelector('[data-testid="bot-connector-app-discord"]'),
-      ).not.toBeNull();
-      expect(mounted.host.textContent).toContain("Slack Socket Mode");
-      expect(mounted.host.textContent).toContain("Discord Gateway");
-      expect(mounted.host.textContent).not.toContain("PR watch");
+    expect(mocks.catalogOptions).toMatchObject({
+      scope: { kind: "environment", label: "Studio Mac" },
+      environmentIds: [ENVIRONMENT_ID],
+    });
+    await click(byLabel(mounted.host, "Add app"));
+    expect(mounted.host.querySelector('[data-testid="bot-app-catalog"]')).not.toBeNull();
+    expect(mounted.host.textContent).toContain(
+      "Environment scope: every agent in Studio Mac gets this server.",
+    );
+    expect(mounted.host.textContent).toContain("shared by server name and address");
+    expect(byLabelPrefix(mounted.host, "GitHub")).toBeDefined();
+    expect(byLabelPrefix(mounted.host, "Vercel")).toBeDefined();
+    expect(byLabelPrefix(mounted.host, "Custom URL")).toBeDefined();
+    expect(byLabelPrefix(mounted.host, "Slack Socket Mode")).toBeDefined();
+    expect(byLabelPrefix(mounted.host, "Discord Gateway")).toBeDefined();
+    expect(mounted.host.textContent).not.toContain("PR watch");
 
-      await changeInput(inputByLabel(mounted.host, "Search apps"), "sentry");
-      expect(byLabel(mounted.host, "Sentry")).toBeDefined();
-      expect(mounted.host.querySelector('[aria-label="Datadog"]')).toBeNull();
-      expect(mounted.host.querySelector('[aria-label="Telegram"]')).toBeNull();
-      expect(mounted.host.querySelector('[aria-label="Custom URL"]')).toBeNull();
-      await changeInput(inputByLabel(mounted.host, "Search apps"), "");
-      await click(byLabel(mounted.host, "Chat connectors"));
-      expect(byLabel(mounted.host, "Telegram")).toBeDefined();
-      expect(mounted.host.querySelector('[aria-label="Sentry"]')).toBeNull();
-      await click(byLabel(mounted.host, "All"));
+    await changeInput(inputByLabel(mounted.host, "Search apps"), "sentry");
+    expect(byLabelPrefix(mounted.host, "Sentry")).toBeDefined();
+    expect(
+      allInteractive(mounted.host).some((element) =>
+        element.getAttribute("aria-label")?.startsWith("Datadog"),
+      ),
+    ).toBe(false);
+    expect(
+      allInteractive(mounted.host).some((element) =>
+        element.getAttribute("aria-label")?.startsWith("Telegram"),
+      ),
+    ).toBe(false);
+    expect(
+      allInteractive(mounted.host).some((element) =>
+        element.getAttribute("aria-label")?.startsWith("Custom URL"),
+      ),
+    ).toBe(false);
+    await changeInput(inputByLabel(mounted.host, "Search apps"), "");
+    await click(byLabel(mounted.host, "Chat connectors"));
+    expect(byLabelPrefix(mounted.host, "Telegram")).toBeDefined();
+    expect(
+      allInteractive(mounted.host).some((element) =>
+        element.getAttribute("aria-label")?.startsWith("Sentry"),
+      ),
+    ).toBe(false);
+    await click(byLabel(mounted.host, "All"));
 
-      await click(byLabel(mounted.host, "Datadog"));
-      expect(mounted.host.textContent).toContain("Datadog site");
-      expect(mounted.host.textContent).toContain("https://mcp.datadoghq.com/v1/mcp");
-      await click(byLabel(mounted.host, "EU1 · Europe"));
-      expect(mounted.host.textContent).toContain("https://mcp.datadoghq.eu/v1/mcp");
-      await click(byText(mounted.host, "Continue"));
-      expect(mocks.catalogPrefills.at(-1)).toMatchObject({
-        entry: { id: "datadog" },
-        variables: { site: "datadoghq.eu" },
-      });
-      await click(byLabel(mounted.host, "Linear"));
-      expect(mocks.catalogPrefills.at(-1)).toMatchObject({
-        entry: { id: "linear" },
-        variables: {},
-      });
-      await click(byLabel(mounted.host, "Custom URL"));
-      expect(mocks.customUrlOpens).toBe(1);
+    await click(byLabelPrefix(mounted.host, "Datadog"));
+    expect(mounted.host.textContent).toContain("Datadog site");
+    expect(mounted.host.textContent).toContain("https://mcp.datadoghq.com/v1/mcp");
+    await click(byLabel(mounted.host, "EU1 · Europe"));
+    expect(mounted.host.textContent).toContain("https://mcp.datadoghq.eu/v1/mcp");
+    await click(byText(mounted.host, "Continue"));
+    expect(mocks.catalogPrefills.at(-1)).toMatchObject({
+      entry: { id: "datadog" },
+      variables: { site: "datadoghq.eu" },
+    });
+    await click(byLabel(mounted.host, "Add app"));
+    await click(byLabelPrefix(mounted.host, "Linear"));
+    expect(mocks.catalogPrefills.at(-1)).toMatchObject({
+      entry: { id: "linear" },
+      variables: {},
+    });
+    await click(byLabel(mounted.host, "Add app"));
+    await click(byLabelPrefix(mounted.host, "Custom URL"));
+    expect(mocks.customUrlOpens).toBe(1);
 
-      await click(byLabel(mounted.host, "Telegram"));
-      const card = cardForText(mounted.host, "Connectors");
-      expect(card.textContent).toContain("Create your Telegram bot");
-      await click(byText(card, "I have the token"));
-      await changeInput(inputByLabel(card, "Connector account ID"), "tg-1");
-      await changeInput(inputByLabel(card, "Telegram bot token"), "123:secret");
-      await click(byLabel(card, "Advanced connector options"));
-      await changeInput(inputByLabel(card, "Pairing code"), "PAIR-77");
-      await changeInput(inputByLabel(card, "Allowed sender IDs"), "42, 99");
-      await click(byText(card, "Connect"));
-      await flushMicrotasks();
-      expect(connectConnector).toHaveBeenCalledWith(
-        expect.objectContaining({
-          platform: "telegram",
-          accountId: "tg-1",
-          pairingCode: "PAIR-77",
-          allowedSenderIds: ["42", "99"],
-          credentials: { botToken: "123:secret" },
-        }),
-      );
-      expect(mounted.host.textContent).toContain("Pair your Telegram account");
-      expect(mounted.host.textContent).toContain("PAIR-77");
-      expect(mounted.host.textContent).toContain("42, 99");
-      expect(mounted.host.textContent).toContain("first Telegram account");
-      expect(mounted.host.textContent).not.toContain("123:secret");
-    }
+    await click(byLabel(mounted.host, "Add app"));
+    await click(byLabelPrefix(mounted.host, "Telegram"));
+    expect(mounted.host.textContent).toContain("Create your Telegram bot");
+    await click(byText(mounted.host, "I have the token"));
+    await changeInput(inputByLabel(mounted.host, "Connector account ID"), "tg-1");
+    await changeInput(inputByLabel(mounted.host, "Telegram bot token"), "123:secret");
+    await click(byLabel(mounted.host, "Advanced"));
+    await changeInput(inputByLabel(mounted.host, "Pairing code"), "PAIR-77");
+    await changeInput(inputByLabel(mounted.host, "Allowed sender IDs"), "42, 99");
+    await click(byText(mounted.host, "Connect"));
+    await flushMicrotasks();
+    expect(connectConnector).toHaveBeenCalledWith(
+      expect.objectContaining({
+        platform: "telegram",
+        accountId: "tg-1",
+        pairingCode: "PAIR-77",
+        allowedSenderIds: ["42", "99"],
+        credentials: { botToken: "123:secret" },
+      }),
+    );
+    expect(mounted.host.textContent).toContain("Pair your Telegram account");
+    expect(mounted.host.textContent).toContain("PAIR-77");
+    expect(mounted.host.textContent).toContain("42, 99");
+    expect(mounted.host.textContent).toContain("first Telegram account");
+    expect(mounted.host.textContent).not.toContain("123:secret");
   });
 
   it("offers Home authority re-bind with the structured recorded Home id", async () => {
@@ -6321,11 +6639,10 @@ describe("BotHomeScreen render behavior", () => {
     });
     const mounted = await mountBotSection("advanced");
     const authorityCard = cardForText(mounted.host, "Home authority");
-    expect(authorityCard.textContent).toContain(mismatch);
+    expect(mounted.host.textContent).toContain(mismatch);
     expect(authorityCard.textContent).not.toContain("machine-recorded");
     expect(inputByLabel(authorityCard, "Recorded Home machine id")).toBeNull();
     await click(byLabel(authorityCard, "Technical details for Home authority"));
-    expect(authorityCard.textContent).toContain("Recorded Home machine ID");
     expect(inputByLabel(authorityCard, "Recorded Home machine id")?.value).toBe("machine-recorded");
     await click(byText(authorityCard, "Laptop"));
     expect(isDisabledControl(byText(authorityCard, "Re-bind Home"))).toBe(false);
@@ -6423,13 +6740,13 @@ describe("BotHomeScreen render behavior", () => {
     expect(mounted.host.textContent).not.toContain("Group chats");
     await click(byText(mounted.host, "New group chat"));
     expect(inputByLabel(mounted.host, "Group chat name")).not.toBeNull();
-    expect(byLabel(mounted.host, "Alpha, Studio Mac")).toBeDefined();
-    expect(byLabel(mounted.host, "Beta, Laptop")).toBeDefined();
+    expect(byLabel(mounted.host, "Alpha")).toBeDefined();
+    expect(byLabel(mounted.host, "Beta")).toBeDefined();
     expect(mounted.host.textContent).toContain("Studio Mac");
     expect(mounted.host.textContent).toContain("Laptop");
     await changeInput(inputByLabel(mounted.host, "Group chat name"), "Ops room");
-    await click(byLabel(mounted.host, "Alpha, Studio Mac"));
-    await click(byLabel(mounted.host, "Beta, Laptop"));
+    await click(byLabel(mounted.host, "Alpha"));
+    await click(byLabel(mounted.host, "Beta"));
     await click(byText(mounted.host, "Create group chat"));
     expect(createInputs).toHaveLength(1);
     const firstCreate = createInputs[0] as {
@@ -6521,7 +6838,7 @@ describe("BotHomeScreen render behavior", () => {
     );
     await click(byText(mounted.host, "New group chat"));
     await changeInput(inputByLabel(mounted.host, "Group chat name"), "Ops room");
-    await click(byLabel(mounted.host, "Alpha, Studio Mac"));
+    await click(byLabel(mounted.host, "Alpha"));
     await click(byText(mounted.host, "Create group chat"));
     expect(createInputs).toHaveLength(1);
     const firstIntent = createInputs[0] as {
@@ -6700,12 +7017,13 @@ describe("BotHomeScreen render behavior", () => {
     });
     expect(mounted.host.textContent).toContain("Older message");
 
-    expect(mounted.host.textContent).not.toContain("Members (");
+    expect(mounted.host.textContent).not.toContain("Members");
     await click(byLabel(mounted.host, "Manage room"));
-    expect(mounted.host.textContent).toContain("Members (1)");
-    expect(mounted.host.textContent).toContain("Add a Bot from your environments");
+    expect(mounted.host.textContent).toContain("Members");
+    expect(mounted.host.textContent).toContain("1 active members");
+    expect(mounted.host.textContent).toContain("Add bot");
     expect(mounted.host.textContent).toContain("Topics");
-    await click(byLabel(mounted.host, "Beta, Studio Mac"));
+    await click(byLabel(mounted.host, "Beta"));
     await click(byText(mounted.host, "Add member"));
     expect(addedMembers).toEqual([
       { groupId: "group-1", botId: "bot-2", machineId: "local", handle: "Beta" },
@@ -6733,6 +7051,124 @@ describe("BotHomeScreen render behavior", () => {
     await click(byLabel(mounted.host, "Stop replies"));
     expect(stopInputs).toEqual([{ groupId: "group-1", threadId: "thread-1" }]);
     expect(mounted.host.querySelector('[aria-label="Stop replies"]')).toBeNull();
+  });
+
+  it("confirms before deleting a group topic and falls back to the next topic or the empty room", async () => {
+    setHandler("bots.groups.list", () => ({ groups: [groupView()] }));
+    setHandler("bots.groups.threads.list", () => ({
+      threads: [
+        groupThreadView({ id: "thread-1", groupId: "group-1", title: "Ship it" }),
+        groupThreadView({ id: "thread-2", groupId: "group-1", title: "Plan it" }),
+      ],
+      nextCursor: null,
+    }));
+    setHandler("bots.groups.members.list", () => ({
+      members: [
+        {
+          groupId: "group-1",
+          botId: String(BOT_ID),
+          machineId: "local",
+          handle: "Alpha",
+          sessionId: null,
+          mentionKey: "@ops-alpha",
+          active: true,
+          joinedAt: SNAPSHOT_TIMESTAMP,
+          leftAt: null,
+        },
+      ],
+    }));
+    setHandler("bots.groups.messages.list", () => ({
+      messages: [],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: 0,
+      latestSequence: 0,
+    }));
+    const deleteInputs: unknown[] = [];
+    setHandler("bots.groups.thread.delete", (payload) => {
+      deleteInputs.push(payload);
+      const input = payload as { readonly groupId: string; readonly threadId: string };
+      return {
+        groupId: input.groupId,
+        threadId: input.threadId,
+        deleted: true,
+      };
+    });
+    setHandler("bots.chats.list", () => ({ chats: [] }));
+    configureComponentMocks({ botList: { bots: [makeBotSummary()] } });
+    const onSelectTopic = vi.fn();
+    const props = {
+      environmentId: ENVIRONMENT_ID,
+      groupId: "group-1",
+      requestedThreadId: "thread-1",
+      active: true,
+      onBack: () => {},
+      onSelectTopic,
+    };
+    const mounted = await mount(createElement(BotGroupRoomView, props));
+    await mounted.flush();
+    expect(mounted.host.textContent).toContain("Studio Mac · Ship it");
+
+    await click(byLabel(mounted.host, "Manage room"));
+    const deleteFirst = mounted.host.querySelector(
+      '[data-testid="bot-group-topic-delete-thread-1"]',
+    );
+    expect(deleteFirst).not.toBeNull();
+    await click(deleteFirst);
+    const firstConfirm = mocks.alertRequests.at(-1);
+    expect(firstConfirm?.title).toBe("Delete topic?");
+    expect(firstConfirm?.message).toBe(
+      "Ship it and its messages will be deleted. Active replies in this topic will stop.",
+    );
+    expect(firstConfirm?.buttons?.map((button) => button.text)).toEqual(["Cancel", "Delete"]);
+    expect(firstConfirm?.buttons?.[0]?.style).toBe("cancel");
+    expect(firstConfirm?.buttons?.[1]?.style).toBe("destructive");
+    expect(deleteInputs).toEqual([]);
+
+    const confirmDelete = async () => {
+      const confirm = mocks.alertRequests.at(-1);
+      const deleteButton = confirm?.buttons?.find((button) => button.text === "Delete");
+      expect(deleteButton?.onPress).toBeTypeOf("function");
+      await act(async () => {
+        deleteButton?.onPress?.();
+      });
+      await mounted.flush();
+    };
+
+    await confirmDelete();
+    expect(deleteInputs).toEqual([{ groupId: "group-1", threadId: "thread-1" }]);
+    expect(onSelectTopic).toHaveBeenCalledWith("thread-2");
+    expect(
+      mounted.host.querySelector('[data-testid="bot-group-topic-delete-thread-1"]'),
+    ).toBeNull();
+    expect(mounted.host.textContent).toContain("Studio Mac · Plan it");
+
+    await mounted.rerender(
+      createElement(BotGroupRoomView, { ...props, requestedThreadId: "thread-2" }),
+    );
+    await mounted.flush();
+    const deleteSecond = mounted.host.querySelector(
+      '[data-testid="bot-group-topic-delete-thread-2"]',
+    );
+    expect(deleteSecond).not.toBeNull();
+    await click(deleteSecond);
+    const lastConfirm = mocks.alertRequests.at(-1);
+    expect(lastConfirm?.title).toBe("Delete topic?");
+    expect(lastConfirm?.message).toBe(
+      "Plan it and its messages will be deleted. Active replies in this topic will stop.",
+    );
+    await confirmDelete();
+    expect(deleteInputs).toEqual([
+      { groupId: "group-1", threadId: "thread-1" },
+      { groupId: "group-1", threadId: "thread-2" },
+    ]);
+    expect(onSelectTopic).toHaveBeenLastCalledWith(null);
+    expect(
+      mounted.host.querySelector('[data-testid="bot-group-topic-delete-thread-2"]'),
+    ).toBeNull();
+    expect(mounted.host.textContent).toContain("No topics yet");
+    expect(mounted.host.textContent).toContain("Start topic");
   });
 
   it("types @ to filter named members, inserts routable mentions at the caret, and dismisses naturally", async () => {
@@ -7760,22 +8196,6 @@ describe("BotHomeScreen render behavior", () => {
     expect(groupMessageInput(mounted.host)?.value).toBe("");
   });
 
-  it("offers a compact Threads and Group chats control without project or worker tabs", async () => {
-    const onChange = vi.fn();
-    const mounted = await mount(
-      createElement(BotHomeChatModeControl, {
-        mode: "threads",
-        onChange,
-      }),
-    );
-    expect(byLabel(mounted.host, "Threads").getAttribute("aria-selected")).toBe("true");
-    expect(byLabel(mounted.host, "Group chats").getAttribute("aria-selected")).toBe("false");
-    expect(mounted.host.textContent).not.toContain("Projects");
-    expect(mounted.host.textContent).not.toContain("Workers");
-    await click(byLabel(mounted.host, "Group chats"));
-    expect(onChange).toHaveBeenCalledWith("groups");
-  });
-
   it("renders automation rows with zone labels, once schedules and curated time zones", async () => {
     const zone = "America/Los_Angeles";
     const zoneLabel = friendlyTimeZoneLabel(zone);
@@ -7825,15 +8245,16 @@ describe("BotHomeScreen render behavior", () => {
     );
     expect(onceRow.querySelector('[aria-label="Edit"]')).not.toBeNull();
     await click(onceRow.querySelector('[aria-label="Edit"]'));
-    expect(automationsCard.textContent).toContain("Runs once");
+    expect(mounted.host.textContent).toContain("Runs once");
 
     const detectedLabel = friendlyTimeZoneLabel(defaultAutomationTimeZone());
-    expect(buttonsByText(automationsCard, detectedLabel).length).toBeGreaterThan(0);
-    await click(byLabel(automationsCard, "Custom"));
-    const customInput = inputByLabel(automationsCard, "Automation custom time zone");
+    expect(buttonsByText(mounted.host, detectedLabel).length).toBeGreaterThan(0);
+    const timeZoneCard = cardForText(mounted.host, "Time zone");
+    await click(byLabel(timeZoneCard, "Custom"));
+    const customInput = inputByLabel(timeZoneCard, "Automation custom time zone");
     expect(customInput).not.toBeNull();
     await changeInput(customInput, "Not/AZone");
-    expect(automationsCard.textContent).toContain("Enter a valid IANA time zone, such as UTC.");
+    expect(mounted.host.textContent).toContain("Enter a valid IANA time zone, such as UTC.");
   });
 
   it("renders folder filters, pin/folder settings, the folder-add disclosure and 44pt folder actions", async () => {
@@ -7856,7 +8277,8 @@ describe("BotHomeScreen render behavior", () => {
       },
     });
     const mounted = await mountBotSection("organization");
-    const foldersCard = () => cardForText(mounted.host, "Folders");
+    const foldersCard = () => mounted.host;
+    expect(foldersCard().textContent).toContain("Pinning");
     expect(foldersCard().textContent).toContain("Pin this bot");
     expect(foldersCard().textContent).toContain("No folder");
     expect(foldersCard().textContent).toContain("Manage folders");
@@ -7869,19 +8291,13 @@ describe("BotHomeScreen render behavior", () => {
     await click(pinSwitch);
     expect(updateBotProfile).toHaveBeenCalledWith({ pinned: true });
 
-    const newFolderButton = () => {
-      const button = [...foldersCard().querySelectorAll("button")].find(
-        (candidate) => candidate.textContent === "New folder",
-      );
-      expect(button).toBeDefined();
-      return button!;
-    };
-    expect(Number.parseFloat(newFolderButton().style.minHeight)).toBeGreaterThanOrEqual(44);
+    const newFolderButton = () => byText(foldersCard(), "New folder");
+    expect(newFolderButton().querySelector('[data-class*="min-h-14"]')).not.toBeNull();
     await click(newFolderButton());
     expect(inputByLabel(foldersCard(), "New folder name")).not.toBeNull();
-    for (const label of ["Create", "Cancel", "Rename", "Delete"]) {
+    for (const label of ["Create", "Cancel"]) {
       const button = byText(foldersCard(), label);
-      expect(Number.parseFloat((button as HTMLElement).style.minHeight)).toBeGreaterThanOrEqual(44);
+      expect(button.querySelector('[data-class*="min-h-14"]')).not.toBeNull();
     }
     await click(byText(foldersCard(), "Cancel"));
     expect(inputByLabel(foldersCard(), "New folder name")).toBeNull();
@@ -7900,9 +8316,13 @@ describe("BotHomeScreen render behavior", () => {
     await click(byLabel(foldersCard(), "No folder"));
     expect(updateBotProfile).toHaveBeenLastCalledWith({ folderId: null });
 
+    for (const name of ["Work", "Personal"]) {
+      const trigger = byLabel(foldersCard(), `Actions for ${name}`);
+      expect(trigger.getAttribute("data-class")).toContain("min-h-11");
+      expect(trigger.getAttribute("data-class")).toContain("min-w-11");
+    }
     for (const label of ["Rename", "Delete"]) {
-      const button = byText(foldersCard(), label);
-      expect(Number.parseFloat((button as HTMLElement).style.minHeight)).toBeGreaterThanOrEqual(44);
+      expect(byText(foldersCard(), label)).toBeDefined();
     }
 
     await click(byText(foldersCard(), "Rename"));
@@ -7981,7 +8401,8 @@ describe("BotHomeScreen render behavior", () => {
     await click(recheck);
     expect(recheckAction).toHaveBeenCalledWith("action-1");
     const connectors = await mountBotSection("connectors");
-    await click(byLabel(connectors.host, "Telegram"));
+    expect(connectors.host.textContent).toContain(botConnectorStatusLabel("paired"));
+    await click(byLabel(connectors.host, "Release bot"));
     expect(connectors.host.textContent).toContain(botConnectorStatusLabel("paired"));
   });
 
@@ -7991,12 +8412,12 @@ describe("BotHomeScreen render behavior", () => {
     expect(mounted.host.textContent).toContain("Alpha");
     expect(mounted.host.textContent).toContain("Studio Mac");
     expect(mounted.host.textContent).toContain("Idle");
-    expect(byLabel(mounted.host, "Run on: Studio Mac")).toBeDefined();
+    expect(byLabel(mounted.host, "Run on, Studio Mac")).toBeDefined();
     expect(byLabel(mounted.host, "Bot settings")).toBeDefined();
     expect(byLabel(mounted.host, "More actions")).toBeDefined();
     expect(mounted.host.textContent).toContain("Home chat");
     expect(mounted.host.textContent).toContain("Not ready");
-    expect(byLabel(mounted.host, "Open home chat")).toBeDefined();
+    expect(byLabelPrefix(mounted.host, "Home chat")).toBeDefined();
     expect(mounted.host.textContent).not.toContain("Needs you");
     expect(mounted.host.textContent).not.toContain("In progress");
     expect(mounted.host.textContent).not.toContain("Waiting");
@@ -8009,12 +8430,14 @@ describe("BotHomeScreen render behavior", () => {
     expect(mounted.host.textContent).toContain("Chats & group chats");
     expect(mounted.host.textContent).toContain("Manage");
     expect(mounted.host.textContent).toContain("Connect chat apps and services");
+    expect(mounted.host.querySelectorAll('[role="tablist"], [role="tab"]')).toHaveLength(0);
+    expect(mounted.host.querySelectorAll('[data-tone="primary"]')).toHaveLength(0);
     expect(
       allInteractive(mounted.host).some(
         (element) => element.getAttribute("aria-label") === "Groups",
       ),
     ).toBe(false);
-    await click(byLabel(mounted.host, "Run on: Studio Mac"));
+    await click(byLabel(mounted.host, "Run on, Studio Mac"));
     expect(mounted.host.querySelector('[aria-label="Switch machine"]')).not.toBeNull();
     expect(byLabel(mounted.host, "Laptop")).toBeDefined();
   });
@@ -8181,7 +8604,7 @@ describe("BotHomeScreen render behavior", () => {
     const mounted = await mountBotHome();
     expect(mounted.host.textContent).toContain("Home chat");
     expect(mounted.host.textContent).toContain("Ready");
-    await click(byLabel(mounted.host, "Open home chat"));
+    await click(byLabelPrefix(mounted.host, "Home chat"));
     expect(mocks.threadOpens).toContainEqual({
       environmentId: String(ENVIRONMENT_ID),
       threadId: String(THREAD_ID),
@@ -8189,8 +8612,8 @@ describe("BotHomeScreen render behavior", () => {
     expect(mounted.host.textContent).toContain("Chats & group chats");
     expect(mounted.host.textContent).toContain("Release notes");
     expect(mounted.host.textContent).toContain("Release room");
-    expect(mounted.host.textContent).toContain("Group chats");
-    await click(byLabel(mounted.host, "Open group chat Release room"));
+    expect(mounted.host.textContent).toContain("Group chat");
+    await click(byLabelPrefix(mounted.host, "Release room"));
     expect(mocks.navigations.at(-1)).toEqual({
       name: "BotGroupRoom",
       params: {
@@ -8199,9 +8622,7 @@ describe("BotHomeScreen render behavior", () => {
       },
     });
 
-    await click(byLabel(mounted.host, "Chat options"));
-    expect(mounted.host.querySelector('[aria-label="Chat options"]')).not.toBeNull();
-    await click(byLabel(mounted.host, "Reset Home"));
+    await click(byLabel(mounted.host, "Reset home chat"));
     expect(mocks.confirmRequests.at(-1)?.title).toBe("Reset home chat?");
     expect(mocks.confirmRequests.at(-1)?.destructive).toBe(true);
     await act(async () => {
@@ -8209,12 +8630,6 @@ describe("BotHomeScreen render behavior", () => {
     });
     await flushMicrotasks();
     expect(resetHomeChat).toHaveBeenCalled();
-
-    await click(byLabel(mounted.host, "Chat options"));
-    await click(byLabel(mounted.host, "Archived History"));
-    expect(loadChatHistory).toHaveBeenCalledWith({ chatId: homeChat.chatId });
-    expect(mounted.host.querySelector('[aria-label="Archived History"]')).not.toBeNull();
-    expect(mounted.host.textContent).toContain("Earlier reply");
 
     await click(byLabel(mounted.host, "New side chat"));
     await changeInput(inputByLabel(mounted.host, "Side chat title"), "Release notes");
@@ -8293,7 +8708,6 @@ describe("BotHomeScreen render behavior", () => {
     const management = await mountBotSection("groups");
     await management.flush();
     expect(management.host.querySelector('[data-screen-title="Group chats"]')).not.toBeNull();
-    expect(management.host.textContent).not.toContain("Group chats");
     expect(management.host.textContent).toContain("Legacy member room");
     expect(management.host.textContent).toContain("Other bots room");
     expect(management.host.textContent).toContain("Local active room");
@@ -8310,11 +8724,8 @@ describe("BotHomeScreen render behavior", () => {
     expect(sheet).not.toBeNull();
     await changeInput(inputByLabel(mounted.host, "Item title"), "Ship v2.4.1");
     await changeInput(inputByLabel(mounted.host, "Done means"), "Notes published");
-    const sheetButtons = [...sheet!.querySelectorAll("button")].filter(
-      (button) => button.textContent === "Add item",
-    );
-    expect(sheetButtons).toHaveLength(1);
-    await click(sheetButtons[0]);
+    const addItem = byText(sheet!, "Add item");
+    await click(addItem);
     expect(createItem).toHaveBeenCalledWith({
       title: "Ship v2.4.1",
       doneMeans: "Notes published",
@@ -8346,24 +8757,24 @@ describe("BotHomeScreen render behavior", () => {
     const mounted = await mountBotSection("advanced");
     try {
       const actionsCard = cardForText(mounted.host, "Actions & recovery");
-      expect(actionsCard.textContent).toContain("Studio Mac");
+      expect(actionsCard.textContent).toContain("thread.send");
       expect(actionsCard.textContent).toContain("Frozen, unknown");
+      expect(actionsCard.textContent).toContain("operation-1 → action-1 → command-1 → run-1");
+      expect(actionsCard.textContent).toContain("The target did not acknowledge the command.");
       expect(actionsCard.textContent).not.toContain(String(ENVIRONMENT_ID));
-      expect(actionsCard.textContent).not.toContain("thread.send");
-      await click(byLabel(actionsCard, "Technical details"));
-      expect(actionsCard.textContent).toContain(`Target machine ID: ${String(ENVIRONMENT_ID)}`);
-      expect(actionsCard.textContent).toContain("Command type: thread.send");
+      expect(byText(actionsCard, "Recheck")).toBeDefined();
 
-      const threadCard = cardForText(mounted.host, "Workers & thread control");
-      expect(threadCard.textContent).toContain("Release worker");
-      expect(threadCard.textContent).toContain("Bot manages this thread");
-      expect(threadCard.textContent).toContain("Run status: Working");
-      expect(threadCard.textContent).not.toContain("worker-1");
-      expect(threadCard.textContent).not.toContain(`Thread ID: ${String(THREAD_ID)}`);
-      await click(byLabel(threadCard, "Technical details for Release worker"));
-      expect(threadCard.textContent).toContain(`Thread ID: ${String(THREAD_ID)}`);
-      expect(threadCard.textContent).toContain("Worker ID: worker-1");
+      const workersCard = cardForText(mounted.host, "Workers & thread control");
+      expect(workersCard.textContent).toContain("Release worker");
+      expect(workersCard.textContent).toContain("Bot manages this thread");
+      expect(workersCard.textContent).toContain("Run status: Working");
+      expect(workersCard.textContent).not.toContain("worker-1");
+      expect(workersCard.textContent).not.toContain(`Thread ID: ${String(THREAD_ID)}`);
+      await click(byLabel(workersCard, "Technical details for Release worker"));
+      expect(workersCard.textContent).toContain(`Thread ID: ${String(THREAD_ID)}`);
+      expect(workersCard.textContent).toContain("Worker ID: worker-1");
 
+      const threadCard = cardForText(mounted.host, "Control a thread");
       expect(threadCard.textContent).toContain("Ship Android release");
       expect(threadCard.textContent).toContain("Triage CI failure");
       expect(threadCard.textContent).toContain("Untitled thread");
@@ -8371,7 +8782,7 @@ describe("BotHomeScreen render behavior", () => {
       expect(threadCard.textContent).not.toContain("Archived release notes");
       expect(threadCard.textContent).not.toContain("thread-shell-release");
       expect(threadCard.textContent).not.toContain("Polish bot mascot");
-      await click(byLabel(threadCard, "Show all threads"));
+      await click(byLabel(threadCard, "Show all 7 threads"));
       expect(threadCard.textContent).toContain("Polish bot mascot");
       await click(byLabel(threadCard, "Show fewer threads"));
       expect(threadCard.textContent).not.toContain("Polish bot mascot");
@@ -8379,7 +8790,7 @@ describe("BotHomeScreen render behavior", () => {
       await changeInput(inputByLabel(threadCard, "Search available threads"), "triage");
       expect(threadCard.textContent).toContain("Triage CI failure");
       expect(threadCard.textContent).not.toContain("Ship Android release");
-      await click(byLabel(threadCard, "Choose thread Triage CI failure"));
+      await click(byLabel(threadCard, "Triage CI failure"));
       expect(threadCard.textContent).toContain("Selected: Triage CI failure");
       expect(isDisabledControl(byLabel(threadCard, "Inspect"))).toBe(false);
       await click(byLabel(threadCard, "Inspect"));
@@ -8390,12 +8801,12 @@ describe("BotHomeScreen render behavior", () => {
         botId: String(BOT_ID),
       });
 
-      expect(inputByLabel(threadCard, "Thread ID for control and handoff")).toBeNull();
-      await click(byLabel(threadCard, "Manual thread ID"));
-      const manualInput = inputByLabel(threadCard, "Thread ID for control and handoff");
+      expect(inputByLabel(mounted.host, "Thread ID for control and handoff")).toBeNull();
+      await click(byLabelPrefix(mounted.host, "Manual thread ID"));
+      const manualInput = inputByLabel(mounted.host, "Thread ID for control and handoff");
       expect(manualInput?.value).toBe("thread-shell-triage");
       await changeInput(manualInput, "manual-thread-id");
-      expect(threadCard.textContent).toContain("Selected: Selected thread");
+      expect(mounted.host.textContent).toContain("Selected: Selected thread");
     } finally {
       await mounted.unmount();
     }
@@ -8436,7 +8847,7 @@ describe("batch 2 native mobile bot UX", () => {
       name: "BotSettings",
       params: { botId: String(BOT_ID), environmentId: String(ENVIRONMENT_ID) },
     });
-    await click(byLabel(home.host, "Connectors"));
+    await click(byLabelPrefix(home.host, "Connectors"));
     expect(mocks.navigations.at(-1)).toEqual({
       name: "BotSection",
       params: {
@@ -8449,7 +8860,7 @@ describe("batch 2 native mobile bot UX", () => {
     const directory = await mountBotSettings();
     for (const label of [
       "General",
-      "Folders & pinning",
+      "Organization",
       "Machine",
       "Memory & SOUL",
       "Automations",
@@ -8458,11 +8869,11 @@ describe("batch 2 native mobile bot UX", () => {
       "Backup & Templates",
       "Advanced",
     ]) {
-      expect(byLabel(directory.host, label)).toBeDefined();
+      expect(byLabelPrefix(directory.host, label)).toBeDefined();
     }
-    expect(directory.host.textContent).toContain("Bot folders and pinning");
+    expect(directory.host.textContent).toContain("Pinning and folders");
     expect(directory.host.textContent).toContain("Work");
-    await click(byLabel(directory.host, "Advanced"));
+    await click(byLabelPrefix(directory.host, "Advanced"));
     expect(mocks.navigations.at(-1)).toEqual({
       name: "BotSection",
       params: {
@@ -8486,9 +8897,10 @@ describe("batch 2 native mobile bot UX", () => {
       },
     });
     const mounted = await mountBotSection("machine");
-    expect(mounted.host.textContent).toContain("Current machine");
     expect(mounted.host.textContent).toContain("Studio Mac");
     expect(mounted.host.textContent).not.toContain(String(ENVIRONMENT_ID));
+    await click(byLabelPrefix(mounted.host, "Run on"));
+    expect(mounted.host.textContent).toContain("Current machine");
     await click(byLabel(mounted.host, "Laptop"));
     expect(moveBot).toHaveBeenCalledWith({
       targetEnvironmentId: String(OTHER_ENVIRONMENT_ID),
@@ -8499,12 +8911,11 @@ describe("batch 2 native mobile bot UX", () => {
   it("asks before leaving a connector app setup with a dirty draft", async () => {
     configureComponentMocks();
     const mounted = await mountBotSection("connectors");
-    let card = cardForText(mounted.host, "Connectors");
-    await click(byLabel(card, "Telegram"));
-    card = cardForText(mounted.host, "Connectors");
-    await click(byText(card, "I have the token"));
-    await changeInput(inputByLabel(card, "Connector account ID"), "draft-account");
-    await click(byLabel(card, "All apps"));
+    await click(byLabel(mounted.host, "Add app"));
+    await click(byLabelPrefix(mounted.host, "Telegram"));
+    await click(byText(mounted.host, "I have the token"));
+    await changeInput(inputByLabel(mounted.host, "Connector account ID"), "draft-account");
+    await click(byLabel(mounted.host, "Close Telegram"));
     expect(mocks.confirmRequests.at(-1)?.title).toBe("Discard unsaved connector setup?");
     expect(mocks.confirmRequests.at(-1)?.destructive).toBe(true);
     expect(mocks.confirmRequests.at(-1)?.message).toContain("Telegram");
@@ -8512,17 +8923,18 @@ describe("batch 2 native mobile bot UX", () => {
       mocks.confirmRequests.at(-1)?.onConfirm();
     });
     await flushMicrotasks();
-    expect(byLabel(mounted.host, "Telegram")).toBeDefined();
     expect(inputByLabel(mounted.host, "Connector account ID")).toBeNull();
-    await click(byLabel(mounted.host, "Lark"));
-    const larkCard = cardForText(mounted.host, "Connectors");
-    expect(larkCard.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
-    await click(buttonsByText(larkCard, "Set up manually")[0]);
-    expect(inputByLabel(larkCard, "Lark App ID")).not.toBeNull();
-    expect(inputByLabel(larkCard, "Connector account ID")?.value).toBe("");
+    expect(byLabel(mounted.host, "Add app")).toBeDefined();
+
+    await click(byLabel(mounted.host, "Add app"));
+    await click(byLabelPrefix(mounted.host, "Lark"));
+    expect(mounted.host.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
+    await click(buttonsByText(mounted.host, "Set up manually")[0]);
+    expect(inputByLabel(mounted.host, "Lark App ID")).not.toBeNull();
+    expect(inputByLabel(mounted.host, "Connector account ID")?.value).toBe("");
   });
 
-  it("saves avatar, name and purpose together and keeps a purpose conflict draft", async () => {
+  it("auto-saves avatar, name and purpose independently and keeps a purpose conflict draft", async () => {
     const updateBotProfile = vi.fn(async () => ({
       ok: true as const,
       value: { bot: { ...botHomeFixture().bot, name: "Beta" } },
@@ -8559,17 +8971,84 @@ describe("batch 2 native mobile bot UX", () => {
     const mounted = await mountBotSection("general");
     const card = cardForText(mounted.host, "Profile");
     expect(inputByLabel(card, "Purpose")?.value).toBe("Old purpose");
-    await changeInput(inputByLabel(card, "Name"), "Beta");
-    await changeInput(inputByLabel(card, "Purpose"), "New purpose");
-    await click(byText(card, "Save changes"));
+    const nameInput = inputByLabel(card, "Name");
+    await changeInput(nameInput, "Beta");
+    await blurEditor(nameInput);
     await mounted.flush();
-    expect(updateBotProfile).toHaveBeenCalledWith({ name: "Beta", mascot: null });
+    expect(updateBotProfile).toHaveBeenCalledWith({ name: "Beta" });
+
+    const purposeInput = inputByLabel(card, "Purpose");
+    await changeInput(purposeInput, "New purpose");
+    await blurEditor(purposeInput);
+    await mounted.flush();
     expect(save).toHaveBeenCalledWith("# Soul\n\n## Goal\nNew purpose");
-    expect(mounted.host.textContent).toContain("Profile saved, but the purpose was not");
     expect(mounted.host.textContent).toContain("Version conflict");
     expect(inputByLabel(card, "Purpose")?.value).toBe("New purpose");
     await click(byText(mounted.host, "Reload latest"));
     expect(refresh).toHaveBeenCalled();
+  });
+
+  it("waits for SOUL.md to load before enabling purpose edits and saves only after the baseline arrives", async () => {
+    const save = vi.fn(async (content: string) => ({
+      ok: true as const,
+      value: {
+        botId: BOT_ID,
+        path: "SOUL.md",
+        revision: 4,
+        content,
+        createdAt: SNAPSHOT_TIMESTAMP,
+        replayed: false,
+      },
+    }));
+    configureComponentMocks({
+      botMemory: {
+        file: null,
+        error: null,
+        loading: true,
+        save,
+      },
+    });
+    const renderProfile = () =>
+      createElement(BotProfileSection, {
+        environmentId: ENVIRONMENT_ID,
+        botId: BOT_ID,
+        active: true,
+      });
+    const mounted = await mount(renderProfile());
+    const card = cardForText(mounted.host, "Profile");
+    const loadingPurpose = inputByLabel(card, "Purpose");
+    expect(loadingPurpose).not.toBeNull();
+    expect(loadingPurpose?.readOnly).toBe(true);
+    expect(loadingPurpose?.value).toBe("");
+    await changeInput(loadingPurpose, "Draft before load");
+    await blurEditor(loadingPurpose);
+    await mounted.flush();
+    expect(inputByLabel(card, "Purpose")?.value).toBe("");
+    expect(save).not.toHaveBeenCalled();
+
+    mocks.botMemory = botMemoryFixture({
+      file: {
+        botId: BOT_ID,
+        path: "SOUL.md",
+        revision: 3,
+        content: "# Soul\n\n## Goal\nLoaded purpose",
+        updatedAt: SNAPSHOT_TIMESTAMP,
+      },
+      draft: "# Soul\n\n## Goal\nLoaded purpose",
+      save,
+    });
+    await mounted.rerender(renderProfile());
+    const loadedCard = cardForText(mounted.host, "Profile");
+    const loadedPurpose = inputByLabel(loadedCard, "Purpose");
+    expect(loadedPurpose?.readOnly).toBe(false);
+    expect(loadedPurpose?.value).toBe("Loaded purpose");
+    expect(save).not.toHaveBeenCalled();
+
+    await changeInput(loadedPurpose, "Updated purpose");
+    await blurEditor(loadedPurpose);
+    await mounted.flush();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledWith("# Soul\n\n## Goal\nUpdated purpose");
   });
 
   it("shows automation summaries first and opens the editor and run history on demand", async () => {
@@ -8604,7 +9083,7 @@ describe("batch 2 native mobile bot UX", () => {
     expect(inputByLabel(mounted.host, "Automation title")).toBeNull();
     expect(mounted.host.textContent).not.toContain("dispatched");
 
-    await click(byLabel(mounted.host, "Show run history"));
+    await click(byLabelPrefix(mounted.host, "Run history"));
     expect(loadAutomationRuns).toHaveBeenCalledWith({});
     expect(mounted.host.textContent).toContain("dispatched");
 
@@ -8649,16 +9128,17 @@ describe("batch 2 native mobile bot UX", () => {
     });
     const mounted = await mountBotSection("automations");
     expect(mounted.host.textContent).toContain("GitHub PR Watch");
-    await click(byLabel(mounted.host, "Show GitHub PR watch"));
-    expect(mounted.host.textContent).toContain("PR watch: existing/repo");
-
+    expect(mounted.host.textContent).toContain("existing/repo");
+    await click(byText(mounted.host, "Add repo"));
     await changeInput(inputByLabel(mounted.host, "Repository"), "owner/repo");
     await changeInput(inputByLabel(mounted.host, "Branch or baseline (optional)"), "main");
+    await click(byLabelPrefix(mounted.host, "Event"));
     await click(byLabel(mounted.host, "PR approved"));
-    await click(byText(mounted.host, "Add PR watch"));
+    await click(byText(mounted.host, "Add watch"));
     await mounted.flush();
     expect(upsertAutomation).toHaveBeenCalledWith({
       botId: String(BOT_ID),
+      automationId: null,
       title: "PR watch: owner/repo",
       prompt: "Watch owner/repo on main for pr.approved and report when something needs attention.",
       schedule: "event:github",
@@ -8719,9 +9199,12 @@ describe("batch 2 native mobile bot UX", () => {
       { name: "BotSection", params: { section: "general" } },
     ];
     const profile = await mountBotSection("general");
-    await changeInput(inputByLabel(profile.host, "Name"), "Draft name");
-    await click(byText(profile.host, "Save changes"));
+    const nameInput = inputByLabel(profile.host, "Name");
+    await changeInput(nameInput, "Draft name");
+    await blurEditor(nameInput);
+    await flushMicrotasks();
     expect(updateBotProfile).toHaveBeenCalledTimes(1);
+    expect(profile.host.textContent).toContain("Saving…");
 
     await act(async () => {
       mocks.navigation?.goBack();
@@ -8769,8 +9252,9 @@ describe("batch 2 native mobile bot UX", () => {
 
     const connectors = await mountBotSection("connectors");
     expect(mocks.preventRemove?.prevented).toBe(false);
-    await click(byLabel(connectors.host, "Telegram"));
-    await click(byText(cardForText(connectors.host, "Connectors"), "I have the token"));
+    await click(byLabel(connectors.host, "Add app"));
+    await click(byLabelPrefix(connectors.host, "Telegram"));
+    await click(byText(connectors.host, "I have the token"));
     await changeInput(inputByLabel(connectors.host, "Connector account ID"), "draft-account");
     expect(mocks.preventRemove?.prevented).toBe(true);
 
@@ -8788,7 +9272,7 @@ describe("batch 2 native mobile bot UX", () => {
     await changeInput(inputByLabel(backup.host, "Template name"), "");
     expect(mocks.preventRemove?.prevented).toBe(false);
     expect(inputByLabel(backup.host, "Backup directory to restore")).toBeNull();
-    await click(byLabel(backup.host, "Restore backup (maintenance mode)"));
+    await click(byLabelPrefix(backup.host, "Restore backup (maintenance mode)"));
     await changeInput(inputByLabel(backup.host, "Backup directory to restore"), "/backups/draft");
     expect(mocks.preventRemove?.prevented).toBe(true);
   });
@@ -9105,31 +9589,29 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
         },
       } as unknown as Parameters<typeof BotCreateScreen>[0]),
     );
-    expect(mounted.host.textContent).not.toContain("Mascot material");
+    expect(mounted.host.textContent).not.toContain("Pick a material, silhouette and glaze.");
     expect(mounted.host.textContent).toContain("Ceramic");
-    await click(byLabel(mounted.host, "Change avatar"));
-    expect(mounted.host.textContent).toContain("Mascot material");
+    await click(byLabelPrefix(mounted.host, "Avatar"));
+    expect(mounted.host.textContent).toContain("Pick a material, silhouette and glaze.");
     expect(byLabel(mounted.host, "Ceramic").getAttribute("aria-selected")).toBe("true");
     await click(byText(mounted.host, "Done"));
     await click(byLabel(mounted.host, "Templates"));
     expect(mounted.host.textContent).toContain("Release checklist");
-    await click(byLabel(mounted.host, "Release checklist"));
+    await click(byLabelPrefix(mounted.host, "Release checklist"));
     await click(byLabel(mounted.host, "Use Release checklist template"));
-    await click(byLabel(mounted.host, "Change avatar"));
+    await click(byLabelPrefix(mounted.host, "Avatar"));
     const plush = byLabel(mounted.host, "Plush");
-    expect(plush.getAttribute("data-class")).toContain("min-h-11");
-    expect(plush.getAttribute("data-class")).toContain("min-w-11");
-    expect(plush.getAttribute("data-class")).toContain("w-[48%]");
+    expect(plush.textContent?.trim()).toBe("Plush");
     await click(plush);
     expect(byLabel(mounted.host, "Plush").getAttribute("aria-selected")).toBe("true");
-    expect(byLabel(mounted.host, "Cloud Pebble").getAttribute("data-class")).toContain("w-[48%]");
-    expect(byLabel(mounted.host, "Mint Celadon").getAttribute("data-class")).toContain("w-[48%]");
+    expect(byLabel(mounted.host, "Cloud Pebble").getAttribute("data-class")).toContain("min-h-14");
+    expect(byLabel(mounted.host, "Mint Celadon").getAttribute("data-class")).toContain("min-h-14");
     await click(byLabel(mounted.host, "Cloud Pebble"));
     await click(byLabel(mounted.host, "Mint Celadon"));
     await click(byLabel(mounted.host, "Warm Ivory"));
     await click(byLabel(mounted.host, "Mint Celadon"));
     const shapeTarget = byLabel(mounted.host, "Cloud Pebble");
-    expect(shapeTarget.getAttribute("data-class")).toContain("min-h-11");
+    expect(shapeTarget.getAttribute("data-class")).toContain("min-h-14");
     await click(byText(mounted.host, "Done"));
     await changeInput(inputByLabel(mounted.host, "Bot name"), "Nova");
     await click(byText(mounted.host, "Create bot"));
@@ -9161,12 +9643,12 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
       } as unknown as Parameters<typeof BotCreateScreen>[0]),
     );
     await click(byLabel(mounted.host, "Templates"));
-    await click(byLabel(mounted.host, "Dependency updates"));
+    await click(byLabelPrefix(mounted.host, "Dependency updates"));
     await click(byLabel(mounted.host, "Use Dependency updates template"));
-    await click(byLabel(mounted.host, "Change avatar"));
-    expect(mounted.host.textContent).toContain("Mascot material");
+    await click(byLabelPrefix(mounted.host, "Avatar"));
+    expect(mounted.host.textContent).toContain("Pick a material, silhouette and glaze.");
     await click(byText(mounted.host, "Done"));
-    expect(mounted.host.textContent).not.toContain("Mascot material");
+    expect(mounted.host.textContent).not.toContain("Pick a material, silhouette and glaze.");
     await changeInput(inputByLabel(mounted.host, "Bot name"), "Emoji bot");
     await click(byText(mounted.host, "Create bot"));
     await mounted.flush();
@@ -9187,9 +9669,9 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
       } as unknown as Parameters<typeof BotCreateScreen>[0]),
     );
     await click(byLabel(edited.host, "Templates"));
-    await click(byLabel(edited.host, "Dependency updates"));
+    await click(byLabelPrefix(edited.host, "Dependency updates"));
     await click(byLabel(edited.host, "Use Dependency updates template"));
-    await click(byLabel(edited.host, "Change avatar"));
+    await click(byLabelPrefix(edited.host, "Avatar"));
     await click(byLabel(edited.host, "Plush"));
     await click(byLabel(edited.host, "Cloud Pebble"));
     await click(byLabel(edited.host, "Mint Celadon"));
@@ -9207,8 +9689,6 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
     installDefaultHomeHandlers(environmentId);
     configureComponentMocks({ canOperate: true });
     mocks.useRealHooks = true;
-    setHandler("bots.summaries.list", () => ({ summaries: [] }));
-    setHandler("bots.folders.list", () => ({ folders: [] }));
     setHandler("bots.summaries.list", () => ({ summaries: [] }));
     setHandler("bots.folders.list", () => ({ folders: [] }));
     setHandler("bots.templates.list", () => ({ templates: [] }));
@@ -9247,16 +9727,17 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
     );
     await mounted.flush();
     const card = cardForText(mounted.host, "Profile");
-    const starC = card.querySelector('[data-testid="bot-settings-mascot-star-c"]');
-    expect(starC).not.toBeNull();
+    await click(byLabelPrefix(card, "Avatar"));
+    expect(mounted.host.textContent).toContain("Pick a material, silhouette and glaze.");
+    const starC = byLabel(mounted.host, "Chaos · Star-C");
+    expect(starC.getAttribute("aria-selected")).toBe("false");
     await click(starC);
-    const save = buttonsByText(card, "Save changes")[0];
-    expect(save).toBeDefined();
-    await click(save);
+    expect(byLabel(mounted.host, "Chaos · Star-C").getAttribute("aria-selected")).toBe("true");
+    await click(byText(mounted.host, "Done"));
     await mounted.flush();
+    await flushMicrotasks();
     expect(callsFor("bots.update")[0]?.payload).toEqual({
       botId: BOT_ID,
-      name: "Alpha",
       mascot: "brand:star-c",
     });
   });
@@ -9272,9 +9753,10 @@ describe("A5-1 mobile bot RPC wiring and capability gating", () => {
       saveTemplate,
     };
     const mounted = await mountBotSection("backup");
-    expect(mounted.host.textContent).toContain("Personal templates");
+    expect(mounted.host.textContent).toContain("New personal template");
+    expect(mounted.host.textContent).toContain("Saved templates");
     await changeInput(inputByLabel(mounted.host, "Template name"), "My bot");
-    await click(byLabel(mounted.host, "Save personal template"));
+    await click(byLabel(mounted.host, "Save template"));
     await mounted.flush();
     expect(saveTemplate).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -9451,27 +9933,31 @@ describe("batch 3 mobile IM connector wiring", () => {
       preparedConnection: { _tag: "Some", value: { httpBaseUrl: "https://host.test" } },
     });
     const mounted = await mountBotSection("connectors");
-    await click(byLabel(mounted.host, "Lark"));
-    let card = cardForText(mounted.host, "Connectors");
-    expect(card.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
-    expect(card.textContent).toContain("Set up Feishu or Lark");
-    await click(buttonsByText(card, "Show QR code")[0]);
+    await click(byLabel(mounted.host, "Add app"));
+    await click(byLabelPrefix(mounted.host, "Lark"));
+    expect(mounted.host.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
+    expect(mounted.host.textContent).toContain("Choose Feishu or Lark");
+    await click(buttonsByText(mounted.host, "Show QR code")[0]);
     await flushMicrotasks();
     expect(startLarkQr).toHaveBeenCalledWith(
       expect.objectContaining({ botId: String(BOT_ID), region: "feishu", botName: "Alpha" }),
     );
-    expect(card.querySelector('[data-testid="bot-lark-qr-waiting"]')).not.toBeNull();
-    await click(buttonsByText(card, "Set up manually")[0]);
+    expect(mounted.host.querySelector('[data-testid="bot-lark-qr-waiting"]')).not.toBeNull();
+    await click(buttonsByText(mounted.host, "Set up manually")[0]);
     expect(cancelLarkQr).toHaveBeenCalledWith({ sessionId: "ui-qr-session" });
-    card = cardForText(mounted.host, "Connectors");
-    expect(inputByLabel(card, "Lark App ID")).not.toBeNull();
-    expect(inputByLabel(card, "Lark verification token")).toBeNull();
+    const manual = () => {
+      const node = mounted.host.querySelector<HTMLElement>('[data-testid="bot-lark-manual-setup"]');
+      expect(node).not.toBeNull();
+      return node!;
+    };
+    expect(inputByLabel(manual(), "Lark App ID")).not.toBeNull();
+    expect(inputByLabel(manual(), "Lark verification token")).toBeNull();
 
-    await click(card.querySelector('[data-testid="bot-lark-region-lark"]'));
-    await changeInput(inputByLabel(card, "Connector account ID"), "lark-long");
-    await changeInput(inputByLabel(card, "Lark App ID"), "cli_lark_123");
-    await changeInput(inputByLabel(card, "Lark App secret"), "lark-app-secret");
-    await click(byText(card, "Connect"));
+    await click(byLabel(manual(), "Lark"));
+    await changeInput(inputByLabel(manual(), "Connector account ID"), "lark-long");
+    await changeInput(inputByLabel(manual(), "Lark App ID"), "cli_lark_123");
+    await changeInput(inputByLabel(manual(), "Lark App secret"), "lark-app-secret");
+    await click(byText(manual(), "Connect"));
     await flushMicrotasks();
     expect(connectConnector).toHaveBeenCalledWith({
       botId: String(BOT_ID),
@@ -9484,18 +9970,20 @@ describe("batch 3 mobile IM connector wiring", () => {
       allowedSenderIds: [],
       credentials: { appId: "cli_lark_123", appSecret: "lark-app-secret" },
     });
-    expect(inputByLabel(card, "Lark App secret")?.value).toBe("");
+    expect(inputByLabel(manual(), "Lark App secret")?.value).toBe("");
 
-    await click(card.querySelector('[data-testid="bot-lark-mode-webhook"]'));
-    expect(inputByLabel(card, "Lark verification token")).not.toBeNull();
-    await changeInput(inputByLabel(card, "Connector account ID"), "lark-hook");
-    await changeInput(inputByLabel(card, "Lark App ID"), "cli_hook_123");
-    await changeInput(inputByLabel(card, "Lark App secret"), "hook-secret");
-    await changeInput(inputByLabel(card, "Lark verification token"), "verify-token");
-    await click(byLabel(card, "Advanced connector options"));
-    await changeInput(inputByLabel(card, "Lark signing secret"), "signing-secret");
-    expect(card.textContent).toContain("https://host.test/bot-connectors/lark/webhook/lark-hook");
-    await click(byText(card, "Connect"));
+    await click(byLabel(manual(), "Webhook (legacy)"));
+    expect(inputByLabel(manual(), "Lark verification token")).not.toBeNull();
+    await changeInput(inputByLabel(manual(), "Connector account ID"), "lark-hook");
+    await changeInput(inputByLabel(manual(), "Lark App ID"), "cli_hook_123");
+    await changeInput(inputByLabel(manual(), "Lark App secret"), "hook-secret");
+    await changeInput(inputByLabel(manual(), "Lark verification token"), "verify-token");
+    await click(byLabel(manual(), "Advanced"));
+    await changeInput(inputByLabel(manual(), "Lark signing secret"), "signing-secret");
+    expect(manual().textContent).toContain(
+      "https://host.test/bot-connectors/lark/webhook/lark-hook",
+    );
+    await click(byText(manual(), "Connect"));
     await flushMicrotasks();
     expect(connectConnector).toHaveBeenLastCalledWith({
       botId: String(BOT_ID),
@@ -9514,19 +10002,18 @@ describe("batch 3 mobile IM connector wiring", () => {
       },
     });
 
-    // A confirmed discard clears retyped Lark secrets and resets to the manual defaults on reopen.
-    await changeInput(inputByLabel(card, "Lark App secret"), "discard-secret");
-    await click(byLabel(card, "All apps"));
+    await changeInput(inputByLabel(manual(), "Lark App secret"), "discard-secret");
+    await click(byLabel(mounted.host, "Close Lark"));
     expect(mocks.confirmRequests.at(-1)?.title).toBe("Discard unsaved connector setup?");
     await act(async () => {
       mocks.confirmRequests.at(-1)?.onConfirm();
     });
     await flushMicrotasks();
-    await click(byLabel(mounted.host, "Lark"));
-    card = cardForText(mounted.host, "Connectors");
-    await click(buttonsByText(card, "Set up manually")[0]);
-    expect(inputByLabel(card, "Lark App secret")?.value).toBe("");
-    expect(inputByLabel(card, "Lark verification token")).toBeNull();
+    await click(byLabel(mounted.host, "Add app"));
+    await click(byLabelPrefix(mounted.host, "Lark"));
+    await click(buttonsByText(mounted.host, "Set up manually")[0]);
+    expect(inputByLabel(manual(), "Lark App secret")?.value).toBe("");
+    expect(inputByLabel(manual(), "Lark verification token")).toBeNull();
   });
 
   it("adds guided Slack and Discord setup with write-only secrets and Telegram webhook opt-in", async () => {
@@ -9569,20 +10056,17 @@ describe("batch 3 mobile IM connector wiring", () => {
       preparedConnection: { _tag: "Some", value: { httpBaseUrl: "https://host.test" } },
     });
     const mounted = await mountBotSection("connectors");
-    let card = cardForText(mounted.host, "Connectors");
-    expect(card.textContent).toContain("Slack Socket Mode");
-    expect(card.textContent).toContain("Discord Gateway");
-
-    await click(byLabel(card, "Slack Socket Mode"));
-    card = cardForText(mounted.host, "Connectors");
-    expect(card.textContent).toContain("connections:write");
-    expect(card.textContent).toContain("app_mentions:read");
-    expect(card.textContent).toContain("message.im");
-    expect(card.textContent).toContain("separate from the remote Slack MCP app");
-    await changeInput(inputByLabel(card, "Connector account ID"), "slack-local");
-    await changeInput(inputByLabel(card, "Slack app-level token"), "xapp-write-only");
-    await changeInput(inputByLabel(card, "Slack bot token"), "xoxb-write-only");
-    await click(byText(card, "Connect"));
+    await click(byLabel(mounted.host, "Add app"));
+    await click(byLabelPrefix(mounted.host, "Slack Socket Mode"));
+    expect(mounted.host.textContent).toContain("Slack Socket Mode");
+    expect(mounted.host.textContent).toContain("connections:write");
+    expect(mounted.host.textContent).toContain("app_mentions:read");
+    expect(mounted.host.textContent).toContain("message.im");
+    expect(mounted.host.textContent).toContain("separate from the remote Slack MCP app");
+    await changeInput(inputByLabel(mounted.host, "Connector account ID"), "slack-local");
+    await changeInput(inputByLabel(mounted.host, "Slack app-level token"), "xapp-write-only");
+    await changeInput(inputByLabel(mounted.host, "Slack bot token"), "xoxb-write-only");
+    await click(byText(mounted.host, "Connect"));
     await flushMicrotasks();
     expect(connectConnector).toHaveBeenCalledWith({
       botId: String(BOT_ID),
@@ -9598,17 +10082,17 @@ describe("batch 3 mobile IM connector wiring", () => {
         botUsername: "",
       },
     });
-    expect(card.textContent).toContain("Slack Socket Mode account connected");
-    expect(card.textContent).not.toContain("xapp-write-only");
-    await click(byText(card, "Done"));
-    await click(byLabel(mounted.host, "Discord Gateway"));
-    card = cardForText(mounted.host, "Connectors");
-    expect(card.textContent).toContain("Message Content Intent");
-    expect(card.textContent).toContain("GUILDS");
-    expect(card.textContent).toContain("Send Messages in Threads");
-    await changeInput(inputByLabel(card, "Connector account ID"), "discord-local");
-    await changeInput(inputByLabel(card, "Discord bot token"), "discord-write-only");
-    await click(byText(card, "Connect"));
+    expect(mounted.host.textContent).toContain("Slack Socket Mode account connected");
+    expect(mounted.host.textContent).not.toContain("xapp-write-only");
+    await click(byText(mounted.host, "Done"));
+    await click(byLabel(mounted.host, "Add app"));
+    await click(byLabelPrefix(mounted.host, "Discord Gateway"));
+    expect(mounted.host.textContent).toContain("Message Content Intent");
+    expect(mounted.host.textContent).toContain("GUILDS");
+    expect(mounted.host.textContent).toContain("Send Messages in Threads");
+    await changeInput(inputByLabel(mounted.host, "Connector account ID"), "discord-local");
+    await changeInput(inputByLabel(mounted.host, "Discord bot token"), "discord-write-only");
+    await click(byText(mounted.host, "Connect"));
     await flushMicrotasks();
     expect(connectConnector).toHaveBeenLastCalledWith({
       botId: String(BOT_ID),
@@ -9619,21 +10103,21 @@ describe("batch 3 mobile IM connector wiring", () => {
       allowedSenderIds: [],
       credentials: { botToken: "discord-write-only" },
     });
-    expect(card.textContent).not.toContain("discord-write-only");
-    await click(byText(card, "Done"));
+    expect(mounted.host.textContent).not.toContain("discord-write-only");
+    await click(byText(mounted.host, "Done"));
 
-    await click(byLabel(mounted.host, "Telegram"));
-    card = cardForText(mounted.host, "Connectors");
-    await click(byText(card, "I have the token"));
-    await changeInput(inputByLabel(card, "Connector account ID"), "tg-validate");
-    await changeInput(inputByLabel(card, "Telegram bot token"), "tg-write-only");
+    await click(byLabel(mounted.host, "Add app"));
+    await click(byLabelPrefix(mounted.host, "Telegram"));
+    await click(byText(mounted.host, "I have the token"));
+    await changeInput(inputByLabel(mounted.host, "Connector account ID"), "tg-validate");
+    await changeInput(inputByLabel(mounted.host, "Telegram bot token"), "tg-write-only");
     const callsBefore = connectConnector.mock.calls.length;
-    await click(byText(card, "Connect"));
+    await click(byText(mounted.host, "Connect"));
     await flushMicrotasks();
     expect(setupTelegramBot).toHaveBeenCalledWith({ botToken: "tg-write-only" });
     expect(connectConnector).toHaveBeenCalledTimes(callsBefore);
-    expect(card.textContent).toContain("https://old.example.test/hook");
-    await click(byText(card, "Delete existing webhook and connect"));
+    expect(mounted.host.textContent).toContain("https://old.example.test/hook");
+    await click(byText(mounted.host, "Delete existing webhook and connect"));
     await flushMicrotasks();
     expect(setupTelegramBot).toHaveBeenLastCalledWith({
       botToken: "tg-write-only",
@@ -9659,17 +10143,17 @@ describe("batch 3 mobile IM connector wiring", () => {
     }));
     configureComponentMocks({ home: { connectConnector, setupTelegramBot } });
     const mounted = await mountBotSection("connectors");
-    await click(byLabel(mounted.host, "Telegram"));
-    const card = cardForText(mounted.host, "Connectors");
-    await click(byText(card, "I have the token"));
-    await changeInput(inputByLabel(card, "Connector account ID"), "tg-old");
-    await changeInput(inputByLabel(card, "Telegram bot token"), "old-host-token");
-    await click(byText(card, "Connect"));
+    await click(byLabel(mounted.host, "Add app"));
+    await click(byLabelPrefix(mounted.host, "Telegram"));
+    await click(byText(mounted.host, "I have the token"));
+    await changeInput(inputByLabel(mounted.host, "Connector account ID"), "tg-old");
+    await changeInput(inputByLabel(mounted.host, "Telegram bot token"), "old-host-token");
+    await click(byText(mounted.host, "Connect"));
     await flushMicrotasks();
     expect(setupTelegramBot).toHaveBeenCalledWith({ botToken: "old-host-token" });
     expect(connectConnector).not.toHaveBeenCalled();
-    expect(card.textContent).toContain("This host cannot validate the token");
-    await click(byText(card, "Connect without validating"));
+    expect(mounted.host.textContent).toContain("This host cannot validate the token");
+    await click(byText(mounted.host, "Connect without validating"));
     await flushMicrotasks();
     expect(connectConnector).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -9733,17 +10217,19 @@ describe("batch 3 mobile connector status rendering", () => {
       },
     });
     const mounted = await mountBotSection("connectors");
-    expect(mounted.host.textContent).toContain("Pending Lark · Needs enable");
+    expect(mounted.host.textContent).toContain("Pending Lark");
+    expect(mounted.host.textContent).toContain("Lark · Needs enable");
     expect(mounted.host.textContent).toContain("Live connection: Connected");
-    expect(mounted.host.textContent).toContain("Retry Slack · Reconnecting");
+    expect(mounted.host.textContent).toContain("Retry Slack");
+    expect(mounted.host.textContent).toContain("Slack Socket Mode · Reconnecting");
     expect(mounted.host.textContent).toContain("Reconnect attempts: 2");
     expect(mounted.host.textContent).toContain("Owner paired: UOWNER");
-    expect(mounted.host.textContent).toContain("Old Discord · Status unavailable");
-    expect(mounted.host.textContent).not.toContain("Pending Lark · Connected");
-    await click(byLabel(mounted.host, "Slack Socket Mode"));
-    const card = cardForText(mounted.host, "Connectors");
-    expect(card.textContent).toContain("Slack Socket Mode · Reconnecting");
-    expect(card.textContent).toContain("Last error: socket closed");
+    expect(mounted.host.textContent).toContain("Old Discord");
+    expect(mounted.host.textContent).toContain("Discord Gateway · Status unavailable");
+    expect(mounted.host.textContent).toContain("Last error: socket closed");
+    expect(mounted.host.textContent).not.toContain("Lark · Connected");
+    await click(byLabel(mounted.host, "Retry Slack"));
+    expect(mounted.host.textContent).toContain("Slack app setup");
   });
 });
 

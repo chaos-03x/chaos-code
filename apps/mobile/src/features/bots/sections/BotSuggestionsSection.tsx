@@ -2,16 +2,17 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { safeSuggestionLink, suggestionLinkLabel } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
-import { Linking, Pressable, View } from "react-native";
+import { Linking, View } from "react-native";
 
 import { AppText as Text } from "../../../components/ui/AppText";
-import { SymbolView } from "../../../components/ui/AppSymbol";
-import { Button } from "../../../components/ui/Button";
+import { ListActionRow } from "../../../components/ui/ListActionRow";
+import { ListRowLayout } from "../../../components/ui/ListRowLayout";
+import { ListSection } from "../../../components/ui/ListSection";
 import { Notice } from "../../../components/ui/Notice";
 import { useOpenThread } from "../../threads/thread-inspector-navigation";
 import { botChatThreadState } from "../botLogic";
 import type { BotChatView, BotSuggestionView, MobileBotHomeReturn } from "../useMobileBots";
-import { OrcaSection, errorMessage } from "./botSectionPrimitives";
+import { errorMessage } from "./botSectionPrimitives";
 
 export function SuggestionsSection(props: {
   readonly suggestions: ReadonlyArray<BotSuggestionView>;
@@ -82,82 +83,77 @@ export function SuggestionsSection(props: {
   };
 
   return (
-    <OrcaSection title={gt`Suggestions`} count={props.suggestions.length}>
-      {started === null ? null : (
-        <View className="gap-2 rounded-xl border border-border bg-card p-3">
-          <Text className="text-sm font-t3-medium text-foreground">
-            {gt`Started "${{ title: started.title }}"`}
+    <View className="gap-2">
+      <ListSection
+        title={gt`Suggestions`}
+        trailing={
+          <Text textRole="footnote" className="text-foreground-muted">
+            {String(props.suggestions.length)}
           </Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={gt`Open chat`}
-            onPress={() => void openStarted(started.startedThreadId)}
-            className="min-h-11 flex-row items-center gap-2 self-start rounded-full bg-secondary px-4 active:opacity-70"
-          >
-            <SymbolView
-              name="bubble.left"
-              size={16}
-              tintColorClassName="accent-secondary-foreground"
+        }
+        separated
+      >
+        {started === null ? null : (
+          <>
+            <ListRowLayout icon="checkmark" label={gt`Started "${{ title: started.title }}"`} />
+            <ListActionRow
+              icon="bubble.left"
+              label={gt`Open chat`}
+              onPress={() => void openStarted(started.startedThreadId)}
             />
-            <Text className="text-sm font-t3-medium text-secondary-foreground">
-              {gt`Open chat`}
-            </Text>
-          </Pressable>
-        </View>
-      )}
-      {props.suggestions.map((suggestion) => {
-        const link = safeSuggestionLink(suggestion.link);
-        return (
-          <View
-            key={suggestion.suggestionId}
-            className="gap-2 rounded-xl border border-border-subtle p-3"
-          >
-            <Text className="font-t3-medium text-foreground">{suggestion.title}</Text>
-            {suggestion.why.trim().length === 0 ? null : (
-              <Text className="text-xs text-foreground-muted">{suggestion.why}</Text>
-            )}
-            {suggestion.ask.trim().length === 0 ? null : (
-              <Text className="text-sm text-foreground">{suggestion.ask}</Text>
-            )}
-            {link === null ? null : (
-              <Pressable
-                accessibilityRole="link"
-                accessibilityLabel={suggestionLinkLabel(link)}
+          </>
+        )}
+        {props.suggestions.flatMap((suggestion) => {
+          const link = safeSuggestionLink(suggestion.link);
+          const rows = [
+            <ListRowLayout
+              key={`title:${suggestion.suggestionId}`}
+              label={suggestion.title}
+              description={suggestion.why.trim().length === 0 ? undefined : suggestion.why.trim()}
+            />,
+          ];
+          if (suggestion.ask.trim().length > 0) {
+            rows.push(
+              <ListRowLayout
+                key={`ask:${suggestion.suggestionId}`}
+                label={suggestion.ask.trim()}
+              />,
+            );
+          }
+          if (link !== null) {
+            rows.push(
+              <ListActionRow
+                key={`link:${suggestion.suggestionId}`}
+                icon="arrow.up.right"
+                label={suggestionLinkLabel(link)}
                 onPress={() => {
                   void Linking.openURL(link).catch(() => undefined);
                 }}
-                className="min-h-11 flex-row items-center gap-2 self-start rounded-full bg-subtle px-3.5 active:opacity-70"
-              >
-                <SymbolView
-                  name="arrow.up.right"
-                  size={14}
-                  tintColorClassName="accent-icon-muted"
-                />
-                <Text numberOfLines={1} className="text-sm font-t3-medium text-primary-text">
-                  {suggestionLinkLabel(link)}
-                </Text>
-              </Pressable>
-            )}
-            <View className="flex-row flex-wrap gap-2">
-              <Button
-                label={gt`Start`}
-                tone="primary"
-                loading={busy === `start:${suggestion.suggestionId}`}
-                disabled={busy !== null}
-                onPress={() => void start(suggestion)}
-              />
-              <Button
-                label={gt`Dismiss`}
-                tone="secondary"
-                loading={busy === `dismiss:${suggestion.suggestionId}`}
-                disabled={busy !== null}
-                onPress={() => void dismiss(suggestion.suggestionId)}
-              />
-            </View>
-          </View>
-        );
-      })}
+              />,
+            );
+          }
+          rows.push(
+            <ListActionRow
+              key={`start:${suggestion.suggestionId}`}
+              icon="play"
+              label={gt`Start`}
+              loading={busy === `start:${suggestion.suggestionId}`}
+              disabled={busy !== null}
+              onPress={() => void start(suggestion)}
+            />,
+            <ListActionRow
+              key={`dismiss:${suggestion.suggestionId}`}
+              icon="xmark"
+              label={gt`Dismiss`}
+              loading={busy === `dismiss:${suggestion.suggestionId}`}
+              disabled={busy !== null}
+              onPress={() => void dismiss(suggestion.suggestionId)}
+            />,
+          );
+          return rows;
+        })}
+      </ListSection>
       {error === null ? null : <Notice tone="danger" message={error} />}
-    </OrcaSection>
+    </View>
   );
 }

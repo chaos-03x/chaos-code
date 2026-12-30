@@ -6,10 +6,40 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { act, createElement, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import type { ModelOption } from "../../../lib/modelOptions";
-import { BotModelDefaultsEditor, type BotModelDefaultsEditorProps } from "./BotModelDefaultsEditor";
+import {
+  BotModelDefaultsEditor,
+  type BotModelDefaultsEditorProps,
+  type BotModelDefaultsSaveInput,
+} from "./BotModelDefaultsEditor";
+
+vi.mock("uniwind", () => ({
+  useResolveClassNames: () => ({}),
+  withUniwind: (component: unknown) => component,
+}));
+
+vi.mock("react-native-gesture-handler", async () => {
+  const React = await import("react");
+  const Slot = (props: { readonly children?: ReactNode }) =>
+    React.createElement(React.Fragment, null, props.children);
+  const gesture = {
+    manualActivation: () => gesture,
+    enabled: () => gesture,
+    cancelsTouchesInView: () => gesture,
+    runOnJS: () => gesture,
+    onBegin: () => gesture,
+    onFinalize: () => gesture,
+  };
+  return {
+    GestureDetector: Slot,
+    Gesture: { Hover: () => gesture, Pan: () => gesture, Native: () => gesture },
+    PointerType: { MOUSE: "mouse", STYLUS: "stylus", TOUCH: "touch" },
+    useNativeGesture: () => gesture,
+    usePanGesture: () => gesture,
+  };
+});
 
 vi.mock("react-native", async () => {
   const React = await import("react");
@@ -19,6 +49,8 @@ vi.mock("react-native", async () => {
     readonly accessibilityState?: {
       readonly disabled?: boolean;
       readonly busy?: boolean;
+      readonly selected?: boolean;
+      readonly checked?: boolean;
     };
     readonly disabled?: boolean;
     readonly testID?: string;
@@ -30,6 +62,14 @@ vi.mock("react-native", async () => {
     "aria-disabled":
       props.disabled === true || props.accessibilityState?.disabled === true ? "true" : undefined,
     "aria-busy": props.accessibilityState?.busy === true ? "true" : undefined,
+    "aria-selected":
+      props.accessibilityState?.selected === undefined
+        ? undefined
+        : String(props.accessibilityState.selected),
+    "aria-checked":
+      props.accessibilityState?.checked === undefined
+        ? undefined
+        : String(props.accessibilityState.checked),
     "data-class": props.className,
   });
   const View = (props: AccessibilityProps & { readonly children?: ReactNode }) =>
@@ -74,11 +114,42 @@ vi.mock("react-native", async () => {
     Pressable,
     View,
     Text,
+    ActivityIndicator: () => null,
+    AccessibilityInfo: { announceForAccessibility() {} },
     TextInput: () => null,
+    useWindowDimensions: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }),
     StyleSheet: {
       create: <T,>(styles: T) => styles,
       flatten: <T,>(style: T) => style,
     },
+  };
+});
+
+vi.mock("../../../components/ui/Notice", async () => {
+  const React = await import("react");
+  return {
+    Notice: (props: { readonly message: string }) =>
+      React.createElement("div", { role: "alert" }, props.message),
+  };
+});
+
+vi.mock("../../../components/ui/ThemedSwitch", () => ({
+  ThemedSwitch: () => null,
+}));
+
+vi.mock("../../../components/ui/Sheet", async () => {
+  const React = await import("react");
+  return {
+    Sheet: (props: { readonly title: string; readonly children?: ReactNode }) =>
+      React.createElement("div", { "aria-label": props.title }, props.children),
+  };
+});
+
+vi.mock("../../../components/ui/SheetScrollView", async () => {
+  const React = await import("react");
+  return {
+    SheetScrollView: (props: { readonly children?: ReactNode }) =>
+      React.createElement("div", null, props.children),
   };
 });
 
@@ -189,13 +260,20 @@ const modelOptions: ReadonlyArray<ModelOption> = [
 
 const roots: Root[] = [];
 const elements: HTMLElement[] = [];
-const reactGlobal = globalThis as typeof globalThis & {
-  IS_REACT_ACT_ENVIRONMENT?: boolean;
-};
 
 const drain = async (): Promise<void> => {
-  for (let hop = 0; hop < 8; hop += 1) await Promise.resolve();
+  for (let hop = 0; hop < 24; hop += 1) await Promise.resolve();
 };
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 async function renderEditor(overrides: Partial<BotModelDefaultsEditorProps> = {}) {
   const container = document.createElement("div");
@@ -245,6 +323,14 @@ function buttonByLabel(container: HTMLElement, label: string): HTMLButtonElement
   return target;
 }
 
+function buttonByLabelPrefix(container: HTMLElement, prefix: string): HTMLButtonElement {
+  const target = [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) =>
+    button.getAttribute("aria-label")?.startsWith(prefix),
+  );
+  if (target === undefined) throw new Error(`Missing button starting with: ${prefix}`);
+  return target;
+}
+
 async function press(container: HTMLElement, label: string): Promise<void> {
   const target = buttonByLabel(container, label);
   await act(async () => {
@@ -253,37 +339,27 @@ async function press(container: HTMLElement, label: string): Promise<void> {
   });
 }
 
-async function pressMenuAction(
-  container: HTMLElement,
-  rowField: "bot" | "worker",
-  actionId: string,
-): Promise<void> {
-  const row = container.querySelector<HTMLElement>(
-    `[data-testid="bot-model-defaults-${rowField}-row"]`,
-  );
-  const target = row?.querySelector<HTMLButtonElement>(`[data-menu-action="${actionId}"]`);
-  if (target === null || target === undefined) {
-    throw new Error(`Missing menu action ${actionId} for ${rowField}`);
-  }
+async function pressPrefix(container: HTMLElement, prefix: string): Promise<void> {
+  const target = buttonByLabelPrefix(container, prefix);
   await act(async () => {
     target.click();
     await drain();
   });
 }
 
-beforeEach(() => {
-  reactGlobal.IS_REACT_ACT_ENVIRONMENT = true;
-});
+async function openPicker(container: HTMLElement, field: "bot" | "worker"): Promise<void> {
+  await pressPrefix(container, field === "bot" ? "Bot default model" : "Worker default model");
+}
 
-afterEach(async () => {
-  for (const root of roots.splice(0)) {
-    await act(async () => {
-      root.unmount();
-    });
-  }
-  for (const element of elements.splice(0)) element.remove();
-  reactGlobal.IS_REACT_ACT_ENVIRONMENT = false;
-});
+async function closePicker(container: HTMLElement): Promise<void> {
+  await press(container, "Done");
+}
+
+async function flush(): Promise<void> {
+  await act(async () => {
+    await drain();
+  });
+}
 
 describe("BotModelDefaultsEditor mobile surface", () => {
   it("renders labeled defaults with server default and inherited worker placeholders without saving", async () => {
@@ -297,7 +373,7 @@ describe("BotModelDefaultsEditor mobile surface", () => {
     expect(buttonByLabel(container, "Worker default model, Inherit current Bot run").disabled).toBe(
       false,
     );
-    expect(buttonByLabel(container, "Save model defaults").disabled).toBe(true);
+    expect(container.textContent).not.toContain("Save model defaults");
     expect(onSave).not.toHaveBeenCalled();
 
     await rerender({
@@ -306,12 +382,11 @@ describe("BotModelDefaultsEditor mobile surface", () => {
     });
     expect(buttonByLabel(container, "Bot default model, Codex · GPT-5.4")).toBeTruthy();
     expect(buttonByLabel(container, "Worker default model, Codex · Plain model")).toBeTruthy();
-    expect(buttonByLabel(container, "Save model defaults").disabled).toBe(true);
     expect(onSave).not.toHaveBeenCalled();
   });
 
   it("clears one field independently and submits only that nullable field", async () => {
-    const onSave = vi.fn();
+    const onSave = vi.fn<(input: BotModelDefaultsSaveInput) => Promise<boolean>>(async () => true);
     const savedBot: ModelSelection = {
       ...gptSelection,
       options: [{ id: "reasoningEffort", value: "high" }],
@@ -322,60 +397,58 @@ describe("BotModelDefaultsEditor mobile surface", () => {
       onSave,
     });
 
-    await press(container, "Clear bot default model");
-    expect(buttonByLabel(container, "Bot default model, Server default")).toBeTruthy();
-    expect(buttonByLabel(container, "Worker default model, Codex · Plain model")).toBeTruthy();
-    const save = buttonByLabel(container, "Save model defaults");
-    expect(save.disabled).toBe(false);
-
-    await press(container, "Save model defaults");
+    await openPicker(container, "bot");
+    await press(container, "Clear selection");
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(onSave).toHaveBeenCalledWith({ botDefaultModelSelection: null });
     expect(onSave.mock.calls[0]?.[0]).not.toHaveProperty("workerDefaultModelSelection");
+    expect(buttonByLabel(container, "Bot default model, Server default")).toBeTruthy();
+    await closePicker(container);
 
     await rerender({ botDefaultModelSelection: null });
-    expect(buttonByLabel(container, "Save model defaults").disabled).toBe(true);
     expect(onSave).toHaveBeenCalledTimes(1);
   });
 
   it("clears both fields independently and submits both nullable keys", async () => {
-    const onSave = vi.fn();
+    const onSave = vi.fn<(input: BotModelDefaultsSaveInput) => Promise<boolean>>(async () => true);
     const { container } = await renderEditor({
       botDefaultModelSelection: gptSelection,
       workerDefaultModelSelection: plainSelection,
       onSave,
     });
 
-    await press(container, "Clear bot default model");
+    await openPicker(container, "bot");
+    await press(container, "Clear selection");
+    await closePicker(container);
+    expect(buttonByLabel(container, "Bot default model, Server default")).toBeTruthy();
     expect(buttonByLabel(container, "Worker default model, Codex · Plain model")).toBeTruthy();
-    await press(container, "Clear worker default model");
-    await press(container, "Save model defaults");
 
-    expect(onSave).toHaveBeenCalledTimes(1);
-    expect(onSave).toHaveBeenCalledWith({
-      botDefaultModelSelection: null,
-      workerDefaultModelSelection: null,
-    });
+    await openPicker(container, "worker");
+    await press(container, "Clear selection");
+    await closePicker(container);
+
+    expect(onSave).toHaveBeenCalledTimes(2);
+    expect(onSave).toHaveBeenNthCalledWith(1, { botDefaultModelSelection: null });
+    expect(onSave).toHaveBeenNthCalledWith(2, { workerDefaultModelSelection: null });
   });
 
   it("picks a worker model from environment options and submits only the worker field", async () => {
-    const onSave = vi.fn();
+    const onSave = vi.fn<(input: BotModelDefaultsSaveInput) => Promise<boolean>>(async () => true);
     const { container } = await renderEditor({
       botDefaultModelSelection: gptSelection,
       onSave,
     });
 
-    await pressMenuAction(container, "worker", "model:codex:plain");
+    await openPicker(container, "worker");
+    await press(container, "Codex · Plain model");
     expect(buttonByLabel(container, "Worker default model, Codex · Plain model")).toBeTruthy();
-    await press(container, "Save model defaults");
-
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(onSave).toHaveBeenCalledWith({ workerDefaultModelSelection: plainSelection });
     expect(onSave.mock.calls[0]?.[0]).not.toHaveProperty("botDefaultModelSelection");
   });
 
   it("keeps saved options when the same model is picked again", async () => {
-    const onSave = vi.fn();
+    const onSave = vi.fn<(input: BotModelDefaultsSaveInput) => Promise<boolean>>(async () => true);
     const savedBot: ModelSelection = {
       ...gptSelection,
       options: [{ id: "reasoningEffort", value: "high" }],
@@ -385,24 +458,27 @@ describe("BotModelDefaultsEditor mobile surface", () => {
       onSave,
     });
 
-    await pressMenuAction(container, "bot", "model:codex:gpt-5.4");
-    expect(buttonByLabel(container, "Reasoning effort, High")).toBeTruthy();
-    expect(buttonByLabel(container, "Save model defaults").disabled).toBe(true);
+    await openPicker(container, "bot");
+    expect(container.textContent).toContain("Reasoning effort");
+    expect(buttonByLabel(container, "High")).toBeTruthy();
+    expect(buttonByLabel(container, "Codex · GPT-5.4").getAttribute("aria-checked")).toBe("true");
+    await press(container, "Codex · GPT-5.4");
+    expect(buttonByLabel(container, "Codex · GPT-5.4").getAttribute("aria-checked")).toBe("true");
+    expect(buttonByLabel(container, "High").getAttribute("aria-checked")).toBe("true");
     expect(onSave).not.toHaveBeenCalled();
   });
 
   it("changes effort from the selected model capabilities without dropping the model", async () => {
-    const onSave = vi.fn();
+    const onSave = vi.fn<(input: BotModelDefaultsSaveInput) => Promise<boolean>>(async () => true);
     const { container } = await renderEditor({
       botDefaultModelSelection: gptSelection,
       onSave,
     });
 
-    expect(buttonByLabel(container, "Reasoning effort, Low")).toBeTruthy();
-    await pressMenuAction(container, "bot", "high");
-    expect(buttonByLabel(container, "Reasoning effort, High")).toBeTruthy();
-    await press(container, "Save model defaults");
-
+    await openPicker(container, "bot");
+    expect(container.textContent).toContain("Reasoning effort");
+    expect(buttonByLabel(container, "Low").getAttribute("aria-checked")).toBe("true");
+    await press(container, "High");
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(onSave).toHaveBeenCalledWith({
       botDefaultModelSelection: {
@@ -415,7 +491,7 @@ describe("BotModelDefaultsEditor mobile surface", () => {
   });
 
   it("preserves and indicates an unknown saved option, then replaces or clears it", async () => {
-    const onSave = vi.fn();
+    const onSave = vi.fn<(input: BotModelDefaultsSaveInput) => Promise<boolean>>(async () => true);
     const offlineSelection: ModelSelection = {
       instanceId: ProviderInstanceId.make("offline"),
       model: "legacy-model",
@@ -432,28 +508,27 @@ describe("BotModelDefaultsEditor mobile surface", () => {
         "Bot default model, offline · legacy-model (saved, unavailable)",
       ),
     ).toBeTruthy();
-    expect(
-      first.container.querySelector('[data-testid="bot-model-defaults-bot-unavailable"]')
-        ?.textContent,
-    ).toContain("unavailable or offline");
-    expect(buttonByLabel(first.container, "Save model defaults").disabled).toBe(true);
+    await openPicker(first.container, "bot");
+    expect(first.container.textContent).toContain(
+      "Saved option is unavailable or offline on this environment. It is kept until you change or clear it.",
+    );
+    expect(buttonByLabel(first.container, "legacy-model").getAttribute("aria-checked")).toBe(
+      "true",
+    );
     expect(onSave).not.toHaveBeenCalled();
-    await pressMenuAction(first.container, "bot", "model:codex:gpt-5.4");
+    await press(first.container, "Codex · GPT-5.4");
     expect(buttonByLabel(first.container, "Bot default model, Codex · GPT-5.4")).toBeTruthy();
-    await press(first.container, "Save model defaults");
-    expect(onSave).toHaveBeenCalledTimes(1);
     expect(onSave).toHaveBeenCalledWith({ botDefaultModelSelection: gptSelection });
     await first.unmount();
 
-    const clearSave = vi.fn();
+    const clearSave = vi.fn(async () => true);
     const second = await renderEditor({
       botDefaultModelSelection: offlineSelection,
       onSave: clearSave,
     });
-    await press(second.container, "Clear bot default model");
+    await openPicker(second.container, "bot");
+    await press(second.container, "Clear selection");
     expect(buttonByLabel(second.container, "Bot default model, Server default")).toBeTruthy();
-    await press(second.container, "Save model defaults");
-    expect(clearSave).toHaveBeenCalledTimes(1);
     expect(clearSave).toHaveBeenCalledWith({ botDefaultModelSelection: null });
   });
 
@@ -473,63 +548,132 @@ describe("BotModelDefaultsEditor mobile surface", () => {
     expect(buttonByLabel(container, "Worker default model, Codex · Plain model").disabled).toBe(
       true,
     );
-    expect(buttonByLabel(container, "Clear bot default model").disabled).toBe(true);
-    expect(buttonByLabel(container, "Clear worker default model").disabled).toBe(true);
-    expect(buttonByLabel(container, "Save model defaults").disabled).toBe(true);
-    expect(container.querySelectorAll("[data-menu-action]")).toHaveLength(0);
+    expect(container.querySelector('button[aria-label="Server default"]')).toBeNull();
     expect(onSave).not.toHaveBeenCalled();
 
     await rerender({ editable: true, saving: true });
-    const savingButton = buttonByLabel(container, "Saving…");
-    expect(savingButton.disabled).toBe(true);
-    expect(savingButton.getAttribute("aria-busy")).toBe("true");
     expect(buttonByLabel(container, "Bot default model, Codex · GPT-5.4").disabled).toBe(true);
-    expect(buttonByLabel(container, "Clear bot default model").disabled).toBe(true);
-    expect(container.querySelectorAll("[data-menu-action]")).toHaveLength(0);
+    expect(buttonByLabel(container, "Worker default model, Codex · Plain model").disabled).toBe(
+      true,
+    );
     expect(onSave).not.toHaveBeenCalled();
     await rerender({ editable: true, saving: false });
-    expect(buttonByLabel(container, "Save model defaults").disabled).toBe(true);
+    expect(buttonByLabel(container, "Bot default model, Codex · GPT-5.4").disabled).toBe(false);
     expect(onSave).not.toHaveBeenCalled();
   });
 
   it("keeps a dirty draft while saving and adopts saved props when the parent updates", async () => {
-    const onSave = vi.fn();
+    const pending = deferred<boolean>();
+    const onSave = vi.fn(() => pending.promise);
     const { container, rerender } = await renderEditor({
       botDefaultModelSelection: gptSelection,
       workerDefaultModelSelection: plainSelection,
       onSave,
     });
 
-    await press(container, "Clear bot default model");
-    expect(buttonByLabel(container, "Save model defaults").disabled).toBe(false);
+    await openPicker(container, "bot");
+    await press(container, "Codex · Plain model");
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(
+      container.querySelector('[data-testid="bot-model-defaults-bot-status"]')?.textContent,
+    ).toContain("Saving…");
+
     await rerender({ saving: true });
-    const savingButton = buttonByLabel(container, "Saving…");
-    expect(savingButton.disabled).toBe(true);
+    expect(buttonByLabel(container, "Bot default model, Codex · Plain model").disabled).toBe(true);
+
     await act(async () => {
-      savingButton.click();
+      pending.resolve(true);
+      await pending.promise;
       await drain();
     });
-    expect(onSave).not.toHaveBeenCalled();
-
-    await rerender({ botDefaultModelSelection: null, saving: false });
-    expect(buttonByLabel(container, "Bot default model, Server default")).toBeTruthy();
+    await rerender({ botDefaultModelSelection: plainSelection, saving: false });
+    expect(buttonByLabel(container, "Bot default model, Codex · Plain model")).toBeTruthy();
     expect(buttonByLabel(container, "Worker default model, Codex · Plain model")).toBeTruthy();
-    expect(buttonByLabel(container, "Save model defaults").disabled).toBe(true);
-    expect(onSave).not.toHaveBeenCalled();
+    expect(onSave).toHaveBeenCalledTimes(1);
   });
 
   it("reports draft dirtiness changes until saved props adopt the draft", async () => {
     const onDirtyChange = vi.fn();
+    const onSave = vi.fn<(input: BotModelDefaultsSaveInput) => Promise<boolean>>(async () => true);
     const { container, rerender } = await renderEditor({
       botDefaultModelSelection: gptSelection,
+      onSave,
       onDirtyChange,
     });
 
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
-    await press(container, "Clear bot default model");
+    await openPicker(container, "bot");
+    await press(container, "Codex · Plain model");
+    await flush();
+    expect(onSave).toHaveBeenCalledTimes(1);
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
 
-    await rerender({ botDefaultModelSelection: null });
+    await closePicker(container);
+    await rerender({ botDefaultModelSelection: plainSelection });
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("keeps the draft stable across unchanged prop renders without a render loop", async () => {
+    const pending = deferred<boolean>();
+    const onSave = vi.fn(() => pending.promise);
+    const { container, rerender } = await renderEditor({
+      botDefaultModelSelection: gptSelection,
+      onSave,
+    });
+
+    await openPicker(container, "bot");
+    await press(container, "Codex · Plain model");
+    expect(onSave).toHaveBeenCalledTimes(1);
+    await rerender({});
+    await rerender({});
+    await rerender({});
+    expect(buttonByLabel(container, "Bot default model, Codex · Plain model")).toBeTruthy();
+    expect(onSave).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      pending.resolve(true);
+      await pending.promise;
+      await drain();
+    });
+    await rerender({});
+    expect(buttonByLabel(container, "Bot default model, Codex · Plain model")).toBeTruthy();
+    expect(onSave).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Not saved and Try again after A -> B -> A when the final A write fails", async () => {
+    const first = deferred<boolean>();
+    const onSave = vi
+      .fn()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(async () => false)
+      .mockImplementationOnce(async () => true);
+    const { container } = await renderEditor({
+      botDefaultModelSelection: gptSelection,
+      onSave,
+    });
+
+    await openPicker(container, "bot");
+    await press(container, "Codex · Plain model");
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave).toHaveBeenCalledWith({ botDefaultModelSelection: plainSelection });
+    await press(container, "Codex · GPT-5.4");
+    expect(onSave).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      first.resolve(true);
+      await first.promise;
+      await drain();
+    });
+    expect(onSave).toHaveBeenCalledTimes(2);
+    expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: gptSelection });
+    expect(buttonByLabel(container, "Bot default model, Codex · GPT-5.4")).toBeTruthy();
+    const status = () => container.querySelector('[data-testid="bot-model-defaults-bot-status"]');
+    expect(status()?.textContent).toContain("Not saved");
+    expect(status()?.textContent).toContain("Try again");
+    expect(container.textContent).not.toContain("Saved");
+
+    await press(container, "Not saved · Try again");
+    expect(onSave).toHaveBeenCalledTimes(3);
+    expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: gptSelection });
   });
 });

@@ -26,7 +26,11 @@ const WEB_REQUIRED_PRIMITIVE_GROUPS = [
 ];
 
 const MOBILE_REQUIRED_PRIMITIVE_GROUPS = [
-  { label: "FormSection", symbols: ["FormSection"] },
+  {
+    label: "ListSection or SettingsSection",
+    symbols: ["ListSection", "SettingsSection"],
+  },
+  { label: "ListInputRow", symbols: ["ListInputRow"] },
   { label: "SearchField", symbols: ["SearchField"] },
   { label: "EmptyState", symbols: ["EmptyState"] },
   { label: "SegmentedControl", symbols: ["SegmentedControl"] },

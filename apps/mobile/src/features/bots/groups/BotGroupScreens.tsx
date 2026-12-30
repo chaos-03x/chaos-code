@@ -2,10 +2,12 @@ import type { StaticScreenProps } from "@react-navigation/native";
 import { useNavigation } from "@react-navigation/native";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useGT } from "gt-react-native";
-import { Platform, ScrollView, View } from "react-native";
+import { useState } from "react";
+import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { EmptyState } from "../../../components/ui/EmptyState";
+import { ScreenScrollView } from "../../../components/ui/ScreenScrollView";
 import { SettingsScreen } from "../../settings/components/SettingsScreen";
 import { useBotFocusAndForeground } from "../useBotFocusAndForeground";
 import { useResolvedBotEnvironmentId } from "../useMobileBots";
@@ -21,23 +23,39 @@ export function BotGroupsScreen({ route }: StaticScreenProps<BotGroupsScreenPara
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
   const active = useBotFocusAndForeground();
+  const [newRoomOpen, setNewRoomOpen] = useState(false);
   const rawEnvironmentId =
     typeof route.params?.environmentId === "string" ? route.params.environmentId.trim() : "";
   const environmentId = useResolvedBotEnvironmentId(
     rawEnvironmentId.length === 0 ? null : EnvironmentId.make(rawEnvironmentId),
   );
   return (
-    <SettingsScreen title={gt`Group chats`}>
-      <ScrollView
+    <SettingsScreen
+      title={gt`Group chats`}
+      actions={[
+        {
+          accessibilityLabel: gt`New group chat`,
+          icon: "plus",
+          onPress: () => setNewRoomOpen(true),
+        },
+      ]}
+    >
+      <ScreenScrollView
         contentInsetAdjustmentBehavior="automatic"
         showsVerticalScrollIndicator={false}
         className="flex-1"
-        automaticallyAdjustKeyboardInsets={Platform.OS === "ios"}
-        contentContainerStyle={{ padding: 16, paddingBottom: Math.max(insets.bottom, 18) + 24 }}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{
+          paddingHorizontal: 16,
+          paddingTop: 8,
+          paddingBottom: Math.max(insets.bottom, 24) + 40,
+        }}
       >
         <BotGroupDirectoryContent
           environmentId={environmentId}
           active={active}
+          newRoomOpen={newRoomOpen}
+          onNewRoomOpenChange={setNewRoomOpen}
           onOpenRoom={(target) =>
             navigation.navigate("BotGroupRoom", {
               environmentId: target.environmentId,
@@ -46,7 +64,7 @@ export function BotGroupsScreen({ route }: StaticScreenProps<BotGroupsScreenPara
             })
           }
         />
-      </ScrollView>
+      </ScreenScrollView>
     </SettingsScreen>
   );
 }

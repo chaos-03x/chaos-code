@@ -33,10 +33,14 @@ When Mobile changes, run `/maintain-verification-skill` to keep these maps accur
 - Use `press ... --settle`, `fill ... --settle`, `scroll down --settle`, `back --settle` and
   the returned diffs; only `open`, `snapshot` and `close` do not accept `--settle`.
 - Chinese labels are UTF-8 shell literals — quote them (`label="周报助手"`).
-- The Bot strip is a horizontal `ScrollView`; `swipe` the strip left before pressing an
-  off-screen info button like `Open bot workspace for Star-C 主理`.
-- Bot settings sections live below the fold of Bot Home: `scroll down --settle` until the
-  `Manage` rows `Connectors` / `Bot settings` appear.
+- Mobile is Chat-first (Entry A): tapping a Bot in Home's calm vertical `Bots` list opens its
+  main chat directly. Bot Home is reached from `ThreadHeader`'s `Open bot workspace`; the
+  `Bot settings` gear beside it opens settings in one tap.
+- Home's Bot area is a collapsible `Bots` list with a persistent `Group chats` row opening the
+  dedicated group directory. There is no horizontal Bot strip or Home `[Threads | Group chats]`
+  segmented switcher.
+- Bot settings pages use strict one-layer `ListSection`s, borderless `ListInputRow`s, inline
+  auto-save marks, and native bottom sheets (including the Model Picker Sheet).
 - Start each recipe from the paired Home screen unless it states otherwise.
 
 ## Proof and skipped-flow reporting
@@ -61,10 +65,10 @@ these four H2 sections in order: `Sub-features`, `How to get to it (user POV)`,
 paths, stable handles, required state, commands and observable proof — not implementation
 details.
 
-| Feature                   | File                                                               | Covers                                                                                                    |
-| ------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
-| Bot strip & create        | [bot-strip-and-create.md](./bot-strip-and-create.md)               | Home Bots section, folder pills, chip info buttons, blank/template Bot creation                           |
-| Bot home & chat           | [bot-home-and-chat.md](./bot-home-and-chat.md)                     | Bot Home sections, needs/suggestions/in-progress/recent reports, home chat, archived history, side chats  |
-| Bot settings & connectors | [bot-settings-and-connectors.md](./bot-settings-and-connectors.md) | Settings directory, profile/general save, folders/machine rows, connectors list and platform setup        |
-| Automations & memory      | [bot-automations-and-memory.md](./bot-automations-and-memory.md)   | Memory & SOUL editors/revisions, pending writes, automations create/pause/run history, proactive settings |
-| Groups                    | [bot-groups.md](./bot-groups.md)                                   | Group chats directory, new room sheet, room topics, messages, composer and Manage room                    |
+| Feature                   | File                                                               | Covers                                                                                                                 |
+| ------------------------- | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| Bot strip & create        | [bot-strip-and-create.md](./bot-strip-and-create.md)               | Home calm collapsible `Bots` list, folder pills, Entry A chat tap, `Group chats` row, blank/template/appearance create |
+| Bot home & chat           | [bot-home-and-chat.md](./bot-home-and-chat.md)                     | Entry A main chat, `ThreadHeader` actions, calm Bot Home sections, side chats, room links, More actions                |
+| Bot settings & connectors | [bot-settings-and-connectors.md](./bot-settings-and-connectors.md) | Settings directory, one-layer auto-save profile, Model Picker Sheet, Organization/Machine, flat connectors             |
+| Automations & memory      | [bot-automations-and-memory.md](./bot-automations-and-memory.md)   | Memory & SOUL editors/revisions/pending writes, automations menu/editor/history, PR watch, OFF proactive rows          |
+| Groups                    | [bot-groups.md](./bot-groups.md)                                   | Dedicated `Group chats` directory, new room sheet, room topics/messages/composer, Manage room + topic delete           |

@@ -1,79 +1,208 @@
 import { humanizeBotScheduleLocalized } from "@t3tools/client-runtime/bots";
 import { useGT, useLocale, useMessages } from "gt-react-native";
-import { useState, type ReactNode } from "react";
-import { Pressable, View } from "react-native";
+import { useState } from "react";
+import { View } from "react-native";
 
 import { AppActivityIndicator } from "../../../components/ui/AppActivityIndicator";
-import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
+import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import * as Dialog from "../../../components/ui/Dialog";
-import { Notice } from "../../../components/ui/Notice";
-import { ThemedSwitch } from "../../../components/ui/ThemedSwitch";
+import { ListActionRow } from "../../../components/ui/ListActionRow";
+import { ListChoiceRow } from "../../../components/ui/ListChoiceRow";
+import { ListInputRow } from "../../../components/ui/ListInputRow";
+import { ListRow } from "../../../components/ui/ListRow";
+import { ListSection } from "../../../components/ui/ListSection";
+import { ListToggleRow } from "../../../components/ui/ListToggleRow";
+import { Sheet } from "../../../components/ui/Sheet";
+import { SheetScrollView } from "../../../components/ui/SheetScrollView";
 import {
   botRecurringScheduleDraftFromSchedule,
   botScheduleDraftDirty,
   botScheduleDraftPreview,
   botScheduleDraftToExpression,
   BOT_PROACTIVE_TIME_ZONE,
+  formatBotScheduleTimeField,
   type BotProactiveLookAroundDraft,
   type BotProactiveTidyUpDraft,
   type BotScheduleDraft,
 } from "../botLogic";
 import { useReportBotDraftDirty } from "../botDraftGuard";
 import type { BotProactiveSettingsView, MobileBotHomeReturn } from "../useMobileBots";
-import { SchedulePresetPicker } from "./BotAutomationsSection";
-import { BotCard, errorMessage } from "./botSectionPrimitives";
+import { BotNotice, errorMessage } from "./botSectionPrimitives";
 
-function ProactiveSummaryCard(props: {
-  readonly title: string;
-  readonly enabled: boolean;
+type ProactiveTarget = "look" | "tidy";
+type PickerKind = "frequency" | "time";
+
+const SCHEDULE_KINDS = ["daily", "weekdays", "weekly", "hourly", "custom"] as const;
+const WEEKDAY_ORDER = [1, 2, 3, 4, 5, 6, 0] as const;
+
+function SchedulePickerSheet(props: {
+  readonly target: ProactiveTarget;
+  readonly kind: PickerKind;
+  readonly draft: BotScheduleDraft;
+  readonly onChange: (draft: BotScheduleDraft) => void;
   readonly disabled: boolean;
-  readonly expanded: boolean;
-  readonly summary: string;
-  readonly accessibilityLabel: string;
-  readonly editLabel: string;
-  readonly hideLabel: string;
-  readonly onToggle: (value: boolean) => void;
-  readonly onToggleExpanded: () => void;
-  readonly children?: ReactNode;
+  readonly onClose: () => void;
 }) {
   const gt = useGT();
+  const resolve = useMessages();
+  const locale = useLocale();
+  const presetLabels: Readonly<Record<(typeof SCHEDULE_KINDS)[number], string>> = {
+    daily: gt`Daily`,
+    weekdays: gt`Weekdays`,
+    weekly: gt`Weekly`,
+    hourly: gt`Every N hours`,
+    custom: gt`Cron`,
+  };
+  const weekdayLabels: Readonly<Record<number, string>> = {
+    0: gt`Sun`,
+    1: gt`Mon`,
+    2: gt`Tue`,
+    3: gt`Wed`,
+    4: gt`Thu`,
+    5: gt`Fri`,
+    6: gt`Sat`,
+  };
+  const preview =
+    botScheduleDraftPreview(props.draft, BOT_PROACTIVE_TIME_ZONE, { resolve, locale }) ??
+    props.draft.custom;
+  const frequencyTitle =
+    props.target === "tidy" ? gt`Memory Upkeep frequency` : gt`Look Around frequency`;
+  const toggleDay = (day: number) => {
+    if (props.draft.days.includes(day) && props.draft.days.length <= 1) return;
+    const days = props.draft.days.includes(day)
+      ? props.draft.days.filter((candidate) => candidate !== day)
+      : [...props.draft.days, day].sort((left, right) => left - right);
+    props.onChange({ ...props.draft, kind: "weekly", days });
+  };
+  const activeKind =
+    props.draft.kind === "once" || props.draft.kind === "event" ? "daily" : props.draft.kind;
+
   return (
-    <View className="gap-2 rounded-xl border border-border-subtle p-3">
-      <View className="flex-row items-start gap-3">
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={props.accessibilityLabel}
-          accessibilityHint={props.summary}
-          accessibilityState={{ expanded: props.expanded, disabled: props.disabled }}
-          disabled={props.disabled}
-          onPress={props.onToggleExpanded}
-          className="min-h-11 min-w-0 flex-1 justify-center gap-1 active:opacity-70"
-        >
-          <View className="flex-row flex-wrap items-center gap-2">
-            <Text className="text-sm font-t3-medium text-foreground">{props.title}</Text>
-            <View className="rounded-full bg-subtle px-2 py-0.5">
-              <Text className="text-[11px] font-t3-bold text-foreground-muted">
-                {props.enabled ? gt`On` : gt`Off`}
-              </Text>
-            </View>
-          </View>
-          <Text className="text-xs text-foreground-muted">{props.summary}</Text>
-          <Text className="text-xs font-t3-medium text-primary-text">
-            {props.expanded ? props.hideLabel : props.editLabel}
-          </Text>
-        </Pressable>
-        <View className="min-h-11 justify-center">
-          <ThemedSwitch
-            accessibilityLabel={props.title}
-            disabled={props.disabled}
-            value={props.enabled}
-            onValueChange={props.onToggle}
-          />
-        </View>
-      </View>
-      {props.children}
-    </View>
+    <Sheet
+      title={props.kind === "frequency" ? gt`Choose frequency` : gt`Choose time`}
+      onClose={props.onClose}
+    >
+      <SheetScrollView
+        accessibilityViewIsModal
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 16 }}
+      >
+        {props.kind === "frequency" ? (
+          <ListSection
+            title={frequencyTitle}
+            separated
+            footer={preview.length > 0 ? gt`Current schedule: ${{ preview }}` : undefined}
+          >
+            {SCHEDULE_KINDS.map((kind) => (
+              <ListChoiceRow
+                key={kind}
+                label={presetLabels[kind]}
+                selected={activeKind === kind}
+                disabled={props.disabled}
+                onPress={() => {
+                  props.onChange({ ...props.draft, kind });
+                  props.onClose();
+                }}
+              />
+            ))}
+          </ListSection>
+        ) : (
+          <>
+            {activeKind === "daily" || activeKind === "weekdays" || activeKind === "weekly" ? (
+              <ListSection title={gt`Time`} separated footer={gt`24-hour time`}>
+                <ListInputRow
+                  label={gt`Hour`}
+                  accessibilityLabel={gt`Hour`}
+                  placeholder={gt`09`}
+                  keyboard="verbatim"
+                  value={props.draft.hour}
+                  disabled={props.disabled}
+                  onChangeText={(hour) =>
+                    props.onChange({ ...props.draft, hour: hour.replace(/\D/g, "").slice(0, 2) })
+                  }
+                  onEndEditing={(hour) =>
+                    props.onChange({ ...props.draft, hour: formatBotScheduleTimeField(hour) })
+                  }
+                />
+                <ListInputRow
+                  label={gt`Minute`}
+                  accessibilityLabel={gt`Minute`}
+                  placeholder={gt`00`}
+                  keyboard="verbatim"
+                  value={props.draft.minute}
+                  disabled={props.disabled}
+                  onChangeText={(minute) =>
+                    props.onChange({
+                      ...props.draft,
+                      minute: minute.replace(/\D/g, "").slice(0, 2),
+                    })
+                  }
+                  onEndEditing={(minute) =>
+                    props.onChange({ ...props.draft, minute: formatBotScheduleTimeField(minute) })
+                  }
+                />
+              </ListSection>
+            ) : null}
+            {activeKind === "weekly" ? (
+              <ListSection title={gt`Days`} separated>
+                {WEEKDAY_ORDER.map((day) => {
+                  const selected = props.draft.days.includes(day);
+                  return (
+                    <ListChoiceRow
+                      key={day}
+                      label={weekdayLabels[day] ?? ""}
+                      multiple
+                      selected={selected}
+                      disabled={props.disabled || (selected && props.draft.days.length <= 1)}
+                      onPress={() => toggleDay(day)}
+                    />
+                  );
+                })}
+              </ListSection>
+            ) : null}
+            {activeKind === "hourly" ? (
+              <ListSection title={gt`Interval`} separated footer={gt`Hours between runs`}>
+                <ListInputRow
+                  label={gt`Every`}
+                  accessibilityLabel={gt`Hours between runs`}
+                  placeholder={gt`6`}
+                  keyboard="verbatim"
+                  value={props.draft.everyHours}
+                  disabled={props.disabled}
+                  onChangeText={(everyHours) => props.onChange({ ...props.draft, everyHours })}
+                />
+              </ListSection>
+            ) : null}
+            {activeKind === "custom" ? (
+              <ListSection
+                title={gt`Cron expression`}
+                separated
+                footer={gt`5-part cron (minute hour day month weekday), time zone ${{ zone: BOT_PROACTIVE_TIME_ZONE }}.`}
+              >
+                <ListInputRow
+                  label={gt`Cron`}
+                  accessibilityLabel={gt`Cron expression`}
+                  placeholder={gt`0 9 * * 1-5`}
+                  keyboard="verbatim"
+                  value={props.draft.custom}
+                  disabled={props.disabled}
+                  onChangeText={(custom) => props.onChange({ ...props.draft, custom })}
+                />
+              </ListSection>
+            ) : null}
+            <ListSection>
+              <ListRow
+                label={gt`Current schedule`}
+                detail={preview.length > 0 ? preview : gt`Not set`}
+                onPress={props.onClose}
+              />
+            </ListSection>
+            <Button label={gt`Done`} fullWidth onPress={props.onClose} />
+          </>
+        )}
+      </SheetScrollView>
+    </Sheet>
   );
 }
 
@@ -91,20 +220,17 @@ export function ProactiveSettingsCard(props: {
   if (props.botId === null) return null;
   if (props.proactive === null) {
     return (
-      <BotCard
-        title={gt`Look Around & Memory Upkeep`}
-        subtitle={gt`Quiet check-ins between conversations`}
-      >
+      <ListSection title={gt`Look Around & Memory Upkeep`}>
         {props.loading ? (
           <View className="items-center py-4">
             <AppActivityIndicator colorClassName="accent-icon-muted" />
           </View>
         ) : (
-          <Text className="text-sm text-foreground-muted">
+          <Text className="px-4 py-3 text-sm text-foreground-muted">
             {gt`Could not load these settings yet. Refresh to try again.`}
           </Text>
         )}
-      </BotCard>
+      </ListSection>
     );
   }
   return (
@@ -142,8 +268,10 @@ export function ProactiveSettingsContent(props: {
   const [tidyUpSchedule, setTidyUpSchedule] = useState<BotScheduleDraft>(() =>
     botRecurringScheduleDraftFromSchedule(props.proactive.tidyUp.schedule),
   );
-  const [lookAroundOpen, setLookAroundOpen] = useState(false);
-  const [tidyUpOpen, setTidyUpOpen] = useState(false);
+  const [picker, setPicker] = useState<{
+    readonly target: ProactiveTarget;
+    readonly kind: PickerKind;
+  } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [lookAroundError, setLookAroundError] = useState<string | null>(null);
   const [tidyUpError, setTidyUpError] = useState<string | null>(null);
@@ -156,8 +284,7 @@ export function ProactiveSettingsContent(props: {
   const tidyUpDirty =
     tidyUpEnabled !== props.proactive.tidyUp.enabled ||
     botScheduleDraftDirty(tidyUpSchedule, props.proactive.tidyUp.schedule);
-  const lookAroundTitle = gt`Look Around`;
-  const tidyUpTitle = gt`Memory Upkeep`;
+  const dirty = lookAroundDirty || tidyUpDirty;
   const savedLookAroundSummary = humanizeBotScheduleLocalized(
     props.proactive.lookAround.schedule,
     BOT_PROACTIVE_TIME_ZONE,
@@ -168,16 +295,60 @@ export function ProactiveSettingsContent(props: {
     BOT_PROACTIVE_TIME_ZONE,
     { resolve, locale },
   );
-  const lookAroundSummary =
-    botScheduleDraftPreview(lookAroundSchedule, BOT_PROACTIVE_TIME_ZONE, { resolve, locale }) ??
-    savedLookAroundSummary;
-  const tidyUpSummary =
-    botScheduleDraftPreview(tidyUpSchedule, BOT_PROACTIVE_TIME_ZONE, { resolve, locale }) ??
-    savedTidyUpSummary;
-  const editScheduleLabel = gt`Edit schedule`;
-  const hideScheduleLabel = gt`Hide schedule`;
+  const lookAroundPreview = botScheduleDraftPreview(lookAroundSchedule, BOT_PROACTIVE_TIME_ZONE, {
+    resolve,
+    locale,
+  });
+  const tidyUpPreview = botScheduleDraftPreview(tidyUpSchedule, BOT_PROACTIVE_TIME_ZONE, {
+    resolve,
+    locale,
+  });
+  const presetName = (draft: BotScheduleDraft): string => {
+    switch (draft.kind) {
+      case "daily":
+        return gt`Daily`;
+      case "weekdays":
+        return gt`Weekdays`;
+      case "weekly":
+        return gt`Weekly`;
+      case "hourly":
+        return gt`Every N hours`;
+      case "custom":
+        return gt`Cron`;
+      case "event":
+        return gt`Event`;
+      case "once":
+        return gt`Once`;
+    }
+  };
+  const weekdayLabels: Readonly<Record<number, string>> = {
+    0: gt`Sun`,
+    1: gt`Mon`,
+    2: gt`Tue`,
+    3: gt`Wed`,
+    4: gt`Thu`,
+    5: gt`Fri`,
+    6: gt`Sat`,
+  };
+  const timeDetail = (draft: BotScheduleDraft): string => {
+    if (draft.kind === "hourly") {
+      return gt`Every ${{ count: draft.everyHours || "6" }} hours`;
+    }
+    if (draft.kind === "custom") {
+      return draft.custom.trim().length > 0 ? draft.custom : gt`Not set`;
+    }
+    const time = `${draft.hour.padStart(2, "0")}:${draft.minute.padStart(2, "0")}`;
+    if (draft.kind === "weekly") {
+      const days = [...draft.days]
+        .sort((left, right) => left - right)
+        .map((day) => weekdayLabels[day] ?? String(day))
+        .join(", ");
+      return days.length > 0 ? `${days} ${time}` : time;
+    }
+    return time;
+  };
 
-  useReportBotDraftDirty(lookAroundDirty || tidyUpDirty, props.onDraftDirtyChange);
+  useReportBotDraftDirty(dirty, props.onDraftDirtyChange);
 
   const persistLookAround = async (): Promise<boolean> => {
     const expression = botScheduleDraftToExpression(lookAroundSchedule);
@@ -198,15 +369,6 @@ export function ProactiveSettingsContent(props: {
       return false;
     }
     return true;
-  };
-
-  const saveLookAround = async () => {
-    setBusy("save-look");
-    setLookAroundError(null);
-    setNotice(null);
-    const saved = await persistLookAround();
-    if (saved) setNotice(gt`Look Around saved.`);
-    setBusy(null);
   };
 
   const lookNow = async () => {
@@ -250,12 +412,25 @@ export function ProactiveSettingsContent(props: {
     return true;
   };
 
-  const saveTidyUp = async () => {
-    setBusy("save-tidy");
+  const saveSettings = async () => {
+    if (!lookAroundDirty && !tidyUpDirty) return;
+    setBusy("save");
+    setLookAroundError(null);
     setTidyUpError(null);
     setNotice(null);
-    const saved = await persistTidyUp();
-    if (saved) setNotice(gt`Memory Upkeep saved.`);
+    if (lookAroundDirty && !(await persistLookAround())) {
+      setBusy(null);
+      return;
+    }
+    if (tidyUpDirty && !(await persistTidyUp())) {
+      setBusy(null);
+      return;
+    }
+    if (lookAroundDirty && tidyUpDirty) {
+      setNotice(gt`Saved`);
+    } else {
+      setNotice(lookAroundDirty ? gt`Look Around saved.` : gt`Memory Upkeep saved.`);
+    }
     setBusy(null);
   };
 
@@ -306,134 +481,125 @@ export function ProactiveSettingsContent(props: {
     });
   };
 
+  const activeDraft =
+    picker === null ? null : picker.target === "look" ? lookAroundSchedule : tidyUpSchedule;
+
   return (
-    <BotCard
-      title={gt`Look Around & Memory Upkeep`}
-      subtitle={gt`Quiet check-ins between conversations`}
-    >
-      <ProactiveSummaryCard
-        title={lookAroundTitle}
-        enabled={lookAroundEnabled}
-        disabled={disabled}
-        expanded={lookAroundOpen}
-        summary={lookAroundSummary}
-        accessibilityLabel={
-          lookAroundOpen
-            ? gt`Hide ${{ name: lookAroundTitle }} schedule`
-            : gt`Edit ${{ name: lookAroundTitle }} schedule`
-        }
-        editLabel={editScheduleLabel}
-        hideLabel={hideScheduleLabel}
-        onToggle={setLookAroundEnabled}
-        onToggleExpanded={() => setLookAroundOpen((open) => !open)}
+    <>
+      {notice === null ? null : <BotNotice message={notice} onDismiss={() => setNotice(null)} />}
+      <ListSection
+        title={gt`Look Around & Memory Upkeep`}
+        separated
+        footer={gt`Both run on the host on schedule; changes apply after you save.`}
       >
-        {lookAroundOpen ? (
-          <View className="gap-2 rounded-xl bg-subtle p-3">
-            <Text className="text-xs text-foreground-muted">
-              {gt`Occasionally spots next steps worth suggesting`}
-            </Text>
-            <SchedulePresetPicker
-              draft={lookAroundSchedule}
-              onChange={(draft) => {
-                setLookAroundSchedule(draft);
-                setLookAroundError(null);
-              }}
+        <ListToggleRow
+          icon="waveform"
+          label={gt`Look Around`}
+          description={
+            lookAroundEnabled
+              ? (lookAroundPreview ?? savedLookAroundSummary)
+              : gt`Off · Turn on to set frequency, time and focus`
+          }
+          value={lookAroundEnabled}
+          disabled={disabled}
+          onValueChange={setLookAroundEnabled}
+        />
+        {lookAroundEnabled ? (
+          <>
+            <ListRow
+              label={gt`Frequency`}
+              detail={presetName(lookAroundSchedule)}
               disabled={disabled}
-              allowEvent={false}
-              previewTimeZone={BOT_PROACTIVE_TIME_ZONE}
+              onPress={() => setPicker({ target: "look", kind: "frequency" })}
             />
-            <AppTextInput
+            <ListRow
+              label={gt`Time`}
+              detail={timeDetail(lookAroundSchedule)}
+              disabled={disabled}
+              onPress={() => setPicker({ target: "look", kind: "time" })}
+            />
+            <ListInputRow
+              label={gt`Focus`}
               accessibilityLabel={gt`Look Around focus`}
               placeholder={gt`What should it keep an eye on? (optional)`}
               value={lookAroundFocus}
-              editable={!disabled}
+              disabled={disabled}
               onChangeText={setLookAroundFocus}
             />
-            <View className="flex-row flex-wrap gap-2">
-              <Button
-                label={gt`Save`}
-                accessibilityLabel={gt`Save Look Around`}
-                tone="secondary"
-                loading={busy === "save-look"}
-                disabled={disabled || !lookAroundDirty}
-                onPress={() => void saveLookAround()}
-              />
-            </View>
-          </View>
-        ) : null}
-        {lookAroundError === null ? null : <Notice tone="danger" message={lookAroundError} />}
-        <View className="flex-row flex-wrap gap-2">
-          <Button
-            label={gt`Look now`}
-            tone="primary"
-            loading={busy === "run-look"}
-            disabled={disabled}
-            onPress={() => void lookNow()}
-          />
-        </View>
-      </ProactiveSummaryCard>
-      <ProactiveSummaryCard
-        title={tidyUpTitle}
-        enabled={tidyUpEnabled}
-        disabled={disabled}
-        expanded={tidyUpOpen}
-        summary={tidyUpSummary}
-        accessibilityLabel={
-          tidyUpOpen
-            ? gt`Hide ${{ name: tidyUpTitle }} schedule`
-            : gt`Edit ${{ name: tidyUpTitle }} schedule`
-        }
-        editLabel={editScheduleLabel}
-        hideLabel={hideScheduleLabel}
-        onToggle={setTidyUpEnabled}
-        onToggleExpanded={() => setTidyUpOpen((open) => !open)}
-      >
-        {tidyUpOpen ? (
-          <View className="gap-2 rounded-xl bg-subtle p-3">
-            <Text className="text-xs text-foreground-muted">{gt`Keeps the bot's memory tidy`}</Text>
-            <SchedulePresetPicker
-              draft={tidyUpSchedule}
-              onChange={(draft) => {
-                setTidyUpSchedule(draft);
-                setTidyUpError(null);
-              }}
+            <ListActionRow
+              icon="arrow.clockwise"
+              label={gt`Look now`}
+              loading={busy === "run-look"}
               disabled={disabled}
-              allowEvent={false}
-              previewTimeZone={BOT_PROACTIVE_TIME_ZONE}
+              onPress={() => void lookNow()}
             />
-            <View className="flex-row flex-wrap gap-2">
-              <Button
-                label={gt`Save`}
-                accessibilityLabel={gt`Save Memory Upkeep`}
-                tone="secondary"
-                loading={busy === "save-tidy"}
-                disabled={disabled || !tidyUpDirty}
-                onPress={() => void saveTidyUp()}
-              />
-            </View>
-          </View>
+          </>
         ) : null}
-        {tidyUpError === null ? null : <Notice tone="danger" message={tidyUpError} />}
-        <View className="flex-row flex-wrap gap-2">
-          <Button
-            label={gt`Tidy now`}
-            tone="primary"
-            loading={busy === "run-tidy"}
-            disabled={disabled}
-            onPress={() => void tidyNow()}
-          />
-          {props.lastTidyRevisionId === null ? null : (
-            <Button
-              label={gt`Undo last tidy`}
-              tone="secondary"
-              loading={busy === "undo-tidy"}
+        <ListToggleRow
+          icon="archivebox"
+          label={gt`Memory Upkeep`}
+          description={
+            tidyUpEnabled
+              ? (tidyUpPreview ?? savedTidyUpSummary)
+              : gt`Off · Turn on to set frequency (keeps memory tidy)`
+          }
+          value={tidyUpEnabled}
+          disabled={disabled}
+          onValueChange={setTidyUpEnabled}
+        />
+        {tidyUpEnabled ? (
+          <>
+            <ListRow
+              label={gt`Frequency`}
+              detail={presetName(tidyUpSchedule)}
               disabled={disabled}
-              onPress={confirmUndoLastTidy}
+              onPress={() => setPicker({ target: "tidy", kind: "frequency" })}
             />
-          )}
-        </View>
-      </ProactiveSummaryCard>
-      {notice === null ? null : <Notice message={notice} onDismiss={() => setNotice(null)} />}
-    </BotCard>
+            <ListRow
+              label={gt`Time`}
+              detail={timeDetail(tidyUpSchedule)}
+              disabled={disabled}
+              onPress={() => setPicker({ target: "tidy", kind: "time" })}
+            />
+            <ListActionRow
+              icon="arrow.clockwise"
+              label={gt`Tidy now`}
+              loading={busy === "run-tidy"}
+              disabled={disabled}
+              onPress={() => void tidyNow()}
+            />
+          </>
+        ) : null}
+        {props.lastTidyRevisionId === null ? null : (
+          <ListActionRow
+            icon="arrow.uturn.backward"
+            label={gt`Undo last tidy`}
+            tone="danger"
+            loading={busy === "undo-tidy"}
+            disabled={disabled}
+            onPress={confirmUndoLastTidy}
+          />
+        )}
+        <ListActionRow
+          icon="checkmark"
+          label={gt`Save settings`}
+          loading={busy === "save"}
+          disabled={disabled || !dirty}
+          onPress={() => void saveSettings()}
+        />
+      </ListSection>
+      {lookAroundError === null ? null : <BotNotice tone="danger" message={lookAroundError} />}
+      {tidyUpError === null ? null : <BotNotice tone="danger" message={tidyUpError} />}
+      {picker !== null && activeDraft !== null ? (
+        <SchedulePickerSheet
+          target={picker.target}
+          kind={picker.kind}
+          draft={activeDraft}
+          disabled={disabled}
+          onChange={picker.target === "look" ? setLookAroundSchedule : setTidyUpSchedule}
+          onClose={() => setPicker(null)}
+        />
+      ) : null}
+    </>
   );
 }

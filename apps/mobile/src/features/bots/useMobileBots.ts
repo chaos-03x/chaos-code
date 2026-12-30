@@ -287,6 +287,8 @@ export type BotRpcClient = Effect.Success<ReturnType<typeof openBotRpcClient>>["
 type BotGetResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.get]>>;
 type BotUpdateResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.update]>>;
 type BotCreateResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.create]>>;
+type BotDeleteResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.delete]>>;
+type BotCopyResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.copy]>>;
 type BotTemplatesResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.templatesList]>
 >;
@@ -418,6 +420,9 @@ type BotGroupsCreateResult = Effect.Success<
 type BotGroupsThreadNewResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.groupsThreadNew]>
 >;
+type BotGroupsThreadDeleteResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.groupsThreadDelete]>
+>;
 type BotGroupsMessageSendResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.groupsMessageSend]>
 >;
@@ -524,6 +529,7 @@ export type BotSuggestionView = BotSuggestionsListResult["suggestions"][number];
 export type BotTidyUpUndoResultView = BotTidyUpUndoResult;
 export type BotGroupView = BotGroupsListResult["groups"][number];
 export type BotGroupThreadView = BotGroupsThreadNewResult["thread"];
+export type BotGroupThreadDeleteView = BotGroupsThreadDeleteResult;
 export type BotGroupRouteView = BotGroupsMessageSendResult;
 export type BotGroupMessageView = BotGroupMessagesListResult["messages"][number];
 export type BotGroupThreadsPageResult = BotGroupThreadsListResult;
@@ -3904,6 +3910,36 @@ export function useBotHome(
     return result;
   };
 
+  const deleteBot = async (): Promise<BotCallResult<BotDeleteResult> | null> => {
+    if (environmentId === null || botId === null) return null;
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.delete]({ botId }),
+    );
+    if (result.ok) refresh();
+    return result;
+  };
+
+  const copyBot = async (input: {
+    readonly name: string;
+    readonly includeMemory?: boolean | undefined;
+  }): Promise<BotCallResult<BotCopyResult> | null> => {
+    if (environmentId === null || botId === null) return null;
+    const trimmedName = input.name.trim();
+    if (trimmedName.length === 0) return null;
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.copy]({
+        sourceBotId: botId,
+        name: trimmedName,
+        includeMemory: input.includeMemory ?? false,
+      }),
+    );
+    if (result.ok) {
+      rememberKnownChatForBot(environmentId, result.value.bot.botId, result.value.homeChat);
+      refresh();
+    }
+    return result;
+  };
+
   /** Pins, folder moves and manual ordering all ride the single `bots.update` mutation. */
   const updateBotProfile = async (
     input: BotProfileUpdateInput,
@@ -4353,6 +4389,8 @@ export function useBotHome(
     abandonHomeWriteIntent,
     loadClosedHomeWriteIntents,
     setBotStatus,
+    deleteBot,
+    copyBot,
     updateBotProfile,
     acceptSuggestion,
     dismissSuggestion,
@@ -4405,6 +4443,19 @@ interface MobileGroupMessagesSnapshot {
   readonly error: string | null;
 }
 
+export const deleteBotGroupTopic = async (
+  environmentId: EnvironmentId | null,
+  input: { readonly groupId: string; readonly threadId: string },
+): Promise<BotCallResult<BotGroupThreadDeleteView> | null> => {
+  if (environmentId === null) return null;
+  const groupId = input.groupId.trim();
+  const threadId = input.threadId.trim();
+  if (groupId.length === 0 || threadId.length === 0) return null;
+  return runBotAction(environmentId, (client) =>
+    client[BOT_WS_METHODS.groupsThreadDelete]({ groupId, threadId }),
+  );
+};
+
 /**
  * A group room/topic workspace addressed by explicit environment, room and topic ids. It never
  * requires a selected Bot, and mutations are bound to the scope they were started for.
@@ -4414,6 +4465,7 @@ export function useBotGroupWorkspace(input: {
   readonly groupId: string | null;
   readonly threadId?: string | null | undefined;
   readonly active?: boolean | undefined;
+  readonly onActiveTopicDeleted?: ((threadId: string | null) => void) | undefined;
 }) {
   const environmentId = input.environmentId;
   const groupId = input.groupId?.trim() || null;
@@ -4431,6 +4483,10 @@ export function useBotGroupWorkspace(input: {
     null,
   );
   const [runStop, setRunStop] = useState<BotGroupRunStopView | null>(null);
+  const [deletedRequestedThread, setDeletedRequestedThread] = useState<{
+    readonly key: string;
+    readonly threadId: string;
+  } | null>(null);
   const activeScopeRef = useRef<BotGroupActiveScope>({
     environmentId: null,
     groupId: null,
@@ -4458,7 +4514,11 @@ export function useBotGroupWorkspace(input: {
   const members = currentMembers?.members ?? [];
   const membersLoaded = currentMembers?.loaded === true;
   const membersError = currentMembers?.error ?? null;
-  const resolution = resolveBotGroupActiveThread(threads, requestedThreadId);
+  const effectiveRequestedThreadId =
+    deletedRequestedThread?.key === roomKey && deletedRequestedThread.threadId === requestedThreadId
+      ? null
+      : requestedThreadId;
+  const resolution = resolveBotGroupActiveThread(threads, effectiveRequestedThreadId);
   const activeThread = threadsLoaded ? resolution.thread : null;
   const activeThreadId = activeThread?.id ?? null;
   const topicMissing = threadsLoaded && resolution.missingRequested;
@@ -4520,6 +4580,7 @@ export function useBotGroupWorkspace(input: {
     const targetEnvironmentId = environmentId;
     const targetGroupId = groupId;
     const key = `${String(targetEnvironmentId)}\u0000${targetGroupId}`;
+    setDeletedRequestedThread(null);
     setRoomSnapshot({ key, room: null, loaded: false, error: null });
     setThreadsSnapshot({ key, threads: [], nextCursor: null, loaded: false, error: null });
     setMembersSnapshot({ key, members: [], loaded: false, error: null });
@@ -4754,6 +4815,52 @@ export function useBotGroupWorkspace(input: {
             }
           : current,
       );
+    }
+    return result;
+  };
+
+  const deleteBotGroupTopicAction = async (
+    threadIdInput: string,
+  ): Promise<BotCallResult<BotGroupThreadDeleteView> | null> => {
+    if (environmentId === null || groupId === null) return null;
+    const targetThreadId = threadIdInput.trim();
+    if (targetThreadId.length === 0) return null;
+    const targetEnvironmentId = environmentId;
+    const targetGroupId = groupId;
+    const targetKey = roomKey;
+    const scopeGeneration = scopeGenerationRef.current;
+    const activeThreadBefore = activeThreadId;
+    const remainingThreads = threads.filter((thread) => thread.id !== targetThreadId);
+    const result = await deleteBotGroupTopic(targetEnvironmentId, {
+      groupId: targetGroupId,
+      threadId: targetThreadId,
+    });
+    if (
+      result !== null &&
+      result.ok &&
+      scopeGenerationRef.current === scopeGeneration &&
+      sameBotGroupScope(
+        activeScopeRef.current,
+        {
+          environmentId: environmentKey,
+          groupId: targetGroupId,
+          threadId: targetThreadId,
+        },
+        { includeThread: false },
+      )
+    ) {
+      setThreadsSnapshot((current) =>
+        current?.key === targetKey
+          ? {
+              ...current,
+              threads: current.threads.filter((thread) => thread.id !== targetThreadId),
+            }
+          : current,
+      );
+      if (activeThreadBefore === targetThreadId) {
+        setDeletedRequestedThread({ key: targetKey, threadId: targetThreadId });
+        input.onActiveTopicDeleted?.(remainingThreads[0]?.id ?? null);
+      }
     }
     return result;
   };
@@ -5070,12 +5177,62 @@ export function useBotGroupWorkspace(input: {
     refresh,
     loadMoreThreads,
     createGroupThread,
+    deleteBotGroupTopic: deleteBotGroupTopicAction,
     addGroupMember,
     removeGroupMember,
     sendGroupMessage,
     stopGroupRun,
     loadEarlierGroupMessages,
   };
+}
+
+export function useBotGroupRoomCount(
+  selectedEnvironmentId: EnvironmentId | null,
+  active = true,
+): number {
+  const environments = useWorkspaceEnvironments();
+  const serverConfigs = useServerConfigs();
+  const targets = resolveBotCapableEnvironments({
+    selectedEnvironmentId,
+    environments,
+    serverConfigs,
+  });
+  const targetKey = targets.map((environment) => String(environment.environmentId)).join("\n");
+  const [count, setCount] = useState(0);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- counts group rooms for the Home navigation row across Bot-capable environments
+  useEffect(() => {
+    if (!active || targetKey.length === 0) {
+      // oxlint-disable-next-line react/set-state-in-effect -- losing every Bot-capable target clears the room count
+      setCount(0);
+      return;
+    }
+    let cancelled = false;
+    void Promise.all(
+      targetKey
+        .split("\n")
+        .map((environmentId) =>
+          runBotAction(EnvironmentId.make(environmentId), (client) =>
+            client[BOT_WS_METHODS.groupsList]({}),
+          ),
+        ),
+    ).then((results) => {
+      if (cancelled) return;
+      let total = 0;
+      let anySucceeded = false;
+      for (const result of results) {
+        if (!result.ok) continue;
+        anySucceeded = true;
+        total += result.value.groups.length;
+      }
+      setCount(anySucceeded ? total : 0);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [targetKey, active]);
+
+  return count;
 }
 
 export function useBotGroupAccessibleBots(active = true) {

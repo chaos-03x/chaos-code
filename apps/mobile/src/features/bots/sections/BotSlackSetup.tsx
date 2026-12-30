@@ -1,15 +1,16 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useGT } from "gt-react-native";
 import { useEffect, useState } from "react";
-import { Pressable, View } from "react-native";
+import { View } from "react-native";
 
-import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
-import { SymbolView } from "../../../components/ui/AppSymbol";
+import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
-import { Notice } from "../../../components/ui/Notice";
+import { ListInputRow } from "../../../components/ui/ListInputRow";
+import { ListRow } from "../../../components/ui/ListRow";
+import { ListSection } from "../../../components/ui/ListSection";
 import { useReportBotDraftDirty } from "../botDraftGuard";
 import type { MobileBotHomeReturn } from "../useMobileBots";
-import { errorMessage } from "./botSectionPrimitives";
+import { BotNotice, errorMessage } from "./botSectionPrimitives";
 
 export const SLACK_REQUIRED_APP_SCOPES = ["connections:write"] as const;
 export const SLACK_REQUIRED_BOT_SCOPES = [
@@ -151,165 +152,160 @@ export function BotSlackSetup(props: {
 
   if (connectedAccount !== null) {
     return (
-      <View testID="bot-slack-connected" className="gap-3">
-        <Text className="text-base font-t3-bold text-foreground">
-          {gt`Slack Socket Mode account connected`}
-        </Text>
-        <Text className="text-xs text-foreground-muted">
-          {gt`Connected as ${{ account: connectedAccount.accountId }}. Both Slack tokens were cleared from this form.`}
-        </Text>
-        {connectedAccount.pairingCode !== null ? (
-          <View className="gap-1.5">
-            <Text className="text-sm text-foreground">
-              {gt`Send this pairing code from Slack to claim the owner account:`}
-            </Text>
-            <Text
-              selectable
-              className="self-start rounded-lg border border-border-subtle bg-card px-3 py-2 font-mono text-base text-foreground"
-            >
-              {connectedAccount.pairingCode}
-            </Text>
-          </View>
-        ) : null}
-        {connectedAccount.allowedSenderIds.length > 0 ? (
-          <Text className="text-xs text-foreground-muted">
-            {gt`Allowed Slack sender IDs: ${{ senders: connectedAccount.allowedSenderIds.join(", ") }}`}
+      <View testID="bot-slack-connected" className="gap-4">
+        <ListSection
+          title={gt`Slack Socket Mode account connected`}
+          footer={gt`Both Slack tokens were cleared from this form.`}
+        >
+          <Text className="px-4 py-3 text-xs text-foreground-muted">
+            {gt`Connected as ${{ account: connectedAccount.accountId }}.`}
           </Text>
-        ) : null}
-        <Button label={gt`Done`} onPress={props.onDone} fullWidth />
+          {connectedAccount.pairingCode !== null ? (
+            <>
+              <Text className="px-4 pb-2 text-sm text-foreground">
+                {gt`Send this pairing code from Slack to claim the owner account:`}
+              </Text>
+              <Text selectable className="px-4 pb-3 font-mono text-base text-foreground">
+                {connectedAccount.pairingCode}
+              </Text>
+            </>
+          ) : null}
+          {connectedAccount.allowedSenderIds.length > 0 ? (
+            <Text className="px-4 pb-3 text-xs text-foreground-muted">
+              {gt`Allowed Slack sender IDs: ${{ senders: connectedAccount.allowedSenderIds.join(", ") }}`}
+            </Text>
+          ) : null}
+        </ListSection>
+        <Button label={gt`Done`} tone="primary" fullWidth onPress={props.onDone} />
       </View>
     );
   }
 
   return (
-    <View testID="bot-slack-setup" className="gap-3 rounded-xl bg-subtle p-3">
-      <Notice
+    <View testID="bot-slack-setup" className="gap-4">
+      <BotNotice
         message={gt`Local Slack Socket Mode bot, separate from the remote Slack MCP app in the catalog.`}
       />
-      <View className="gap-1.5 rounded-xl border border-border-subtle bg-card p-3">
-        <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-          {gt`Slack app setup`}
-        </Text>
-        <Text className="text-sm text-foreground">
+      <ListSection title={gt`Slack app setup`} separated>
+        <Text className="px-4 py-3 text-sm text-foreground">
           {gt`1. Create a Slack app and enable Socket Mode.`}
         </Text>
-        <Text className="text-sm text-foreground">
+        <Text className="px-4 py-3 text-sm text-foreground">
           {gt`2. Create an app-level token with scope connections:write (starts with xapp-).`}
         </Text>
-        <Text className="text-sm text-foreground">
+        <Text className="px-4 py-3 text-sm text-foreground">
           {gt`3. Add bot token scopes: ${{ scopes: SLACK_REQUIRED_BOT_SCOPES.join(", ") }}.`}
         </Text>
-        <Text className="text-sm text-foreground">
+        <Text className="px-4 py-3 text-sm text-foreground">
           {gt`4. Subscribe to bot events: ${{ events: SLACK_REQUIRED_BOT_EVENTS.join(", ") }}.`}
         </Text>
-        <Text className="text-sm text-foreground">
+        <Text className="px-4 py-3 text-sm text-foreground">
           {gt`5. Install the app and copy the bot token (starts with xoxb-).`}
         </Text>
-      </View>
-      <AppTextInput
-        accessibilityLabel={gt`Connector account ID`}
-        placeholder={gt`Account ID`}
-        autoCapitalize="none"
-        autoCorrect={false}
-        value={accountId}
-        onChangeText={setAccountId}
-      />
-      <AppTextInput
-        accessibilityLabel={gt`Slack app-level token`}
-        placeholder={gt`xapp-… app-level token`}
-        secureTextEntry
-        autoCapitalize="none"
-        autoCorrect={false}
-        value={appToken}
-        onChangeText={setAppToken}
-      />
-      <AppTextInput
-        accessibilityLabel={gt`Slack bot token`}
-        placeholder={gt`xoxb-… bot token`}
-        secureTextEntry
-        autoCapitalize="none"
-        autoCorrect={false}
-        value={botToken}
-        onChangeText={(value) => {
-          setError(null);
-          setBotToken(value);
-        }}
-      />
-      <Text className="text-xs text-foreground-muted">
-        {gt`Both tokens are write-only and cleared after connecting, discarding, or leaving this screen.`}
-      </Text>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={gt`Advanced connector options`}
-        accessibilityState={{ expanded: advancedOpen }}
-        disabled={busy !== null}
-        onPress={() => setAdvancedOpen((open) => !open)}
-        className="min-h-11 flex-row items-center justify-between gap-2 active:opacity-70"
+      </ListSection>
+      <ListSection
+        title={gt`Credentials`}
+        separated
+        footer={gt`Both tokens are write-only and cleared after connecting, discarding, or leaving this screen.`}
       >
-        <Text className="text-sm text-foreground-muted">
-          {gt`Owner, allowlist and advanced options`}
-        </Text>
-        <SymbolView
-          name={advancedOpen ? "chevron.up" : "chevron.down"}
-          size={12}
-          tintColorClassName="accent-chevron"
-          type="monochrome"
+        <ListInputRow
+          label={gt`Account ID`}
+          accessibilityLabel={gt`Connector account ID`}
+          placeholder={gt`Account ID`}
+          keyboard="verbatim"
+          value={accountId}
+          disabled={busy !== null}
+          onChangeText={setAccountId}
         />
-      </Pressable>
+        <ListInputRow
+          label={gt`App token`}
+          accessibilityLabel={gt`Slack app-level token`}
+          placeholder={gt`xapp-… app-level token`}
+          secret
+          value={appToken}
+          disabled={busy !== null}
+          onChangeText={setAppToken}
+        />
+        <ListInputRow
+          label={gt`Bot token`}
+          accessibilityLabel={gt`Slack bot token`}
+          placeholder={gt`xoxb-… bot token`}
+          secret
+          value={botToken}
+          disabled={busy !== null}
+          onChangeText={(value) => {
+            setError(null);
+            setBotToken(value);
+          }}
+        />
+      </ListSection>
+      <ListSection
+        separated
+        footer={gt`The first Slack user who sends a pairing code becomes the owner account.`}
+      >
+        <ListRow
+          icon="gearshape"
+          label={gt`Owner, allowlist and advanced options`}
+          detail={advancedOpen ? gt`Hide` : undefined}
+          onPress={() => setAdvancedOpen((open) => !open)}
+        />
+      </ListSection>
       {advancedOpen ? (
-        <View className="gap-2">
-          <AppTextInput
+        <ListSection title={gt`Advanced options`} separated>
+          <ListInputRow
+            label={gt`Display name`}
             accessibilityLabel={gt`Connector display name`}
             placeholder={gt`Display name (optional)`}
             value={displayName}
+            disabled={busy !== null}
             onChangeText={setDisplayName}
           />
-          <View className="gap-1">
-            <AppTextInput
-              accessibilityLabel={gt`Pairing code`}
-              placeholder={gt`Pairing code (optional)`}
-              autoCapitalize="none"
-              autoCorrect={false}
-              value={pairingCode}
-              onChangeText={setPairingCode}
-            />
-            <Text className="text-xs text-foreground-muted">
-              {gt`The first Slack user who sends this code becomes the owner account.`}
-            </Text>
-          </View>
-          <AppTextInput
+          <ListInputRow
+            label={gt`Pairing code`}
+            accessibilityLabel={gt`Pairing code`}
+            placeholder={gt`Pairing code (optional)`}
+            keyboard="verbatim"
+            value={pairingCode}
+            disabled={busy !== null}
+            onChangeText={setPairingCode}
+          />
+          <ListInputRow
+            label={gt`Allowed senders`}
             accessibilityLabel={gt`Allowed sender IDs`}
             placeholder={gt`Allowed sender IDs (comma separated)`}
-            autoCapitalize="none"
-            autoCorrect={false}
+            keyboard="verbatim"
             value={allowedSenderIds}
+            disabled={busy !== null}
             onChangeText={setAllowedSenderIds}
           />
-          <AppTextInput
+          <ListInputRow
+            label={gt`Bot user ID`}
             accessibilityLabel={gt`Slack bot user ID`}
             placeholder={gt`Bot user ID (optional)`}
-            autoCapitalize="none"
-            autoCorrect={false}
+            keyboard="verbatim"
             value={botUserId}
+            disabled={busy !== null}
             onChangeText={setBotUserId}
           />
-          <AppTextInput
+          <ListInputRow
+            label={gt`Bot username`}
             accessibilityLabel={gt`Slack bot username`}
             placeholder={gt`Bot username (optional)`}
-            autoCapitalize="none"
-            autoCorrect={false}
+            keyboard="verbatim"
             value={botUsername}
+            disabled={busy !== null}
             onChangeText={setBotUsername}
           />
-        </View>
+        </ListSection>
       ) : null}
-      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      {error !== null ? <BotNotice tone="danger" message={error} /> : null}
       <Button
         label={gt`Connect`}
+        tone="primary"
+        fullWidth
         loading={busy === "connect"}
         disabled={busy !== null || props.botId === null || accountId.trim().length === 0}
         onPress={() => void connect()}
-        fullWidth
       />
     </View>
   );

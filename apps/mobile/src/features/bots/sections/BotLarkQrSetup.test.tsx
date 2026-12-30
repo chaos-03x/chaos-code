@@ -29,6 +29,32 @@ const mocks = vi.hoisted(() => ({
   setClipboard: vi.fn(async (_value: string) => true),
 }));
 
+vi.mock("uniwind", () => ({
+  useResolveClassNames: () => ({}),
+  withUniwind: (component: unknown) => component,
+}));
+
+vi.mock("react-native-gesture-handler", async () => {
+  const React = await import("react");
+  const Slot = (props: { readonly children?: ReactNode }) =>
+    React.createElement(React.Fragment, null, props.children);
+  const gesture = {
+    manualActivation: () => gesture,
+    enabled: () => gesture,
+    cancelsTouchesInView: () => gesture,
+    runOnJS: () => gesture,
+    onBegin: () => gesture,
+    onFinalize: () => gesture,
+  };
+  return {
+    GestureDetector: Slot,
+    Gesture: { Hover: () => gesture, Pan: () => gesture, Native: () => gesture },
+    PointerType: { MOUSE: "mouse", STYLUS: "stylus", TOUCH: "touch" },
+    useNativeGesture: () => gesture,
+    usePanGesture: () => gesture,
+  };
+});
+
 vi.mock("react-native", async () => {
   const React = await import("react");
   const View = (props: {
@@ -95,6 +121,12 @@ vi.mock("react-native", async () => {
     Share: {
       share: (content: unknown) => mocks.share(content),
     },
+    ActivityIndicator: () => null,
+    useWindowDimensions: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }),
+    StyleSheet: {
+      create: <T,>(styles: T) => styles,
+      flatten: <T,>(style: T) => style,
+    },
     AccessibilityInfo: { announceForAccessibility() {} },
   };
 });
@@ -122,7 +154,24 @@ vi.mock("react-native-svg", async () => {
   return { default: Svg, Svg, Path, Rect };
 });
 
+vi.mock("../../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
+
+vi.mock("../../../components/ui/Notice", async () => {
+  const React = await import("react");
+  return {
+    Notice: (props: { readonly title?: string; readonly message: string }) =>
+      React.createElement(
+        "div",
+        { role: "alert" },
+        props.title === undefined ? props.message : `${props.title} ${props.message}`,
+      ),
+  };
+});
+
 vi.mock("../../../components/ui/AppText", () => ({
+  PLAIN_INPUT_CLASS_NAME: "",
+  PLAIN_INPUT_LINE_STYLE: undefined,
+  AppTextInput: () => null,
   AppText: (props: {
     readonly children?: ReactNode;
     readonly accessibilityRole?: string;
@@ -231,15 +280,6 @@ function buttonByLabel(container: HTMLElement, label: string): HTMLButtonElement
 
 async function press(container: HTMLElement, label: string): Promise<void> {
   const target = buttonByLabel(container, label);
-  await act(async () => {
-    target.click();
-    await drain();
-  });
-}
-
-async function pressTestId(container: HTMLElement, testId: string): Promise<void> {
-  const target = container.querySelector<HTMLElement>(`[data-testid="${testId}"]`);
-  if (target === null) throw new Error(`Missing element: ${testId}`);
   await act(async () => {
     target.click();
     await drain();
@@ -362,7 +402,7 @@ describe("BotLarkQrSetup mobile surface", () => {
     expect(mocks.setClipboard).toHaveBeenCalledWith(FEISHU_URL);
     expect(buttonByLabel(container, "Copied")).toBeTruthy();
     await press(container, "Share link");
-    expect(mocks.share).toHaveBeenCalledWith({ url: FEISHU_URL });
+    expect(mocks.share).toHaveBeenCalledWith({ message: FEISHU_URL });
 
     await press(container, "Set up manually");
     expect(cancelQr).toHaveBeenCalledWith({ sessionId: "session-1" });
@@ -395,7 +435,7 @@ describe("BotLarkQrSetup mobile surface", () => {
         ),
     );
     const { container } = await renderSetup({ startQr });
-    await pressTestId(container, "bot-lark-qr-region-lark");
+    await press(container, "Lark");
     expect(container.textContent).toContain("Sign in with Lark.");
     await press(container, "Show QR code");
     expect(startQr.mock.calls[0]?.[0]).toEqual({ botId: BOT_ID, region: "lark" });
@@ -415,7 +455,7 @@ describe("BotLarkQrSetup mobile surface", () => {
           groupMsgStatus: "pending_admin",
         },
       }),
-      "Needs enable",
+      "Admin must enable",
       "not active",
     ],
     [
@@ -430,7 +470,7 @@ describe("BotLarkQrSetup mobile surface", () => {
           groupMsgStatus: "pending_admin",
         },
       }),
-      "Needs admin approval",
+      "Needs approval",
       "not fully available",
     ],
   ] as const)(

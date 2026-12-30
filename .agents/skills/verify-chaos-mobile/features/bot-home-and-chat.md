@@ -1,41 +1,50 @@
 # Bot home and chat
 
-Bot Home is the per-Bot cockpit: its summary and Needs-you queue, home chat entry, suggestions,
-in-progress items, recent worker reports, waiting items, group chats, and links to Connectors
-and Bot settings. Opening the home chat lands in the Bot's bound native thread.
+Mobile is Chat-first (Entry A): tapping a Bot on Home opens its bound main chat directly, and
+`ThreadHeader` puts `Open bot workspace` beside a one-tap `Bot settings` gear. `BotHomeScreen`
+is a calm `ListSection` overview — summary card, a neutral `Home chat` row (no giant blue
+`Home chat · Ready` slab), work sections, `Chats & group chats`, and a `Connectors` row.
 
 ## Sub-features
 
-- `home-overview` — header `Bot`, `More actions` menu (`Pause Bot` / `Resume Bot`), Bot name,
-  `Run on: <machine>`, summary counts (`2 need you` / `in progress` / `Idle`), and refresh via
-  the top bar.
+- `home-entry-chat` — tapping a Bot row on Home opens its bound native main chat directly
+  (Entry A). `ThreadHeader` shows `Open bot workspace` (robot) and a one-tap `Bot settings`
+  gear beside it.
+- `home-overview` — `BotHomeScreen` header shows the Bot name, `Bot settings` gear, and
+  `More actions` menu. `TopSummaryCard` is a `ListSection` with mascot/name/status summary
+  (`2 need you` / `2 in progress` / `Idle` / `Paused`) and a `Run on` row (opens
+  `Switch machine` sheet). Machine recovery notices appear inline.
+- `home-chat` — neutral `Home chat` row (`bubble.left` icon, description `Ready` / `Not ready` /
+  `Starting…` / `Could not start`) opens the bound native thread. There is no primary blue
+  card/slab.
+- `home-actions` — header `More actions` menu: `Refresh`, `Pause` / `Resume`, `Reset home chat`
+  (confirm `Reset home chat?`), `Duplicate` (confirm), `Delete` (confirm).
 - `home-needs-you` — `Needs you` section listing active approvals/questions/decisions, e.g.
-  `确认移动端底部 Sheet 动效方案` with `Review` and `确认发布评审时间` with `Open`; approval
-  sheet offers `Approve` / `Reject` and an `Answer <title>` field with `Send answer`.
-- `home-suggestions` — `Suggestions` section with `Start` and `Dismiss` per suggestion.
-- `home-in-progress` — `In progress` items with status lines (`#1 · Working`, `#2 · Needs you`,
-  `#3 · Waiting`), item detail expansion, status change, comments, and `Add item` sheet
-  (`Item title`, `Done means`).
-- `home-reports-and-waits` — `Recent reports` worker rows, `Waiting` section, `Chats & group
-  chats` with `New side chat` and group room links.
-- `home-chat` — `Home chat` card (`Open home chat`, state `Ready` or `Not ready`), `Chat
-  options` sheet (`Archived History`, `Reset Home`), and the bound native thread transcript.
-- `home-archived-history` — `Archived History` sheet reading mirrored segments with role,
-  source and text (`No archived history yet.` when empty).
-- `home-side-chat` — `New side chat` sheet with `Side chat title` / placeholder `What should
-  this chat cover?` and `Start`.
-- `home-manage` — `Manage` rows `Connectors` and `Bot settings`.
+  `确认移动端底部 Sheet 动效方案` with `Review` and `确认发布评审时间` with `Open`; approval rows
+  offer `Approve` / `Reject` and answer rows `Answer <title>` with `Send answer`.
+- `home-suggestions` — `Suggestions` section with `Start` / `Dismiss` per suggestion.
+- `home-in-progress` — unified `In progress` section with status lines (`#1 · Working`,
+  `#2 · Needs you`, `#3 · Waiting`), item details, status change, comments, and `Add item`
+  sheet (`Item title`, `Done means`, `Add item`, `Cancel`).
+- `home-work` — calm `Work` section shown when nothing is active: `No active work.` and
+  `Add work item`.
+- `home-reports-and-waits` — `Recent reports` worker rows (`Open <title>, Worker · …`) and
+  `Waiting` section.
+- `home-chats` — `Chats & group chats` section listing side chats (`Release notes`, with
+  `Close` when open), `New side chat` sheet (`Side chat title`, `Start`, `Cancel`), and the
+  Bot's group rooms as rows (`<room name>`, description `Group chat`).
+- `home-manage` — `Manage` section with the `Connectors` row (`N connected` or
+  `Connect chat apps and services`). `Bot settings` is one tap from the header gear, not a
+  Manage row.
 
 ## How to get to it (user POV)
 
-- From Home, swipe the Bot strip and tap `Open bot workspace for Star-C 主理` (or another
-  Bot's info button) to open Bot Home.
-- Tap a Bot chip on Home to jump straight to its bound native home-chat thread.
-- On Bot Home, tap `Open home chat` to enter the native thread; tap `Chat options` →
-  `Archived History` to read earlier mirrored messages; tap `Reset Home` to archive and start a
-  fresh home chat (destructive confirm).
-- Scroll to `Manage` at the bottom to open `Connectors` or `Bot settings`.
-- Use the `More actions` menu or top-bar `More actions` to pause/resume the Bot.
+- From Home, tap a Bot row (`Star-C 主理, 2 need you`) to open its main chat directly (Entry A).
+- On that chat, tap the `Bot settings` gear to open `Bot settings` in one tap, or tap
+  `Open bot workspace` to open the calm Bot Home overview.
+- On Bot Home, tap `Home chat` (or a `Chats & group chats` row) to enter a thread; use
+  `More actions` for Refresh / Pause / Reset home chat / Duplicate / Delete.
+- Scroll to `Chats & group chats` for side chats and rooms, then `Manage` for `Connectors`.
 
 ## Driving it with agent-device
 
@@ -43,36 +52,79 @@ Preconditions:
 
 - A healthy paired run with seeded fixtures (`doctor --state-dir <state-dir>` exits `0`).
 - The seeded `Star-C 主理` Bot Home chat binding is `ready` and points at
-  `thread-seed-star-home`, so `Open home chat` opens immediately without a provider launch.
+  `thread-seed-star-home`, so Entry A opens the main chat immediately without a provider launch.
 - The agent-device session is `AGENT_DEVICE_SESSION` from the manifest.
 
-- **Open Bot Home.** Swipe the strip left and press the info button. Run `node "$AGENT" swipe 950 610 250 610 --session "$SESSION" --json` and `node "$AGENT" press 'label="Open bot workspace for Star-C 主理"' --session "$SESSION" --settle --json`. Labels include `Bot`, `Star-C 主理`, `Run on: chaos.z 的Mac Pro`, `Open home chat` (`Ready`), `Needs you` (`2`), `Suggestions` (`1`), `In progress` (`3`), `Add item`.
-- **Open a need.** Press `Review` or `Open` on a needs row. Run `node "$AGENT" press 'label="Review"' --session "$SESSION" --settle --json`. The approval sheet shows the item title, `Approve`/`Reject`; closing it returns to the same item.
-- **Open home chat.** Press `Open home chat`. Run `node "$AGENT" press 'label="Open home chat"' --session "$SESSION" --settle --json`. The thread screen shows title `Star-C 主理 · 移动端基线`, messages `整理这一轮移动端基线改版的要点。` and the seeded assistant reply, composer `Ask anything`, and `Send`.
-- **Read Archived History.** Go back to Bot Home and use `Chat options`. Run `node "$AGENT" back --session "$SESSION" --settle --json`, `node "$AGENT" press 'label="Chat options"' --session "$SESSION" --settle --json`, then `node "$AGENT" press 'label="Archived History"' --session "$SESSION" --settle --json`. The sheet lists seeded segments such as `user · owner` / `请整理这一轮移动端基线改版的要点。` and `assistant · owner` / `已归档：…`. Close it with `back --settle`.
-- **Reach Manage.** Scroll down until the Manage section is visible. Run `node "$AGENT" scroll down --session "$SESSION" --settle --json` twice. Labels include `Recent reports`, `Waiting`, `Chats & group chats` (`产品发布室`, `周报编辑部`), `Connectors` (`2 connected`), and `Bot settings`.
-- **Pause/resume (optional).** Open the summary card menu and choose `Pause Bot`; after confirmation the chip/status changes to `Paused` and `Resume Bot` replaces it. Verify DB with `sqlite3 <state-dir>/bots/userdata/bots.sqlite "select bot_id,status from bots where bot_id='bot-seed-star'"`.
-- **Open a group from Bot Home.** Press `Open group chat 产品发布室`. Run `node "$AGENT" press 'label="Open group chat 产品发布室"' --session "$SESSION" --settle --json`. The `产品发布室` room opens on the General topic with seeded messages.
-- **Proof.** Capture `02-bot-home.png`, `03-home-chat.png`, and an Archived History sheet screenshot with `screenshot`; save the Bot Home and thread snapshots as the UI dump; assert the thread/chat rows in `bots.sqlite` (`chats`, `chat_bindings`, `bot_chat_history_segments`). Regenerate the Visual Atlas.
+- **Open the main chat from Home (Entry A).** Press `Star-C 主理, 2 need you`. Run
+  `node "$AGENT" press 'label="Star-C 主理, 2 need you"' --session "$SESSION" --settle --json`.
+  The native thread titled `Star-C 主理 · 移动端基线` opens with messages
+  `整理这一轮移动端基线改版的要点。` and the seeded assistant reply, composer `Ask anything`,
+  and `Send`. `ThreadHeader` shows `Open bot workspace` and the `Bot settings` gear.
+- **One-tap settings gear.** Press `Bot settings` from the thread header. Run
+  `node "$AGENT" press 'label="Bot settings"' --session "$SESSION" --settle --json`. The
+  `Bot settings` directory opens directly; `back --settle` returns to the chat.
+- **Open the calm workspace.** Press `Open bot workspace`. Run
+  `node "$AGENT" press 'label="Open bot workspace"' --session "$SESSION" --settle --json`.
+  Labels include `Star-C 主理`, `Run on`, `Home chat` (`Ready`), `Needs you` (`2`),
+  `Suggestions` (`1`), `In progress` (`3`), `Recent reports`, `Waiting`,
+  `Chats & group chats`, `New side chat`, `Manage`, `Connectors`. The `Home chat` row is a
+  neutral list row, not a primary blue slab.
+- **Inspect More actions.** Press `More actions` (header ellipsis) and capture the menu
+  (`Refresh`, `Pause`, `Reset home chat`, `Duplicate`, `Delete`). Run
+  `node "$AGENT" press 'label="More actions"' --session "$SESSION" --settle --json`.
+- **Open a need.** Press `Review` or `Open` on a needs row. Run
+  `node "$AGENT" press 'label="Review"' --session "$SESSION" --settle --json`. The approval
+  row expands with `Approve` / `Reject`; closing it returns to the same item.
+- **Open Home chat from Bot Home.** Press `Home chat`. Run
+  `node "$AGENT" press 'label="Home chat, Ready"' --session "$SESSION" --settle --json` (the
+  row's accessible label combines title + state; use the visible row ref/label prefix if the
+  state differs). The bound thread opens.
+- **Inspect Chats & group chats.** Back on Bot Home, scroll down until `Chats & group chats`
+  is visible. Run `node "$AGENT" scroll down --session "$SESSION" --settle --json`. Labels
+  include side chat titles (`Release notes`), `New side chat`, and room rows
+  `产品发布室, Group chat` / `周报编辑部, Group chat`.
+- **Open a group from Bot Home.** Press the room row. Run
+  `node "$AGENT" press 'label="产品发布室, Group chat"' --session "$SESSION" --settle --json`.
+  The `产品发布室` room opens on its General topic with seeded messages.
+- **Open New side chat sheet.** Press `New side chat`. Run
+  `node "$AGENT" press 'label="New side chat"' --session "$SESSION" --settle --json`. The
+  sheet shows borderless `Side chat title` input (placeholder `What should this chat cover?`),
+  `Start`, and `Cancel`; close without submitting when no provider is configured.
+- **Pause/resume (optional).** Open `More actions` and choose `Pause`; the status changes to
+  `Paused` and the menu action becomes `Resume`. Verify with
+  `sqlite3 <state-dir>/bots/userdata/bots.sqlite "select bot_id,status from bots where bot_id='bot-seed-star'"`.
+- **Proof.** Capture `02-bot-home-chat.png` (Entry A thread with header actions),
+  `03-bot-workspace.png` (calm Bot Home), and `03b-bot-workspace-actions-menu.png` with
+  `screenshot`; save the thread and Bot Home snapshots as the UI dump; assert `chats`,
+  `chat_bindings`, `bot_chat_history_segments`, and `groups` rows in `bots.sqlite`. Regenerate
+  the Visual Atlas.
 
 ## Gotchas
 
-- The Bot Home accessibility tree contains two `More actions` labels (header and summary
-  card). A bare `press 'label="More actions"'` can hit the wrong one; select the intended ref
-  from `snapshot --json` or use the button's rect.
+- Entry A is chat-first: tapping a Bot row on Home goes straight to the bound native thread.
+  Bot Home is reached from `ThreadHeader`'s `Open bot workspace`, not from a Home info button.
+- `Bot settings` appears as the ThreadHeader gear (one tap), the BotHomeScreen header gear, and
+  as the destination screen title. On Bot Home, `Manage` now holds only `Connectors`; do not
+  scroll looking for a `Bot settings` row there.
+- `Home chat` is a neutral `ListRow` with description `Ready`/`Not ready` (accessible label
+  `Home chat, Ready` / `Home chat, Not ready`); there is no `Home chat · Ready` primary card,
+  `Chat options` sheet, or `Open home chat` button label. Press the `Home chat` row/prefix to
+  open the thread; `Reset home chat` lives in `More actions`.
+- `More actions` appears once in the BotHomeScreen header. The old summary-card duplicate
+  `More actions` button is gone.
 - `Review` and `Open` repeat as both row label and button label for needs items. Target the
   row's title label when you need a specific item, and re-snapshot after any mutation.
-- `Open home chat` only opens instantly when the fixture's `chat_bindings` row is `ready`
-  (the seeder provides this). On an unbound Bot the card reads `Not ready` and tapping it asks
-  the server to launch a provider run, which needs a valid provider/model; that is a separate
-  precondition from viewing Bot Home.
-- `Reset Home` is destructive and opens a confirmation dialog; do not press it in evidence
-  runs unless testing reset.
-- Archived History reads `bot_chat_history_segments`; the seeded rows exist for the Star and
-  PR home chats. Empty chats show `No archived history yet.`, which is not a failure of the
-  sheet.
-- Long Bot Home content requires two or three `scroll down --settle` passes before `Manage` is
-  visible; pressing an off-screen `Bot settings` label fails with "Selector did not match".
+- `Home chat` opens instantly when the fixture's `chat_bindings` row is `ready` (the seeder
+  provides this). On an unbound Bot the row reads `Not ready` and tapping it asks the server to
+  launch a provider run, which needs a valid provider/model; that is a separate precondition
+  from viewing Bot Home.
+- `Reset home chat` is destructive and opens a confirmation dialog; do not confirm it in
+  evidence runs unless testing reset.
+- Long Bot Home content requires scrolling before `Manage`/`Connectors` is visible; pressing an
+  off-screen label fails with "Selector did not match".
+- In `Chats & group chats` the room rows use the accessible label `<room name>, Group chat`
+  (no `Open group chat <name>` label anymore). Side chat creation is a `Sheet` with borderless
+  inputs and `Start`/`Cancel` actions.
 - Worker report titles can display a truncated thread id (`Thread thread-s`) when the seeded
   worker title is not projected; assert on the section heading/first row instead of that
   shortened text.

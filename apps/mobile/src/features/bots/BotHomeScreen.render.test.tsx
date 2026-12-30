@@ -14,6 +14,32 @@ vi.hoisted(() => {
   (globalThis as { __DEV__?: boolean }).__DEV__ ??= false;
 });
 
+vi.mock("uniwind", () => ({
+  useResolveClassNames: () => ({}),
+  withUniwind: (component: unknown) => component,
+}));
+
+vi.mock("react-native-gesture-handler", async () => {
+  const React = await import("react");
+  const Slot = (props: { readonly children?: ReactNode }) =>
+    React.createElement(React.Fragment, null, props.children);
+  const gesture = {
+    manualActivation: () => gesture,
+    enabled: () => gesture,
+    cancelsTouchesInView: () => gesture,
+    runOnJS: () => gesture,
+    onBegin: () => gesture,
+    onFinalize: () => gesture,
+  };
+  return {
+    GestureDetector: Slot,
+    Gesture: { Hover: () => gesture, Pan: () => gesture, Native: () => gesture },
+    PointerType: { MOUSE: "mouse", STYLUS: "stylus", TOUCH: "touch" },
+    useNativeGesture: () => gesture,
+    usePanGesture: () => gesture,
+  };
+});
+
 const ENVIRONMENT_ID = EnvironmentId.make("environment:test");
 const OTHER_ENVIRONMENT_ID = EnvironmentId.make("environment:other");
 const BOT_ID = BotId.make("bot-1");
@@ -156,13 +182,42 @@ vi.mock("react-native", async () => {
       React.createElement("img", { alt: "", "data-testid": props.testID }),
     View: Slot,
     ScrollView: Slot,
+    TextInput: React.forwardRef(
+      (
+        props: {
+          readonly accessibilityLabel?: string;
+          readonly placeholder?: string;
+          readonly value?: string;
+          readonly onChangeText?: (value: string) => void;
+          readonly editable?: boolean;
+        },
+        ref: React.Ref<unknown>,
+      ) => {
+        const inputRef = React.useRef<HTMLInputElement | null>(null);
+        React.useImperativeHandle(ref, () => ({
+          focus: () => inputRef.current?.focus(),
+          blur: () => inputRef.current?.blur(),
+        }));
+        return React.createElement("input", {
+          ref: inputRef,
+          "aria-label": props.accessibilityLabel,
+          placeholder: props.placeholder,
+          value: props.value ?? "",
+          readOnly: props.editable === false,
+          onChange: (event: { readonly currentTarget: { readonly value: string } }) =>
+            props.onChangeText?.(event.currentTarget.value),
+        });
+      },
+    ),
     Text: ({ children }: { readonly children?: ReactNode }) =>
       React.createElement("span", null, children),
     Pressable,
     AppState: { currentState: "active", addEventListener: () => ({ remove() {} }) },
     Linking: { openURL: async () => {} },
     Platform: { OS: "ios" },
+    ActivityIndicator: () => null,
     Alert: { alert() {}, prompt() {} },
+    useWindowDimensions: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }),
     StyleSheet: {
       create: <T,>(styles: T) => styles,
       flatten: <T,>(style: T) => style,
@@ -297,18 +352,44 @@ vi.mock("../../components/ui/AppActivityIndicator", () => ({
 vi.mock("../../components/ui/AppText", async () => {
   const React = await import("react");
   return {
+    PLAIN_INPUT_CLASS_NAME: "",
+    PLAIN_INPUT_LINE_STYLE: undefined,
     AppText: ({ children }: { readonly children?: ReactNode }) =>
       React.createElement("span", null, children),
     AppTextInput: (props: {
       readonly accessibilityLabel?: string;
+      readonly placeholder?: string;
       readonly value?: string;
+      readonly valid?: boolean;
+      readonly editable?: boolean;
+      readonly disabled?: boolean;
+      readonly multiline?: boolean;
+      readonly secureTextEntry?: boolean;
       readonly onChangeText?: (value: string) => void;
+      readonly onEndEditing?: (event: { readonly nativeEvent: { readonly text: string } }) => void;
+      readonly onSubmitEditing?: (event: {
+        readonly nativeEvent: { readonly text: string };
+      }) => void;
     }) =>
       React.createElement("input", {
         "aria-label": props.accessibilityLabel,
+        "data-valid": props.valid === false ? "false" : undefined,
+        "data-multiline": props.multiline === true ? "true" : undefined,
+        "data-secure": props.secureTextEntry === true ? "true" : undefined,
+        placeholder: props.placeholder,
         value: props.value ?? "",
+        readOnly: props.editable === false || props.disabled === true,
         onChange: (event: { readonly currentTarget: { readonly value: string } }) =>
           props.onChangeText?.(event.currentTarget.value),
+        onBlur: () => props.onEndEditing?.({ nativeEvent: { text: props.value ?? "" } }),
+        onKeyDown: (event: {
+          readonly key: string;
+          readonly currentTarget: { readonly value: string };
+        }) => {
+          if (event.key === "Enter") {
+            props.onSubmitEditing?.({ nativeEvent: { text: event.currentTarget.value } });
+          }
+        },
       }),
   };
 });
@@ -335,6 +416,7 @@ vi.mock("../../components/ui/Button", async () => {
       readonly loading?: boolean;
       readonly onPress?: () => void;
       readonly size?: "default" | "compact";
+      readonly tone?: "primary" | "secondary" | "danger" | "text" | "contrast";
     }) => {
       const rendered = actual.Button(
         props as unknown as Parameters<typeof actual.Button>[0],
@@ -346,6 +428,7 @@ vi.mock("../../components/ui/Button", async () => {
           type: "button",
           disabled: Boolean(props.disabled || props.loading),
           "aria-label": props.accessibilityLabel ?? props.label,
+          "data-tone": props.tone ?? "secondary",
           ...(minHeight === undefined ? {} : { style: { minHeight: `${minHeight}px` } }),
           onClick: props.onPress,
         },
@@ -405,27 +488,190 @@ vi.mock("../../components/ui/EmptyState", async () => {
   };
 });
 
+vi.mock("../../components/ui/ListSection", async () => {
+  const React = await import("react");
+  return {
+    ListSection: (props: {
+      readonly title?: string;
+      readonly titleIcon?: ReactNode;
+      readonly trailing?: ReactNode;
+      readonly children?: ReactNode;
+      readonly footer?: string;
+      readonly problem?: string;
+    }) =>
+      React.createElement(
+        "div",
+        { "data-class": "gap-2 rounded-[18px]" },
+        props.title === undefined
+          ? null
+          : React.createElement(
+              "div",
+              { "data-class": "flex-row items-center justify-between gap-3" },
+              React.createElement("span", null, props.title),
+              props.trailing ?? null,
+            ),
+        props.trailing !== undefined && props.title === undefined ? props.trailing : null,
+        props.children,
+        props.problem === undefined
+          ? null
+          : React.createElement("span", { role: "alert" }, props.problem),
+        props.footer === undefined
+          ? null
+          : React.createElement("span", { "data-list-footer": "true" }, props.footer),
+      ),
+  };
+});
+
 vi.mock("../../components/ui/Menu", async () => {
   const React = await import("react");
   return {
-    Menu: ({ children }: { readonly children?: ReactNode }) =>
-      React.createElement("div", null, children),
+    Menu: (props: {
+      readonly children?: ReactNode;
+      readonly actions?: ReadonlyArray<{
+        readonly id: string;
+        readonly title: string;
+        readonly attributes?: { readonly disabled?: boolean };
+      }>;
+      readonly onPressAction?: (input: {
+        readonly nativeEvent: { readonly event: string };
+      }) => void;
+    }) =>
+      React.createElement(
+        "div",
+        null,
+        props.children,
+        ...(props.actions ?? []).map((action) =>
+          React.createElement(
+            "button",
+            {
+              key: action.id,
+              type: "button",
+              "aria-label": action.title,
+              "data-menu-action": action.id,
+              disabled: action.attributes?.disabled,
+              onClick: () => props.onPressAction?.({ nativeEvent: { event: action.id } }),
+            },
+            action.title,
+          ),
+        ),
+      ),
   };
 });
 
 vi.mock("../../components/ui/Notice", async () => {
   const React = await import("react");
   return {
-    Notice: ({ message }: { readonly message: string }) =>
-      React.createElement("div", { role: "alert" }, message),
+    Notice: ({ title, message }: { readonly title?: string; readonly message: string }) =>
+      React.createElement(
+        "div",
+        { role: "alert" },
+        title === undefined ? message : `${title} ${message}`,
+      ),
+  };
+});
+
+vi.mock("../../components/ui/SegmentedControl", async () => {
+  const React = await import("react");
+  return {
+    SegmentedControl: (props: {
+      readonly options: ReadonlyArray<{
+        readonly value: string | number;
+        readonly label: string;
+        readonly accessibilityLabel?: string;
+      }>;
+      readonly selected: string | number;
+      readonly onSelect: (value: string | number) => void;
+    }) =>
+      React.createElement(
+        "div",
+        { role: "tablist" },
+        props.options.map((option) =>
+          React.createElement(
+            "button",
+            {
+              key: String(option.value),
+              type: "button",
+              "aria-label": option.accessibilityLabel ?? option.label,
+              "aria-selected": String(option.value === props.selected),
+              onClick: () => props.onSelect(option.value),
+            },
+            option.label,
+          ),
+        ),
+      ),
+  };
+});
+
+vi.mock("../../components/ui/ScreenScrollView", async () => {
+  const React = await import("react");
+  return {
+    ScreenScrollView: (props: {
+      readonly children?: ReactNode;
+      readonly testID?: string;
+      readonly contentContainerStyle?: unknown;
+    }) =>
+      React.createElement(
+        "div",
+        {
+          "data-testid": props.testID,
+          "data-content-style":
+            props.contentContainerStyle === undefined
+              ? undefined
+              : JSON.stringify(props.contentContainerStyle),
+        },
+        props.children,
+      ),
   };
 });
 
 vi.mock("../../components/ui/Sheet", async () => {
   const React = await import("react");
   return {
-    Sheet: (props: { readonly title: string; readonly children?: ReactNode }) =>
-      React.createElement("div", { "aria-label": props.title }, props.children),
+    Sheet: (props: {
+      readonly title: string;
+      readonly open?: boolean;
+      readonly onClose?: () => void;
+      readonly onCloseRequest?: () => void;
+      readonly children?: ReactNode;
+    }) => {
+      const open = props.open !== false;
+      const onCloseRef = React.useRef(props.onClose);
+      onCloseRef.current = props.onClose;
+      const wasOpen = React.useRef(open);
+      React.useEffect(() => {
+        if (!open) {
+          if (wasOpen.current) {
+            wasOpen.current = false;
+            onCloseRef.current?.();
+          }
+          return;
+        }
+        wasOpen.current = true;
+        return () => {
+          if (!wasOpen.current) return;
+          wasOpen.current = false;
+          onCloseRef.current?.();
+        };
+      }, [open]);
+      if (!open) return null;
+      return React.createElement(
+        "div",
+        { "aria-label": props.title },
+        React.createElement(
+          "button",
+          {
+            type: "button",
+            "aria-label": `Close ${props.title}`,
+            onClick: () => {
+              if (props.onCloseRequest !== undefined) props.onCloseRequest();
+              else props.onClose?.();
+            },
+          },
+          `Close ${props.title}`,
+        ),
+        props.children,
+      );
+    },
   };
 });
 
@@ -573,11 +819,107 @@ vi.mock("../threads/thread-inspector-navigation", () => ({
   useOpenThread: () => () => {},
 }));
 
+vi.mock("../settings/appearance/AppearancePreferencesProvider", () => ({
+  useAppearancePreferences: () => ({
+    appearance: { baseFontSize: 14 },
+    updateAppearance: () => {},
+  }),
+}));
+
 vi.mock("../settings/components/SettingsScreen", async () => {
   const React = await import("react");
+  type MenuItem = {
+    readonly id: string;
+    readonly title?: string;
+    readonly disabled?: boolean;
+    readonly onPress?: () => void;
+    readonly items?: ReadonlyArray<MenuItem>;
+  };
+  const renderMenuItem = (item: MenuItem): ReactNode[] => [
+    React.createElement(
+      "button",
+      {
+        key: item.id,
+        type: "button",
+        "aria-label": item.title,
+        disabled: item.disabled,
+        onClick: item.onPress,
+      },
+      item.title ?? "",
+    ),
+    ...(item.items ?? []).flatMap(renderMenuItem),
+  ];
   return {
-    SettingsScreen: ({ children }: { readonly children?: ReactNode }) =>
-      React.createElement("div", null, children),
+    SettingsScreen: ({
+      title,
+      actions = [],
+      menus = [],
+      refresh,
+      children,
+    }: {
+      readonly title?: string;
+      readonly actions?: ReadonlyArray<{
+        readonly accessibilityLabel: string;
+        readonly disabled?: boolean;
+        readonly onPress?: () => void;
+      }>;
+      readonly menus?: ReadonlyArray<{
+        readonly title: string;
+        readonly items: ReadonlyArray<MenuItem>;
+      }>;
+      readonly refresh?: {
+        readonly accessibilityLabel: string;
+        readonly disabled?: boolean;
+        readonly onPress?: () => void;
+      };
+      readonly children?: ReactNode;
+    }) =>
+      React.createElement(
+        "div",
+        { "data-screen-title": title },
+        title === undefined
+          ? null
+          : React.createElement("span", { "data-testid": "screen-title" }, title),
+        refresh === undefined
+          ? null
+          : React.createElement(
+              "button",
+              {
+                key: refresh.accessibilityLabel,
+                type: "button",
+                "aria-label": refresh.accessibilityLabel,
+                disabled: refresh.disabled,
+                onClick: refresh.onPress,
+              },
+              refresh.accessibilityLabel,
+            ),
+        actions.map((action) =>
+          React.createElement(
+            "button",
+            {
+              key: action.accessibilityLabel,
+              type: "button",
+              "aria-label": action.accessibilityLabel,
+              disabled: action.disabled,
+              onClick: action.onPress,
+            },
+            action.accessibilityLabel,
+          ),
+        ),
+        menus.flatMap((menu) => [
+          React.createElement(
+            "button",
+            {
+              key: menu.title,
+              type: "button",
+              "aria-label": menu.title,
+            },
+            menu.title,
+          ),
+          ...menu.items.flatMap(renderMenuItem),
+        ]),
+        children,
+      ),
   };
 });
 
@@ -955,6 +1297,41 @@ function buttonsWithText(root: ParentNode, label: string): HTMLButtonElement[] {
   ) as HTMLButtonElement[];
 }
 
+function interactiveByLabelPrefix(root: ParentNode, prefix: string): HTMLElement {
+  const match = [
+    ...root.querySelectorAll<HTMLElement>(
+      'button, [role="button"], [role="switch"], [role="radio"], [role="checkbox"], [role="tab"]',
+    ),
+  ].find((element) => element.getAttribute("aria-label")?.startsWith(prefix));
+  expect(match, `control with aria-label starting with "${prefix}"`).toBeDefined();
+  return match!;
+}
+
+function controlsWithText(root: ParentNode, text: string): HTMLElement[] {
+  return [
+    ...root.querySelectorAll<HTMLElement>(
+      'button, [role="button"], [role="switch"], [role="radio"], [role="checkbox"], [role="tab"]',
+    ),
+  ].filter((element) => element.textContent?.trim() === text);
+}
+
+function controlDisabled(element: Element): boolean {
+  return (
+    (element as HTMLButtonElement).disabled === true ||
+    element.getAttribute("aria-disabled") === "true"
+  );
+}
+
+async function blurInput(target: Element | null | undefined) {
+  expect(target).toBeDefined();
+  await act(async () => {
+    const element = target as HTMLElement;
+    element.focus?.();
+    element.blur();
+  });
+  for (let index = 0; index < 6; index += 1) await Promise.resolve();
+}
+
 function profileAppearanceCard(host: HTMLElement): HTMLElement {
   const heading = [...host.querySelectorAll("span")].find(
     (element) => element.textContent === "Profile",
@@ -1023,30 +1400,30 @@ describe("mobile Bot Home write intents render", () => {
     try {
       const card = homeWriteIntentsCard(mounted.host);
       expect(card.textContent).toContain("Pending Home writes");
+      await clickElement(interactiveByLabelPrefix(card, "Pending Home writes"));
 
       const pendingRow = rowContaining(card, "pending memory", card);
-      const pendingRetry = buttonsWithText(pendingRow, "Retry");
-      const pendingAbandon = buttonsWithText(pendingRow, "Abandon change");
+      const pendingRetry = controlsWithText(pendingRow, "Retry");
+      const pendingAbandon = controlsWithText(pendingRow, "Abandon change");
       expect(pendingRetry).toHaveLength(1);
-      expect(pendingRetry[0]!.disabled).toBe(false);
+      expect(controlDisabled(pendingRetry[0]!)).toBe(false);
       expect(pendingAbandon).toHaveLength(1);
-      expect(pendingAbandon[0]!.disabled).toBe(false);
-      expect(pendingRow.querySelectorAll("button")).toHaveLength(2);
-      expect(pendingRow.textContent).toContain(botHomeWriteIntentAbandonCopy());
+      expect(controlDisabled(pendingAbandon[0]!)).toBe(false);
+      expect(pendingRow.querySelectorAll('button, [role="button"]')).toHaveLength(2);
       expectNoUndoPromise(botHomeWriteIntentAbandonCopy());
       expect(pendingRow.textContent).not.toMatch(/\b(overwrite|force|replace)\b/i);
 
       const conflictRow = rowContaining(card, "conflict memory", card);
-      const conflictRetry = buttonsWithText(conflictRow, "Retry");
-      const conflictAbandon = buttonsWithText(conflictRow, "Abandon change");
+      const conflictRetry = controlsWithText(conflictRow, "Retry");
+      const conflictAbandon = controlsWithText(conflictRow, "Abandon change");
       expect(conflictRetry).toHaveLength(1);
-      expect(conflictRetry[0]!.disabled).toBe(true);
+      expect(controlDisabled(conflictRetry[0]!)).toBe(true);
       expect(conflictAbandon).toHaveLength(1);
-      expect(conflictAbandon[0]!.disabled).toBe(false);
+      expect(controlDisabled(conflictAbandon[0]!)).toBe(false);
       expect(conflictRow.textContent).toContain(
         botHomeWriteIntentConflictReasonBody("Version conflict: latest revision is 3."),
       );
-      expect(conflictRow.querySelectorAll("button")).toHaveLength(2);
+      expect(conflictRow.querySelectorAll('button, [role="button"]')).toHaveLength(2);
       expect(conflictRow.textContent).not.toContain("Overwrite Home");
       expect(conflictRow.textContent).not.toMatch(/\b(overwrite|force|replace)\b/i);
 
@@ -1059,29 +1436,23 @@ describe("mobile Bot Home write intents render", () => {
       expect(confirmation.message).toBe(botHomeWriteIntentAbandonCopy());
       expectNoUndoPromise(confirmation.message);
 
-      const closedToggle = card.querySelector('[aria-label="Recently closed"]');
-      expect(closedToggle).not.toBeNull();
-      await act(async () => {
-        (closedToggle as HTMLElement).click();
-      });
-      const closedRegion = closedToggle!.nextElementSibling as HTMLElement | null;
-      expect(closedRegion).not.toBeNull();
-      expect(closedRegion!.textContent).toContain("Read-only history of Home writes");
-      expect(closedRegion!.querySelectorAll("button")).toHaveLength(0);
-      expect(buttonsWithText(closedRegion!, "Retry")).toHaveLength(0);
-      expect(buttonsWithText(closedRegion!, "Abandon change")).toHaveLength(0);
+      const closedToggle = interactiveByLabelPrefix(card, "Recently closed");
+      await clickElement(closedToggle);
+      expect(card.textContent).toContain("Read-only history of committed or stopped Home writes");
+      expect(controlsWithText(card, "Retry")).toHaveLength(2);
+      expect(controlsWithText(card, "Abandon change")).toHaveLength(2);
 
-      const committedRow = rowContaining(closedRegion!, "committed memory", closedRegion!);
+      const committedRow = rowContaining(card, "committed memory", card);
       expect(committedRow.textContent).toContain("Committed to Home at revision 4.");
-      expect(committedRow.querySelectorAll("button")).toHaveLength(0);
+      expect(committedRow.querySelectorAll('button, [role="button"]')).toHaveLength(0);
 
-      const rejectedRow = rowContaining(closedRegion!, "rejected memory", closedRegion!);
+      const rejectedRow = rowContaining(card, "rejected memory", card);
       expect(rejectedRow.textContent).toContain(
         "Commit status could not be verified. Check Home before writing again; this change may already be there.",
       );
       expect(rejectedRow.textContent).toContain("提交状态未能核实");
       expect(rejectedRow.textContent).toContain("You stopped retrying this write.");
-      expect(rejectedRow.querySelectorAll("button")).toHaveLength(0);
+      expect(rejectedRow.querySelectorAll('button, [role="button"]')).toHaveLength(0);
     } finally {
       await mounted.cleanup();
     }
@@ -1112,15 +1483,16 @@ describe("mobile Bot Home write intents render", () => {
     try {
       const card = homeWriteIntentsCard(mounted.host);
       expect(card.textContent).toContain("Pending Home writes");
+      await clickElement(interactiveByLabelPrefix(card, "Pending Home writes"));
       expect(card.textContent).toContain("Refresh");
       for (const content of ["pending memory", "conflict memory"]) {
         const row = rowContaining(card, content, card);
         expect(row.textContent).toContain(
           "Retrying or abandoning a write needs permission to operate this environment.",
         );
-        expect(row.querySelectorAll("button")).toHaveLength(0);
-        expect(buttonsWithText(row, "Retry")).toHaveLength(0);
-        expect(buttonsWithText(row, "Abandon change")).toHaveLength(0);
+        expect(row.querySelectorAll('button, [role="button"]')).toHaveLength(0);
+        expect(controlsWithText(row, "Retry")).toHaveLength(0);
+        expect(controlsWithText(row, "Abandon change")).toHaveLength(0);
       }
       expect(mocks.confirmRequests).toHaveLength(0);
     } finally {
@@ -1175,14 +1547,12 @@ describe("mobile chat header bot entry render", () => {
     expect(permitted).toContain('data-testid="app-bar"');
     expect(permitted).toContain('aria-label="Open bot workspace"');
     expect(permitted).toContain(">Open bot workspace</button>");
+    expect(permitted).toContain('aria-label="Bot settings"');
+    expect(permitted).toContain(">Bot settings</button>");
 
-    expect(renderHeader({ canOperate: false, botHomeTarget: ownTarget })).not.toContain(
-      "Open bot workspace",
-    );
-    expect(renderHeader({ canOperate: true, botHomeTarget: null })).not.toContain(
-      "Open bot workspace",
-    );
-    expect(
+    for (const withoutEntry of [
+      renderHeader({ canOperate: false, botHomeTarget: ownTarget }),
+      renderHeader({ canOperate: true, botHomeTarget: null }),
       renderHeader({
         canOperate: true,
         botHomeTarget: {
@@ -1190,7 +1560,61 @@ describe("mobile chat header bot entry render", () => {
           environmentId: String(OTHER_ENVIRONMENT_ID),
         },
       }),
-    ).not.toContain("Open bot workspace");
+    ]) {
+      expect(withoutEntry).not.toContain("Open bot workspace");
+      expect(withoutEntry).not.toContain("Bot settings");
+    }
+  });
+
+  it("navigates to Bot settings in one tap from the permitted same-environment thread header gear", async () => {
+    mocks.canOperate = true;
+    mocks.navigations = [];
+    mocks.threadBotHandoff = {
+      bots: [],
+      handOffThread: async () => null,
+    };
+    const mounted = await mountScreen(() =>
+      createElement(ThreadHeader, {
+        title: "Thread",
+        subtitle: "",
+        gitControls: {
+          environmentId: ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+          currentBranch: null,
+          gitStatus: null,
+          gitOperationLabel: null,
+          onPull: async () => {},
+          onRunAction: async () => null,
+          canOpenTerminal: false,
+          canOperateTerminal: false,
+          canOpenFiles: false,
+          projectScripts: [],
+          terminalSessions: [],
+          onOpenTerminal: () => {},
+          onOpenNewTerminal: () => {},
+          onRunProjectScript: async () => {},
+        },
+        hasThreadCwd: false,
+        cwd: null,
+        inspectorMode: null,
+        onOpenFilesInspector: () => {},
+        botHomeTarget: { botId: String(BOT_ID), environmentId: String(ENVIRONMENT_ID) },
+      }),
+    );
+    try {
+      const gear = mounted.host.querySelector('[aria-label="Bot settings"]');
+      expect(gear).not.toBeNull();
+      await clickElement(gear);
+      expect(mocks.navigations).toEqual([
+        {
+          name: "BotSettings",
+          params: { botId: String(BOT_ID), environmentId: String(ENVIRONMENT_ID) },
+        },
+      ]);
+      expect(mocks.navigations).toHaveLength(1);
+    } finally {
+      await mounted.cleanup();
+    }
   });
 
   it("shows Hand to Bot on an unbound native thread when active bots exist", () => {
@@ -1434,8 +1858,32 @@ describe("mobile worker stop and Home authority render", () => {
   });
 });
 
+describe("mobile Bot Home calm overview render", () => {
+  it("renders the calm Home overview with zero primary buttons and no segmented switcher", async () => {
+    configureBotHomeMocks({ canOperate: true });
+    const mounted = await mountBotHome();
+    try {
+      expect(mounted.host.textContent).toContain("Alpha");
+      expect(mounted.host.textContent).toContain("Home chat");
+      expect(mounted.host.textContent).toContain("No active work.");
+      expect(mounted.host.textContent).toContain("Add work item");
+      expect(mounted.host.textContent).toContain("Manage");
+      expect(mounted.host.querySelector('[aria-label="Bot settings"]')).not.toBeNull();
+      expect(mounted.host.querySelectorAll('[role="tablist"], [role="tab"]')).toHaveLength(0);
+      expect(mounted.host.querySelectorAll('[data-tone="primary"]')).toHaveLength(0);
+      expect(
+        [...mounted.host.querySelectorAll("button")].some(
+          (button) => button.textContent?.trim() === "Threads",
+        ),
+      ).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+});
+
 describe("mobile Bot Home profile and appearance render", () => {
-  it("renders the Profile & Appearance card and preserves brand:star-c when only the name changes", async () => {
+  it("renders the Profile card and preserves brand:star-c when only the name changes", async () => {
     const updateBotProfile = vi.fn(async () => ({ ok: true as const, value: {} }));
     configureBotHomeMocks({ canOperate: true });
     mocks.home = botHomeFixture({
@@ -1446,24 +1894,14 @@ describe("mobile Bot Home profile and appearance render", () => {
     try {
       const card = profileAppearanceCard(mounted.host);
       expect(card.textContent).toContain("Profile");
-      const starC = card.querySelector('[data-testid="bot-settings-mascot-star-c"]');
-      expect(starC).not.toBeNull();
-      expect(starC?.getAttribute("aria-label")).toBe("Chaos · Star-C");
-      expect(starC?.getAttribute("aria-selected")).toBe("true");
-      expect(starC?.getAttribute("data-class")).toContain("min-h-11");
-      expect(starC?.getAttribute("data-class")).toContain("min-w-11");
-
+      expect(card.textContent).toContain("Avatar");
+      expect(card.textContent).toContain("Chaos · Star-C");
       const nameInput = card.querySelector('input[aria-label="Name"]');
       expect(nameInput).not.toBeNull();
       expect((nameInput as HTMLInputElement).value).toBe("Alpha");
       await changeInput(nameInput, "Alpha Renamed");
-      const save = buttonsWithText(card, "Save changes")[0];
-      expect(save).toBeDefined();
-      await clickElement(save);
-      expect(updateBotProfile).toHaveBeenLastCalledWith({
-        name: "Alpha Renamed",
-        mascot: "brand:star-c",
-      });
+      await blurInput(nameInput);
+      expect(updateBotProfile).toHaveBeenLastCalledWith({ name: "Alpha Renamed" });
     } finally {
       await mounted.cleanup();
     }
@@ -1479,9 +1917,11 @@ describe("mobile Bot Home profile and appearance render", () => {
     const mounted = await mountBotSection("general");
     try {
       const card = profileAppearanceCard(mounted.host);
-      await changeInput(card.querySelector('input[aria-label="Name"]'), "Fox");
-      await clickElement(buttonsWithText(card, "Save changes")[0]);
-      expect(updateBotProfile).toHaveBeenLastCalledWith({ name: "Fox", mascot: "🦊" });
+      expect(card.textContent).toContain("Custom emoji");
+      const nameInput = card.querySelector('input[aria-label="Name"]');
+      await changeInput(nameInput, "Fox");
+      await blurInput(nameInput);
+      expect(updateBotProfile).toHaveBeenLastCalledWith({ name: "Fox" });
     } finally {
       await mounted.cleanup();
     }
@@ -1497,27 +1937,23 @@ describe("mobile Bot Home profile and appearance render", () => {
     const mounted = await mountBotSection("general");
     try {
       const card = profileAppearanceCard(mounted.host);
-      const starC = () => card.querySelector('[data-testid="bot-settings-mascot-star-c"]');
-      const ceramic = () =>
-        card.querySelector('[data-testid="bot-settings-mascot-material-ceramic"]');
-      expect(starC()?.getAttribute("aria-selected")).toBe("true");
+      await clickElement(interactiveByLabelPrefix(card, "Avatar"));
+      expect(mounted.host.textContent).toContain("Chaos · Star-C needs no shape or color choices.");
+      const starC = () => interactiveByLabelPrefix(mounted.host, "Chaos · Star-C");
+      const ceramic = () => interactiveByLabelPrefix(mounted.host, "Ceramic");
+      expect(starC().getAttribute("aria-selected")).toBe("true");
       await clickElement(ceramic());
-      expect(starC()?.getAttribute("aria-selected")).toBe("false");
-      expect(ceramic()?.getAttribute("aria-selected")).toBe("true");
-      await clickElement(buttonsWithText(card, "Save changes")[0]);
+      expect(mounted.host.textContent).toContain("Pick a material, silhouette and glaze.");
+      expect(starC().getAttribute("aria-selected")).toBe("false");
+      expect(ceramic().getAttribute("aria-selected")).toBe("true");
       expect(updateBotProfile).toHaveBeenLastCalledWith({
-        name: "Alpha",
         mascot: expect.stringMatching(/^ceramic:/),
       });
 
       await clickElement(starC());
-      expect(starC()?.getAttribute("aria-selected")).toBe("true");
-      expect(ceramic()?.getAttribute("aria-selected")).toBe("false");
-      await clickElement(buttonsWithText(card, "Save changes")[0]);
-      expect(updateBotProfile).toHaveBeenLastCalledWith({
-        name: "Alpha",
-        mascot: "brand:star-c",
-      });
+      expect(starC().getAttribute("aria-selected")).toBe("true");
+      expect(ceramic().getAttribute("aria-selected")).toBe("false");
+      expect(updateBotProfile).toHaveBeenLastCalledWith({ mascot: "brand:star-c" });
     } finally {
       await mounted.cleanup();
     }
@@ -1798,44 +2234,44 @@ describe("mobile Bot connectors and GitHub PR watch placement", () => {
     try {
       expect(mounted.host.textContent).toContain("Connectors");
       expect(mounted.host.textContent).toContain("Add app");
-      expect(mounted.host.textContent).toContain(
-        "Environment scope: every agent in Studio Mac gets this server.",
-      );
-      expect(mounted.host.textContent).toContain("shared by server name and address");
-      expect(mounted.host.querySelector('[aria-label="Telegram"]')).not.toBeNull();
-      expect(mounted.host.querySelector('[aria-label="Lark"]')).not.toBeNull();
-      expect(mounted.host.querySelector('[aria-label="GitHub"]')).not.toBeNull();
-      expect(mounted.host.querySelector('[data-testid="bot-app-vercel"]')).not.toBeNull();
-      expect(mounted.host.querySelector('[data-testid="bot-app-custom-url"]')).not.toBeNull();
-      expect(mounted.host.querySelector('[data-testid="bot-connector-app-slack"]')).not.toBeNull();
-      expect(
-        mounted.host.querySelector('[data-testid="bot-connector-app-discord"]'),
-      ).not.toBeNull();
-      expect(mounted.host.textContent).toContain("Slack Socket Mode");
-      expect(mounted.host.textContent).toContain("Discord Gateway");
-      expect(mounted.host.querySelector('[data-testid="bot-app-slack"]')).not.toBeNull();
-      expect(mounted.host.textContent).toContain("Chat connectors");
-      expect(mounted.host.textContent).toContain("Coding");
       expect(mounted.host.textContent).not.toContain("GitHub PR Watch");
       expect(mounted.host.textContent).not.toContain("PR watch");
       expect(mounted.host.textContent).not.toContain("QR");
       expect(mounted.host.querySelector('input[aria-label="Telegram bot token"]')).toBeNull();
-      await clickElement(mounted.host.querySelector('[aria-label="Telegram"]'));
+
+      await clickElement(interactiveByLabelPrefix(mounted.host, "Add app"));
+      expect(mounted.host.querySelector('[data-testid="bot-app-catalog"]')).not.toBeNull();
+      expect(mounted.host.textContent).toContain(
+        "Environment scope: every agent in Studio Mac gets this server.",
+      );
+      expect(mounted.host.textContent).toContain("shared by server name and address");
+      expect(interactiveByLabelPrefix(mounted.host, "Telegram")).toBeDefined();
+      expect(interactiveByLabelPrefix(mounted.host, "Lark")).toBeDefined();
+      expect(interactiveByLabelPrefix(mounted.host, "GitHub")).toBeDefined();
+      expect(interactiveByLabelPrefix(mounted.host, "Vercel")).toBeDefined();
+      expect(interactiveByLabelPrefix(mounted.host, "Custom URL")).toBeDefined();
+      expect(interactiveByLabelPrefix(mounted.host, "Slack Socket Mode")).toBeDefined();
+      expect(interactiveByLabelPrefix(mounted.host, "Discord Gateway")).toBeDefined();
+      expect(mounted.host.textContent).toContain("Chat connectors");
+      expect(mounted.host.textContent).toContain("Coding");
+
+      await clickElement(interactiveByLabelPrefix(mounted.host, "Telegram"));
       expect(mounted.host.querySelector('[data-testid="bot-telegram-walkthrough"]')).not.toBeNull();
       expect(mounted.host.textContent).toContain("@BotFather");
       expect(mounted.host.textContent).toContain("/newbot");
       expect(mounted.host.querySelector('input[aria-label="Telegram bot token"]')).toBeNull();
       await clickElement(buttonsWithText(mounted.host, "I have the token")[0]);
       expect(mounted.host.querySelector('input[aria-label="Telegram bot token"]')).not.toBeNull();
-      await clickElement(mounted.host.querySelector('[aria-label="All apps"]'));
-      await clickElement(mounted.host.querySelector('[aria-label="Lark"]'));
+      await clickElement(mounted.host.querySelector('[aria-label="Close Telegram"]'));
+      await clickElement(interactiveByLabelPrefix(mounted.host, "Add app"));
+      await clickElement(interactiveByLabelPrefix(mounted.host, "Lark"));
       expect(mounted.host.querySelector('[data-testid="bot-lark-qr-setup"]')).not.toBeNull();
-      expect(mounted.host.textContent).toContain("Set up Feishu or Lark");
+      expect(mounted.host.textContent).toContain("Choose Feishu or Lark");
       expect(mounted.host.querySelector('input[aria-label="Lark App ID"]')).toBeNull();
       expect(mounted.host.querySelector('[data-testid="bot-app-catalog"]')).toBeNull();
-      await clickElement(buttonsWithText(mounted.host, "Set up manually")[0]);
+      await clickElement(mounted.host.querySelector('[aria-label="Set up manually"]'));
       expect(mounted.host.querySelector('input[aria-label="Lark App ID"]')).not.toBeNull();
-      await clickElement(mounted.host.querySelector('[data-testid="bot-lark-mode-webhook"]'));
+      await clickElement(interactiveByLabelPrefix(mounted.host, "Webhook (legacy)"));
       expect(
         mounted.host.querySelector('input[aria-label="Lark verification token"]'),
       ).not.toBeNull();
@@ -1852,41 +2288,44 @@ describe("mobile Bot connectors and GitHub PR watch placement", () => {
         scope: { kind: "environment", label: "Studio Mac" },
         environmentIds: [ENVIRONMENT_ID],
       });
+      await clickElement(interactiveByLabelPrefix(mounted.host, "Add app"));
       const search = () =>
         mounted.host.querySelector<HTMLInputElement>('input[aria-label="Search apps"]');
       await changeInput(search(), "sentry");
-      expect(mounted.host.querySelector('[aria-label="Sentry"]')).not.toBeNull();
-      expect(mounted.host.querySelector('[aria-label="Datadog"]')).toBeNull();
-      expect(mounted.host.querySelector('[aria-label="Telegram"]')).toBeNull();
-      expect(mounted.host.querySelector('[aria-label="Custom URL"]')).toBeNull();
+      expect(interactiveByLabelPrefix(mounted.host, "Sentry")).toBeDefined();
+      expect(mounted.host.querySelector('[aria-label^="Datadog"]')).toBeNull();
+      expect(mounted.host.querySelector('[aria-label^="Telegram"]')).toBeNull();
+      expect(mounted.host.querySelector('[aria-label^="Custom URL"]')).toBeNull();
       await changeInput(search(), "");
       await clickElement(mounted.host.querySelector('[aria-label="Chat connectors"]'));
-      expect(mounted.host.querySelector('[aria-label="Telegram"]')).not.toBeNull();
-      expect(mounted.host.querySelector('[aria-label="Sentry"]')).toBeNull();
+      expect(interactiveByLabelPrefix(mounted.host, "Telegram")).toBeDefined();
+      expect(mounted.host.querySelector('[aria-label^="Sentry"]')).toBeNull();
       await clickElement(mounted.host.querySelector('[aria-label="All"]'));
-      await clickElement(mounted.host.querySelector('[aria-label="Linear"]'));
+      await clickElement(interactiveByLabelPrefix(mounted.host, "Linear"));
       expect(mocks.catalogFormOpens.at(-1)).toMatchObject({
         entry: { id: "linear" },
         variables: {},
       });
-      await clickElement(mounted.host.querySelector('[aria-label="Datadog"]'));
+      await clickElement(interactiveByLabelPrefix(mounted.host, "Add app"));
+      await clickElement(interactiveByLabelPrefix(mounted.host, "Datadog"));
       expect(mounted.host.textContent).toContain("Datadog site");
       expect(mounted.host.textContent).toContain("https://mcp.datadoghq.com/v1/mcp");
-      await clickElement(mounted.host.querySelector('[aria-label="EU1 · Europe"]'));
+      await clickElement(interactiveByLabelPrefix(mounted.host, "EU1 · Europe"));
       expect(mounted.host.textContent).toContain("https://mcp.datadoghq.eu/v1/mcp");
       await clickElement(buttonsWithText(mounted.host, "Continue")[0]);
       expect(mocks.catalogFormOpens.at(-1)).toMatchObject({
         entry: { id: "datadog" },
         variables: { site: "datadoghq.eu" },
       });
-      await clickElement(mounted.host.querySelector('[aria-label="Custom URL"]'));
+      await clickElement(interactiveByLabelPrefix(mounted.host, "Add app"));
+      await clickElement(interactiveByLabelPrefix(mounted.host, "Custom URL"));
       expect(mocks.customUrlOpens).toBe(1);
     } finally {
       await mounted.cleanup();
     }
   });
 
-  it("rehomes the PR watch list and editor behind an on-demand Automations trigger without double listing", async () => {
+  it("rehomes the PR watch list and editor under Automations without double listing", async () => {
     configureBotHomeMocks({ canOperate: true });
     const existingWatch = {
       automationId: "auto-pr",
@@ -1933,27 +2372,23 @@ describe("mobile Bot connectors and GitHub PR watch placement", () => {
     const mounted = await mountBotSection("automations");
     try {
       expect(mounted.host.textContent).toContain("Morning digest");
-      expect(mounted.host.textContent).not.toContain("PR watch: existing/repo");
-      const showTrigger = mounted.host.querySelector('[aria-label="Show GitHub PR watch"]');
-      expect(showTrigger).not.toBeNull();
-      expect(showTrigger?.getAttribute("aria-expanded")).toBe("false");
+      expect(mounted.host.textContent).toContain("GitHub PR Watch");
+      expect(mounted.host.textContent).toContain("existing/repo");
+      expect(mounted.host.textContent?.split("existing/repo")).toHaveLength(2);
 
-      await clickElement(showTrigger);
-      const hideTrigger = mounted.host.querySelector('[aria-label="Hide GitHub PR watch"]');
-      expect(hideTrigger).not.toBeNull();
-      expect(hideTrigger?.getAttribute("aria-expanded")).toBe("true");
-      expect(mounted.host.textContent).toContain("PR watch: existing/repo");
-      expect(mounted.host.textContent?.split("PR watch: existing/repo")).toHaveLength(2);
-
+      await clickElement(mounted.host.querySelector('[aria-label="Add repo"]'));
       await changeInput(mounted.host.querySelector('input[aria-label="Repository"]'), "owner/repo");
       await changeInput(
         mounted.host.querySelector('input[aria-label="Branch or baseline (optional)"]'),
         "main",
       );
+      await clickElement(interactiveByLabelPrefix(mounted.host, "Event"));
       await clickElement(mounted.host.querySelector('[aria-label="PR approved"]'));
-      await clickElement(buttonsWithText(mounted.host, "Add PR watch")[0]);
+      await clickElement(mounted.host.querySelector('[aria-label="Add watch"]'));
+      for (let index = 0; index < 6; index += 1) await Promise.resolve();
       expect(upsertAutomation).toHaveBeenCalledWith({
         botId: String(BOT_ID),
+        automationId: null,
         title: "PR watch: owner/repo",
         prompt:
           "Watch owner/repo on main for pr.approved and report when something needs attention.",
@@ -1980,11 +2415,11 @@ describe("mobile Bot connectors and GitHub PR watch placement", () => {
     const mounted = await mountBotSection("automations");
     try {
       expect(mocks.preventRemove.prevented).toBe(false);
-      await clickElement(mounted.host.querySelector('[aria-label="Show GitHub PR watch"]'));
+      await clickElement(mounted.host.querySelector('[aria-label="Add repo"]'));
       expect(mocks.preventRemove.prevented).toBe(false);
       await changeInput(mounted.host.querySelector('input[aria-label="Repository"]'), "owner/repo");
       expect(mocks.preventRemove.prevented).toBe(true);
-      await clickElement(mounted.host.querySelector('[aria-label="Hide GitHub PR watch"]'));
+      await clickElement(mounted.host.querySelector('[aria-label="Cancel"]'));
       expect(mocks.preventRemove.prevented).toBe(false);
     } finally {
       await mounted.cleanup();
@@ -1993,7 +2428,7 @@ describe("mobile Bot connectors and GitHub PR watch placement", () => {
 });
 
 describe("mobile Bot Home created/preparing render", () => {
-  it("shows the created Bot and its preparing Home chat with Retry", async () => {
+  it("shows the created Bot and its preparing Home chat without a Retry until it fails", async () => {
     configureBotHomeMocks({ canOperate: true });
     mocks.home = botHomeFixture({
       bot: { ...botHomeFixture().bot, name: "MyBrain" },
@@ -2007,11 +2442,9 @@ describe("mobile Bot Home created/preparing render", () => {
     const mounted = await mountBotHome();
     try {
       expect(mounted.host.textContent).toContain("MyBrain");
-      expect(mounted.host.textContent).toContain("Home");
+      expect(mounted.host.textContent).toContain("Home chat");
       expect(mounted.host.textContent).toContain("Starting…");
-      const retry = buttonsWithText(mounted.host, "Retry");
-      expect(retry).toHaveLength(1);
-      expect(retry[0]?.disabled).toBe(false);
+      expect(controlsWithText(mounted.host, "Retry")).toHaveLength(0);
     } finally {
       await mounted.cleanup();
     }

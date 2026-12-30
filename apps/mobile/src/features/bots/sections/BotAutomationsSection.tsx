@@ -1,3 +1,4 @@
+import type { MenuAction } from "@react-native-menu/menu";
 import {
   humanizeBotScheduleLocalized,
   localizedBotTimeZoneLabel,
@@ -6,12 +7,20 @@ import { useGT, useLocale, useMessages } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 
-import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
+import { AppText as Text } from "../../../components/ui/AppText";
 import { SymbolView } from "../../../components/ui/AppSymbol";
 import { Button } from "../../../components/ui/Button";
-import { Chip } from "../../../components/ui/Chip";
 import * as Dialog from "../../../components/ui/Dialog";
-import { Notice } from "../../../components/ui/Notice";
+import { ListActionRow } from "../../../components/ui/ListActionRow";
+import { ListChoiceRow } from "../../../components/ui/ListChoiceRow";
+import { ListInputRow } from "../../../components/ui/ListInputRow";
+import { ListRow } from "../../../components/ui/ListRow";
+import { ListRowLayout } from "../../../components/ui/ListRowLayout";
+import { ListSection } from "../../../components/ui/ListSection";
+import { Menu } from "../../../components/ui/Menu";
+import { Sheet } from "../../../components/ui/Sheet";
+import { SheetScrollView } from "../../../components/ui/SheetScrollView";
+import { cn } from "../../../lib/cn";
 import {
   botAutomationPromptFromView,
   botAutomationRunCanCancel,
@@ -33,7 +42,7 @@ import type {
   BotAutomationView,
   MobileBotHomeReturn,
 } from "../useMobileBots";
-import { BotCard, BotPill, errorMessage, formatMoment } from "./botSectionPrimitives";
+import { BotNotice, errorMessage, formatMoment } from "./botSectionPrimitives";
 
 const RECURRING_SCHEDULE_PRESET_KINDS = ["daily", "weekdays", "weekly", "hourly"] as const;
 const SCHEDULE_PRESET_KINDS = [...RECURRING_SCHEDULE_PRESET_KINDS, "event"] as const;
@@ -41,6 +50,7 @@ type SchedulePresetOptionKind = (typeof SCHEDULE_PRESET_KINDS)[number];
 type SchedulePickerPresetKind = SchedulePresetOptionKind | "custom";
 
 const WEEKDAY_PILLS = [1, 2, 3, 4, 5, 6, 0] as const;
+const WEEKDAY_LABEL_KEYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 
 export function SchedulePresetPicker(props: {
   readonly draft: BotScheduleDraft;
@@ -52,17 +62,24 @@ export function SchedulePresetPicker(props: {
   const gt = useGT();
   const resolve = useMessages();
   const locale = useLocale();
-  const [advancedOpen, setAdvancedOpen] = useState(props.draft.kind === "custom");
-  const advancedVisible = advancedOpen || props.draft.kind === "custom";
   const presetKinds =
     props.allowEvent === false ? RECURRING_SCHEDULE_PRESET_KINDS : SCHEDULE_PRESET_KINDS;
-  const weekdayLabels = [gt`Sun`, gt`Mon`, gt`Tue`, gt`Wed`, gt`Thu`, gt`Fri`, gt`Sat`];
-  const presetLabels: Readonly<Record<SchedulePresetOptionKind, string>> = {
+  const weekdayLabels: Readonly<Record<number, string>> = {
+    0: gt`Sun`,
+    1: gt`Mon`,
+    2: gt`Tue`,
+    3: gt`Wed`,
+    4: gt`Thu`,
+    5: gt`Fri`,
+    6: gt`Sat`,
+  };
+  const presetLabels: Readonly<Record<SchedulePickerPresetKind, string>> = {
     daily: gt`Daily`,
     weekdays: gt`Weekdays`,
     weekly: gt`Weekly`,
     hourly: gt`Every N hours`,
     event: gt`Event`,
+    custom: gt`Custom`,
   };
   const eventOptions: ReadonlyArray<{ readonly source: string; readonly label: string }> = [
     { source: "pr.changed", label: gt`PR changes` },
@@ -78,11 +95,13 @@ export function SchedulePresetPicker(props: {
     resolve,
     locale,
   });
-
+  const presetChoices: ReadonlyArray<SchedulePickerPresetKind> =
+    props.draft.kind === "custom" || props.draft.kind === "once"
+      ? [...presetKinds, "custom"]
+      : presetKinds;
   const selectKind = (kind: SchedulePickerPresetKind) => {
     props.onChange({ ...props.draft, kind });
   };
-
   const toggleDay = (day: number) => {
     if (props.draft.days.includes(day) && props.draft.days.length <= 1) return;
     const days = props.draft.days.includes(day)
@@ -92,10 +111,10 @@ export function SchedulePresetPicker(props: {
   };
 
   return (
-    <View className="gap-2">
-      <View className="flex-row flex-wrap gap-2">
-        {presetKinds.map((kind) => (
-          <BotPill
+    <>
+      <ListSection title={gt`Frequency`} separated>
+        {presetChoices.map((kind) => (
+          <ListChoiceRow
             key={kind}
             label={presetLabels[kind]}
             selected={props.draft.kind === kind}
@@ -103,151 +122,119 @@ export function SchedulePresetPicker(props: {
             onPress={() => selectKind(kind)}
           />
         ))}
-      </View>
-      {props.draft.kind === "once" ? (
-        <Text className="text-sm text-foreground">{gt`Runs once`}</Text>
-      ) : null}
+        {props.draft.kind === "once" ? (
+          <Text className="px-4 py-3 text-xs text-foreground-muted">{gt`Runs once`}</Text>
+        ) : null}
+      </ListSection>
       {props.draft.kind === "daily" ||
       props.draft.kind === "weekdays" ||
       props.draft.kind === "weekly" ? (
-        <View className="gap-2">
-          {props.draft.kind === "weekly" ? (
-            <View className="flex-row flex-wrap gap-2">
-              {WEEKDAY_PILLS.map((day) => {
-                const selected = props.draft.days.includes(day);
-                return (
-                  <BotPill
-                    key={day}
-                    label={weekdayLabels[day] ?? ""}
-                    selected={selected}
-                    disabled={props.disabled || (selected && props.draft.days.length <= 1)}
-                    onPress={() => toggleDay(day)}
-                  />
-                );
-              })}
-            </View>
-          ) : null}
-          <View className="flex-row items-center gap-2">
-            <AppTextInput
-              accessibilityLabel={gt`Hour`}
-              placeholder={gt`Hour`}
-              keyboardType="number-pad"
-              maxLength={2}
-              value={props.draft.hour}
-              editable={!props.disabled}
-              onChangeText={(hour) =>
-                props.onChange({ ...props.draft, hour: hour.replace(/\D/g, "").slice(0, 2) })
-              }
-              onBlur={() =>
-                props.onChange({
-                  ...props.draft,
-                  hour: formatBotScheduleTimeField(props.draft.hour),
-                })
-              }
-              className="w-20"
-            />
-            <Text className="text-base font-t3-bold text-foreground">:</Text>
-            <AppTextInput
-              accessibilityLabel={gt`Minute`}
-              placeholder={gt`Minute`}
-              keyboardType="number-pad"
-              maxLength={2}
-              value={props.draft.minute}
-              editable={!props.disabled}
-              onChangeText={(minute) =>
-                props.onChange({ ...props.draft, minute: minute.replace(/\D/g, "").slice(0, 2) })
-              }
-              onBlur={() =>
-                props.onChange({
-                  ...props.draft,
-                  minute: formatBotScheduleTimeField(props.draft.minute),
-                })
-              }
-              className="w-20"
-            />
-            <Text className="text-xs text-foreground-muted">{gt`24-hour time`}</Text>
-          </View>
-        </View>
+        <ListSection title={gt`Time`} separated footer={gt`24-hour time`}>
+          <ListInputRow
+            label={gt`Hour`}
+            accessibilityLabel={gt`Hour`}
+            placeholder={gt`09`}
+            keyboard="verbatim"
+            value={props.draft.hour}
+            disabled={props.disabled}
+            onChangeText={(hour) =>
+              props.onChange({ ...props.draft, hour: hour.replace(/\D/g, "").slice(0, 2) })
+            }
+            onEndEditing={(hour) =>
+              props.onChange({
+                ...props.draft,
+                hour: formatBotScheduleTimeField(hour),
+              })
+            }
+          />
+          <ListInputRow
+            label={gt`Minute`}
+            accessibilityLabel={gt`Minute`}
+            placeholder={gt`00`}
+            keyboard="verbatim"
+            value={props.draft.minute}
+            disabled={props.disabled}
+            onChangeText={(minute) =>
+              props.onChange({ ...props.draft, minute: minute.replace(/\D/g, "").slice(0, 2) })
+            }
+            onEndEditing={(minute) =>
+              props.onChange({
+                ...props.draft,
+                minute: formatBotScheduleTimeField(minute),
+              })
+            }
+          />
+        </ListSection>
+      ) : null}
+      {props.draft.kind === "weekly" ? (
+        <ListSection title={gt`Days`} separated>
+          {WEEKDAY_PILLS.map((day) => {
+            const selected = props.draft.days.includes(day);
+            return (
+              <ListChoiceRow
+                key={day}
+                label={weekdayLabels[day] ?? WEEKDAY_LABEL_KEYS[day] ?? ""}
+                multiple
+                selected={selected}
+                disabled={props.disabled || (selected && props.draft.days.length <= 1)}
+                onPress={() => toggleDay(day)}
+              />
+            );
+          })}
+        </ListSection>
       ) : null}
       {props.draft.kind === "hourly" ? (
-        <View className="flex-row items-center gap-2">
-          <Text className="text-sm text-foreground-muted">{gt`Every`}</Text>
-          <AppTextInput
+        <ListSection title={gt`Interval`} separated footer={gt`Hours between runs`}>
+          <ListInputRow
+            label={gt`Every`}
             accessibilityLabel={gt`Hours between runs`}
             placeholder={gt`6`}
-            keyboardType="number-pad"
-            maxLength={2}
+            keyboard="verbatim"
             value={props.draft.everyHours}
-            editable={!props.disabled}
+            disabled={props.disabled}
             onChangeText={(everyHours) => props.onChange({ ...props.draft, everyHours })}
-            className="w-20"
           />
-          <Text className="text-sm text-foreground-muted">{gt`hours`}</Text>
-        </View>
+        </ListSection>
       ) : null}
       {props.draft.kind === "event" && props.allowEvent !== false ? (
-        <View className="gap-2">
-          <View className="flex-row flex-wrap gap-2">
-            {eventOptions.map((option) => (
-              <BotPill
-                key={option.source}
-                label={option.label}
-                selected={props.draft.eventSource === option.source}
-                disabled={props.disabled}
-                onPress={() => props.onChange({ ...props.draft, eventSource: option.source })}
-              />
-            ))}
-          </View>
-          <AppTextInput
+        <ListSection title={gt`Event source`} separated>
+          {eventOptions.map((option) => (
+            <ListChoiceRow
+              key={option.source}
+              label={option.label}
+              selected={props.draft.eventSource === option.source}
+              disabled={props.disabled}
+              onPress={() => props.onChange({ ...props.draft, eventSource: option.source })}
+            />
+          ))}
+          <ListInputRow
+            label={gt`Custom`}
             accessibilityLabel={gt`Event trigger`}
             placeholder={gt`What triggers it?`}
-            autoCapitalize="none"
-            autoCorrect={false}
+            keyboard="verbatim"
             value={props.draft.eventSource}
-            editable={!props.disabled}
+            disabled={props.disabled}
             onChangeText={(eventSource) => props.onChange({ ...props.draft, eventSource })}
           />
-        </View>
+        </ListSection>
       ) : null}
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={gt`Advanced schedule`}
-        accessibilityState={{ expanded: advancedVisible }}
-        disabled={props.disabled}
-        onPress={() => setAdvancedOpen((open) => !open)}
-        className="min-h-11 flex-row items-center justify-between gap-2 active:opacity-70"
-      >
-        <Text className="text-sm text-foreground-muted">{gt`Advanced`}</Text>
-        <SymbolView
-          name={advancedVisible ? "chevron.up" : "chevron.down"}
-          size={12}
-          tintColorClassName="accent-chevron"
-          type="monochrome"
-        />
-      </Pressable>
-      {advancedVisible ? (
-        <View className="gap-2">
-          <BotPill
-            label={gt`Custom`}
-            selected={props.draft.kind === "custom"}
+      {props.draft.kind === "custom" ? (
+        <ListSection title={gt`Custom schedule`} separated>
+          <ListInputRow
+            label={gt`Cron`}
+            accessibilityLabel={gt`Custom schedule`}
+            placeholder={gt`0 9 * * 1-5`}
+            keyboard="verbatim"
+            value={props.draft.custom}
             disabled={props.disabled}
-            onPress={() => selectKind("custom")}
+            onChangeText={(custom) => props.onChange({ ...props.draft, custom })}
           />
-          {props.draft.kind === "custom" ? (
-            <AppTextInput
-              accessibilityLabel={gt`Custom schedule`}
-              placeholder={gt`Custom schedule`}
-              autoCapitalize="none"
-              autoCorrect={false}
-              value={props.draft.custom}
-              editable={!props.disabled}
-              onChangeText={(custom) => props.onChange({ ...props.draft, custom })}
-            />
-          ) : null}
-        </View>
+        </ListSection>
       ) : null}
-      {preview === null ? null : <Text className="text-xs text-foreground-muted">{preview}</Text>}
-    </View>
+      {preview === null ? null : (
+        <Text className="px-1 text-xs text-foreground-muted">{preview}</Text>
+      )}
+    </>
   );
 }
 
@@ -265,15 +252,13 @@ function automationStatusLabel(
   }
 }
 
-export function AutomationRow(props: {
+function AutomationListRow(props: {
   readonly automation: BotAutomationView;
   readonly busy: string | null;
-  readonly onSetEnabled: MobileBotHomeReturn["setAutomationEnabled"];
-  readonly onRunNow: MobileBotHomeReturn["runAutomationNow"];
-  readonly onDelete?: ((automation: BotAutomationView) => void) | undefined;
+  readonly onToggle: (automation: BotAutomationView, active: boolean) => void;
+  readonly onRun: (automation: BotAutomationView) => void;
   readonly onEdit: (automation: BotAutomationView) => void;
-  readonly onError: (message: string) => void;
-  readonly onRunResult: (message: string) => void;
+  readonly onDelete: ((automation: BotAutomationView) => void) | undefined;
 }) {
   const gt = useGT();
   const resolve = useMessages();
@@ -295,72 +280,133 @@ export function AutomationRow(props: {
     locale,
   });
   const timeZoneLabel = localizedBotTimeZoneLabel(automation.timeZone, locale);
-
-  const setEnabled = async (enabled: boolean) => {
-    const result = await props.onSetEnabled(automation.automationId, enabled);
-    if (result !== null && !result.ok) props.onError(errorMessage(result));
-  };
-
-  const runNow = async () => {
-    const result = await props.onRunNow(automation.automationId);
-    if (result === null) return;
-    if (!result.ok) {
-      props.onError(errorMessage(result));
-      return;
-    }
-    props.onRunResult(gt`Queued ${{ name: automation.name }}.`);
-  };
-
+  const parts = [
+    automationStatusLabel(automation.status, gt),
+    timeZoneLabel.length === 0
+      ? scheduleLabel
+      : gt`${{ schedule: scheduleLabel }} · ${{ timeZone: timeZoneLabel }}`,
+    nextRun === null ? null : gt`Next run ${{ next: nextRun }}`,
+    lastRun === null ? null : gt`Last run ${{ last: lastRun }}`,
+  ].filter((part): part is string => part !== null && part.length > 0);
+  const busy = props.busy !== null;
+  const actions: MenuAction[] = [
+    {
+      id: "run",
+      title: gt`Run now`,
+      attributes: { disabled: busy },
+    },
+    {
+      id: "toggle",
+      title: active ? gt`Pause` : gt`Resume`,
+      attributes: { disabled: busy || automation.status === "archived" },
+    },
+    {
+      id: "edit",
+      title: gt`Edit`,
+      attributes: { disabled: busy },
+    },
+    ...(props.onDelete === undefined
+      ? []
+      : [
+          {
+            id: "delete",
+            title: gt`Delete`,
+            attributes: { destructive: true, disabled: busy },
+          } satisfies MenuAction,
+        ]),
+  ];
   return (
-    <View className="gap-2 rounded-xl border border-border-subtle p-3">
-      <View className="flex-row flex-wrap items-center gap-2">
-        <Text numberOfLines={1} className="min-w-0 flex-1 font-t3-medium text-foreground">
-          {automation.name}
-        </Text>
-        <Chip size="small" label={automationStatusLabel(automation.status, gt)} selected={active} />
+    <View className="flex-row items-center bg-grouped-card pr-1">
+      <View className="min-w-0 flex-1">
+        <ListRowLayout
+          icon="clock"
+          label={automation.name}
+          mark={
+            <View
+              className={cn("size-2 rounded-full", active ? "bg-primary" : "bg-foreground-muted")}
+            />
+          }
+          description={parts.join(" · ")}
+        />
       </View>
-      <Text selectable className="text-xs text-foreground-muted">
-        {timeZoneLabel.length === 0
-          ? scheduleLabel
-          : gt`${{ schedule: scheduleLabel }} · ${{ timeZone: timeZoneLabel }}`}
-      </Text>
-      {nextRun === null && lastRun === null ? null : (
-        <Text selectable className="text-xs text-foreground-muted">
-          {nextRun === null ? gt`No next run scheduled` : gt`Next run ${{ next: nextRun }}`}
-          {lastRun === null ? "" : gt` · Last run ${{ last: lastRun }}`}
-        </Text>
-      )}
-      <View className="flex-row flex-wrap gap-2">
-        <Button
-          label={active ? gt`Pause` : gt`Resume`}
-          tone="secondary"
-          loading={props.busy === automation.automationId}
-          disabled={props.busy !== null}
-          onPress={() => void setEnabled(!active)}
-        />
-        <Button
-          label={gt`Run now`}
-          tone="primary"
-          loading={props.busy === `run:${automation.automationId}`}
-          disabled={props.busy !== null}
-          onPress={() => void runNow()}
-        />
-        <Button
-          label={gt`Edit`}
-          tone="secondary"
-          disabled={props.busy !== null}
-          onPress={() => props.onEdit(automation)}
-        />
-        {props.onDelete === undefined ? null : (
-          <Button
-            label={gt`Delete`}
-            tone="danger"
-            loading={props.busy === `delete:${automation.automationId}`}
-            disabled={props.busy !== null}
-            onPress={() => props.onDelete?.(automation)}
+      <Menu
+        actions={actions}
+        onPressAction={({ nativeEvent }) => {
+          switch (nativeEvent.event) {
+            case "run":
+              props.onRun(automation);
+              break;
+            case "toggle":
+              props.onToggle(automation, !active);
+              break;
+            case "edit":
+              props.onEdit(automation);
+              break;
+            case "delete":
+              props.onDelete?.(automation);
+              break;
+          }
+        }}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={gt`Actions for ${{ name: automation.name }}`}
+          className="min-h-11 min-w-11 items-center justify-center active:opacity-70"
+        >
+          <SymbolView
+            name="ellipsis"
+            size={18}
+            tintColorClassName="accent-icon-muted"
+            type="monochrome"
           />
-        )}
+        </Pressable>
+      </Menu>
+    </View>
+  );
+}
+
+function AutomationRunRow(props: {
+  readonly run: BotAutomationRunView;
+  readonly name: string;
+  readonly cancelling: boolean;
+  readonly busy: boolean;
+  readonly onCancel: ((runId: string) => void) | undefined;
+}) {
+  const gt = useGT();
+  const locale = useLocale();
+  const canCancel =
+    props.onCancel !== undefined && !props.busy && botAutomationRunCanCancel(props.run.status);
+  const timeLabel =
+    props.run.createdAt.length > 0
+      ? (formatMoment(props.run.createdAt, locale) ?? props.run.createdAt)
+      : null;
+  const description =
+    timeLabel === null
+      ? gt`${{ trigger: props.run.trigger }} · ${{ status: props.run.status }}`
+      : gt`${{ trigger: props.run.trigger }} · ${{ status: props.run.status }} · ${{ time: timeLabel }}`;
+  return (
+    <View className="flex-row items-center bg-grouped-card pr-1">
+      <View className="min-w-0 flex-1">
+        <ListRowLayout
+          icon={botAutomationRunCanCancel(props.run.status) ? "play" : "clock"}
+          label={props.name}
+          description={description}
+          problem={props.run.errorMessage ?? undefined}
+        />
       </View>
+      {canCancel ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={gt`Cancel run`}
+          disabled={props.cancelling}
+          onPress={() => props.onCancel?.(props.run.runId)}
+          className="min-h-11 items-center justify-center px-3 active:opacity-70"
+        >
+          <Text className="text-xs font-t3-medium text-foreground-muted">
+            {props.cancelling ? gt`Canceling…` : gt`Cancel run`}
+          </Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 }
@@ -475,6 +521,20 @@ export function AutomationsCard(props: {
     setEditorOpen(false);
   };
 
+  const requestCloseEditor = () => {
+    if (!editorDirty) {
+      closeEditor();
+      return;
+    }
+    Dialog.confirm({
+      title: gt`Discard automation draft?`,
+      message: gt`Your unsaved automation changes will be lost.`,
+      confirmText: gt`Discard`,
+      destructive: true,
+      onConfirm: closeEditor,
+    });
+  };
+
   const upsert = async () => {
     if (props.botId === null) {
       setError(gt`Open a saved bot before creating an automation.`);
@@ -550,6 +610,30 @@ export function AutomationsCard(props: {
     });
   };
 
+  const setEnabled = async (automationId: string, enabled: boolean) => {
+    setBusy(automationId);
+    setError(null);
+    setNotice(null);
+    const result = await props.onSetEnabled(automationId, enabled);
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) setError(errorMessage(result));
+  };
+
+  const runNow = async (automation: BotAutomationView) => {
+    setBusy(`run:${automation.automationId}`);
+    setError(null);
+    setNotice(null);
+    const result = await props.onRunNow(automation.automationId);
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setNotice(gt`Queued ${{ name: automation.name }}.`);
+  };
+
   const cancelRun = async (runId: string) => {
     if (props.onCancelRun === undefined) return;
     setBusy(`cancel:${runId}`);
@@ -582,80 +666,150 @@ export function AutomationsCard(props: {
 
   const runs = props.runs ?? [];
   const automations = props.automations.filter((automation) => !isBotPrWatchAutomation(automation));
+  const previewTimeZone = isValidIanaTimeZone(timeZone) ? timeZone : undefined;
 
   return (
-    <BotCard title={gt`Automations`} subtitle={gt`Scheduled and event-driven bot runs`}>
-      {automations.length === 0 ? (
-        <Text className="text-sm text-foreground-muted">
-          {gt`No automations yet. Create one to schedule recurring work.`}
-        </Text>
-      ) : (
-        <View className="gap-2">
-          {automations.map((automation) => (
-            <AutomationRow
+    <>
+      {error !== null ? <BotNotice tone="danger" message={error} /> : null}
+      {notice !== null ? <BotNotice message={notice} onDismiss={() => setNotice(null)} /> : null}
+      <ListSection
+        title={gt`Automations`}
+        trailing={
+          automations.length > 0 ? (
+            <Text className="px-1 text-xs text-foreground-muted">{String(automations.length)}</Text>
+          ) : undefined
+        }
+        separated
+        footer={gt`Scheduled and event-driven runs on the host.`}
+      >
+        {automations.length === 0 ? (
+          <Text className="px-4 py-3 text-sm text-foreground-muted">{gt`No automations yet.`}</Text>
+        ) : (
+          automations.map((automation) => (
+            <AutomationListRow
               key={automation.automationId}
               automation={automation}
               busy={busy}
-              onSetEnabled={async (automationId, enabled) => {
-                setBusy(automationId);
-                const result = await props.onSetEnabled(automationId, enabled);
-                setBusy(null);
-                return result;
+              onToggle={(target, active) => {
+                void setEnabled(target.automationId, active);
               }}
-              onRunNow={async (automationId) => {
-                setBusy(`run:${automationId}`);
-                const result = await props.onRunNow(automationId);
-                setBusy(null);
-                return result;
+              onRun={(target) => {
+                void runNow(target);
               }}
-              onDelete={props.onDelete === undefined ? undefined : confirmDeleteAutomation}
-              onError={setError}
-              onRunResult={setNotice}
               onEdit={edit}
+              onDelete={props.onDelete === undefined ? undefined : confirmDeleteAutomation}
             />
-          ))}
-        </View>
-      )}
-      {error !== null ? <Notice tone="danger" message={error} /> : null}
-      {notice !== null ? <Notice message={notice} onDismiss={() => setNotice(null)} /> : null}
+          ))
+        )}
+        <ListActionRow
+          icon="plus"
+          label={gt`New automation`}
+          disabled={busy !== null}
+          onPress={openNewEditor}
+        />
+      </ListSection>
+
+      <ListSection separated>
+        <ListRow
+          icon="clock"
+          label={gt`Run history`}
+          description={
+            runs.length > 0
+              ? gt`${{ count: String(runs.length) }} recent runs`
+              : gt`View and cancel runs`
+          }
+          detail={historyOpen ? gt`Hide` : gt`Show`}
+          disabled={busy !== null}
+          onPress={toggleHistory}
+        />
+        {historyOpen ? (
+          <>
+            {props.onLoadRuns === undefined ? null : (
+              <ListActionRow
+                icon="arrow.clockwise"
+                label={gt`Refresh runs`}
+                loading={busy === "load-runs"}
+                disabled={busy !== null}
+                onPress={() => void loadRuns()}
+              />
+            )}
+            {props.runsError ? <BotNotice tone="danger" message={props.runsError} /> : null}
+            {props.runsLoading === true && runs.length === 0 ? (
+              <Text className="px-4 py-3 text-sm text-foreground-muted">{gt`Loading runs…`}</Text>
+            ) : runs.length === 0 ? (
+              <Text className="px-4 py-3 text-sm text-foreground-muted">
+                {gt`No automation runs yet.`}
+              </Text>
+            ) : (
+              runs.map((run) => {
+                const automation =
+                  props.automations.find((row) => row.automationId === run.automationId) ?? null;
+                return (
+                  <AutomationRunRow
+                    key={run.runId}
+                    run={run}
+                    name={automation?.name ?? run.automationId}
+                    cancelling={busy === `cancel:${run.runId}`}
+                    busy={busy !== null}
+                    onCancel={
+                      props.onCancelRun === undefined ? undefined : (runId) => void cancelRun(runId)
+                    }
+                  />
+                );
+              })
+            )}
+          </>
+        ) : null}
+      </ListSection>
+
       {editorOpen ? (
-        <View className="gap-2 rounded-xl border border-border-subtle bg-subtle p-3">
-          <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-            {editingId === null ? gt`New automation` : gt`Edit automation`}
-          </Text>
-          <AppTextInput
-            accessibilityLabel={gt`Automation title`}
-            placeholder={gt`Automation title`}
-            value={title}
-            onChangeText={setTitle}
-          />
-          <AppTextInput
-            accessibilityLabel={gt`Automation prompt`}
-            placeholder={gt`What should the bot do each run?`}
-            value={prompt}
-            onChangeText={setPrompt}
-            multiline
-            textAlignVertical="top"
-            className="min-h-20"
-          />
-          <View className="gap-1.5">
-            <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-              {gt`Schedule`}
-            </Text>
+        <Sheet
+          title={editingId === null ? gt`New automation` : gt`Edit automation`}
+          open={editorOpen}
+          onClose={closeEditor}
+          onCloseRequest={requestCloseEditor}
+        >
+          <SheetScrollView
+            accessibilityViewIsModal
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 16 }}
+          >
+            <ListSection title={gt`Basics`} separated>
+              <ListInputRow
+                label={gt`Title`}
+                accessibilityLabel={gt`Automation title`}
+                placeholder={gt`Automation title`}
+                value={title}
+                disabled={busy !== null}
+                onChangeText={setTitle}
+              />
+              <ListInputRow
+                label={gt`Prompt`}
+                accessibilityLabel={gt`Automation prompt`}
+                placeholder={gt`What should the bot do each run?`}
+                multiline
+                value={prompt}
+                disabled={busy !== null}
+                onChangeText={setPrompt}
+              />
+            </ListSection>
             <SchedulePresetPicker
               draft={scheduleDraft}
               onChange={setScheduleDraft}
               disabled={busy !== null}
-              previewTimeZone={isValidIanaTimeZone(timeZone) ? timeZone : undefined}
+              previewTimeZone={previewTimeZone}
             />
-          </View>
-          <View className="gap-1.5">
-            <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-              {gt`Time zone`}
-            </Text>
-            <View className="flex-row flex-wrap gap-2">
+            <ListSection
+              title={gt`Time zone`}
+              separated
+              footer={
+                timeZone.trim().length === 0
+                  ? undefined
+                  : gt`Schedules run in ${{ zone: localizedBotTimeZoneLabel(timeZone, locale) }}.`
+              }
+            >
               {timeZoneOptions.map((option) => (
-                <BotPill
+                <ListChoiceRow
                   key={option.value}
                   label={option.label}
                   selected={!customTimeZoneOpen && timeZone === option.value}
@@ -666,147 +820,48 @@ export function AutomationsCard(props: {
                   }}
                 />
               ))}
-              <BotPill
+              <ListChoiceRow
                 label={gt`Custom`}
                 selected={customTimeZoneOpen}
                 disabled={busy !== null}
                 onPress={() => setCustomTimeZoneOpen(true)}
               />
-            </View>
-            {customTimeZoneOpen ? (
-              <View className="gap-1">
-                <AppTextInput
+              {customTimeZoneOpen ? (
+                <ListInputRow
+                  label={gt`Time zone`}
                   accessibilityLabel={gt`Automation custom time zone`}
                   placeholder={gt`Europe/Berlin`}
-                  autoCapitalize="none"
-                  autoCorrect={false}
+                  keyboard="verbatim"
                   value={timeZone}
+                  disabled={busy !== null}
                   onChangeText={setTimeZone}
                 />
-                {timeZone.trim().length === 0 || isValidIanaTimeZone(timeZone) ? null : (
-                  <Text className="text-xs text-danger-foreground">
-                    {gt`Enter a valid IANA time zone, such as UTC.`}
-                  </Text>
-                )}
-              </View>
-            ) : null}
-            {timeZone.trim().length === 0 ? null : (
-              <Text className="text-xs text-foreground-muted">
-                {gt`Schedules run in ${{ zone: localizedBotTimeZoneLabel(timeZone, locale) }}.`}
-              </Text>
-            )}
-          </View>
-          <View className="flex-row flex-wrap gap-2">
-            <Button
-              label={editingId === null ? gt`Create automation` : gt`Save automation`}
-              icon={editingId === null ? "plus" : undefined}
-              loading={busy === "upsert"}
-              disabled={busy !== null || props.botId === null}
-              onPress={() => void upsert()}
-            />
-            <Button
-              label={editingId === null ? gt`Cancel` : gt`Cancel edit`}
-              tone="secondary"
-              disabled={busy !== null}
-              onPress={closeEditor}
-            />
-          </View>
-        </View>
-      ) : (
-        <Button
-          label={gt`New automation`}
-          icon="plus"
-          tone="secondary"
-          disabled={busy !== null}
-          onPress={openNewEditor}
-        />
-      )}
-      <View className="gap-2 rounded-xl border border-border-subtle p-3">
-        <View className="flex-row items-center justify-between gap-2">
-          <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-            {gt`Run history`}
-          </Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={historyOpen ? gt`Hide run history` : gt`Show run history`}
-            accessibilityState={{ expanded: historyOpen, disabled: busy !== null }}
-            disabled={busy !== null}
-            onPress={toggleHistory}
-            className="min-h-11 items-center justify-center rounded-full bg-subtle px-3 active:opacity-70"
-          >
-            <Text className="text-xs font-t3-medium text-foreground">
-              {historyOpen ? gt`Hide` : gt`Show`}
-            </Text>
-          </Pressable>
-        </View>
-        {historyOpen ? (
-          <>
-            {props.onLoadRuns === undefined ? null : (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={gt`Refresh automation runs`}
+              ) : null}
+              {timeZone.trim().length === 0 || isValidIanaTimeZone(timeZone) ? null : (
+                <Text className="px-4 py-3 text-xs text-danger-foreground">
+                  {gt`Enter a valid IANA time zone, such as UTC.`}
+                </Text>
+              )}
+            </ListSection>
+            {error !== null ? <BotNotice tone="danger" message={error} /> : null}
+            <View className="flex-row items-center gap-3">
+              <Button
+                label={editingId === null ? gt`Cancel` : gt`Cancel edit`}
+                tone="secondary"
                 disabled={busy !== null}
-                onPress={() => void loadRuns()}
-                className="min-h-11 items-center justify-center self-start rounded-full bg-subtle px-3 active:opacity-70"
-              >
-                <Text className="text-xs font-t3-medium text-foreground">{gt`Refresh`}</Text>
-              </Pressable>
-            )}
-            {props.runsError ? <Notice tone="danger" message={props.runsError} /> : null}
-            {props.runsLoading === true && runs.length === 0 ? (
-              <Text className="text-sm text-foreground-muted">{gt`Loading runs…`}</Text>
-            ) : runs.length === 0 ? (
-              <Text className="text-sm text-foreground-muted">{gt`No automation runs yet.`}</Text>
-            ) : (
-              <View className="gap-2">
-                {runs.map((run) => {
-                  const automation =
-                    props.automations.find((row) => row.automationId === run.automationId) ?? null;
-                  return (
-                    <View key={run.runId} className="gap-1.5 rounded-xl bg-subtle px-3 py-2">
-                      <View className="flex-row items-center gap-2">
-                        <View className="min-w-0 flex-1">
-                          <Text
-                            numberOfLines={1}
-                            className="text-sm font-t3-medium text-foreground"
-                          >
-                            {automation?.name ?? run.automationId}
-                          </Text>
-                          <Text selectable className="text-xs text-foreground-muted">
-                            {gt`${{ trigger: run.trigger }} · ${{ status: run.status }}`}
-                            {run.createdAt.length > 0
-                              ? ` · ${formatMoment(run.createdAt, locale) ?? run.createdAt}`
-                              : ""}
-                          </Text>
-                        </View>
-                        {props.onCancelRun !== undefined &&
-                        botAutomationRunCanCancel(run.status) ? (
-                          <Button
-                            label={gt`Cancel run`}
-                            tone="secondary"
-                            loading={busy === `cancel:${run.runId}`}
-                            disabled={busy !== null}
-                            onPress={() => void cancelRun(run.runId)}
-                          />
-                        ) : null}
-                      </View>
-                      {run.errorMessage ? (
-                        <Text selectable className="text-xs text-danger-foreground">
-                          {run.errorMessage}
-                        </Text>
-                      ) : null}
-                    </View>
-                  );
-                })}
-              </View>
-            )}
-          </>
-        ) : (
-          <Text className="text-xs text-foreground-muted">
-            {gt`Open run history to see recent runs and cancel active ones.`}
-          </Text>
-        )}
-      </View>
-    </BotCard>
+                onPress={closeEditor}
+              />
+              <Button
+                label={editingId === null ? gt`Create automation` : gt`Save automation`}
+                tone="primary"
+                loading={busy === "upsert"}
+                disabled={busy !== null || props.botId === null}
+                onPress={() => void upsert()}
+              />
+            </View>
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+    </>
   );
 }

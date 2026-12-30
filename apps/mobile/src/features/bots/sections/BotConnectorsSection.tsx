@@ -7,11 +7,22 @@ import { useGT, useMessages } from "gt-react-native";
 import { useEffect, useState } from "react";
 import { Pressable, View } from "react-native";
 
-import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
-import { SymbolView } from "../../../components/ui/AppSymbol";
+import { AppText as Text } from "../../../components/ui/AppText";
+import { SymbolView, type AppSymbolName } from "../../../components/ui/AppSymbol";
 import { Button } from "../../../components/ui/Button";
 import * as Dialog from "../../../components/ui/Dialog";
-import { Notice } from "../../../components/ui/Notice";
+import { EmptyState } from "../../../components/ui/EmptyState";
+import { ListActionRow } from "../../../components/ui/ListActionRow";
+import { ListChoiceRow } from "../../../components/ui/ListChoiceRow";
+import { ListInputRow } from "../../../components/ui/ListInputRow";
+import { ListRow } from "../../../components/ui/ListRow";
+import { ListRowLayout } from "../../../components/ui/ListRowLayout";
+import { ListSection } from "../../../components/ui/ListSection";
+import { Menu } from "../../../components/ui/Menu";
+import { RowPressable } from "../../../components/ui/RowPressable";
+import { Sheet } from "../../../components/ui/Sheet";
+import { SheetScrollView } from "../../../components/ui/SheetScrollView";
+import { ThemedSwitch } from "../../../components/ui/ThemedSwitch";
 import { findBotApp, type BotAppId } from "../botApps";
 import {
   botConnectorAccountCanDisconnect,
@@ -26,7 +37,20 @@ import { BotDiscordSetup } from "./BotDiscordSetup";
 import { BotLarkQrSetup } from "./BotLarkQrSetup";
 import { BotSlackSetup } from "./BotSlackSetup";
 import { BotTelegramSetup } from "./BotTelegramSetup";
-import { BotCard, errorMessage } from "./botSectionPrimitives";
+import { BotNotice, errorMessage } from "./botSectionPrimitives";
+
+function connectorIcon(platform: BotConnectorAccountSummary["platform"]): AppSymbolName {
+  switch (platform) {
+    case "telegram":
+      return "bubble.left";
+    case "lark":
+      return "person.2";
+    case "slack":
+      return "link";
+    case "discord":
+      return "globe";
+  }
+}
 
 export function ConnectorsCard(props: {
   readonly botId: string | null;
@@ -52,24 +76,45 @@ export function ConnectorsCard(props: {
 }) {
   const gt = useGT();
   const m = useMessages();
-  const [activeAppId, setActiveAppId] = useState<BotAppId | null>(null);
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const [setupAppId, setSetupAppId] = useState<BotAppId | null>(null);
+  const [setupOpen, setSetupOpen] = useState(false);
   const [larkManualOpen, setLarkManualOpen] = useState(false);
   const [larkLegacyHost, setLarkLegacyHost] = useState(false);
   const [setupDirty, setSetupDirty] = useState(false);
   const [disconnectBusy, setDisconnectBusy] = useState<string | null>(null);
   const [disconnectError, setDisconnectError] = useState<string | null>(null);
-  const activeApp = activeAppId === null ? null : findBotApp(activeAppId);
+  const activeApp = setupAppId === null ? null : findBotApp(setupAppId);
+  const visibleAccounts = props.accounts.filter(
+    (account) => account.status !== "revoked" && account.status !== "disconnected",
+  );
 
-  useReportBotDraftDirty(activeApp !== null && setupDirty, props.onDraftDirtyChange);
+  useReportBotDraftDirty(activeApp !== null && setupOpen && setupDirty, props.onDraftDirtyChange);
 
-  const leaveSetup = () => {
+  const resetSetup = () => {
+    setSetupDirty(false);
+    setLarkManualOpen(false);
+    setLarkLegacyHost(false);
+    setDisconnectError(null);
+  };
+
+  const openSetup = (appId: BotAppId) => {
+    if (setupAppId === appId && setupOpen) return;
+    resetSetup();
+    setCatalogOpen(false);
+    setSetupAppId(appId);
+    setSetupOpen(true);
+  };
+
+  const finishSetup = () => {
+    resetSetup();
+    setSetupOpen(false);
+  };
+
+  const requestCloseSetup = () => {
     if (activeApp === null) return;
     if (!setupDirty) {
-      setSetupDirty(false);
-      setLarkManualOpen(false);
-      setLarkLegacyHost(false);
-      setDisconnectError(null);
-      setActiveAppId(null);
+      finishSetup();
       return;
     }
     Dialog.confirm({
@@ -77,23 +122,8 @@ export function ConnectorsCard(props: {
       message: gt`Your changes for ${{ app: activeApp.name }} will be lost.`,
       confirmText: gt`Discard`,
       destructive: true,
-      onConfirm: () => {
-        setSetupDirty(false);
-        setLarkManualOpen(false);
-        setLarkLegacyHost(false);
-        setDisconnectError(null);
-        setActiveAppId(null);
-      },
+      onConfirm: finishSetup,
     });
-  };
-
-  const openApp = (appId: BotAppId) => {
-    if (activeAppId === appId) return;
-    setSetupDirty(false);
-    setLarkManualOpen(false);
-    setLarkLegacyHost(false);
-    setDisconnectError(null);
-    setActiveAppId(appId);
   };
 
   const switchLarkToQr = () => {
@@ -135,214 +165,285 @@ export function ConnectorsCard(props: {
     });
   };
 
-  if (activeApp === null) {
-    return (
-      <BotCard title={gt`Connectors`} subtitle={gt`Apps this bot can use`}>
-        <BotAppCatalog
-          accounts={props.accounts}
-          scope={props.scope}
-          mcpEnabled={props.mcpEnabled}
-          onOpenConnector={(platform) => openApp(platform)}
-          onAddCatalog={props.onAddCatalog}
-          onAddCustomUrl={props.onAddCustomUrl}
-        />
-      </BotCard>
-    );
-  }
-
-  const platformAccounts = props.accounts.filter(
-    (account) => account.platform === activeApp.connectorPlatform,
-  );
-  const setupKey = `${activeApp.id}:${props.botId ?? ""}:${String(props.environmentId ?? "")}`;
+  const setupKey =
+    activeApp === null
+      ? ""
+      : `${activeApp.id}:${props.botId ?? ""}:${String(props.environmentId ?? "")}`;
 
   return (
-    <BotCard title={gt`Connectors`} subtitle={gt`Apps this bot can use`}>
-      <View className="gap-3">
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={gt`All apps`}
-          onPress={leaveSetup}
-          className="min-h-11 flex-row items-center gap-1.5 self-start active:opacity-70"
-        >
-          <SymbolView
-            name="chevron.left"
-            size={13}
-            tintColorClassName="accent-chevron"
-            type="monochrome"
-          />
-          <Text className="text-sm font-t3-medium text-foreground">{gt`All apps`}</Text>
-        </Pressable>
-        <View className="gap-0.5">
-          <Text className="text-base font-t3-medium text-foreground">{activeApp.name}</Text>
-          <Text className="text-xs text-foreground-muted">{m(activeApp.description)}</Text>
-        </View>
-        {platformAccounts.length === 0 ? (
-          <Text className="text-sm text-foreground-muted">
-            {gt`No ${{ app: activeApp.name }} accounts are linked to this bot yet.`}
-          </Text>
-        ) : (
-          <View className="gap-2">
-            {platformAccounts.map((account) => {
-              const presentation = botConnectorAccountPresentation(account, m);
-              return (
-                <View
-                  key={`${account.platform}:${account.accountId}`}
-                  testID={`bot-connector-${account.accountId}`}
-                  className="flex-row items-start gap-3 rounded-xl border border-border-subtle p-3"
+    <View className="gap-4">
+      {disconnectError !== null ? <BotNotice tone="danger" message={disconnectError} /> : null}
+      {visibleAccounts.length === 0 ? (
+        <EmptyState
+          variant="plain"
+          title={gt`No connected apps`}
+          detail={gt`Add a chat connector or an MCP app to get started.`}
+        />
+      ) : null}
+      <ListSection
+        title={gt`Connected`}
+        trailing={
+          visibleAccounts.length > 0 ? (
+            <Text className="px-1 text-xs text-foreground-muted">
+              {String(visibleAccounts.length)}
+            </Text>
+          ) : undefined
+        }
+        separated
+        footer={gt`This environment only · Sign-in sharing: the Bot does not hold its own OAuth grant.`}
+      >
+        {visibleAccounts.map((account) => {
+          const app = findBotApp(account.platform);
+          const presentation = botConnectorAccountPresentation(account, m);
+          const label = account.displayName.trim() || account.externalAccountId || app.name;
+          const description = [`${app.name} · ${presentation.label}`, ...presentation.details].join(
+            " · ",
+          );
+          const canDisconnect = botConnectorAccountCanDisconnect(account.status);
+          return (
+            <View
+              key={`${account.platform}:${account.accountId}`}
+              testID={`bot-connector-${account.accountId}`}
+              className="flex-row items-center bg-grouped-card pr-1"
+            >
+              <RowPressable
+                accessibilityRole="button"
+                accessibilityLabel={label}
+                accessibilityHint={description}
+                onPress={() => openSetup(account.platform)}
+                className="min-w-0 flex-1 active:opacity-70"
+              >
+                <ListRowLayout
+                  icon={connectorIcon(account.platform)}
+                  label={label}
+                  description={description}
+                />
+              </RowPressable>
+              <View className="min-h-11 min-w-11 items-center justify-center">
+                <ThemedSwitch
+                  accessibilityLabel={gt`Enable ${{ name: label }}`}
+                  disabled={disconnectBusy !== null}
+                  value={presentation.connected}
+                  onValueChange={(next) => {
+                    if (next) openSetup(account.platform);
+                    else disconnect(account);
+                  }}
+                />
+              </View>
+              <Menu
+                actions={[
+                  {
+                    id: "edit",
+                    title: gt`Edit`,
+                    attributes: { disabled: disconnectBusy !== null },
+                  },
+                  {
+                    id: "disconnect",
+                    title: gt`Disconnect`,
+                    attributes: {
+                      destructive: true,
+                      disabled: disconnectBusy !== null || !canDisconnect,
+                    },
+                  },
+                ]}
+                onPressAction={({ nativeEvent }) => {
+                  if (nativeEvent.event === "edit") openSetup(account.platform);
+                  if (nativeEvent.event === "disconnect") disconnect(account);
+                }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={gt`More actions for ${{ name: label }}`}
+                  className="min-h-11 min-w-11 items-center justify-center active:opacity-70"
                 >
-                  <View className="min-w-0 flex-1">
-                    <Text numberOfLines={1} className="font-t3-medium text-foreground">
-                      {account.displayName.trim().length > 0
-                        ? account.displayName
-                        : account.externalAccountId}
-                    </Text>
-                    <Text selectable className="text-xs text-foreground-muted">
-                      {gt`${{ platform: activeApp.name }} · ${{ status: presentation.label }}`}
-                    </Text>
-                    {presentation.details.length === 0 ? null : (
-                      <Text
-                        selectable
-                        testID={`bot-connector-status-${account.accountId}`}
-                        className="text-xs text-foreground-muted"
-                      >
-                        {presentation.details.join(" · ")}
-                      </Text>
-                    )}
-                  </View>
-                  {botConnectorAccountCanDisconnect(account.status) ? (
-                    <Button
-                      label={gt`Disconnect`}
-                      tone="danger"
-                      loading={disconnectBusy === account.accountId}
-                      disabled={disconnectBusy !== null}
-                      onPress={() => disconnect(account)}
-                    />
-                  ) : null}
-                </View>
-              );
-            })}
-          </View>
-        )}
-        {disconnectError !== null ? <Notice tone="danger" message={disconnectError} /> : null}
-        {activeApp.connectorPlatform === "telegram" ? (
-          <BotTelegramSetup
-            key={setupKey}
-            botId={props.botId}
-            environmentId={props.environmentId}
-            onConnect={props.onConnect}
-            onValidateToken={props.onValidateTelegramBot}
-            onDraftDirtyChange={setSetupDirty}
-            onDone={leaveSetup}
-          />
-        ) : activeApp.connectorPlatform === "lark" ? (
-          larkManualOpen ? (
-            <LarkManualSetup
-              key={setupKey}
-              botId={props.botId}
-              environmentId={props.environmentId}
-              serverBaseUrl={props.serverBaseUrl}
-              initialConnectionMode={larkLegacyHost ? "webhook" : "long_connection"}
-              onConnect={props.onConnect}
-              onDraftDirtyChange={setSetupDirty}
-              onSwitchToQr={switchLarkToQr}
-            />
-          ) : props.botId === null ? null : (
-            <BotLarkQrSetup
-              key={setupKey}
-              botId={BotId.make(props.botId)}
-              environmentId={props.environmentId}
-              botName={props.botName}
-              active={props.active !== false && activeAppId === "lark" && !larkManualOpen}
-              onManualSetup={() => {
-                setSetupDirty(false);
-                setLarkManualOpen(true);
+                  <SymbolView
+                    name="ellipsis"
+                    size={18}
+                    tintColorClassName="accent-icon-muted"
+                    type="monochrome"
+                  />
+                </Pressable>
+              </Menu>
+            </View>
+          );
+        })}
+        <ListActionRow
+          icon="plus"
+          label={gt`Add app`}
+          onPress={() => {
+            setCatalogOpen(true);
+            setDisconnectError(null);
+          }}
+        />
+      </ListSection>
+
+      {catalogOpen ? (
+        <Sheet title={gt`Add app`} onClose={() => setCatalogOpen(false)}>
+          <SheetScrollView
+            accessibilityViewIsModal
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 16 }}
+          >
+            <BotAppCatalog
+              accounts={props.accounts}
+              scope={props.scope}
+              mcpEnabled={props.mcpEnabled}
+              onOpenConnector={(platform) => {
+                setCatalogOpen(false);
+                openSetup(platform);
               }}
-              onAccountResolved={() => {
-                setSetupDirty(false);
+              onAddCatalog={(entry, variables) => {
+                setCatalogOpen(false);
+                props.onAddCatalog(entry, variables);
               }}
-              startQr={async (input) => {
-                if (props.onStartLarkQr === undefined) {
-                  return {
-                    ok: false as const,
-                    error: { message: gt`QR setup is unavailable on this host.` },
-                  };
-                }
-                const result = await props.onStartLarkQr(input);
-                if (result === null) {
-                  return {
-                    ok: false as const,
-                    error: { message: gt`The selected environment is unavailable.` },
-                  };
-                }
-                if (
-                  !result.ok &&
-                  /method|unknown|not found|unsupported/i.test(result.error.message)
-                ) {
-                  setLarkLegacyHost(true);
-                }
-                return result.ok
-                  ? { ok: true as const, value: result.value }
-                  : { ok: false as const, error: { message: result.error.message } };
-              }}
-              pollQr={async (input) => {
-                if (props.onPollLarkQr === undefined) {
-                  return {
-                    ok: false as const,
-                    error: { message: gt`QR setup is unavailable on this host.` },
-                  };
-                }
-                const result = await props.onPollLarkQr(input);
-                if (result === null) {
-                  return {
-                    ok: false as const,
-                    error: { message: gt`The selected environment is unavailable.` },
-                  };
-                }
-                return result.ok
-                  ? { ok: true as const, value: result.value }
-                  : { ok: false as const, error: { message: result.error.message } };
-              }}
-              cancelQr={async (input) => {
-                if (props.onCancelLarkQr === undefined) {
-                  return {
-                    ok: false as const,
-                    error: { message: gt`QR setup is unavailable on this host.` },
-                  };
-                }
-                const result = await props.onCancelLarkQr(input);
-                if (result === null) {
-                  return {
-                    ok: false as const,
-                    error: { message: gt`The selected environment is unavailable.` },
-                  };
-                }
-                return result.ok
-                  ? { ok: true as const, value: result.value }
-                  : { ok: false as const, error: { message: result.error.message } };
+              onAddCustomUrl={() => {
+                setCatalogOpen(false);
+                props.onAddCustomUrl();
               }}
             />
-          )
-        ) : activeApp.connectorPlatform === "slack" ? (
-          <BotSlackSetup
-            key={setupKey}
-            botId={props.botId}
-            environmentId={props.environmentId}
-            onConnect={props.onConnect}
-            onDraftDirtyChange={setSetupDirty}
-            onDone={leaveSetup}
-          />
-        ) : (
-          <BotDiscordSetup
-            key={setupKey}
-            botId={props.botId}
-            environmentId={props.environmentId}
-            onConnect={props.onConnect}
-            onDraftDirtyChange={setSetupDirty}
-            onDone={leaveSetup}
-          />
-        )}
-      </View>
-    </BotCard>
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+
+      {activeApp !== null ? (
+        <Sheet
+          title={activeApp.name}
+          open={setupOpen}
+          onClose={() => {
+            resetSetup();
+            setSetupAppId(null);
+          }}
+          onCloseRequest={requestCloseSetup}
+        >
+          <SheetScrollView
+            accessibilityViewIsModal
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 16 }}
+          >
+            <Text className="px-1 text-xs text-foreground-muted">{m(activeApp.description)}</Text>
+            {activeApp.connectorPlatform === "telegram" ? (
+              <BotTelegramSetup
+                key={setupKey}
+                botId={props.botId}
+                environmentId={props.environmentId}
+                onConnect={props.onConnect}
+                onValidateToken={props.onValidateTelegramBot}
+                onDraftDirtyChange={setSetupDirty}
+                onDone={finishSetup}
+              />
+            ) : activeApp.connectorPlatform === "lark" ? (
+              larkManualOpen ? (
+                <LarkManualSetup
+                  key={setupKey}
+                  botId={props.botId}
+                  environmentId={props.environmentId}
+                  serverBaseUrl={props.serverBaseUrl}
+                  initialConnectionMode={larkLegacyHost ? "webhook" : "long_connection"}
+                  onConnect={props.onConnect}
+                  onDraftDirtyChange={setSetupDirty}
+                  onSwitchToQr={switchLarkToQr}
+                />
+              ) : props.botId === null ? null : (
+                <BotLarkQrSetup
+                  key={setupKey}
+                  botId={BotId.make(props.botId)}
+                  environmentId={props.environmentId}
+                  botName={props.botName}
+                  active={
+                    props.active !== false && setupAppId === "lark" && setupOpen && !larkManualOpen
+                  }
+                  onManualSetup={() => {
+                    setSetupDirty(false);
+                    setLarkManualOpen(true);
+                  }}
+                  onAccountResolved={() => {
+                    setSetupDirty(false);
+                  }}
+                  startQr={async (input) => {
+                    if (props.onStartLarkQr === undefined) {
+                      return {
+                        ok: false as const,
+                        error: { message: gt`QR setup is unavailable on this host.` },
+                      };
+                    }
+                    const result = await props.onStartLarkQr(input);
+                    if (result === null) {
+                      return {
+                        ok: false as const,
+                        error: { message: gt`The selected environment is unavailable.` },
+                      };
+                    }
+                    if (
+                      !result.ok &&
+                      /method|unknown|not found|unsupported/i.test(result.error.message)
+                    ) {
+                      setLarkLegacyHost(true);
+                    }
+                    return result.ok
+                      ? { ok: true as const, value: result.value }
+                      : { ok: false as const, error: { message: result.error.message } };
+                  }}
+                  pollQr={async (input) => {
+                    if (props.onPollLarkQr === undefined) {
+                      return {
+                        ok: false as const,
+                        error: { message: gt`QR setup is unavailable on this host.` },
+                      };
+                    }
+                    const result = await props.onPollLarkQr(input);
+                    if (result === null) {
+                      return {
+                        ok: false as const,
+                        error: { message: gt`The selected environment is unavailable.` },
+                      };
+                    }
+                    return result.ok
+                      ? { ok: true as const, value: result.value }
+                      : { ok: false as const, error: { message: result.error.message } };
+                  }}
+                  cancelQr={async (input) => {
+                    if (props.onCancelLarkQr === undefined) {
+                      return {
+                        ok: false as const,
+                        error: { message: gt`QR setup is unavailable on this host.` },
+                      };
+                    }
+                    const result = await props.onCancelLarkQr(input);
+                    if (result === null) {
+                      return {
+                        ok: false as const,
+                        error: { message: gt`The selected environment is unavailable.` },
+                      };
+                    }
+                    return result.ok
+                      ? { ok: true as const, value: result.value }
+                      : { ok: false as const, error: { message: result.error.message } };
+                  }}
+                />
+              )
+            ) : activeApp.connectorPlatform === "slack" ? (
+              <BotSlackSetup
+                key={setupKey}
+                botId={props.botId}
+                environmentId={props.environmentId}
+                onConnect={props.onConnect}
+                onDraftDirtyChange={setSetupDirty}
+                onDone={finishSetup}
+              />
+            ) : (
+              <BotDiscordSetup
+                key={setupKey}
+                botId={props.botId}
+                environmentId={props.environmentId}
+                onConnect={props.onConnect}
+                onDraftDirtyChange={setSetupDirty}
+                onDone={finishSetup}
+              />
+            )}
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+    </View>
   );
 }
 
@@ -481,229 +582,199 @@ function LarkManualSetup(props: {
   };
 
   return (
-    <View testID="bot-lark-manual-setup" className="gap-3 rounded-xl bg-subtle p-3">
-      <View className="gap-1.5">
-        <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-          {gt`Lark region and connection`}
-        </Text>
-        <View className="flex-row gap-2">
-          {(["feishu", "lark"] as const).map((candidate) => (
-            <Pressable
-              key={candidate}
-              testID={`bot-lark-region-${candidate}`}
-              accessibilityRole="button"
-              accessibilityLabel={candidate === "lark" ? gt`Lark` : gt`Feishu`}
-              accessibilityState={{ selected: region === candidate }}
-              disabled={busy !== null}
-              onPress={() => setRegion(candidate)}
-              className={
-                region === candidate
-                  ? "min-h-11 flex-1 items-center justify-center rounded-full border border-primary bg-card active:opacity-75"
-                  : "min-h-11 flex-1 items-center justify-center rounded-full border border-border-subtle bg-card active:opacity-75"
-              }
-            >
-              <Text className="text-sm font-t3-medium text-foreground">
-                {candidate === "lark" ? gt`Lark` : gt`Feishu`}
-              </Text>
-            </Pressable>
-          ))}
-        </View>
-        <View className="flex-row gap-2">
-          {(["long_connection", "webhook"] as const).map((candidate) => (
-            <Pressable
-              key={candidate}
-              testID={`bot-lark-mode-${candidate}`}
-              accessibilityRole="button"
-              accessibilityLabel={
-                candidate === "long_connection" ? gt`Long connection` : gt`Webhook (legacy)`
-              }
-              accessibilityState={{ selected: connectionMode === candidate }}
-              disabled={busy !== null}
-              onPress={() => {
-                setConnectionMode(candidate);
-                setVerificationError(null);
-              }}
-              className={
-                connectionMode === candidate
-                  ? "min-h-11 flex-1 items-center justify-center rounded-full border border-primary bg-card px-2 active:opacity-75"
-                  : "min-h-11 flex-1 items-center justify-center rounded-full border border-border-subtle bg-card px-2 active:opacity-75"
-              }
-            >
-              <Text className="text-center text-xs font-t3-medium text-foreground">
-                {candidate === "long_connection" ? gt`Long connection` : gt`Webhook (legacy)`}
-              </Text>
-            </Pressable>
-          ))}
-        </View>
-        <Text className="text-xs text-foreground-muted">
-          {connectionMode === "long_connection"
+    <View testID="bot-lark-manual-setup" className="gap-4">
+      <ListSection
+        title={gt`Region and connection`}
+        separated
+        footer={
+          connectionMode === "long_connection"
             ? gt`Long connection receives events directly with an App ID and App secret. No public webhook URL is needed.`
-            : gt`Legacy webhook mode uses the verification token and optional signing secret with the webhook URL below.`}
-        </Text>
-      </View>
-      <View className="gap-1">
-        <AppTextInput
+            : gt`Legacy webhook mode uses the verification token and optional signing secret with the webhook URL below.`
+        }
+      >
+        <ListChoiceRow
+          label={gt`Feishu`}
+          selected={region === "feishu"}
+          disabled={busy !== null}
+          onPress={() => setRegion("feishu")}
+        />
+        <ListChoiceRow
+          label={gt`Lark`}
+          selected={region === "lark"}
+          disabled={busy !== null}
+          onPress={() => setRegion("lark")}
+        />
+        <ListChoiceRow
+          label={gt`Long connection`}
+          selected={connectionMode === "long_connection"}
+          disabled={busy !== null}
+          onPress={() => {
+            setConnectionMode("long_connection");
+            setVerificationError(null);
+          }}
+        />
+        <ListChoiceRow
+          label={gt`Webhook (legacy)`}
+          selected={connectionMode === "webhook"}
+          disabled={busy !== null}
+          onPress={() => {
+            setConnectionMode("webhook");
+            setVerificationError(null);
+          }}
+        />
+      </ListSection>
+      <ListSection
+        title={gt`Credentials`}
+        separated
+        footer={
+          connectionMode === "webhook"
+            ? gt`Short label used in the webhook URL path.`
+            : gt`Short label for this Lark connection.`
+        }
+      >
+        <ListInputRow
+          label={gt`Account ID`}
           accessibilityLabel={gt`Connector account ID`}
           placeholder={gt`Account ID`}
-          autoCapitalize="none"
-          autoCorrect={false}
+          keyboard="verbatim"
           value={accountId}
+          disabled={busy !== null}
           onChangeText={(value) => {
             setAccountId(value);
             setCopiedWebhook(false);
           }}
         />
-        <Text className="text-xs text-foreground-muted">
-          {connectionMode === "webhook"
-            ? gt`Short label used in the webhook URL path.`
-            : gt`Short label for this Lark connection.`}
-        </Text>
-      </View>
-      <View className="gap-1">
-        <AppTextInput
+        <ListInputRow
+          label={gt`App ID`}
           accessibilityLabel={gt`Lark App ID`}
           placeholder={gt`App ID (required)`}
-          autoCapitalize="none"
-          autoCorrect={false}
+          keyboard="verbatim"
           value={appId}
+          disabled={busy !== null}
           onChangeText={(value) => {
             setAppId(value);
             setAppIdError(null);
           }}
         />
         {appIdError === null ? null : (
-          <Text className="text-xs text-danger-foreground">{appIdError}</Text>
+          <Text className="px-4 pb-2 text-xs text-danger-foreground">{appIdError}</Text>
         )}
-      </View>
-      <View className="gap-1">
-        <AppTextInput
+        <ListInputRow
+          label={gt`App secret`}
           accessibilityLabel={gt`Lark App secret`}
           placeholder={gt`App secret (required)`}
-          secureTextEntry
-          autoCapitalize="none"
-          autoCorrect={false}
+          secret
           value={appSecret}
+          disabled={busy !== null}
           onChangeText={(value) => {
             setAppSecret(value);
             setAppSecretError(null);
           }}
         />
         {appSecretError === null ? null : (
-          <Text className="text-xs text-danger-foreground">{appSecretError}</Text>
+          <Text className="px-4 pb-2 text-xs text-danger-foreground">{appSecretError}</Text>
         )}
-      </View>
-      {connectionMode === "webhook" ? (
-        <View className="gap-1">
-          <AppTextInput
+        {connectionMode === "webhook" ? (
+          <ListInputRow
+            label={gt`Verify token`}
             accessibilityLabel={gt`Lark verification token`}
             placeholder={gt`Verification token (required)`}
-            secureTextEntry
-            autoCapitalize="none"
-            autoCorrect={false}
+            secret
             value={verificationToken}
+            disabled={busy !== null}
             onChangeText={(value) => {
               setVerificationToken(value);
               setVerificationError(null);
             }}
           />
-          {verificationError === null ? null : (
-            <Text className="text-xs text-danger-foreground">{verificationError}</Text>
-          )}
-        </View>
-      ) : null}
+        ) : null}
+        {verificationError === null ? null : (
+          <Text className="px-4 pb-2 text-xs text-danger-foreground">{verificationError}</Text>
+        )}
+      </ListSection>
       {larkWebhookUrl === null ? null : (
-        <View className="gap-1.5 rounded-xl border border-border-subtle bg-card p-3">
-          <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-            {gt`Lark webhook URL`}
-          </Text>
-          <Text selectable className="text-xs text-foreground">
+        <ListSection
+          title={gt`Lark webhook URL`}
+          separated
+          footer={gt`Use this URL in the Lark or Feishu app configuration.`}
+        >
+          <Text selectable className="px-4 py-3 text-xs text-foreground">
             {larkWebhookUrl}
           </Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={copiedWebhook ? gt`Webhook URL copied` : gt`Copy webhook URL`}
+          <ListActionRow
+            icon={copiedWebhook ? "checkmark" : "doc.on.doc"}
+            label={copiedWebhook ? gt`Copied` : gt`Copy webhook URL`}
             onPress={() => void copyWebhookUrl()}
-            className="min-h-11 flex-row items-center gap-2 self-start rounded-full bg-subtle px-3.5 active:opacity-70"
-          >
-            <SymbolView
-              name={copiedWebhook ? "checkmark" : "doc.on.doc"}
-              size={14}
-              tintColorClassName="accent-icon"
-            />
-            <Text className="text-sm font-t3-medium text-foreground">
-              {copiedWebhook ? gt`Copied` : gt`Copy`}
-            </Text>
-          </Pressable>
-        </View>
+          />
+        </ListSection>
       )}
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={gt`Advanced connector options`}
-        accessibilityState={{ expanded: advancedOpen }}
-        disabled={busy !== null}
-        onPress={() => setAdvancedOpen((open) => !open)}
-        className="min-h-11 flex-row items-center justify-between gap-2 active:opacity-70"
-      >
-        <Text className="text-sm text-foreground-muted">{gt`Advanced`}</Text>
-        <SymbolView
-          name={advancedOpen ? "chevron.up" : "chevron.down"}
-          size={12}
-          tintColorClassName="accent-chevron"
-          type="monochrome"
+      <ListSection separated>
+        <ListRow
+          icon="gearshape"
+          label={gt`Advanced`}
+          detail={advancedOpen ? gt`Hide` : undefined}
+          disabled={busy !== null}
+          onPress={() => setAdvancedOpen((open) => !open)}
         />
-      </Pressable>
+      </ListSection>
       {advancedOpen ? (
-        <View className="gap-2">
-          <AppTextInput
+        <ListSection title={gt`Advanced options`} separated>
+          <ListInputRow
+            label={gt`Display name`}
             accessibilityLabel={gt`Connector display name`}
             placeholder={gt`Display name (optional)`}
             value={displayName}
+            disabled={busy !== null}
             onChangeText={setDisplayName}
           />
-          <AppTextInput
+          <ListInputRow
+            label={gt`Pairing code`}
             accessibilityLabel={gt`Pairing code`}
             placeholder={gt`Pairing code (optional)`}
-            autoCapitalize="none"
-            autoCorrect={false}
+            keyboard="verbatim"
             value={pairingCode}
+            disabled={busy !== null}
             onChangeText={setPairingCode}
           />
-          <AppTextInput
+          <ListInputRow
+            label={gt`Allowed senders`}
             accessibilityLabel={gt`Allowed sender IDs`}
             placeholder={gt`Allowed sender IDs (comma separated)`}
-            autoCapitalize="none"
-            autoCorrect={false}
+            keyboard="verbatim"
             value={allowedSenderIds}
+            disabled={busy !== null}
             onChangeText={setAllowedSenderIds}
           />
           {connectionMode === "webhook" ? (
-            <AppTextInput
+            <ListInputRow
+              label={gt`Signing secret`}
               accessibilityLabel={gt`Lark signing secret`}
               placeholder={gt`Signing secret (optional)`}
-              secureTextEntry
-              autoCapitalize="none"
-              autoCorrect={false}
+              secret
               value={signingSecret}
+              disabled={busy !== null}
               onChangeText={setSigningSecret}
             />
           ) : null}
-        </View>
+        </ListSection>
       ) : null}
-      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      {error !== null ? <BotNotice tone="danger" message={error} /> : null}
       <Button
         label={gt`Connect`}
+        tone="primary"
+        fullWidth
         loading={busy === "connect"}
         disabled={busy !== null || props.botId === null || accountId.trim().length === 0}
         onPress={() => void connect()}
-        fullWidth
       />
-      <Button
-        label={gt`Use QR setup`}
-        tone="text"
-        size="compact"
-        onPress={props.onSwitchToQr}
-        fullWidth
-      />
+      <ListSection>
+        <ListActionRow
+          icon="qrcode.viewfinder"
+          label={gt`Use QR setup`}
+          disabled={busy !== null}
+          onPress={props.onSwitchToQr}
+        />
+      </ListSection>
     </View>
   );
 }

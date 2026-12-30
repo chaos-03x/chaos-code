@@ -1,14 +1,19 @@
+import type { MenuAction } from "@react-native-menu/menu";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 
-import { AppActivityIndicator } from "../../../components/ui/AppActivityIndicator";
-import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
+import { AppText as Text } from "../../../components/ui/AppText";
 import { SymbolView } from "../../../components/ui/AppSymbol";
-import { Button } from "../../../components/ui/Button";
+import { EmptyState } from "../../../components/ui/EmptyState";
+import { ListActionRow } from "../../../components/ui/ListActionRow";
+import { ListChoiceRow } from "../../../components/ui/ListChoiceRow";
+import { ListInputRow } from "../../../components/ui/ListInputRow";
+import { ListRowLayout } from "../../../components/ui/ListRowLayout";
+import { ListSection } from "../../../components/ui/ListSection";
+import { ListToggleRow } from "../../../components/ui/ListToggleRow";
+import { Menu } from "../../../components/ui/Menu";
 import * as Dialog from "../../../components/ui/Dialog";
-import { Notice } from "../../../components/ui/Notice";
-import { cn } from "../../../lib/cn";
 import { useReportBotDraftDirty } from "../botDraftGuard";
 import type {
   BotCallResult,
@@ -16,55 +21,7 @@ import type {
   BotRecordView,
   MobileBotsReturn,
 } from "../useMobileBots";
-import {
-  BotCard,
-  ToggleRow,
-  errorMessage,
-  type BotProfileUpdateInput,
-} from "./botSectionPrimitives";
-
-function FolderChoiceRow(props: {
-  readonly label: string;
-  readonly selected: boolean;
-  readonly disabled: boolean;
-  readonly busy: boolean;
-  readonly separated: boolean;
-  readonly onPress: () => void;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="radio"
-      accessibilityLabel={props.label}
-      accessibilityState={{
-        checked: props.selected,
-        disabled: props.disabled,
-        busy: props.busy,
-      }}
-      disabled={props.disabled}
-      onPress={props.onPress}
-      className={cn(
-        "min-h-14 flex-row items-center gap-3 px-4 py-3 active:opacity-70",
-        props.separated && "border-t border-border-subtle",
-        props.disabled && "opacity-50",
-      )}
-    >
-      <Text numberOfLines={2} className="min-w-0 flex-1 text-sm font-t3-medium text-foreground">
-        {props.label}
-      </Text>
-      {props.busy ? (
-        <AppActivityIndicator colorClassName="accent-icon-muted" />
-      ) : props.selected ? (
-        <SymbolView
-          name="checkmark"
-          size={16}
-          tintColorClassName="accent-icon"
-          type="monochrome"
-          weight="semibold"
-        />
-      ) : null}
-    </Pressable>
-  );
-}
+import { BotNotice, errorMessage, type BotProfileUpdateInput } from "./botSectionPrimitives";
 
 export function FoldersCard(props: {
   readonly bot: BotRecordView;
@@ -184,78 +141,122 @@ export function FoldersCard(props: {
   };
 
   return (
-    <BotCard title={gt`Folders`} subtitle={gt`Group and pin bots on the bots strip`}>
-      <ToggleRow
-        label={gt`Pin this bot`}
-        subtitle={gt`Show it first on the bots strip`}
-        value={pinned}
-        disabled={disabled}
-        onValueChange={(value) => {
-          void updateProfile(
-            "pin",
-            { pinned: value },
-            value ? gt`Pinned to the top.` : gt`Unpinned.`,
-          );
-        }}
-      />
-      <View className="gap-1.5">
-        <Text className="text-xs font-t3-bold uppercase text-foreground-muted">{gt`Folder`}</Text>
-        <View className="overflow-hidden rounded-[18px] border border-border bg-card">
-          <FolderChoiceRow
-            label={gt`No folder`}
-            selected={botFolderId === null}
+    <View className="gap-4">
+      {error === null ? null : <BotNotice tone="danger" message={error} />}
+      {notice === null ? null : <BotNotice message={notice} onDismiss={() => setNotice(null)} />}
+      <ListSection title={gt`Pinning`} separated>
+        <ListToggleRow
+          icon="person.crop.circle"
+          label={gt`Pin this bot`}
+          description={gt`Show it first on the bots strip`}
+          value={pinned}
+          disabled={disabled}
+          onValueChange={(value) => {
+            void updateProfile(
+              "pin",
+              { pinned: value },
+              value ? gt`Pinned to the top.` : gt`Unpinned.`,
+            );
+          }}
+        />
+      </ListSection>
+      <ListSection title={gt`Folder`} separated>
+        <ListChoiceRow
+          label={gt`No folder`}
+          selected={botFolderId === null}
+          disabled={disabled}
+          onPress={() => void assignFolder(null, "")}
+        />
+        {props.folders.map((folder) => (
+          <ListChoiceRow
+            key={folder.folderId}
+            label={folder.name}
+            selected={botFolderId === folder.folderId}
             disabled={disabled}
-            busy={busy === "folder:none"}
-            separated={false}
-            onPress={() => void assignFolder(null, "")}
+            onPress={() => void assignFolder(folder.folderId, folder.name)}
           />
-          {props.folders.map((folder) => (
-            <FolderChoiceRow
-              key={folder.folderId}
-              label={folder.name}
-              selected={botFolderId === folder.folderId}
-              disabled={disabled}
-              busy={busy === `folder:${folder.folderId}`}
-              separated
-              onPress={() => void assignFolder(folder.folderId, folder.name)}
-            />
-          ))}
-        </View>
-      </View>
-      <View className="gap-2">
-        <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-          {gt`Manage folders`}
-        </Text>
+        ))}
+      </ListSection>
+      {props.folders.length === 0 ? (
+        <EmptyState
+          variant="plain"
+          title={gt`No folders yet`}
+          detail={gt`Create a folder to group and pin bots on the bots strip.`}
+        />
+      ) : null}
+      <ListSection title={gt`Manage folders`} separated>
+        {props.folders.map((folder) => {
+          const actions: MenuAction[] = [
+            {
+              id: "rename",
+              title: gt`Rename`,
+              attributes: { disabled: disabled },
+            },
+            {
+              id: "delete",
+              title: gt`Delete`,
+              attributes: { destructive: true, disabled: disabled },
+            },
+          ];
+          return (
+            <View key={folder.folderId} className="flex-row items-center bg-grouped-card pr-1">
+              <View className="min-w-0 flex-1">
+                <ListRowLayout icon="folder" label={folder.name} />
+              </View>
+              {busy === `rename:${folder.folderId}` || busy === `delete:${folder.folderId}` ? (
+                <Text className="px-3 text-xs text-foreground-muted">{gt`Working…`}</Text>
+              ) : null}
+              <Menu
+                actions={actions}
+                onPressAction={({ nativeEvent }) => {
+                  if (nativeEvent.event === "rename") renameFolder(folder);
+                  if (nativeEvent.event === "delete") removeFolder(folder);
+                }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={gt`Actions for ${{ name: folder.name }}`}
+                  className="min-h-11 min-w-11 items-center justify-center active:opacity-70"
+                >
+                  <SymbolView
+                    name="ellipsis"
+                    size={18}
+                    tintColorClassName="accent-icon-muted"
+                    type="monochrome"
+                  />
+                </Pressable>
+              </Menu>
+            </View>
+          );
+        })}
         {creatingFolder ? (
-          <View className="gap-2 rounded-xl border border-border-subtle p-3">
-            <AppTextInput
+          <>
+            <ListInputRow
+              label={gt`Name`}
               accessibilityLabel={gt`New folder name`}
               placeholder={gt`New folder name`}
               value={newFolderName}
-              editable={!disabled}
+              disabled={disabled}
               onChangeText={setNewFolderName}
-              className="min-w-0"
             />
-            <View className="flex-row flex-wrap gap-2">
-              <Button
-                label={gt`Create`}
-                loading={busy === "create-folder"}
-                disabled={disabled || newFolderName.trim().length === 0}
-                onPress={() => void createFolder()}
-              />
-              <Button
-                label={gt`Cancel`}
-                tone="secondary"
-                disabled={disabled}
-                onPress={cancelCreateFolder}
-              />
-            </View>
-          </View>
+            <ListActionRow
+              icon="checkmark"
+              label={gt`Create`}
+              loading={busy === "create-folder"}
+              disabled={disabled || newFolderName.trim().length === 0}
+              onPress={() => void createFolder()}
+            />
+            <ListActionRow
+              icon="xmark"
+              label={gt`Cancel`}
+              disabled={disabled}
+              onPress={cancelCreateFolder}
+            />
+          </>
         ) : (
-          <Button
-            label={gt`New folder`}
+          <ListActionRow
             icon="plus"
-            tone="secondary"
+            label={gt`New folder`}
             disabled={disabled}
             onPress={() => {
               setError(null);
@@ -263,38 +264,7 @@ export function FoldersCard(props: {
             }}
           />
         )}
-        {props.folders.length === 0 ? (
-          <Text className="text-xs text-foreground-muted">{gt`No folders yet.`}</Text>
-        ) : (
-          props.folders.map((folder) => (
-            <View
-              key={folder.folderId}
-              className="gap-2 rounded-xl border border-border-subtle p-3"
-            >
-              <Text numberOfLines={2} className="font-t3-medium text-foreground">
-                {folder.name}
-              </Text>
-              <View className="flex-row flex-wrap gap-2">
-                <Button
-                  label={gt`Rename`}
-                  tone="secondary"
-                  disabled={disabled}
-                  onPress={() => renameFolder(folder)}
-                />
-                <Button
-                  label={gt`Delete`}
-                  accessibilityLabel={gt`Delete folder ${{ name: folder.name }}`}
-                  tone="danger"
-                  disabled={disabled}
-                  onPress={() => removeFolder(folder)}
-                />
-              </View>
-            </View>
-          ))
-        )}
-      </View>
-      {error === null ? null : <Notice tone="danger" message={error} />}
-      {notice === null ? null : <Notice message={notice} onDismiss={() => setNotice(null)} />}
-    </BotCard>
+      </ListSection>
+    </View>
   );
 }

@@ -3,10 +3,11 @@ import type { BotId } from "@t3tools/contracts/botMcp";
 import { useNavigation } from "@react-navigation/native";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
-import { Platform, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { View } from "react-native";
 
 import { EmptyState } from "../../../components/ui/EmptyState";
+import { ScreenScrollView } from "../../../components/ui/ScreenScrollView";
 import { SettingsScreen } from "../../settings/components/SettingsScreen";
 import { BotGroupDirectoryContent } from "../groups/BotGroupDirectoryContent";
 import { BotGroupRoomView } from "../groups/BotGroupRoomView";
@@ -47,12 +48,11 @@ export function BotGroupsPageSection(props: {
   }
   return (
     <SettingsScreen title={gt`Group chats`}>
-      <ScrollView
+      <ScreenScrollView
         contentInsetAdjustmentBehavior="automatic"
         showsVerticalScrollIndicator={false}
         className="flex-1"
-        automaticallyAdjustKeyboardInsets={Platform.OS === "ios"}
-        contentContainerStyle={{ padding: 16, paddingBottom: Math.max(insets.bottom, 18) + 24 }}
+        contentContainerStyle={{ padding: 16, paddingBottom: Math.max(insets.bottom, 24) + 40 }}
       >
         <BotGroupDirectoryContent
           environmentId={props.environmentId}
@@ -65,7 +65,7 @@ export function BotGroupsPageSection(props: {
             })
           }
         />
-      </ScrollView>
+      </ScreenScrollView>
     </SettingsScreen>
   );
 }

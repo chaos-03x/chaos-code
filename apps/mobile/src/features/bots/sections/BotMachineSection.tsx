@@ -2,15 +2,18 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { BotId } from "@t3tools/contracts/botMcp";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
-import { Pressable, View } from "react-native";
+import { View } from "react-native";
 
 import { AppActivityIndicator } from "../../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../../components/ui/AppText";
-import { SymbolView } from "../../../components/ui/AppSymbol";
-import { Button } from "../../../components/ui/Button";
+import { ListActionRow } from "../../../components/ui/ListActionRow";
+import { ListChoiceRow } from "../../../components/ui/ListChoiceRow";
+import { ListRow } from "../../../components/ui/ListRow";
+import { ListSection } from "../../../components/ui/ListSection";
+import { Sheet } from "../../../components/ui/Sheet";
+import { SheetScrollView } from "../../../components/ui/SheetScrollView";
 import * as Dialog from "../../../components/ui/Dialog";
-import { Notice } from "../../../components/ui/Notice";
-import { cn } from "../../../lib/cn";
+import { isBotHomeAuthorityMismatchText } from "@t3tools/client-runtime/bots";
 import {
   activeBotWorkers,
   botMachineLabel,
@@ -18,7 +21,14 @@ import {
   resolveBotReconfirmTargetEnvironmentId,
 } from "../botLogic";
 import { useBotHome } from "../useMobileBots";
-import { BotCard, errorMessage, type WorkspaceEnvironment } from "./botSectionPrimitives";
+import {
+  AdvancedActionsCard,
+  AdvancedHomeAuthorityCard,
+  AdvancedUndeliveredResultsCard,
+  BotStatusHostCard,
+} from "./BotDiagnosticsDetails";
+import { ThreadControlCard } from "./BotWorkersSection";
+import { BotNotice, errorMessage, type WorkspaceEnvironment } from "./botSectionPrimitives";
 import { BotSectionFrame, BotSectionState } from "./BotSectionFrame";
 
 export function BotMachineSection(props: {
@@ -33,6 +43,8 @@ export function BotMachineSection(props: {
   const [moving, setMoving] = useState<string | null>(null);
   const [reconfirming, setReconfirming] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const bot = home.bot;
@@ -45,6 +57,11 @@ export function BotMachineSection(props: {
       localEnvironmentId,
     }) ?? "";
   const machineLabel = botMachineLabel(environments, activeMachineId, gt`Unknown machine`);
+  const recordedHomeMachineId = home.coordinatorStatus?.recordedHomeMachineId ?? null;
+  const homeMachineLabel =
+    recordedHomeMachineId === null || recordedHomeMachineId.length === 0
+      ? gt`Not recorded yet`
+      : botMachineLabel(environments, recordedHomeMachineId, gt`Unknown machine`);
   const movesAllowed = botSwitchMovesAllowed(home.coordinatorStatus);
   const activeWorkers = activeBotWorkers(home.workers ?? []);
   const reconfirmTargetEnvironmentId =
@@ -129,22 +146,26 @@ export function BotMachineSection(props: {
       <BotSectionState botId={props.botId} home={home}>
         {bot === null ? null : (
           <>
-            {error !== null ? <Notice tone="danger" message={error} /> : null}
-            {notice !== null ? <Notice message={notice} onDismiss={() => setNotice(null)} /> : null}
+            {error !== null ? <BotNotice tone="danger" message={error} /> : null}
+            {notice !== null ? (
+              <BotNotice message={notice} onDismiss={() => setNotice(null)} />
+            ) : null}
             {home.coordinatorStatus?.status === "recovering" ? (
-              <BotCard
+              <ListSection
                 title={gt`Confirm this bot`}
-                subtitle={gt`Replies stay paused until you confirm`}
+                separated
+                footer={gt`Replies stay paused until you confirm.`}
               >
-                <Text className="text-sm text-foreground">
+                <Text className="px-4 py-3 text-sm text-foreground">
                   {gt`Confirm this bot on ${{ machine: machineLabel }} before replies resume.`}
                 </Text>
                 {reconfirmTargetEnvironmentId === null ? (
-                  <Text className="text-xs text-foreground-muted">
+                  <Text className="px-4 pb-3 text-xs text-foreground-muted">
                     {gt`Choose a real machine first.`}
                   </Text>
                 ) : (
-                  <Button
+                  <ListActionRow
+                    icon="checkmark"
                     label={
                       reconfirming ? gt`Confirming…` : gt`Confirm on ${{ machine: machineLabel }}`
                     }
@@ -153,119 +174,147 @@ export function BotMachineSection(props: {
                     onPress={() => void reconfirm()}
                   />
                 )}
-              </BotCard>
+              </ListSection>
             ) : null}
             {pendingSwitchId !== null ? (
-              <BotCard
+              <ListSection
                 title={gt`Paused machine move`}
-                subtitle={gt`Cancel it to keep using this bot`}
+                separated
+                footer={gt`Cancel it to keep using this bot.`}
               >
-                <Text className="text-sm text-foreground">
+                <Text className="px-4 py-3 text-sm text-foreground">
                   {gt`A machine move is paused. Cancel it to keep using this bot.`}
                 </Text>
-                <Button
+                <ListActionRow
+                  icon="xmark"
                   label={cancelling ? gt`Canceling…` : gt`Cancel switch`}
-                  tone="secondary"
                   loading={cancelling}
                   disabled={busy}
                   onPress={() => void cancelSwitch()}
                 />
-              </BotCard>
+              </ListSection>
             ) : null}
-            <BotCard title={gt`Run on`} subtitle={gt`Where this bot runs`}>
-              <View className="flex-row items-center gap-3 rounded-xl border border-border-subtle bg-subtle px-3 py-2.5">
-                <View className="size-9 items-center justify-center rounded-lg bg-card">
-                  <SymbolView
-                    name="desktopcomputer"
-                    size={17}
-                    tintColorClassName="accent-icon-muted"
-                    type="monochrome"
-                  />
-                </View>
-                <View className="min-w-0 flex-1">
-                  <Text className="text-xs text-foreground-muted">{gt`Current machine`}</Text>
-                  <Text numberOfLines={1} className="text-sm font-t3-medium text-foreground">
-                    {machineLabel}
-                  </Text>
-                </View>
-                {moving !== null ? (
-                  <AppActivityIndicator colorClassName="accent-icon-muted" />
-                ) : null}
-              </View>
-              <View className="gap-2">
-                {machineChoices.map((environment) => {
-                  const environmentId = String(environment.environmentId);
-                  const current = environmentId === activeMachineId;
-                  const disabled = busy || !movesAllowed || current;
-                  const connected =
-                    environment.connectionState === undefined ||
-                    environment.connectionState === "connected";
-                  return (
-                    <Pressable
-                      key={environmentId}
-                      accessibilityRole="radio"
-                      accessibilityLabel={environment.environmentLabel}
-                      accessibilityState={{
-                        selected: current,
-                        disabled,
-                        busy: moving === environmentId,
-                      }}
-                      disabled={disabled}
-                      onPress={() => pickMachine(environmentId)}
-                      className={cn(
-                        "min-h-12 flex-row items-center gap-3 rounded-xl border px-3 py-2 active:opacity-70",
-                        current ? "border-primary bg-subtle" : "border-border bg-card",
-                        disabled && !current ? "opacity-50" : undefined,
-                      )}
-                    >
-                      <View className="min-w-0 flex-1 gap-0.5">
-                        <Text numberOfLines={1} className="text-sm font-t3-medium text-foreground">
-                          {environment.environmentLabel}
-                        </Text>
-                        <Text numberOfLines={1} className="text-xs text-foreground-muted">
-                          {current ? gt`Current machine` : connected ? gt`Online` : gt`Offline`}
-                        </Text>
-                      </View>
-                      {current ? (
-                        <SymbolView
-                          name="checkmark"
-                          size={15}
-                          tintColorClassName="accent-icon-muted"
-                          type="monochrome"
-                        />
-                      ) : moving === environmentId ? (
-                        <AppActivityIndicator colorClassName="accent-icon-muted" />
-                      ) : (
-                        <Text className="text-xs font-t3-medium text-foreground-muted">
-                          {gt`Switch`}
-                        </Text>
-                      )}
-                    </Pressable>
-                  );
-                })}
-              </View>
+            <ListSection
+              title={gt`Machine`}
+              separated
+              footer={
+                movesAllowed
+                  ? gt`Home: ${{ machine: homeMachineLabel }}`
+                  : gt`Finish or cancel the current machine switch before moving this bot again. Home: ${{ machine: homeMachineLabel }}`
+              }
+            >
+              <ListRow
+                icon="desktopcomputer"
+                label={gt`Run on`}
+                detail={moving !== null ? gt`Moving…` : machineLabel}
+                disabled={busy}
+                onPress={() => setPickerOpen(true)}
+              />
               {activeWorkers.length > 0 && movesAllowed ? (
-                <View className="flex-row items-start gap-2 rounded-xl bg-subtle px-3 py-2.5">
-                  <SymbolView
-                    name="exclamationmark.triangle"
-                    size={15}
-                    tintColorClassName="accent-icon-muted"
-                    type="monochrome"
-                  />
-                  <Text className="min-w-0 flex-1 text-xs text-foreground">
-                    {gt`${{ count: String(activeWorkers.length) }} active workers may be interrupted when you move this bot.`}
-                  </Text>
-                </View>
-              ) : null}
-              {!movesAllowed ? (
-                <Text className="text-xs text-foreground-muted">
-                  {gt`Finish or cancel the current machine switch before moving this bot again.`}
+                <Text className="px-4 pb-3 text-xs text-foreground-muted">
+                  {gt`${{ count: String(activeWorkers.length) }} active workers may be interrupted when you move this bot.`}
                 </Text>
               ) : null}
-            </BotCard>
+              {moving !== null ? (
+                <View className="items-center pb-3">
+                  <AppActivityIndicator colorClassName="accent-icon-muted" />
+                </View>
+              ) : null}
+            </ListSection>
+            <ListSection separated>
+              <ListRow
+                icon="gearshape"
+                label={gt`Advanced`}
+                description={gt`Home authority, undelivered results, diagnostics, workers`}
+                detail={advancedOpen ? gt`Hide` : gt`Show`}
+                onPress={() => setAdvancedOpen((open) => !open)}
+              />
+            </ListSection>
+            {advancedOpen ? (
+              <>
+                <AdvancedHomeAuthorityCard
+                  mismatchText={
+                    home.error !== null && isBotHomeAuthorityMismatchText(home.error)
+                      ? home.error
+                      : null
+                  }
+                  recordedHomeMachineId={recordedHomeMachineId}
+                  environments={environments}
+                  localEnvironmentId={props.environmentId}
+                  lastRebind={home.homeAuthorityRebind}
+                  onRebind={home.rebindHomeAuthority}
+                />
+                <AdvancedUndeliveredResultsCard results={home.undeliveredResults ?? []} />
+                <BotStatusHostCard
+                  bot={bot}
+                  status={home.coordinatorStatus}
+                  environments={environments}
+                  localEnvironmentId={props.environmentId}
+                />
+                <AdvancedActionsCard
+                  actions={home.actions ?? []}
+                  environments={environments}
+                  localEnvironmentId={props.environmentId}
+                  onRecheck={home.recheckAction}
+                />
+                <ThreadControlCard
+                  workers={home.workers ?? []}
+                  workerIds={home.workerIds ?? {}}
+                  control={home.threadControl}
+                  initialThreadId={null}
+                  botId={String(bot.botId)}
+                  mascot={bot.mascot ?? null}
+                  environmentId={props.environmentId}
+                  environments={environments}
+                  onInspect={home.inspectThreadControl}
+                  onTakeOver={home.takeOverThread}
+                  onHandBack={home.handBackThread}
+                  onStop={home.stopWorker}
+                  onHandOff={home.handOffThread}
+                  workerBindingId={home.workerBindingId}
+                />
+              </>
+            ) : null}
           </>
         )}
       </BotSectionState>
+      {pickerOpen ? (
+        <Sheet title={gt`Run on`} onClose={() => setPickerOpen(false)}>
+          <SheetScrollView
+            accessibilityViewIsModal
+            contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 16 }}
+          >
+            <ListSection
+              title={gt`Run on`}
+              separated
+              footer={gt`Offline hosts cannot be selected. Moving while work is running may interrupt active workers.`}
+            >
+              {machineChoices.map((environment) => {
+                const environmentId = String(environment.environmentId);
+                const current = environmentId === activeMachineId;
+                const connected =
+                  environment.connectionState === undefined ||
+                  environment.connectionState === "connected";
+                return (
+                  <ListChoiceRow
+                    key={environmentId}
+                    label={environment.environmentLabel}
+                    description={
+                      current ? gt`Current machine` : connected ? gt`Online` : gt`Offline`
+                    }
+                    selected={current}
+                    disabled={busy || !movesAllowed || !connected || current}
+                    onPress={() => {
+                      setPickerOpen(false);
+                      pickMachine(environmentId);
+                    }}
+                  />
+                );
+              })}
+            </ListSection>
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
     </BotSectionFrame>
   );
 }

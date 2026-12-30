@@ -1,7 +1,7 @@
 import { useIsFocused, useNavigation } from "@react-navigation/native";
 import { useGT } from "gt-react-native";
-import { useEffect, useState } from "react";
-import { AppState, Pressable, ScrollView, View } from "react-native";
+import { Fragment, useEffect, useState } from "react";
+import { AppState, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { resolveBotMascotState, type AggregatedBotEntry } from "@t3tools/client-runtime/bots";
 import type { BotSummary } from "@t3tools/contracts/bots";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -16,6 +16,7 @@ import { BotMascot, useBotMascotLive } from "./BotMascot";
 import { ChaosBrandMascot } from "./ChaosBrandMascot";
 import {
   resolveBotHomeThreadTarget,
+  useBotGroupRoomCount,
   useBotMascotTurnItemActivity,
   useMobileAggregatedBots,
 } from "./useMobileBots";
@@ -41,12 +42,14 @@ function NeedsYouBadge(props: { readonly count: number }) {
       accessibilityLabel={gt`${{ count: String(props.count) }} need you`}
       className="min-w-5 items-center justify-center rounded-full border border-warning-border bg-warning px-1.5 py-0.5"
     >
-      <Text className="text-[11px] font-t3-bold text-warning-foreground">{props.count}</Text>
+      <Text textRole="caption" className="font-t3-bold text-warning-foreground">
+        {props.count}
+      </Text>
     </View>
   );
 }
 
-function FolderPill(props: {
+function FolderChip(props: {
   readonly label: string;
   readonly selected: boolean;
   readonly onPress: () => void;
@@ -56,16 +59,17 @@ function FolderPill(props: {
       accessibilityRole="button"
       accessibilityLabel={props.label}
       accessibilityState={{ selected: props.selected }}
+      hitSlop={6}
       onPress={props.onPress}
       className={cn(
-        "min-h-11 items-center justify-center rounded-full px-3.5 active:opacity-75",
-        props.selected ? "bg-primary" : "bg-subtle",
+        "min-h-8 items-center justify-center rounded-full px-3 active:opacity-70",
+        props.selected ? "bg-subtle-strong" : "bg-subtle",
       )}
     >
       <Text
+        textRole="footnote"
         className={cn(
-          "text-sm font-t3-medium",
-          props.selected ? "text-primary-foreground" : "text-foreground-muted",
+          props.selected ? "font-t3-bold text-foreground" : "font-t3-medium text-foreground-muted",
         )}
       >
         {props.label}
@@ -74,13 +78,11 @@ function FolderPill(props: {
   );
 }
 
-function BotChip(props: {
+function BotRow(props: {
   readonly bot: BotSummary;
   readonly environmentId: string;
-  readonly machineLabel: string | null;
   readonly opening: boolean;
   readonly onPress: () => void;
-  readonly onOpenInfo: () => void;
 }) {
   const gt = useGT();
   const [pressed, setPressed] = useState(false);
@@ -113,62 +115,46 @@ function BotChip(props: {
     props.bot.needsYou > 0
       ? gt`${{ name: props.bot.name }}, ${{ count: String(props.bot.needsYou) }} need you`
       : props.bot.name;
-  const statusLabel =
-    props.bot.status === "paused" ? gt`Paused` : props.bot.working > 0 ? gt`Working` : gt`Active`;
+  const showPaused = props.bot.needsYou <= 0 && props.bot.status !== "active";
   return (
-    <View className="flex-row items-center rounded-2xl border border-border bg-card pr-1 active:opacity-80">
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={label}
-        accessibilityState={{ busy: props.opening }}
-        disabled={props.opening}
-        onPress={props.onPress}
-        onPressIn={() => setPressed(true)}
-        onPressOut={() => setPressed(false)}
-        className="min-h-11 max-w-[200px] flex-row items-center gap-2 py-1 pl-2 pr-2 active:opacity-70"
-      >
-        <View className="size-11 items-center justify-center">
-          {props.opening ? (
-            <AppActivityIndicator colorClassName="accent-icon" />
-          ) : (
-            <BotMascot
-              botId={String(props.bot.id)}
-              mascot={props.bot.mascot ?? null}
-              state={live.state}
-              activity={live.activity}
-              allowBlush={live.celebration !== null}
-              pressed={pressed}
-              size={36}
-              badge
-              testID={`bot-strip-mascot-${String(props.bot.id)}`}
-            />
-          )}
-        </View>
-        <View className="min-w-0 flex-1">
-          <Text numberOfLines={1} className="font-t3-medium text-foreground">
-            {props.bot.name}
-          </Text>
-          <Text numberOfLines={1} className="text-xs text-foreground-muted">
-            {statusLabel}
-          </Text>
-          {props.machineLabel !== null && props.machineLabel.length > 0 ? (
-            <Text numberOfLines={1} className="text-[10px] text-foreground-muted">
-              {props.machineLabel}
-            </Text>
-          ) : null}
-        </View>
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ busy: props.opening }}
+      disabled={props.opening}
+      onPress={props.onPress}
+      onPressIn={() => setPressed(true)}
+      onPressOut={() => setPressed(false)}
+      className="min-h-11 flex-row items-center gap-2.5 rounded-xl px-3 py-1 active:opacity-70"
+    >
+      <View className="size-7 items-center justify-center">
+        {props.opening ? (
+          <AppActivityIndicator colorClassName="accent-icon-muted" />
+        ) : (
+          <BotMascot
+            botId={String(props.bot.id)}
+            mascot={props.bot.mascot ?? null}
+            state={live.state}
+            activity={live.activity}
+            allowBlush={live.celebration !== null}
+            pressed={pressed}
+            size={28}
+            badge
+            testID={`bot-strip-mascot-${String(props.bot.id)}`}
+          />
+        )}
+      </View>
+      <Text textRole="body" numberOfLines={1} className="min-w-0 flex-1 text-foreground">
+        {props.bot.name}
+      </Text>
+      {props.bot.needsYou > 0 ? (
         <NeedsYouBadge count={props.bot.needsYou} />
-      </Pressable>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={gt`Open bot workspace for ${{ name: props.bot.name }}`}
-        hitSlop={8}
-        onPress={props.onOpenInfo}
-        className="min-h-11 min-w-11 items-center justify-center rounded-xl active:opacity-70"
-      >
-        <SymbolView name="info.circle" size={16} tintColorClassName="accent-icon-muted" />
-      </Pressable>
-    </View>
+      ) : showPaused ? (
+        <Text textRole="footnote" className="text-foreground-muted">
+          {gt`Paused`}
+        </Text>
+      ) : null}
+    </Pressable>
   );
 }
 
@@ -187,6 +173,8 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
     defaultCreateEnvironmentId,
     refresh,
   } = useMobileAggregatedBots(props.environmentId, active);
+  const groupRoomCount = useBotGroupRoomCount(props.environmentId, active);
+  const [botsOpen, setBotsOpen] = useState(true);
   const [openingBotKey, setOpeningBotKey] = useState<string | null>(null);
   const [folderFilter, setFolderFilter] = useState<string | null>(null);
   if (!supported) return null;
@@ -198,8 +186,6 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
     activeFolderFilter === null
       ? entries
       : entries.filter((entry) => (entry.bot.folderId ?? null) === activeFolderFilter);
-  const distinctMachineCount = new Set(entries.map((entry) => String(entry.environmentId))).size;
-  const showMachineLabel = distinctMachineCount > 1;
 
   const openCreate = () => {
     if (defaultCreateEnvironmentId === null) return;
@@ -229,68 +215,63 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
     openBotHome(entry);
   };
 
+  const openGroups = () => {
+    navigation.navigate(
+      "BotGroups",
+      props.environmentId === null ? {} : { environmentId: String(props.environmentId) },
+    );
+  };
+
   return (
-    <View className="gap-2 px-5 pb-2 pt-1">
-      <View className="flex-row items-center justify-between gap-2">
-        <Text className="text-sm font-t3-bold uppercase text-foreground-muted">{gt`Bots`}</Text>
+    <View className="pb-1">
+      <View className="flex-row items-center justify-between gap-2 px-2">
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={gt`Bots`}
+          accessibilityState={{ expanded: botsOpen }}
+          hitSlop={8}
+          onPress={() => setBotsOpen((open) => !open)}
+          className="min-h-11 flex-row items-center gap-1.5 px-2 active:opacity-70"
+        >
+          <SymbolView
+            name={botsOpen ? "chevron.down" : "chevron.right"}
+            size={13}
+            tintColorClassName="accent-icon-muted"
+            type="monochrome"
+          />
+          <Text textRole="footnote" className="font-t3-bold text-foreground-muted">
+            {gt`Bots`}
+          </Text>
+          <Text textRole="footnote" className="text-foreground-muted">
+            {String(entries.length)}
+          </Text>
+        </Pressable>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={gt`New bot`}
           hitSlop={8}
           onPress={openCreate}
-          className="min-h-11 flex-row items-center justify-center gap-1 rounded-full bg-subtle px-3 active:opacity-70"
+          className="min-h-11 min-w-11 items-center justify-center active:opacity-70"
         >
-          <SymbolView name="plus" size={14} tintColorClassName="accent-icon" />
-          <Text className="text-xs font-t3-medium text-foreground">{gt`New bot`}</Text>
+          <SymbolView name="plus" size={18} tintColorClassName="accent-icon" type="monochrome" />
         </Pressable>
       </View>
 
-      {disabled ? (
-        <View className="flex-row items-center gap-1.5 self-start rounded-full bg-subtle px-2.5 py-1">
-          <SymbolView name="info.circle" size={12} tintColorClassName="accent-icon-muted" />
-          <Text className="text-xs text-foreground-muted">{gt`Bots disabled on this server`}</Text>
-        </View>
-      ) : error !== null ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={gt`Retry loading bots`}
-          onPress={refresh}
-          className="min-h-11 flex-row items-center gap-2 self-start rounded-full bg-subtle px-2.5 py-1 active:opacity-70"
-        >
-          <Text numberOfLines={1} className="max-w-[260px] text-xs text-foreground-muted">
-            {gt`Bots unavailable`}
-          </Text>
-          <SymbolView name="arrow.clockwise" size={12} tintColorClassName="accent-icon-muted" />
-        </Pressable>
-      ) : loading && entries.length === 0 ? (
-        <View className="h-11 justify-center self-start px-1">
-          <AppActivityIndicator colorClassName="accent-icon-muted" />
-        </View>
-      ) : entries.length === 0 ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={gt`Create your first bot`}
-          onPress={openCreate}
-          className="min-h-11 flex-row items-center gap-2 self-start rounded-full border border-dashed border-border px-3 py-1.5 active:opacity-70"
-        >
-          <ChaosBrandMascot size={28} testID="chaos-brand-mascot-empty" />
-          <Text className="text-sm text-foreground-muted">{gt`Create a bot`}</Text>
-        </Pressable>
-      ) : (
-        <View className="gap-2">
+      {botsOpen ? (
+        <>
           {folders.length > 0 ? (
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
-              contentContainerStyle={{ gap: 8 }}
+              contentContainerStyle={{ gap: 6, paddingHorizontal: 16, paddingVertical: 2 }}
             >
-              <FolderPill
+              <FolderChip
                 label={gt`All`}
                 selected={activeFolderFilter === null}
                 onPress={() => setFolderFilter(null)}
               />
               {folders.map((folder) => (
-                <FolderPill
+                <FolderChip
                   key={folder.folderId}
                   label={folder.name}
                   selected={activeFolderFilter === folder.folderId}
@@ -299,34 +280,115 @@ export function BotStrip(props: { readonly environmentId: EnvironmentId | null }
               ))}
             </ScrollView>
           ) : null}
-          {visibleEntries.length === 0 ? (
-            <Text className="px-1 text-sm text-foreground-muted">
-              {gt`No bots in this folder yet.`}
-            </Text>
-          ) : (
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={{ gap: 8 }}
+
+          {disabled ? (
+            <View className="px-4 py-1.5">
+              <Text textRole="footnote" className="text-foreground-muted">
+                {gt`Bots disabled on this server`}
+              </Text>
+            </View>
+          ) : error !== null ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt`Retry loading bots`}
+              onPress={refresh}
+              className="min-h-11 flex-row items-center gap-2 px-4 active:opacity-70"
             >
-              {visibleEntries.map((entry) => {
+              <Text textRole="footnote" numberOfLines={1} className="text-foreground-muted">
+                {gt`Bots unavailable · Retry`}
+              </Text>
+              <SymbolView
+                name="arrow.clockwise"
+                size={13}
+                tintColorClassName="accent-icon-muted"
+                type="monochrome"
+              />
+            </Pressable>
+          ) : loading && entries.length === 0 ? (
+            <View className="h-10 justify-center px-4">
+              <AppActivityIndicator colorClassName="accent-icon-muted" />
+            </View>
+          ) : entries.length === 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt`Create your first bot`}
+              onPress={openCreate}
+              className="min-h-11 flex-row items-center gap-2.5 px-4 py-1 active:opacity-70"
+            >
+              <ChaosBrandMascot size={26} testID="chaos-brand-mascot-empty" />
+              <Text textRole="body" className="text-foreground-muted">
+                {gt`Create a bot`}
+              </Text>
+            </Pressable>
+          ) : visibleEntries.length === 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt`No bots in this folder yet`}
+              onPress={openCreate}
+              className="min-h-11 flex-row items-center gap-2.5 px-4 py-1 active:opacity-70"
+            >
+              <ChaosBrandMascot size={26} />
+              <Text textRole="body" className="text-foreground-muted">
+                {gt`No bots in this folder yet`}
+              </Text>
+            </Pressable>
+          ) : (
+            <View className="px-1">
+              {visibleEntries.map((entry, index) => {
                 const botKey = `${String(entry.environmentId)}:${String(entry.bot.id)}`;
                 return (
-                  <BotChip
-                    key={botKey}
-                    bot={entry.bot}
-                    environmentId={String(entry.environmentId)}
-                    machineLabel={showMachineLabel ? entry.machineLabel : null}
-                    opening={openingBotKey === botKey}
-                    onPress={() => void openBot(entry)}
-                    onOpenInfo={() => openBotHome(entry)}
-                  />
+                  <Fragment key={botKey}>
+                    {index > 0 ? (
+                      <View
+                        className="mx-3 bg-border-subtle"
+                        style={{ height: StyleSheet.hairlineWidth }}
+                      />
+                    ) : null}
+                    <BotRow
+                      bot={entry.bot}
+                      environmentId={String(entry.environmentId)}
+                      opening={openingBotKey === botKey}
+                      onPress={() => void openBot(entry)}
+                    />
+                  </Fragment>
                 );
               })}
-            </ScrollView>
+            </View>
           )}
+        </>
+      ) : null}
+
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={gt`Group chats`}
+        onPress={openGroups}
+        className="min-h-12 flex-row items-center gap-3 px-4 py-2.5 active:opacity-70"
+      >
+        <View className="size-6 items-center justify-center">
+          <SymbolView
+            name="person.2"
+            size={20}
+            tintColorClassName="accent-icon-muted"
+            type="monochrome"
+          />
         </View>
-      )}
+        <Text textRole="body" className="min-w-0 flex-1 text-foreground">
+          {gt`Group chats`}
+        </Text>
+        {groupRoomCount > 0 ? (
+          <Text textRole="footnote" className="text-foreground-muted">
+            {String(groupRoomCount)}
+          </Text>
+        ) : null}
+        <SymbolView
+          name="chevron.right"
+          size={16}
+          tintColorClassName="accent-chevron"
+          type="monochrome"
+          weight="semibold"
+        />
+      </Pressable>
+      <View className="mx-4 bg-border-subtle" style={{ height: StyleSheet.hairlineWidth }} />
     </View>
   );
 }

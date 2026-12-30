@@ -189,7 +189,8 @@ export function BotSectionFrame(props: { children: unknown }) {
 }
 `,
   [MOBILE_CREATE_PATH]: `import { botTemplateCopy, resolveBotTemplatePreview } from "@t3tools/client-runtime/bots";
-import { FormSection } from "../../components/ui/FormSection";
+import { ListSection } from "../../components/ui/ListSection";
+import { ListInputRow } from "../../components/ui/ListInputRow";
 import { SearchField } from "../../components/ui/SearchField";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
@@ -841,6 +842,33 @@ export function BotModelDefaultsEditor() {
     const violations = violationsForRule(result, "mobile/required-primitives");
     expect(violations).toHaveLength(1);
     expect(violations[0]?.message).toContain("SegmentedControl");
+  });
+
+  it("requires ListSection/SettingsSection and ListInputRow and rejects the legacy FormSection fixture", () => {
+    const base = BASE_FIXTURE_FILES[MOBILE_CREATE_PATH] ?? "";
+    const result = checkGrammar({
+      repoRoot: createFixture({
+        [MOBILE_CREATE_PATH]: base
+          .replace('import { ListSection } from "../../components/ui/ListSection";\n', "")
+          .replace('import { ListInputRow } from "../../components/ui/ListInputRow";\n', ""),
+      }),
+    });
+    expect(result.ok).toBe(false);
+    const violations = violationsForRule(result, "mobile/required-primitives");
+    expect(violations).toHaveLength(2);
+    const messages = violations.map((violation) => violation.message).join("\n");
+    expect(messages).toContain("ListSection or SettingsSection");
+    expect(messages).toContain("ListInputRow");
+
+    const settingsSectionAlternative = checkGrammar({
+      repoRoot: createFixture({
+        [MOBILE_CREATE_PATH]: base.replace(
+          'import { ListSection } from "../../components/ui/ListSection";',
+          'import { SettingsSection } from "../../components/ui/SettingsSection";',
+        ),
+      }),
+    });
+    expect(settingsSectionAlternative.ok).toBe(true);
   });
 
   it("fails on raw top-level ScrollView in Mobile Bot screens but allows horizontal chip strips", () => {

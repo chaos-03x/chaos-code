@@ -1,15 +1,16 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useGT } from "gt-react-native";
 import { useEffect, useState } from "react";
-import { Pressable, View } from "react-native";
+import { View } from "react-native";
 
-import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
-import { SymbolView } from "../../../components/ui/AppSymbol";
+import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
-import { Notice } from "../../../components/ui/Notice";
+import { ListInputRow } from "../../../components/ui/ListInputRow";
+import { ListRow } from "../../../components/ui/ListRow";
+import { ListSection } from "../../../components/ui/ListSection";
 import { useReportBotDraftDirty } from "../botDraftGuard";
 import type { MobileBotHomeReturn } from "../useMobileBots";
-import { errorMessage } from "./botSectionPrimitives";
+import { BotNotice, errorMessage } from "./botSectionPrimitives";
 
 export const DISCORD_REQUIRED_SCOPES = ["bot"] as const;
 export const DISCORD_REQUIRED_INTENTS = [
@@ -123,137 +124,130 @@ export function BotDiscordSetup(props: {
 
   if (connectedAccount !== null) {
     return (
-      <View testID="bot-discord-connected" className="gap-3">
-        <Text className="text-base font-t3-bold text-foreground">
-          {gt`Discord Gateway account connected`}
-        </Text>
-        <Text className="text-xs text-foreground-muted">
-          {gt`Connected as ${{ account: connectedAccount.accountId }}. The Discord bot token was cleared from this form.`}
-        </Text>
-        {connectedAccount.pairingCode !== null ? (
-          <View className="gap-1.5">
-            <Text className="text-sm text-foreground">
-              {gt`Send this pairing code from Discord to claim the owner account:`}
-            </Text>
-            <Text
-              selectable
-              className="self-start rounded-lg border border-border-subtle bg-card px-3 py-2 font-mono text-base text-foreground"
-            >
-              {connectedAccount.pairingCode}
-            </Text>
-          </View>
-        ) : null}
-        {connectedAccount.allowedSenderIds.length > 0 ? (
-          <Text className="text-xs text-foreground-muted">
-            {gt`Allowed Discord sender IDs: ${{ senders: connectedAccount.allowedSenderIds.join(", ") }}`}
+      <View testID="bot-discord-connected" className="gap-4">
+        <ListSection
+          title={gt`Discord Gateway account connected`}
+          footer={gt`The Discord bot token was cleared from this form.`}
+        >
+          <Text className="px-4 py-3 text-xs text-foreground-muted">
+            {gt`Connected as ${{ account: connectedAccount.accountId }}.`}
           </Text>
-        ) : null}
-        <Button label={gt`Done`} onPress={props.onDone} fullWidth />
+          {connectedAccount.pairingCode !== null ? (
+            <>
+              <Text className="px-4 pb-2 text-sm text-foreground">
+                {gt`Send this pairing code from Discord to claim the owner account:`}
+              </Text>
+              <Text selectable className="px-4 pb-3 font-mono text-base text-foreground">
+                {connectedAccount.pairingCode}
+              </Text>
+            </>
+          ) : null}
+          {connectedAccount.allowedSenderIds.length > 0 ? (
+            <Text className="px-4 pb-3 text-xs text-foreground-muted">
+              {gt`Allowed Discord sender IDs: ${{ senders: connectedAccount.allowedSenderIds.join(", ") }}`}
+            </Text>
+          ) : null}
+        </ListSection>
+        <Button label={gt`Done`} tone="primary" fullWidth onPress={props.onDone} />
       </View>
     );
   }
 
   return (
-    <View testID="bot-discord-setup" className="gap-3 rounded-xl bg-subtle p-3">
-      <Notice
+    <View testID="bot-discord-setup" className="gap-4">
+      <BotNotice
         message={gt`Local Discord Gateway bot, separate from remote MCP apps in the catalog.`}
       />
-      <View className="gap-1.5 rounded-xl border border-border-subtle bg-card p-3">
-        <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
-          {gt`Discord bot setup`}
-        </Text>
-        <Text className="text-sm text-foreground">
+      <ListSection title={gt`Discord bot setup`} separated>
+        <Text className="px-4 py-3 text-sm text-foreground">
           {gt`1. Create a Discord application and add a Bot, then copy its bot token.`}
         </Text>
-        <Text className="text-sm text-foreground">
+        <Text className="px-4 py-3 text-sm text-foreground">
           {gt`2. Enable Message Content Intent and required Gateway intents: ${{ intents: DISCORD_REQUIRED_INTENTS.join(", ") }}.`}
         </Text>
-        <Text className="text-sm text-foreground">
+        <Text className="px-4 py-3 text-sm text-foreground">
           {gt`3. Invite with scope ${{ scopes: DISCORD_REQUIRED_SCOPES.join(", ") }} and permissions: ${{ permissions: DISCORD_REQUIRED_PERMISSIONS.join(", ") }}.`}
         </Text>
-        <Text className="text-sm text-foreground">
+        <Text className="px-4 py-3 text-sm text-foreground">
           {gt`4. Paste the bot token below; it is stored write-only.`}
         </Text>
-      </View>
-      <AppTextInput
-        accessibilityLabel={gt`Connector account ID`}
-        placeholder={gt`Account ID`}
-        autoCapitalize="none"
-        autoCorrect={false}
-        value={accountId}
-        onChangeText={setAccountId}
-      />
-      <AppTextInput
-        accessibilityLabel={gt`Discord bot token`}
-        placeholder={gt`Discord bot token`}
-        secureTextEntry
-        autoCapitalize="none"
-        autoCorrect={false}
-        value={botToken}
-        onChangeText={(value) => {
-          setError(null);
-          setBotToken(value);
-        }}
-      />
-      <Text className="text-xs text-foreground-muted">
-        {gt`The bot token is write-only and cleared after connecting, discarding, or leaving this screen.`}
-      </Text>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={gt`Advanced connector options`}
-        accessibilityState={{ expanded: advancedOpen }}
-        disabled={busy !== null}
-        onPress={() => setAdvancedOpen((open) => !open)}
-        className="min-h-11 flex-row items-center justify-between gap-2 active:opacity-70"
+      </ListSection>
+      <ListSection
+        title={gt`Credentials`}
+        separated
+        footer={gt`The bot token is write-only and cleared after connecting, discarding, or leaving this screen.`}
       >
-        <Text className="text-sm text-foreground-muted">
-          {gt`Owner, allowlist and advanced options`}
-        </Text>
-        <SymbolView
-          name={advancedOpen ? "chevron.up" : "chevron.down"}
-          size={12}
-          tintColorClassName="accent-chevron"
-          type="monochrome"
+        <ListInputRow
+          label={gt`Account ID`}
+          accessibilityLabel={gt`Connector account ID`}
+          placeholder={gt`Account ID`}
+          keyboard="verbatim"
+          value={accountId}
+          disabled={busy !== null}
+          onChangeText={setAccountId}
         />
-      </Pressable>
+        <ListInputRow
+          label={gt`Bot token`}
+          accessibilityLabel={gt`Discord bot token`}
+          placeholder={gt`Discord bot token`}
+          secret
+          value={botToken}
+          disabled={busy !== null}
+          onChangeText={(value) => {
+            setError(null);
+            setBotToken(value);
+          }}
+        />
+      </ListSection>
+      <ListSection
+        separated
+        footer={gt`The first Discord user who sends a pairing code in direct messages becomes the owner account.`}
+      >
+        <ListRow
+          icon="gearshape"
+          label={gt`Owner, allowlist and advanced options`}
+          detail={advancedOpen ? gt`Hide` : undefined}
+          onPress={() => setAdvancedOpen((open) => !open)}
+        />
+      </ListSection>
       {advancedOpen ? (
-        <View className="gap-2">
-          <AppTextInput
+        <ListSection title={gt`Advanced options`} separated>
+          <ListInputRow
+            label={gt`Display name`}
             accessibilityLabel={gt`Connector display name`}
             placeholder={gt`Display name (optional)`}
             value={displayName}
+            disabled={busy !== null}
             onChangeText={setDisplayName}
           />
-          <View className="gap-1">
-            <AppTextInput
-              accessibilityLabel={gt`Pairing code`}
-              placeholder={gt`Pairing code (optional)`}
-              autoCapitalize="none"
-              autoCorrect={false}
-              value={pairingCode}
-              onChangeText={setPairingCode}
-            />
-            <Text className="text-xs text-foreground-muted">
-              {gt`The first Discord user who sends this code in direct messages becomes the owner account.`}
-            </Text>
-          </View>
-          <AppTextInput
+          <ListInputRow
+            label={gt`Pairing code`}
+            accessibilityLabel={gt`Pairing code`}
+            placeholder={gt`Pairing code (optional)`}
+            keyboard="verbatim"
+            value={pairingCode}
+            disabled={busy !== null}
+            onChangeText={setPairingCode}
+          />
+          <ListInputRow
+            label={gt`Allowed senders`}
             accessibilityLabel={gt`Allowed sender IDs`}
             placeholder={gt`Allowed sender IDs (comma separated)`}
-            autoCapitalize="none"
-            autoCorrect={false}
+            keyboard="verbatim"
             value={allowedSenderIds}
+            disabled={busy !== null}
             onChangeText={setAllowedSenderIds}
           />
-        </View>
+        </ListSection>
       ) : null}
-      {error !== null ? <Notice tone="danger" message={error} /> : null}
+      {error !== null ? <BotNotice tone="danger" message={error} /> : null}
       <Button
         label={gt`Connect`}
+        tone="primary"
+        fullWidth
         loading={busy === "connect"}
         disabled={busy !== null || props.botId === null || accountId.trim().length === 0}
         onPress={() => void connect()}
-        fullWidth
       />
     </View>
   );

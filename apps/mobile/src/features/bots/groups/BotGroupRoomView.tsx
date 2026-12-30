@@ -23,7 +23,6 @@ import { AppActivityIndicator } from "../../../components/ui/AppActivityIndicato
 import { AppBar } from "../../../components/ui/AppBar";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
-import { Chip } from "../../../components/ui/Chip";
 import { EmptyState } from "../../../components/ui/EmptyState";
 import { KeyboardDismissScrollView } from "../../../components/ui/KeyboardDismissScrollView";
 import { Notice } from "../../../components/ui/Notice";
@@ -31,10 +30,41 @@ import { SelectableMarkdownText } from "../../../native/SelectableMarkdownText";
 import { useMarkdownPreviewStyles } from "../../files/FileMarkdownPreview";
 import { BotMascot } from "../BotMascot";
 import { useBotGroupAccessibleBots, useBotGroupWorkspace } from "../useMobileBots";
+import { Pressable } from "react-native";
+import { cn } from "../../../lib/cn";
 import { BotGroupComposer, type BotGroupMentionCandidate } from "./BotGroupComposer";
 import { BotGroupManageSheet } from "./BotGroupManageSheet";
 
 const FOLLOW_LATEST_THRESHOLD = 24;
+
+function TopicPill(props: {
+  readonly label: string;
+  readonly selected: boolean;
+  readonly onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={props.label}
+      accessibilityState={{ selected: props.selected }}
+      onPress={props.onPress}
+      className={cn(
+        "min-h-8 items-center justify-center rounded-full px-3 active:opacity-70",
+        props.selected ? "bg-subtle-strong" : "bg-grouped-card",
+      )}
+    >
+      <Text
+        textRole="footnote"
+        numberOfLines={1}
+        className={cn(
+          props.selected ? "font-t3-bold text-foreground" : "font-t3-medium text-foreground-muted",
+        )}
+      >
+        {props.label}
+      </Text>
+    </Pressable>
+  );
+}
 
 export function BotGroupRoomView(props: {
   readonly environmentId: EnvironmentId;
@@ -53,6 +83,7 @@ export function BotGroupRoomView(props: {
     groupId: props.groupId,
     threadId: props.requestedThreadId,
     active: props.active,
+    onActiveTopicDeleted: (threadId) => props.onSelectTopic(threadId),
   });
   const resources = useBotGroupAccessibleBots(props.active);
   const [manageOpen, setManageOpen] = useState(false);
@@ -470,18 +501,17 @@ export function BotGroupRoomView(props: {
             testID="bot-group-topics"
           >
             {workspace.threads.map((thread) => (
-              <Chip
+              <TopicPill
                 key={thread.id}
-                size="small"
                 label={thread.title}
                 selected={thread.id === workspace.activeThreadId}
                 onPress={() => props.onSelectTopic(thread.id)}
               />
             ))}
             {workspace.threadsNextCursor === null ? null : (
-              <Chip
-                size="small"
+              <TopicPill
                 label={gt`More topics`}
+                selected={false}
                 onPress={() => void workspace.loadMoreThreads()}
               />
             )}

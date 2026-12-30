@@ -1,29 +1,34 @@
-import type { MenuAction } from "@react-native-menu/menu";
 import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   createModelSelection,
-  getProviderOptionCurrentLabel,
   getProviderOptionCurrentValue,
   modelSelectionsEqual,
   pickModelSelection,
   selectableProviderOptionChoices,
 } from "@t3tools/shared/model";
 import { useGT } from "gt-react-native";
-import { useEffect, useState } from "react";
-import { Pressable, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
 
 import { AppText as Text } from "../../../components/ui/AppText";
-import { SymbolView } from "../../../components/ui/AppSymbol";
 import { Button } from "../../../components/ui/Button";
-import { Menu } from "../../../components/ui/Menu";
-import { cn } from "../../../lib/cn";
+import { ListActionRow } from "../../../components/ui/ListActionRow";
+import { ListChoiceRow } from "../../../components/ui/ListChoiceRow";
+import { ListRow } from "../../../components/ui/ListRow";
+import { ListSection } from "../../../components/ui/ListSection";
+import { Sheet } from "../../../components/ui/Sheet";
+import { SheetScrollView } from "../../../components/ui/SheetScrollView";
 import { groupByProvider, type ModelOption } from "../../../lib/modelOptions";
 import {
   applyProviderOptionSelection,
   resolveProviderOptionDescriptors,
 } from "../../../lib/providerOptions";
-import { BotCard } from "./botSectionPrimitives";
+import {
+  InlineSaveMark,
+  useSaveFeedback,
+  useSerializedFieldSave,
+  type SaveStatus,
+} from "./botSectionPrimitives";
 
 export interface BotModelDefaultsSaveInput {
   readonly botDefaultModelSelection?: ModelSelection | null;
@@ -31,6 +36,7 @@ export interface BotModelDefaultsSaveInput {
 }
 
 export interface BotModelDefaultsEditorProps {
+  readonly scopeKey?: string | undefined;
   readonly botDefaultModelSelection: ModelSelection | null;
   readonly workerDefaultModelSelection: ModelSelection | null;
   /** Environment-context options from buildModelOptions for the Bot's linked execution environment. */
@@ -38,39 +44,116 @@ export interface BotModelDefaultsEditorProps {
   readonly editable?: boolean | undefined;
   readonly saving?: boolean | undefined;
   /** Receives only the fields changed since the last saved props, with null clearing a field. */
-  readonly onSave: (changes: BotModelDefaultsSaveInput) => void | Promise<void>;
+  readonly onSave: (changes: BotModelDefaultsSaveInput) => void | boolean | Promise<boolean | void>;
   readonly onDirtyChange?: ((dirty: boolean) => void) | undefined;
 }
 
-interface DraftState {
-  readonly savedBot: ModelSelection | null;
-  readonly savedWorker: ModelSelection | null;
-  readonly bot: ModelSelection | null;
-  readonly worker: ModelSelection | null;
+interface FieldDraftState<T> {
+  readonly lastProp: T;
+  readonly saved: T;
+  readonly draft: T;
+  readonly awaitingProp: boolean;
+  readonly supersededProps: ReadonlyArray<T>;
 }
 
-const MODEL_DEFAULT_ACTION = "default";
+interface DraftState {
+  readonly scopeKey: string;
+  readonly bot: FieldDraftState<ModelSelection | null>;
+  readonly worker: FieldDraftState<ModelSelection | null>;
+}
 
 function sameSelection(left: ModelSelection | null, right: ModelSelection | null): boolean {
   if (left === null || right === null) return left === right;
   return modelSelectionsEqual(left, right);
 }
 
+function createFieldDraft<T>(value: T): FieldDraftState<T> {
+  return {
+    lastProp: value,
+    saved: value,
+    draft: value,
+    awaitingProp: false,
+    supersededProps: [],
+  };
+}
+
+function addSupersededProp<T>(
+  superseded: ReadonlyArray<T>,
+  value: T,
+  same: (left: T, right: T) => boolean,
+): ReadonlyArray<T> {
+  if (superseded.some((entry) => same(entry, value))) return superseded;
+  const next = [...superseded, value];
+  return next.length > 8 ? next.slice(next.length - 8) : next;
+}
+
+function reconcileFieldDraft<T>(
+  state: FieldDraftState<T>,
+  prop: T,
+  pending: boolean,
+  same: (left: T, right: T) => boolean,
+): FieldDraftState<T> {
+  if (pending) {
+    return same(state.lastProp, prop) ? state : { ...state, lastProp: prop };
+  }
+  if (state.awaitingProp && same(prop, state.saved)) {
+    return {
+      lastProp: prop,
+      saved: state.saved,
+      draft: state.draft,
+      awaitingProp: false,
+      supersededProps: [],
+    };
+  }
+  if (state.supersededProps.some((entry) => same(entry, prop))) {
+    return same(state.lastProp, prop) ? state : { ...state, lastProp: prop };
+  }
+  if (state.awaitingProp) {
+    return {
+      lastProp: prop,
+      saved: prop,
+      draft: same(state.draft, state.saved) ? prop : state.draft,
+      awaitingProp: false,
+      supersededProps: [],
+    };
+  }
+  if (same(state.lastProp, prop)) return state;
+  return {
+    lastProp: prop,
+    saved: prop,
+    draft: same(state.draft, state.saved) ? prop : state.draft,
+    awaitingProp: false,
+    supersededProps: [],
+  };
+}
+
+/**
+ * Returns the existing state object when nothing changed so render-time reconciliation never
+ * loops React through repeated state updates.
+ */
 function reconcileDraft(
   state: DraftState,
-  savedBot: ModelSelection | null,
-  savedWorker: ModelSelection | null,
+  scopeKey: string,
+  propBot: ModelSelection | null,
+  propWorker: ModelSelection | null,
+  preserve?: { readonly bot: boolean; readonly worker: boolean },
 ): DraftState {
-  if (sameSelection(state.savedBot, savedBot) && sameSelection(state.savedWorker, savedWorker)) {
-    return state;
+  if (state.scopeKey !== scopeKey) {
+    return {
+      scopeKey,
+      bot: createFieldDraft(propBot),
+      worker: createFieldDraft(propWorker),
+    };
   }
-  return {
-    savedBot,
-    savedWorker,
-    // Keep an in-progress edit when the saved value changes elsewhere.
-    bot: sameSelection(state.bot, state.savedBot) ? savedBot : state.bot,
-    worker: sameSelection(state.worker, state.savedWorker) ? savedWorker : state.worker,
-  };
+  const bot = reconcileFieldDraft(state.bot, propBot, preserve?.bot === true, sameSelection);
+  const worker = reconcileFieldDraft(
+    state.worker,
+    propWorker,
+    preserve?.worker === true,
+    sameSelection,
+  );
+  if (bot === state.bot && worker === state.worker) return state;
+  return { scopeKey, bot, worker };
 }
 
 function isSelectableModelOption(option: ModelOption): boolean {
@@ -91,268 +174,233 @@ function findModelOption(
   );
 }
 
-function optionMatchesSelection(option: ModelOption, selection: ModelSelection | null): boolean {
-  if (selection === null) return false;
+function descriptorHeading(descriptor: ProviderOptionDescriptor, gt: ReturnType<typeof useGT>) {
+  const id = descriptor.id.toLowerCase();
+  const label = descriptor.label.toLowerCase();
+  if (
+    id.includes("reasoning") ||
+    id.includes("effort") ||
+    label.includes("reasoning") ||
+    label.includes("effort")
+  ) {
+    return gt`Reasoning effort`;
+  }
+  return descriptor.label;
+}
+
+function OptionReasoningSection(props: {
+  readonly selection: ModelSelection;
+  readonly option: ModelOption;
+  readonly disabled: boolean;
+  readonly onSelect: (selection: ModelSelection) => void;
+}) {
+  const descriptors = resolveProviderOptionDescriptors({
+    capabilities: props.option.capabilities,
+    selections: props.selection.options,
+  });
+  if (descriptors.length === 0) return null;
+  return descriptors.map((descriptor) => (
+    <DescriptorChoiceSection
+      key={descriptor.id}
+      descriptor={descriptor}
+      selection={props.selection}
+      descriptors={descriptors}
+      disabled={props.disabled}
+      onSelect={props.onSelect}
+    />
+  ));
+}
+
+function DescriptorChoiceSection(props: {
+  readonly descriptor: ProviderOptionDescriptor;
+  readonly selection: ModelSelection;
+  readonly descriptors: ReadonlyArray<ProviderOptionDescriptor>;
+  readonly disabled: boolean;
+  readonly onSelect: (selection: ModelSelection) => void;
+}) {
+  const gt = useGT();
+  const descriptor = props.descriptor;
+  const currentValue = getProviderOptionCurrentValue(descriptor, props.selection);
+  const choices =
+    descriptor.type === "select"
+      ? selectableProviderOptionChoices(descriptor).map((choice) => ({
+          id: choice.id,
+          label: choice.label,
+          description: choice.description,
+          value: choice.id,
+        }))
+      : [
+          { id: "on", label: gt`On`, description: undefined, value: true },
+          { id: "off", label: gt`Off`, description: undefined, value: false },
+        ];
   return (
-    option.selection.instanceId === selection.instanceId &&
-    (option.selection.model === selection.model || option.slug === selection.model)
+    <ListSection title={descriptorHeading(descriptor, gt)} separated>
+      {choices.map((choice) => (
+        <ListChoiceRow
+          key={choice.id}
+          label={choice.label}
+          description={choice.description}
+          selected={currentValue === choice.value}
+          disabled={props.disabled}
+          onPress={() => {
+            const nextOptions = applyProviderOptionSelection(props.descriptors, {
+              id: descriptor.id,
+              value: choice.value,
+            });
+            if (nextOptions === null) return;
+            props.onSelect(
+              createModelSelection(props.selection.instanceId, props.selection.model, nextOptions),
+            );
+          }}
+        />
+      ))}
+    </ListSection>
   );
 }
 
-function OptionMenuRow(props: {
-  readonly descriptor: ProviderOptionDescriptor;
-  readonly selection: ModelSelection;
+function ModelPickerSheet(props: {
+  readonly field: "bot" | "worker";
+  readonly selection: ModelSelection | null;
+  readonly modelOptions: ReadonlyArray<ModelOption>;
   readonly disabled: boolean;
-  readonly testID: string;
-  readonly onChange: (descriptorId: string, value: string | boolean) => void;
+  readonly onSelect: (selection: ModelSelection | null) => void;
+  readonly onClose: () => void;
 }) {
   const gt = useGT();
-  const currentValue = getProviderOptionCurrentValue(props.descriptor, props.selection);
-  const valueLabel =
-    props.descriptor.type === "select"
-      ? (getProviderOptionCurrentLabel(props.descriptor, props.selection) ?? props.descriptor.label)
-      : currentValue === true
-        ? gt`On`
-        : gt`Off`;
-  const actions: MenuAction[] =
-    props.descriptor.type === "select"
-      ? selectableProviderOptionChoices(props.descriptor).map((choice) => ({
-          id: choice.id,
-          title: choice.label,
-          ...(choice.description ? { subtitle: choice.description } : {}),
-          state: choice.id === currentValue ? ("on" as const) : ("off" as const),
-        }))
-      : [
-          {
-            id: "on",
-            title: gt`On`,
-            state: currentValue === true ? ("on" as const) : ("off" as const),
-          },
-          {
-            id: "off",
-            title: gt`Off`,
-            state: currentValue === true ? ("off" as const) : ("on" as const),
-          },
-        ];
-  const handleAction = (actionId: string) => {
-    if (props.disabled) return;
-    props.onChange(
-      props.descriptor.id,
-      props.descriptor.type === "select" ? actionId : actionId === "on",
-    );
-  };
-  const trigger = (
-    <Pressable
-      testID={props.testID}
-      accessibilityRole="button"
-      accessibilityLabel={gt`${{ label: props.descriptor.label }}, ${{ value: valueLabel }}`}
-      accessibilityState={{ disabled: props.disabled }}
-      disabled={props.disabled}
-      className={cn(
-        "min-h-12 flex-row items-center gap-2 rounded-xl border border-border-subtle bg-card px-3 py-2",
-        !props.disabled && "active:opacity-70",
-        props.disabled && "opacity-50",
-      )}
-    >
-      <Text className="shrink text-sm text-foreground" numberOfLines={1}>
-        {props.descriptor.label}
-      </Text>
-      <View className="min-w-0 flex-1" />
-      <Text className="shrink text-sm text-foreground-muted" numberOfLines={1}>
-        {valueLabel}
-      </Text>
-      <SymbolView
-        name="chevron.down"
-        size={12}
-        tintColorClassName="accent-icon-subtle"
-        type="monochrome"
-      />
-    </Pressable>
-  );
-  return props.disabled ? (
-    trigger
-  ) : (
-    <Menu actions={actions} onPressAction={({ nativeEvent }) => handleAction(nativeEvent.event)}>
-      {trigger}
-    </Menu>
+  const isWorker = props.field === "worker";
+  const contextTitle = isWorker ? gt`Worker default model` : gt`Bot default model`;
+  const emptyLabel = isWorker ? gt`Inherit current Bot run` : gt`Server default`;
+  const selected = props.selection;
+  const selectedOption = findModelOption(props.modelOptions, selected);
+  const unavailable =
+    selected !== null && (selectedOption === null || !isSelectableModelOption(selectedOption));
+  const selectableOptions = props.modelOptions.filter(isSelectableModelOption);
+  const groups = groupByProvider(selectableOptions).filter((group) => group.models.length > 0);
+  const hasCurrentOption =
+    selectedOption !== null &&
+    selectableOptions.some((option) => option.key === selectedOption.key);
+  const footer = unavailable
+    ? gt`Saved option is unavailable or offline on this environment. It is kept until you change or clear it.`
+    : selectableOptions.length === 0
+      ? gt`No models are available on this environment.`
+      : isWorker
+        ? gt`Unset inherits the model of the Bot run that starts them.`
+        : gt`Unset uses the server default.`;
+
+  return (
+    <Sheet title={gt`Model picker`} onClose={props.onClose}>
+      <SheetScrollView
+        accessibilityViewIsModal
+        onAccessibilityEscape={props.onClose}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 16 }}
+      >
+        <ListSection title={contextTitle} separated footer={footer}>
+          <ListChoiceRow
+            label={emptyLabel}
+            selected={selected === null}
+            disabled={props.disabled}
+            onPress={() => props.onSelect(null)}
+          />
+          {selected !== null && unavailable && !hasCurrentOption ? (
+            <ListChoiceRow
+              label={
+                selectedOption === null
+                  ? String(selected.model)
+                  : `${selectedOption.providerLabel} · ${selectedOption.label}`
+              }
+              description={gt`Saved, unavailable`}
+              selected
+              disabled={props.disabled}
+              onPress={() => undefined}
+            />
+          ) : null}
+          {groups.flatMap((group) =>
+            group.models.map((option) => (
+              <ListChoiceRow
+                key={option.key}
+                label={`${group.providerLabel} · ${option.label}`}
+                selected={
+                  selected !== null &&
+                  selected.instanceId === option.selection.instanceId &&
+                  (selected.model === option.selection.model || selected.model === option.slug)
+                }
+                disabled={props.disabled}
+                onPress={() =>
+                  props.onSelect(
+                    pickModelSelection(
+                      selected,
+                      option.selection.instanceId,
+                      option.selection.model,
+                    ),
+                  )
+                }
+              />
+            )),
+          )}
+          <ListActionRow
+            icon="xmark"
+            label={gt`Clear selection`}
+            disabled={props.disabled || selected === null}
+            onPress={() => props.onSelect(null)}
+          />
+        </ListSection>
+        {selected !== null && selectedOption !== null && !unavailable ? (
+          <OptionReasoningSection
+            selection={selected}
+            option={selectedOption}
+            disabled={props.disabled}
+            onSelect={props.onSelect}
+          />
+        ) : null}
+        <Button label={gt`Done`} fullWidth onPress={props.onClose} />
+      </SheetScrollView>
+    </Sheet>
   );
 }
 
 function ModelDefaultRow(props: {
   readonly field: "bot" | "worker";
   readonly label: string;
-  readonly description: string;
   readonly emptyLabel: string;
   readonly selection: ModelSelection | null;
   readonly modelOptions: ReadonlyArray<ModelOption>;
   readonly disabled: boolean;
-  readonly onSelectionChange: (selection: ModelSelection | null) => void;
+  readonly status: SaveStatus;
+  readonly onRetry: () => void;
+  readonly onOpenPicker: () => void;
 }) {
   const gt = useGT();
   const selected = props.selection;
   const option = findModelOption(props.modelOptions, selected);
   const unavailable = selected !== null && (option === null || !isSelectableModelOption(option));
-  const selectableOptions = props.modelOptions.filter(isSelectableModelOption);
-  const groups = groupByProvider(selectableOptions).filter((group) => group.models.length > 0);
-  const providerLabel =
-    selected === null ? "" : (option?.providerLabel ?? String(selected.instanceId));
-  const modelLabel = selected === null ? "" : (option?.label ?? selected.model);
-  const selectedValueLabel =
-    selected === null ? null : gt`${{ provider: providerLabel }} · ${{ model: modelLabel }}`;
-  const unavailableValueLabel =
-    selected === null
-      ? null
-      : gt`${{ provider: providerLabel }} · ${{ model: modelLabel }} (saved, unavailable)`;
+  const providerLabel = option?.providerLabel ?? String(selected?.instanceId ?? "");
+  const modelLabel = option?.label ?? selected?.model ?? "";
   const valueLabel =
     selected === null
       ? props.emptyLabel
       : unavailable
-        ? (unavailableValueLabel ?? props.emptyLabel)
-        : (selectedValueLabel ?? props.emptyLabel);
-  const modelActions: MenuAction[] = [
-    {
-      id: MODEL_DEFAULT_ACTION,
-      title: props.emptyLabel,
-      state: selected === null ? ("on" as const) : undefined,
-    },
-    ...groups.map((group) => ({
-      id: `provider:${group.providerKey}`,
-      title: group.providerLabel,
-      subactions: group.models.map((candidate) => ({
-        id: `model:${candidate.key}`,
-        title: candidate.label,
-        state: optionMatchesSelection(candidate, selected) ? ("on" as const) : undefined,
-      })),
-    })),
-  ];
-  const pickerDisabled = props.disabled || selectableOptions.length === 0;
-  const selectModelAction = (actionId: string) => {
-    if (props.disabled) return;
-    if (actionId === MODEL_DEFAULT_ACTION) {
-      props.onSelectionChange(null);
-      return;
-    }
-    const picked = selectableOptions.find((candidate) => `model:${candidate.key}` === actionId);
-    if (picked !== undefined) {
-      props.onSelectionChange(
-        pickModelSelection(selected, picked.selection.instanceId, picked.selection.model),
-      );
-    }
-  };
-  const descriptors =
-    selected !== null && option !== null && !unavailable
-      ? resolveProviderOptionDescriptors({
-          capabilities: option.capabilities,
-          selections: selected.options,
-        })
-      : [];
-  const trigger = (
-    <Pressable
-      testID={`bot-model-defaults-${props.field}-model-picker`}
-      accessibilityRole="button"
-      accessibilityLabel={gt`${{ label: props.label }}, ${{ value: valueLabel }}`}
-      accessibilityState={{ disabled: pickerDisabled }}
-      disabled={pickerDisabled}
-      className={cn(
-        "min-h-14 flex-row items-center gap-3 rounded-xl bg-card px-3 py-2",
-        !pickerDisabled && "active:opacity-70",
-        pickerDisabled && "opacity-50",
-      )}
-    >
-      <Text numberOfLines={1} className="min-w-0 flex-1 font-t3-medium text-sm text-foreground">
-        {valueLabel}
-      </Text>
-      <SymbolView
-        name="chevron.down"
-        size={14}
-        tintColorClassName="accent-chevron"
-        type="monochrome"
-      />
-    </Pressable>
-  );
-
+        ? gt`${{ provider: providerLabel }} · ${{ model: modelLabel }} (saved, unavailable)`
+        : gt`${{ provider: providerLabel }} · ${{ model: modelLabel }}`;
   return (
-    <View
-      testID={`bot-model-defaults-${props.field}-row`}
-      className="gap-2 rounded-xl bg-subtle p-3"
-    >
-      <View className="gap-0.5">
-        <Text accessibilityRole="header" className="font-t3-medium text-foreground text-sm">
-          {props.label}
-        </Text>
-        <Text className="text-foreground-muted text-xs leading-snug">{props.description}</Text>
-      </View>
-      <View className="flex-row items-center gap-2">
-        <View className="min-w-0 flex-1">
-          {pickerDisabled ? (
-            trigger
-          ) : (
-            <Menu
-              actions={modelActions}
-              onPressAction={({ nativeEvent }) => selectModelAction(nativeEvent.event)}
-            >
-              {trigger}
-            </Menu>
-          )}
-        </View>
-        {props.selection !== null ? (
-          <Button
-            label={gt`Clear`}
-            accessibilityLabel={
-              props.field === "bot" ? gt`Clear bot default model` : gt`Clear worker default model`
-            }
-            tone="text"
-            size="compact"
-            disabled={props.disabled}
-            onPress={() => props.onSelectionChange(null)}
-          />
-        ) : null}
-      </View>
-      {selected !== null && descriptors.length > 0 ? (
-        <View className="gap-2" testID={`bot-model-defaults-${props.field}-options`}>
-          {descriptors.map((descriptor) => (
-            <OptionMenuRow
-              key={descriptor.id}
-              descriptor={descriptor}
-              selection={selected}
-              disabled={props.disabled}
-              testID={`bot-model-defaults-${props.field}-option-${descriptor.id}`}
-              onChange={(descriptorId, value) => {
-                const nextOptions = applyProviderOptionSelection(descriptors, {
-                  id: descriptorId,
-                  value,
-                });
-                if (nextOptions !== null) {
-                  props.onSelectionChange(
-                    createModelSelection(selected.instanceId, selected.model, nextOptions),
-                  );
-                }
-              }}
-            />
-          ))}
-        </View>
-      ) : null}
-      {unavailable ? (
-        <Text
-          testID={`bot-model-defaults-${props.field}-unavailable`}
-          className="text-warning-foreground text-xs"
-        >
-          {gt`Saved option is unavailable or offline on this environment. It is kept until you change or clear it.`}
-        </Text>
-      ) : null}
-      {!unavailable && selectableOptions.length === 0 ? (
-        <Text
-          testID={`bot-model-defaults-${props.field}-no-options`}
-          className="text-foreground-muted text-xs"
-        >
-          {gt`No models are available on this environment.`}
-        </Text>
-      ) : null}
-    </View>
+    <ListRow
+      label={props.label}
+      mark={
+        <InlineSaveMark
+          status={props.status}
+          onRetry={props.onRetry}
+          testID={`bot-model-defaults-${props.field}-status`}
+        />
+      }
+      detail={valueLabel}
+      disabled={props.disabled}
+      onPress={props.onOpenPicker}
+    />
   );
 }
 
 export function BotModelDefaultsEditor({
+  scopeKey = "model-defaults",
   botDefaultModelSelection,
   workerDefaultModelSelection,
   modelOptions,
@@ -362,97 +410,243 @@ export function BotModelDefaultsEditor({
   onDirtyChange,
 }: BotModelDefaultsEditorProps) {
   const gt = useGT();
+  const botSave = useSaveFeedback();
+  const workerSave = useSaveFeedback();
+  const aliveRef = useRef(true);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks whether queued saves may still apply after unmount
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  const [pickerField, setPickerField] = useState<"bot" | "worker" | null>(null);
   const [stored, setStored] = useState<DraftState>(() => ({
-    savedBot: botDefaultModelSelection,
-    savedWorker: workerDefaultModelSelection,
-    bot: botDefaultModelSelection,
-    worker: workerDefaultModelSelection,
+    scopeKey,
+    bot: createFieldDraft(botDefaultModelSelection),
+    worker: createFieldDraft(workerDefaultModelSelection),
   }));
-  const draft = reconcileDraft(stored, botDefaultModelSelection, workerDefaultModelSelection);
+  const commitBaseline = (field: "bot" | "worker", committed: ModelSelection | null) => {
+    setStored((previous) => {
+      if (previous.scopeKey !== scopeKey) return previous;
+      const current = previous[field];
+      const supersededProps = addSupersededProp(
+        addSupersededProp(
+          addSupersededProp(current.supersededProps, current.saved, sameSelection),
+          current.lastProp,
+          sameSelection,
+        ),
+        current.draft,
+        sameSelection,
+      );
+      const nextField: FieldDraftState<ModelSelection | null> = {
+        ...current,
+        saved: committed,
+        awaitingProp: true,
+        supersededProps,
+      };
+      return field === "bot" ? { ...previous, bot: nextField } : { ...previous, worker: nextField };
+    });
+  };
+  const botField = useSerializedFieldSave<ModelSelection | null>({
+    scopeKey: `${scopeKey}:bot`,
+    initial: stored.bot.saved,
+    same: sameSelection,
+    isScopeCurrent: () => aliveRef.current,
+    save: async (value) => {
+      const changes: BotModelDefaultsSaveInput = { botDefaultModelSelection: value };
+      const saved = await Promise.resolve(onSave(changes))
+        .then((result) => result !== false)
+        .catch(() => false);
+      return saved ? { ok: true, saved: value } : { ok: false };
+    },
+    onCommitted: (committed) => commitBaseline("bot", committed),
+  });
+  const workerField = useSerializedFieldSave<ModelSelection | null>({
+    scopeKey: `${scopeKey}:worker`,
+    initial: stored.worker.saved,
+    same: sameSelection,
+    isScopeCurrent: () => aliveRef.current,
+    save: async (value) => {
+      const changes: BotModelDefaultsSaveInput = { workerDefaultModelSelection: value };
+      const saved = await Promise.resolve(onSave(changes))
+        .then((result) => result !== false)
+        .catch(() => false);
+      return saved ? { ok: true, saved: value } : { ok: false };
+    },
+    onCommitted: (committed) => commitBaseline("worker", committed),
+  });
+  const trackFieldSave = (
+    feedback: ReturnType<typeof useSaveFeedback>,
+    pending: Promise<boolean>,
+  ): Promise<boolean> => {
+    const guarded = pending.then((saved) => {
+      if (!aliveRef.current) {
+        feedback.track(undefined);
+        return false;
+      }
+      return saved;
+    });
+    feedback.track(guarded);
+    return guarded;
+  };
+  const botPending = botField.pending;
+  const workerPending = workerField.pending;
+  const draft = reconcileDraft(
+    stored,
+    scopeKey,
+    botDefaultModelSelection,
+    workerDefaultModelSelection,
+    {
+      bot: botPending,
+      worker: workerPending,
+    },
+  );
   if (draft !== stored) setStored(draft);
 
   const controlsDisabled = !editable || saving;
-  const botDirty = !sameSelection(draft.bot, botDefaultModelSelection);
-  const workerDirty = !sameSelection(draft.worker, workerDefaultModelSelection);
-  const dirty = botDirty || workerDirty;
+  const botFieldUncertain = botField.uncertain;
+  const workerFieldUncertain = workerField.uncertain;
+  const botDirty =
+    botFieldUncertain ||
+    !sameSelection(draft.bot.draft, draft.bot.saved) ||
+    !sameSelection(draft.bot.draft, botDefaultModelSelection);
+  const workerDirty =
+    workerFieldUncertain ||
+    !sameSelection(draft.worker.draft, draft.worker.saved) ||
+    !sameSelection(draft.worker.draft, workerDefaultModelSelection);
+  const dirty =
+    botDirty ||
+    workerDirty ||
+    botPending ||
+    workerPending ||
+    botFieldUncertain ||
+    workerFieldUncertain;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reports the unsaved model defaults draft to the surrounding screen's leave guard
   useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
 
-  const updateBot = (next: ModelSelection | null) => {
-    setStored((previous) => ({
-      ...reconcileDraft(previous, botDefaultModelSelection, workerDefaultModelSelection),
-      bot: next,
-    }));
+  const update = (field: "bot" | "worker", next: ModelSelection | null) => {
+    if (controlsDisabled) return;
+    const current = field === "bot" ? draft.bot.draft : draft.worker.draft;
+    if (sameSelection(current, next)) return;
+    setStored((previous) => {
+      const reconciled = reconcileDraft(
+        previous,
+        scopeKey,
+        botDefaultModelSelection,
+        workerDefaultModelSelection,
+        {
+          bot: botField.hasPending(),
+          worker: workerField.hasPending(),
+        },
+      );
+      return field === "bot"
+        ? {
+            ...reconciled,
+            bot: {
+              ...reconciled.bot,
+              draft: next,
+              supersededProps: addSupersededProp(
+                addSupersededProp(
+                  reconciled.bot.supersededProps,
+                  reconciled.bot.draft,
+                  sameSelection,
+                ),
+                next,
+                sameSelection,
+              ),
+            },
+          }
+        : {
+            ...reconciled,
+            worker: {
+              ...reconciled.worker,
+              draft: next,
+              supersededProps: addSupersededProp(
+                addSupersededProp(
+                  reconciled.worker.supersededProps,
+                  reconciled.worker.draft,
+                  sameSelection,
+                ),
+                next,
+                sameSelection,
+              ),
+            },
+          };
+    });
+    const queue = field === "bot" ? botField : workerField;
+    const feedback = field === "bot" ? botSave : workerSave;
+    const shouldTrack = queue.needsSave(next);
+    const pending = queue.request(next);
+    if (shouldTrack) trackFieldSave(feedback, pending);
   };
-  const updateWorker = (next: ModelSelection | null) => {
-    setStored((previous) => ({
-      ...reconcileDraft(previous, botDefaultModelSelection, workerDefaultModelSelection),
-      worker: next,
-    }));
+  const retry = (field: "bot" | "worker") => {
+    if (controlsDisabled) return;
+    const current = field === "bot" ? draft.bot.draft : draft.worker.draft;
+    const queue = field === "bot" ? botField : workerField;
+    const feedback = field === "bot" ? botSave : workerSave;
+    if (!queue.needsSave(current)) return;
+    const pending = queue.request(current);
+    trackFieldSave(feedback, pending);
   };
-  const handleSave = () => {
-    if (!editable || saving || !dirty) return;
-    const changes: BotModelDefaultsSaveInput = {
-      ...(botDirty ? { botDefaultModelSelection: draft.bot } : {}),
-      ...(workerDirty ? { workerDefaultModelSelection: draft.worker } : {}),
-    };
-    const pending = onSave(changes);
-    if (pending !== undefined) {
-      // The caller owns error reporting; an async save rejection must not become an unhandled event error.
-      void pending.catch(() => undefined);
-    }
-  };
+  const botStatus =
+    botDirty || botPending || botFieldUncertain || botSave.status !== "failed"
+      ? botSave.status
+      : "idle";
+  const workerStatus =
+    workerDirty || workerPending || workerFieldUncertain || workerSave.status !== "failed"
+      ? workerSave.status
+      : "idle";
 
   return (
-    <BotCard title={gt`Model defaults`} subtitle={gt`Defaults for new work on this environment`}>
-      <View
-        testID="bot-model-defaults-editor"
-        accessibilityState={{ disabled: !editable, busy: saving }}
-        className="gap-3"
+    <>
+      <ListSection
+        title={gt`Model defaults`}
+        separated
+        trailing={
+          !editable ? (
+            <Text testID="bot-model-defaults-read-only" className="text-xs text-foreground-muted">
+              {gt`Read only`}
+            </Text>
+          ) : undefined
+        }
+        footer={gt`Unset uses the server default; Workers inherit the Bot run that starts them. Changes save automatically.`}
       >
-        {!editable ? (
-          <Text
-            testID="bot-model-defaults-read-only"
-            className="font-t3-medium text-foreground-muted text-xs"
-          >
-            {gt`Read only`}
-          </Text>
-        ) : null}
         <ModelDefaultRow
           field="bot"
           label={gt`Bot default model`}
-          description={gt`Used by new Bot chats, automations and group runs. Unset uses the server default.`}
           emptyLabel={gt`Server default`}
-          selection={draft.bot}
+          selection={draft.bot.draft}
           modelOptions={modelOptions}
           disabled={controlsDisabled}
-          onSelectionChange={updateBot}
+          status={botStatus}
+          onRetry={() => retry("bot")}
+          onOpenPicker={() => setPickerField("bot")}
         />
         <ModelDefaultRow
           field="worker"
           label={gt`Worker default model`}
-          description={gt`Used by Workers this Bot starts. Unset inherits the model of the Bot run that starts them.`}
           emptyLabel={gt`Inherit current Bot run`}
-          selection={draft.worker}
+          selection={draft.worker.draft}
           modelOptions={modelOptions}
           disabled={controlsDisabled}
-          onSelectionChange={updateWorker}
+          status={workerStatus}
+          onRetry={() => retry("worker")}
+          onOpenPicker={() => setPickerField("worker")}
         />
-        <View className="flex-row flex-wrap items-center gap-3">
-          <Button
-            label={saving ? gt`Saving…` : gt`Save model defaults`}
-            tone="primary"
-            loading={saving}
-            disabled={controlsDisabled || !dirty}
-            onPress={handleSave}
-          />
-          {dirty && editable && !saving ? (
-            <Text className="text-foreground-muted text-xs">{gt`Unsaved changes`}</Text>
-          ) : null}
-        </View>
-      </View>
-    </BotCard>
+      </ListSection>
+      {pickerField === null ? null : (
+        <ModelPickerSheet
+          field={pickerField}
+          selection={pickerField === "bot" ? draft.bot.draft : draft.worker.draft}
+          modelOptions={modelOptions}
+          disabled={controlsDisabled}
+          onSelect={(next) => update(pickerField, next)}
+          onClose={() => setPickerField(null)}
+        />
+      )}
+    </>
   );
 }

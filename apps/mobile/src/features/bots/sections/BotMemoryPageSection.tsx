@@ -6,7 +6,7 @@ import { useState } from "react";
 import type { BotMemoryFileName } from "../botLogic";
 import { useBotDraftGuard } from "../botDraftGuard";
 import { useBotHome, useBotMemory } from "../useMobileBots";
-import { MemoryCard } from "./BotMemorySection";
+import { HomeWriteIntentsCard, MemoryCard } from "./BotMemorySection";
 import { BotSectionFrame, BotSectionState } from "./BotSectionFrame";
 
 export function BotMemorySection(props: {
@@ -45,7 +45,18 @@ export function BotMemorySection(props: {
     >
       <BotSectionState botId={props.botId} home={home}>
         {home.bot === null ? null : (
-          <MemoryCard path={path} onPathChange={setPath} memory={memory} />
+          <>
+            <MemoryCard path={path} onPathChange={setPath} memory={memory} />
+            <HomeWriteIntentsCard
+              intents={home.homeWriteIntents ?? []}
+              closedIntents={home.closedHomeWriteIntents ?? []}
+              localEnvironmentId={props.environmentId}
+              onRetry={home.retryHomeWriteIntent}
+              onAbandon={home.abandonHomeWriteIntent}
+              onLoadClosed={home.loadClosedHomeWriteIntents}
+              onRefresh={home.refresh}
+            />
+          </>
         )}
       </BotSectionState>
     </BotSectionFrame>

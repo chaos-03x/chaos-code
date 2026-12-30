@@ -1,19 +1,27 @@
 import { useGT } from "gt-react-native";
 import { useState } from "react";
-import { View } from "react-native";
+import { Pressable, View } from "react-native";
 
-import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
-import { Button } from "../../../components/ui/Button";
-import { Chip } from "../../../components/ui/Chip";
+import { AppText as Text } from "../../../components/ui/AppText";
+import { SymbolView } from "../../../components/ui/AppSymbol";
+import { ListActionRow } from "../../../components/ui/ListActionRow";
+import { ListChoiceRow } from "../../../components/ui/ListChoiceRow";
+import { ListInputRow } from "../../../components/ui/ListInputRow";
+import { ListRow } from "../../../components/ui/ListRow";
+import { ListRowLayout } from "../../../components/ui/ListRowLayout";
+import { ListSection } from "../../../components/ui/ListSection";
+import { Sheet } from "../../../components/ui/Sheet";
+import { SheetScrollView } from "../../../components/ui/SheetScrollView";
 import * as Dialog from "../../../components/ui/Dialog";
-import { Notice } from "../../../components/ui/Notice";
+import { Menu } from "../../../components/ui/Menu";
+import type { MenuAction } from "@react-native-menu/menu";
 import { useReportBotDraftDirty } from "../botDraftGuard";
 import {
   buildBotPersonalTemplateSavePayload,
   type BotCustomTemplateSaveDraftInput,
 } from "../botLogic";
 import type { BotCallResult, BotCustomTemplateView, BotRecordView } from "../useMobileBots";
-import { BotCard, errorMessage } from "./botSectionPrimitives";
+import { BotNotice, errorMessage } from "./botSectionPrimitives";
 
 const TEMPLATE_CATEGORIES = [
   "personal",
@@ -65,6 +73,7 @@ export function PersonalTemplatesCard(props: {
   const [templateName, setTemplateName] = useState("");
   const [templateDescription, setTemplateDescription] = useState("");
   const [templateCategory, setTemplateCategory] = useState("personal");
+  const [categoryOpen, setCategoryOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -132,56 +141,45 @@ export function PersonalTemplatesCard(props: {
   };
 
   return (
-    <BotCard
-      title={gt`Personal templates`}
-      subtitle={gt`Save this bot's duties and memory for new bots to reuse`}
-    >
-      {props.error ? <Notice tone="danger" message={props.error} /> : null}
-      <Text className="text-xs text-foreground-muted">
-        {props.bot === null
-          ? gt`Open a saved bot before saving a template.`
-          : gt`Templates stay portable: chats, credentials and machine config never enter them.`}
-      </Text>
-      <AppTextInput
-        accessibilityLabel={gt`Template name`}
-        placeholder={gt`Template name`}
-        value={templateName}
-        onChangeText={(value) => {
-          setTemplateName(value);
-          setError(null);
-        }}
-      />
-      <AppTextInput
-        accessibilityLabel={gt`Template description`}
-        placeholder={gt`One-line description`}
-        value={templateDescription}
-        onChangeText={setTemplateDescription}
-      />
-      <View className="gap-1">
-        <Text className="text-xs font-t3-medium text-foreground-muted">{gt`Category`}</Text>
-        <View className="flex-row flex-wrap gap-2">
-          {TEMPLATE_CATEGORIES.map((category) => {
-            const label = templateCategoryLabel(category, gt);
-            return (
-              <Chip
-                key={category}
-                size="small"
-                label={label}
-                accessibilityLabel={gt`Category ${{ category: label }}`}
-                selected={templateCategory === category}
-                disabled={busy !== null}
-                onPress={() => setTemplateCategory(category)}
-              />
-            );
-          })}
-        </View>
-      </View>
-      <View className="flex-row flex-wrap gap-2">
-        <Button
+    <View className="gap-4">
+      {props.error ? <BotNotice tone="danger" message={props.error} /> : null}
+      {error !== null ? <BotNotice tone="danger" message={error} /> : null}
+      {notice !== null ? <BotNotice message={notice} onDismiss={() => setNotice(null)} /> : null}
+      <ListSection
+        title={gt`New personal template`}
+        separated
+        footer={
+          props.bot === null
+            ? gt`Open a saved bot before saving a template.`
+            : gt`Only configuration is saved: chats, credentials and machine settings never enter a template.`
+        }
+      >
+        <ListInputRow
+          label={gt`Name`}
+          accessibilityLabel={gt`Template name`}
+          placeholder={gt`Template name`}
+          value={templateName}
+          onChangeText={(value) => {
+            setTemplateName(value);
+            setError(null);
+          }}
+        />
+        <ListInputRow
+          label={gt`Line`}
+          accessibilityLabel={gt`Template description`}
+          placeholder={gt`One-line description`}
+          value={templateDescription}
+          onChangeText={setTemplateDescription}
+        />
+        <ListRow
+          label={gt`Category`}
+          detail={templateCategoryLabel(templateCategory, gt)}
+          disabled={busy !== null}
+          onPress={() => setCategoryOpen(true)}
+        />
+        <ListActionRow
+          icon="checkmark"
           label={gt`Save template`}
-          accessibilityLabel={gt`Save personal template`}
-          icon="plus"
-          tone="primary"
           loading={busy === "save"}
           disabled={
             busy !== null ||
@@ -191,56 +189,89 @@ export function PersonalTemplatesCard(props: {
           }
           onPress={() => void saveTemplate()}
         />
-        {props.onRefresh === undefined ? null : (
-          <Button
-            label={gt`Refresh templates`}
-            accessibilityLabel={gt`Refresh personal templates`}
-            tone="secondary"
-            disabled={busy !== null}
-            onPress={props.onRefresh}
-          />
-        )}
-      </View>
-      {props.loading === true && props.templates.length === 0 ? (
-        <Text className="text-sm text-foreground-muted">{gt`Loading personal templates…`}</Text>
-      ) : props.templates.length === 0 ? (
-        <Text className="text-sm text-foreground-muted">
-          {gt`No personal templates yet. Save one above and it appears in New bot under Personal.`}
-        </Text>
-      ) : (
-        <View className="gap-2">
-          {props.templates.map((template) => {
+      </ListSection>
+
+      <ListSection title={gt`Saved templates`} separated>
+        {props.loading === true && props.templates.length === 0 ? (
+          <Text className="px-4 py-3 text-sm text-foreground-muted">
+            {gt`Loading personal templates…`}
+          </Text>
+        ) : props.templates.length === 0 ? (
+          <Text className="px-4 py-3 text-sm text-foreground-muted">
+            {gt`No personal templates yet. Save one above and it appears in New bot under Personal.`}
+          </Text>
+        ) : (
+          props.templates.map((template) => {
             const category = templateCategoryLabel(template.category, gt);
+            const actions: MenuAction[] = [
+              {
+                id: "delete",
+                title: gt`Delete`,
+                attributes: { destructive: true, disabled: busy !== null },
+              },
+            ];
             return (
               <View
                 key={template.templateId}
-                className="min-h-11 flex-row items-center gap-2 rounded-xl border border-border-subtle p-3"
+                className="flex-row items-center bg-grouped-card pr-1"
               >
                 <View className="min-w-0 flex-1">
-                  <Text numberOfLines={1} className="font-t3-medium text-foreground">
-                    {template.name}
-                  </Text>
-                  <Text numberOfLines={2} className="text-xs text-foreground-muted">
-                    {template.description?.trim() || category}
-                  </Text>
+                  <ListRowLayout
+                    icon="archivebox"
+                    label={template.name}
+                    description={template.description?.trim() || category}
+                  />
                 </View>
                 {props.onDelete === undefined ? null : (
-                  <Button
-                    label={gt`Delete`}
-                    accessibilityLabel={gt`Delete template ${{ name: template.name }}`}
-                    tone="danger"
-                    loading={busy === `delete:${template.templateId}`}
-                    disabled={busy !== null}
-                    onPress={() => confirmDeleteTemplate(template)}
-                  />
+                  <Menu
+                    actions={actions}
+                    onPressAction={({ nativeEvent }) => {
+                      if (nativeEvent.event === "delete") confirmDeleteTemplate(template);
+                    }}
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt`Actions for ${{ name: template.name }}`}
+                      className="min-h-11 min-w-11 items-center justify-center active:opacity-70"
+                    >
+                      <SymbolView
+                        name="ellipsis"
+                        size={18}
+                        tintColorClassName="accent-icon-muted"
+                        type="monochrome"
+                      />
+                    </Pressable>
+                  </Menu>
                 )}
               </View>
             );
-          })}
-        </View>
-      )}
-      {error !== null ? <Notice tone="danger" message={error} /> : null}
-      {notice !== null ? <Notice message={notice} onDismiss={() => setNotice(null)} /> : null}
-    </BotCard>
+          })
+        )}
+      </ListSection>
+
+      {categoryOpen ? (
+        <Sheet title={gt`Template category`} onClose={() => setCategoryOpen(false)}>
+          <SheetScrollView
+            accessibilityViewIsModal
+            contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 16 }}
+          >
+            <ListSection title={gt`Template category`} separated>
+              {TEMPLATE_CATEGORIES.map((category) => (
+                <ListChoiceRow
+                  key={category}
+                  label={templateCategoryLabel(category, gt)}
+                  selected={templateCategory === category}
+                  disabled={busy !== null}
+                  onPress={() => {
+                    setTemplateCategory(category);
+                    setCategoryOpen(false);
+                  }}
+                />
+              ))}
+            </ListSection>
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+    </View>
   );
 }
