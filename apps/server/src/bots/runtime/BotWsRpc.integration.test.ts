@@ -1145,7 +1145,7 @@ it.effect("builds from ServerConfig into <baseDir>/bots, never the T3 userdata d
 it.effect("exposes every bot RPC once, under the bots prefix", () =>
   Effect.sync(() => {
     const tags = [...BotWsRpcGroup.requests.keys()];
-    assert.equal(tags.length, 98);
+    assert.equal(tags.length, 99);
     assert.equal(new Set(tags).size, tags.length);
     for (const tag of tags) assert.isTrue(tag.startsWith("bots."), tag);
   }),
@@ -2095,6 +2095,14 @@ it.effect("creates a group, opens a thread, routes a message and stops the run",
       const stopped = yield* groups.stopGroupRun(group.id, thread.id);
       assert.equal(stopped.groupId, group.id);
       decodeWire(WS_METHODS.botGroupsRunStop, stopped);
+
+      assert.isTrue(yield* groups.deleteThread({ groupId: group.id, threadId: thread.id }));
+      decodeWire(WS_METHODS.botGroupsThreadDelete, {
+        groupId: group.id,
+        threadId: thread.id,
+        deleted: true,
+      });
+      assert.isFalse(yield* groups.deleteThread({ groupId: group.id, threadId: thread.id }));
     }),
   ),
 );

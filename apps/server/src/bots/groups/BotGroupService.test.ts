@@ -2131,6 +2131,466 @@ describe("BotGroupService", () => {
   );
 
   it.effect(
+    "deleteThread removes one topic's messages, turn state, member chats and open outcomes without touching siblings",
+    () =>
+      withTempDir((stateDir) =>
+        withFullSchemaBotGroups(
+          stateDir,
+          Effect.gen(function* () {
+            const service = yield* BotGroups.BotGroupService;
+            const database = yield* BotPersistence.BotDatabase;
+            yield* service.createGroup({
+              id: "topic-delete",
+              name: "Topic delete room",
+              members: [{ botId: "bot-delete", handle: "Delete" }],
+            });
+            yield* service.newThread({
+              groupId: "topic-delete",
+              id: "topic-keep",
+              title: "Keep",
+            });
+            yield* service.newThread({
+              groupId: "topic-delete",
+              id: "topic-target",
+              title: "Target",
+            });
+            yield* service.sendMessage({
+              groupId: "topic-delete",
+              threadId: "topic-target",
+              senderKind: "user",
+              text: "@Delete target message",
+              clientRequestId: "topic-target-msg",
+            });
+            yield* service.sendMessage({
+              groupId: "topic-delete",
+              threadId: "topic-keep",
+              senderKind: "user",
+              text: "@Delete keep message",
+              clientRequestId: "topic-keep-msg",
+            });
+            yield* runSql(
+              "INSERT INTO bots (bot_id, name, created_at, updated_at) VALUES ('bot-delete', 'Delete', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            );
+            yield* runSql(
+              "INSERT INTO chats (chat_id, bot_id, kind, title, status, metadata_json, created_epoch, created_at, updated_at) VALUES ('chat-topic-target', 'bot-delete', 'group', 'Target chat', 'open', '{}', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            );
+            yield* runSql(
+              "INSERT INTO chats (chat_id, bot_id, kind, title, status, metadata_json, created_epoch, created_at, updated_at) VALUES ('chat-topic-keep', 'bot-delete', 'group', 'Keep chat', 'open', '{}', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            );
+            yield* runSql(
+              "INSERT INTO chat_bindings (chat_id, generation, bot_id, environment_id, thread_id, status, operation_id, is_current, failure_json, created_at, updated_at) VALUES ('chat-topic-target', 2, 'bot-delete', 'env-test', 'native-target', 'ready', 'op-target', 1, NULL, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            );
+            yield* runSql(
+              "INSERT INTO chat_bindings (chat_id, generation, bot_id, environment_id, thread_id, status, operation_id, is_current, failure_json, created_at, updated_at) VALUES ('chat-topic-keep', 2, 'bot-delete', 'env-test', 'native-keep', 'ready', 'op-keep', 1, NULL, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            );
+            yield* runSql(
+              "INSERT INTO bot_group_member_chats (group_id, group_thread_id, machine_id, bot_id, chat_id, created_at, updated_at) VALUES ('topic-delete', 'topic-target', 'machine-a', 'bot-delete', 'chat-topic-target', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            );
+            yield* runSql(
+              "INSERT INTO bot_group_member_chats (group_id, group_thread_id, machine_id, bot_id, chat_id, created_at, updated_at) VALUES ('topic-delete', 'topic-keep', 'machine-a', 'bot-delete', 'chat-topic-keep', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            );
+            const insertOutcome = (input: {
+              readonly id: string;
+              readonly commandId: string;
+              readonly consumerRef: string;
+              readonly resultState: string;
+              readonly resultRevision: number;
+              readonly settledAt?: string;
+              readonly nextCheckAt?: string;
+              readonly updatedAt?: string;
+            }) =>
+              database.transaction(
+                Effect.flatMap(
+                  SqlClient.SqlClient,
+                  (sql) => sql`
+                  INSERT INTO bot_run_outcomes (
+                    outcome_id, bot_id, environment_id, thread_id, command_id, consumer_kind,
+                    consumer_ref_json, result_state, result_revision, error_code, error_message,
+                    settled_at, next_check_at, run_wait_started_at, created_at, updated_at
+                  ) VALUES (
+                    ${input.id}, 'bot-delete', 'env-test', 'native-thread', ${input.commandId},
+                    'group', ${input.consumerRef}, ${input.resultState}, ${input.resultRevision},
+                    NULL, NULL, ${input.settledAt ?? null}, ${input.nextCheckAt ?? null},
+                    '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z',
+                    ${input.updatedAt ?? "2026-01-01T00:00:00.000Z"}
+                  )
+                `,
+                ),
+              );
+            yield* insertOutcome({
+              id: "outcome-target-pending",
+              commandId: "cmd-target-pending",
+              consumerRef: JSON.stringify({ groupId: "topic-delete", threadId: "topic-target" }),
+              resultState: "pending",
+              resultRevision: 0,
+            });
+            yield* insertOutcome({
+              id: "outcome-target-unknown",
+              commandId: "cmd-target-unknown",
+              consumerRef: JSON.stringify({ groupId: "topic-delete", threadId: "topic-target" }),
+              resultState: "unknown",
+              resultRevision: 2,
+              nextCheckAt: "2026-01-02T00:00:00.000Z",
+            });
+            yield* insertOutcome({
+              id: "outcome-target-settled",
+              commandId: "cmd-target-settled",
+              consumerRef: JSON.stringify({ groupId: "topic-delete", threadId: "topic-target" }),
+              resultState: "success",
+              resultRevision: 5,
+              settledAt: "2026-01-01T00:00:00.000Z",
+            });
+            yield* insertOutcome({
+              id: "outcome-other-topic",
+              commandId: "cmd-other-topic",
+              consumerRef: JSON.stringify({ groupId: "topic-delete", threadId: "topic-keep" }),
+              resultState: "pending",
+              resultRevision: 0,
+            });
+            yield* insertOutcome({
+              id: "outcome-other-group",
+              commandId: "cmd-other-group",
+              consumerRef: JSON.stringify({
+                groupId: "other-topic-group",
+                threadId: "topic-target",
+              }),
+              resultState: "pending",
+              resultRevision: 0,
+            });
+
+            assert.isTrue(
+              yield* service.deleteThread({ groupId: "topic-delete", threadId: "topic-target" }),
+            );
+
+            assert.deepEqual(
+              (yield* service.listThreads("topic-delete")).map((thread) => thread.id),
+              ["topic-keep"],
+            );
+            assert.lengthOf(yield* service.listMessages("topic-delete", "topic-target"), 0);
+            assert.lengthOf(yield* service.listMessages("topic-delete", "topic-keep"), 1);
+            const targetState = yield* service.getTurnState("topic-delete", "topic-target");
+            assert.lengthOf(targetState.turns, 0);
+            assert.lengthOf(targetState.activeTurns, 0);
+            const keepState = yield* service.getTurnState("topic-delete", "topic-keep");
+            assert.lengthOf(keepState.activeTurns, 1);
+            assert.equal((yield* service.getGroup("topic-delete"))?.id, "topic-delete");
+
+            const rows = yield* database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                Effect.all({
+                  memberChats: sql<{
+                    readonly group_thread_id: string;
+                    readonly chat_id: string;
+                  }>`
+                    SELECT group_thread_id, chat_id FROM bot_group_member_chats
+                    WHERE group_id = 'topic-delete'
+                    ORDER BY group_thread_id ASC
+                  `,
+                  chats: sql<{
+                    readonly chat_id: string;
+                    readonly status: string;
+                    readonly closed_at: string | null;
+                  }>`
+                    SELECT chat_id, status, closed_at FROM chats
+                    WHERE chat_id IN ('chat-topic-target', 'chat-topic-keep')
+                    ORDER BY chat_id ASC
+                  `,
+                  bindings: sql<{
+                    readonly chat_id: string;
+                    readonly status: string;
+                    readonly is_current: number;
+                  }>`
+                    SELECT chat_id, status, is_current FROM chat_bindings
+                    WHERE chat_id IN ('chat-topic-target', 'chat-topic-keep')
+                    ORDER BY chat_id ASC
+                  `,
+                  outcomeRows: sql<{
+                    readonly outcome_id: string;
+                    readonly result_state: string;
+                    readonly result_revision: number;
+                    readonly error_code: string | null;
+                    readonly error_message: string | null;
+                    readonly settled_at: string | null;
+                    readonly next_check_at: string | null;
+                    readonly updated_at: string;
+                  }>`
+                    SELECT
+                      outcome_id, result_state, result_revision, error_code, error_message,
+                      settled_at, next_check_at, updated_at
+                    FROM bot_run_outcomes
+                    ORDER BY outcome_id ASC
+                  `,
+                }),
+              ),
+            );
+
+            assert.deepEqual(rows.memberChats, [
+              { group_thread_id: "topic-keep", chat_id: "chat-topic-keep" },
+            ]);
+            assert.deepEqual(
+              rows.chats.map((row) => ({ chat_id: row.chat_id, status: row.status })),
+              [
+                { chat_id: "chat-topic-keep", status: "open" },
+                { chat_id: "chat-topic-target", status: "closed" },
+              ],
+            );
+            assert.isNull(rows.chats[0]?.closed_at);
+            assert.isString(rows.chats[1]?.closed_at);
+            assert.deepEqual(
+              rows.bindings.map((row) => ({
+                chat_id: row.chat_id,
+                status: row.status,
+                is_current: Number(row.is_current),
+              })),
+              [
+                { chat_id: "chat-topic-keep", status: "ready", is_current: 1 },
+                { chat_id: "chat-topic-target", status: "closed", is_current: 0 },
+              ],
+            );
+
+            const byId = new Map(rows.outcomeRows.map((row) => [row.outcome_id, row] as const));
+            const pending = byId.get("outcome-target-pending");
+            assert.equal(pending?.result_state, "interrupted");
+            assert.equal(pending?.result_revision, 1);
+            assert.equal(pending?.error_code, "topic_deleted");
+            assert.equal(pending?.error_message, "The topic was deleted");
+            assert.isString(pending?.settled_at);
+            assert.isNull(pending?.next_check_at);
+            const unknown = byId.get("outcome-target-unknown");
+            assert.equal(unknown?.result_state, "interrupted");
+            assert.equal(unknown?.result_revision, 3);
+            assert.equal(unknown?.error_code, "topic_deleted");
+            assert.isString(unknown?.settled_at);
+            assert.isNull(unknown?.next_check_at);
+            const settled = byId.get("outcome-target-settled");
+            assert.equal(settled?.result_state, "success");
+            assert.equal(settled?.result_revision, 5);
+            assert.isNull(settled?.error_code);
+            assert.equal(settled?.updated_at, "2026-01-01T00:00:00.000Z");
+            const otherTopic = byId.get("outcome-other-topic");
+            assert.equal(otherTopic?.result_state, "pending");
+            assert.equal(otherTopic?.result_revision, 0);
+            assert.isNull(otherTopic?.error_code);
+            const otherGroup = byId.get("outcome-other-group");
+            assert.equal(otherGroup?.result_state, "pending");
+            assert.equal(otherGroup?.result_revision, 0);
+            assert.isNull(otherGroup?.error_code);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
+    "deleteThread cancels active turns and late sends, replies or quiet settlements cannot resurrect the topic",
+    () =>
+      withTempDir((stateDir) =>
+        withBotGroups(
+          stateDir,
+          Effect.gen(function* () {
+            const service = yield* BotGroups.BotGroupService;
+            const database = yield* BotPersistence.BotDatabase;
+            yield* service.createGroup({
+              id: "topic-late",
+              name: "Late topic room",
+              members: [{ botId: "bot-late", handle: "Late" }],
+            });
+            yield* service.newThread({
+              groupId: "topic-late",
+              id: "topic-late-1",
+              title: "Late topic",
+            });
+            const sent = yield* service.sendMessage({
+              groupId: "topic-late",
+              threadId: "topic-late-1",
+              senderKind: "user",
+              text: "@Late hello",
+              clientRequestId: "topic-late-msg",
+            });
+            assert.deepEqual(sent.targets, ["bot-late"]);
+            const before = yield* service.getTurnState("topic-late", "topic-late-1");
+            assert.lengthOf(before.activeTurns, 1);
+            const turn = before.activeTurns[0];
+            if (turn === undefined) return;
+
+            assert.isTrue(
+              yield* service.deleteThread({ groupId: "topic-late", threadId: "topic-late-1" }),
+            );
+
+            const after = yield* service.getTurnState("topic-late", "topic-late-1");
+            assert.deepEqual(after.turns, []);
+            assert.deepEqual(after.activeTurns, []);
+            assert.isNull(after.updatedAt);
+            let executed = 0;
+            const driven = yield* service.drivePendingGroupTurns({
+              executor: () => {
+                executed += 1;
+                return Effect.succeed({ status: "replied" as const, text: "late" });
+              },
+            });
+            assert.equal(executed, 0);
+            assert.equal(driven.scanned, 0);
+
+            const lateSend = yield* service
+              .sendMessage({
+                groupId: "topic-late",
+                threadId: "topic-late-1",
+                senderKind: "user",
+                text: "@Late again",
+                clientRequestId: "topic-late-msg-2",
+              })
+              .pipe(Effect.flip);
+            assert.equal(lateSend._tag, "BotGroupThreadNotFoundError");
+            const lateReply = yield* service
+              .recordBotReply({
+                groupId: "topic-late",
+                threadId: "topic-late-1",
+                botId: "bot-late",
+                turnGeneration: turn.generation,
+                turnId: turn.turnId,
+                text: "late reply",
+                clientRequestId: "topic-late-reply",
+              })
+              .pipe(Effect.flip);
+            assert.equal(lateReply._tag, "BotGroupThreadNotFoundError");
+            const lateQuiet = yield* service
+              .settleQuietBotTurn({
+                groupId: "topic-late",
+                threadId: "topic-late-1",
+                turnId: turn.turnId,
+                botId: "bot-late",
+                generation: turn.generation,
+              })
+              .pipe(Effect.flip);
+            assert.equal(lateQuiet._tag, "BotGroupThreadNotFoundError");
+
+            assert.lengthOf(yield* service.listThreads("topic-late"), 0);
+            assert.lengthOf(yield* service.listMessages("topic-late", "topic-late-1"), 0);
+            const counts = yield* database.transaction(
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                Effect.all({
+                  threads: sql<{ readonly count: number }>`
+                    SELECT COUNT(*) AS count FROM bot_group_threads
+                    WHERE group_id = 'topic-late' AND thread_id = 'topic-late-1'
+                  `,
+                  messages: sql<{ readonly count: number }>`
+                    SELECT COUNT(*) AS count FROM bot_group_messages
+                    WHERE group_id = 'topic-late' AND thread_id = 'topic-late-1'
+                  `,
+                  turnStates: sql<{ readonly count: number }>`
+                    SELECT COUNT(*) AS count FROM bot_group_turn_state
+                    WHERE group_id = 'topic-late' AND thread_id = 'topic-late-1'
+                  `,
+                }),
+              ),
+            );
+            assert.equal(Number(counts.threads[0]?.count), 0);
+            assert.equal(Number(counts.messages[0]?.count), 0);
+            assert.equal(Number(counts.turnStates[0]?.count), 0);
+          }),
+        ),
+      ),
+  );
+
+  it.effect("deleteThread is idempotent, validates ids and requires the room", () =>
+    withTempDir((stateDir) =>
+      withBotGroups(
+        stateDir,
+        Effect.gen(function* () {
+          const service = yield* BotGroups.BotGroupService;
+          yield* service.createGroup({
+            id: "topic-idempotent",
+            name: "Idempotent room",
+            members: [{ botId: "bot-idem", handle: "Idem" }],
+          });
+          yield* service.newThread({
+            groupId: "topic-idempotent",
+            id: "topic-only",
+            title: "Only",
+          });
+          assert.isTrue(
+            yield* service.deleteThread({
+              groupId: "topic-idempotent",
+              threadId: "topic-only",
+            }),
+          );
+          assert.isFalse(
+            yield* service.deleteThread({
+              groupId: "topic-idempotent",
+              threadId: "topic-only",
+            }),
+          );
+          assert.lengthOf(yield* service.listThreads("topic-idempotent"), 0);
+
+          const missingGroup = yield* service
+            .deleteThread({ groupId: "missing-room", threadId: "topic-only" })
+            .pipe(Effect.flip);
+          assert.equal(missingGroup._tag, "BotGroupNotFoundError");
+          const emptyGroup = yield* service
+            .deleteThread({ groupId: "  ", threadId: "topic-only" })
+            .pipe(Effect.flip);
+          assert.equal(emptyGroup._tag, "BotGroupInvalidInputError");
+          if (emptyGroup._tag === "BotGroupInvalidInputError") {
+            assert.equal(emptyGroup.field, "groupId");
+          }
+          const emptyThread = yield* service
+            .deleteThread({ groupId: "topic-idempotent", threadId: "  " })
+            .pipe(Effect.flip);
+          assert.equal(emptyThread._tag, "BotGroupInvalidInputError");
+          if (emptyThread._tag === "BotGroupInvalidInputError") {
+            assert.equal(emptyThread.field, "threadId");
+          }
+        }),
+      ),
+    ),
+  );
+
+  it.effect("deleting the last remaining topic leaves the room valid with 0 topics", () =>
+    withTempDir((stateDir) =>
+      withBotGroups(
+        stateDir,
+        Effect.gen(function* () {
+          const service = yield* BotGroups.BotGroupService;
+          yield* service.createGroup({
+            id: "last-topic-room",
+            name: "Last topic room",
+            members: [{ botId: "bot-last", handle: "Last" }],
+          });
+          yield* service.newThread({
+            groupId: "last-topic-room",
+            id: "topic-last",
+            title: "Last",
+          });
+          yield* service.sendMessage({
+            groupId: "last-topic-room",
+            threadId: "topic-last",
+            senderKind: "user",
+            text: "@Last hello",
+            clientRequestId: "last-topic-msg",
+          });
+
+          assert.isTrue(
+            yield* service.deleteThread({ groupId: "last-topic-room", threadId: "topic-last" }),
+          );
+          assert.equal((yield* service.getGroup("last-topic-room"))?.id, "last-topic-room");
+          assert.lengthOf(yield* service.listThreads("last-topic-room"), 0);
+          assert.lengthOf(yield* service.listMembers("last-topic-room"), 1);
+          assert.include(
+            (yield* service.listGroups()).map((group) => group.id),
+            "last-topic-room",
+          );
+
+          const replacement = yield* service.newThread({
+            groupId: "last-topic-room",
+            id: "topic-new",
+            title: "New",
+          });
+          assert.equal(replacement.id, "topic-new");
+        }),
+      ),
+    ),
+  );
+
+  it.effect(
     "lists only active member rooms for the exact bot and machine, including empty rooms",
     () =>
       withTempDir((stateDir) =>

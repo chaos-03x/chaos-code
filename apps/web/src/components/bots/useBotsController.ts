@@ -488,6 +488,7 @@ export type BotGroupMessageView = BotGroupMessagesListResultView["messages"][num
 export type BotThreadResolveView = BotRpcSuccess<typeof BOT_WS_METHODS.threadResolve>;
 export type BotGroupRouteView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsMessageSend>;
 export type BotGroupRunStopView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsRunStop>;
+export type BotGroupThreadDeleteView = BotRpcSuccess<typeof BOT_WS_METHODS.groupsThreadDelete>;
 export type BotSummariesListResultView = BotRpcSuccess<typeof BOT_WS_METHODS.summariesList>;
 export type BotCoordinatorStateView = NonNullable<
   BotRpcSuccess<typeof BOT_WS_METHODS.switchStatus>
@@ -976,6 +977,10 @@ export interface BotRpcInvoker {
     readonly groupId: string;
     readonly title?: string;
   }) => Promise<BotRpcResult<{ readonly thread: BotGroupThreadView }>>;
+  readonly groupsThreadDelete: (input: {
+    readonly groupId: string;
+    readonly threadId: string;
+  }) => Promise<BotRpcResult<BotGroupThreadDeleteView>>;
   readonly groupsThreadsList: (input: {
     readonly groupId: string;
     readonly cursor?: string;
@@ -3847,6 +3852,13 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
         client[BOT_WS_METHODS.groupsThreadNew]({
           groupId: input.groupId,
           ...(input.title === undefined ? {} : { title: input.title }),
+        }),
+      ),
+    groupsThreadDelete: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.groupsThreadDelete]({
+          groupId: input.groupId,
+          threadId: input.threadId,
         }),
       ),
     groupsThreadsList: (input) =>

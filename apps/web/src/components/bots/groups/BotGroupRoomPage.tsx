@@ -369,13 +369,14 @@ export function BotGroupRoomPage(props: {
   readonly groupId: string;
   readonly topicId?: string | undefined;
   readonly onBack: () => void;
-  readonly onSelectTopic: (topicId: string) => void;
+  readonly onSelectTopic: (topicId: string | undefined) => void;
 }) {
   const gt = useGT();
   const workspace = useBotGroupWorkspace({
     environmentId: props.environmentId,
     groupId: props.groupId,
     threadId: props.topicId ?? null,
+    onActiveTopicDeleted: props.onSelectTopic,
   });
   const resources = useBotGroupAccessibleResources();
   const [manageOpen, setManageOpen] = useState(false);

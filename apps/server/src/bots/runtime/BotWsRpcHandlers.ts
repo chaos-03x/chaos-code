@@ -3171,6 +3171,21 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               title: input.title ?? "New thread",
             }),
           ).pipe(Effect.map((thread) => ({ thread }))),
+        [WS_METHODS.botGroupsThreadDelete]: (input) =>
+          botWrite(
+            mapBotGroupValidation(
+              botGroups.deleteThread({
+                groupId: input.groupId,
+                threadId: input.threadId,
+              }),
+            ),
+          ).pipe(
+            Effect.map((deleted) => ({
+              groupId: input.groupId,
+              threadId: input.threadId,
+              deleted,
+            })),
+          ),
         [WS_METHODS.botGroupsThreadsList]: (input) =>
           botRead(
             mapBotGroupValidation(

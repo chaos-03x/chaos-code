@@ -6,9 +6,10 @@ import {
 } from "@t3tools/client-runtime/bots";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useGT } from "gt-react";
-import { CircleAlertIcon, PlusIcon } from "lucide-react";
+import { CircleAlertIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { useState } from "react";
 
+import { requestConfirmDialog } from "~/confirmDialog";
 import { Alert, AlertDescription } from "../../ui/alert";
 import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
@@ -23,6 +24,12 @@ import {
   BotGroupBotPicker,
   BotGroupMemberRow,
 } from "./BotGroupMemberPicker";
+
+function confirmAction(message: string): Promise<boolean> {
+  return Promise.resolve(requestConfirmDialog(message, { variant: "destructive" })).then(
+    (answer) => answer === true,
+  );
+}
 
 export function BotGroupManageSheet(props: {
   readonly open: boolean;
@@ -124,6 +131,25 @@ export function BotGroupManageSheet(props: {
     }
     setTopicTitle("");
     props.onSelectTopic(result.value.thread.id);
+  };
+
+  const deleteTopic = async (thread: BotGroupWorkspace["threads"][number]) => {
+    if (busy !== null || workspace.groupId === null) return;
+    const confirmed = await confirmAction(
+      gt`Delete the topic "${{ title: thread.title }}"? Its messages will be deleted and active replies will be stopped.`,
+    );
+    if (!confirmed) return;
+    setBusy(`topic-delete:${thread.id}`);
+    setTopicError(null);
+    const result = await workspace.deleteTopic(thread.id);
+    setBusy(null);
+    if (result === null) {
+      setTopicError(gt`Could not delete the topic.`);
+      return;
+    }
+    if (!result.ok) {
+      setTopicError(result.error.message);
+    }
   };
 
   return (
@@ -255,14 +281,31 @@ export function BotGroupManageSheet(props: {
               ) : (
                 <BotPanelList>
                   {workspace.threads.map((thread) => (
-                    <BotPanelRow
-                      key={thread.id}
-                      tone={thread.id === workspace.activeThreadId ? "primary" : "default"}
-                      aria-pressed={thread.id === workspace.activeThreadId}
-                      onClick={() => props.onSelectTopic(thread.id)}
-                    >
-                      <span className="block truncate">{thread.title}</span>
-                    </BotPanelRow>
+                    <div key={thread.id} className="flex items-center gap-1">
+                      <BotPanelRow
+                        tone={thread.id === workspace.activeThreadId ? "primary" : "default"}
+                        aria-pressed={thread.id === workspace.activeThreadId}
+                        className="w-auto min-w-0 flex-1"
+                        onClick={() => props.onSelectTopic(thread.id)}
+                      >
+                        <span className="block truncate">{thread.title}</span>
+                      </BotPanelRow>
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost-destructive"
+                        disabled={busy !== null}
+                        aria-label={gt`Delete topic ${{ title: thread.title }}`}
+                        data-testid={`bot-group-topic-delete-${thread.id}`}
+                        onClick={() => void deleteTopic(thread)}
+                      >
+                        {busy === `topic-delete:${thread.id}` ? (
+                          <Spinner size="xs" tone="muted" />
+                        ) : (
+                          <Trash2Icon aria-hidden />
+                        )}
+                      </Button>
+                    </div>
                   ))}
                 </BotPanelList>
               )}

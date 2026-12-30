@@ -1644,6 +1644,10 @@ export interface BotGroupServiceShape {
   readonly renameThread: (
     input: RenameBotGroupThreadInput,
   ) => Effect.Effect<BotGroupThreadRecord | null, BotGroupServiceError>;
+  readonly deleteThread: (input: {
+    readonly groupId: string;
+    readonly threadId: string;
+  }) => Effect.Effect<boolean, BotGroupServiceError>;
   readonly listThreads: (
     groupId: string,
   ) => Effect.Effect<ReadonlyArray<BotGroupThreadRecord>, BotGroupServiceError>;
@@ -2200,6 +2204,111 @@ export const layerWithOptions = (
             `;
             const row = rows[0];
             return row === undefined ? null : rowToThread(row);
+          }),
+        );
+      });
+
+      const deleteThread = Effect.fn("BotGroupService.deleteThread")(function* (input: {
+        readonly groupId: string;
+        readonly threadId: string;
+      }) {
+        const groupId = input.groupId.trim();
+        const threadId = input.threadId.trim();
+        if (groupId.length === 0) {
+          return yield* new BotGroupInvalidInputError({
+            field: "groupId",
+            detail: "Group id must not be empty.",
+          });
+        }
+        if (threadId.length === 0) {
+          return yield* new BotGroupInvalidInputError({
+            field: "threadId",
+            detail: "Thread id must not be empty.",
+          });
+        }
+        return yield* tx(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* requireGroup(sql, groupId);
+            const existing = yield* findThread(sql, groupId, threadId);
+            if (existing === undefined) return false;
+            const nowIso = yield* currentIso;
+            const state = yield* readTurnState(sql, groupId, threadId);
+            const cancelledTurns = state.turns.map((turn) =>
+              IN_FLIGHT_TURN_STATUSES.has(turn.status)
+                ? { ...turn, status: "cancelled" as const, finishedAt: nowIso }
+                : turn,
+            );
+            yield* writeTurnState(
+              sql,
+              groupId,
+              threadId,
+              state.turnGeneration + 1,
+              cancelledTurns,
+              nowIso,
+            );
+            if (yield* tableExistsOnSql(sql, "bot_group_member_chats")) {
+              const chats = yield* sql<{ readonly chat_id: string }>`
+                SELECT DISTINCT chat_id FROM bot_group_member_chats
+                WHERE group_id = ${groupId} AND group_thread_id = ${threadId}
+              `;
+              const hasChats = yield* tableExistsOnSql(sql, "chats");
+              const hasBindings = yield* tableExistsOnSql(sql, "chat_bindings");
+              for (const memberChat of chats) {
+                if (hasChats) {
+                  yield* sql`
+                    UPDATE chats
+                    SET
+                      status = 'closed',
+                      closed_at = COALESCE(closed_at, ${nowIso}),
+                      updated_at = ${nowIso}
+                    WHERE chat_id = ${memberChat.chat_id}
+                  `;
+                }
+                if (hasBindings) {
+                  yield* sql`
+                    UPDATE chat_bindings
+                    SET status = 'closed', is_current = 0, updated_at = ${nowIso}
+                    WHERE chat_id = ${memberChat.chat_id}
+                  `;
+                }
+              }
+              yield* sql`
+                DELETE FROM bot_group_member_chats
+                WHERE group_id = ${groupId} AND group_thread_id = ${threadId}
+              `;
+            }
+            if (yield* tableExistsOnSql(sql, "bot_run_outcomes")) {
+              yield* sql`
+                UPDATE bot_run_outcomes
+                SET
+                  result_state = 'interrupted',
+                  result_revision = result_revision + 1,
+                  error_code = 'topic_deleted',
+                  error_message = 'The topic was deleted',
+                  settled_at = COALESCE(settled_at, ${nowIso}),
+                  next_check_at = NULL,
+                  updated_at = ${nowIso}
+                WHERE consumer_kind = 'group'
+                  AND result_state IN ('pending', 'unknown')
+                  AND json_extract(consumer_ref_json, '$.groupId') = ${groupId}
+                  AND json_extract(consumer_ref_json, '$.threadId') = ${threadId}
+              `;
+            }
+            yield* sql`
+              DELETE FROM bot_group_turn_state
+              WHERE group_id = ${groupId} AND thread_id = ${threadId}
+            `;
+            yield* sql`
+              DELETE FROM bot_group_messages
+              WHERE group_id = ${groupId} AND thread_id = ${threadId}
+            `;
+            const rows = yield* sql<{ readonly thread_id: string }>`
+              DELETE FROM bot_group_threads
+              WHERE group_id = ${groupId} AND thread_id = ${threadId}
+              RETURNING thread_id
+            `;
+            return rows.length > 0;
           }),
         );
       });
@@ -3775,6 +3884,7 @@ export const layerWithOptions = (
         listMembers,
         newThread,
         renameThread,
+        deleteThread,
         listThreads,
         listThreadsPage,
         listMessages,

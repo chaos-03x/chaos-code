@@ -71,6 +71,7 @@ export function useBotGroupWorkspace(input: {
   readonly groupId: string | null;
   readonly threadId?: string | null | undefined;
   readonly active?: boolean | undefined;
+  readonly onActiveTopicDeleted?: ((threadId: string | undefined) => void) | undefined;
 }) {
   const environmentId = input.environmentId?.trim() || null;
   const groupId = input.groupId?.trim() || null;
@@ -86,6 +87,10 @@ export function useBotGroupWorkspace(input: {
   const [membersSnapshot, setMembersSnapshot] = useState<GroupMembersSnapshot | null>(null);
   const [messagesSnapshot, setMessagesSnapshot] = useState<GroupMessagesSnapshot | null>(null);
   const [runStop, setRunStop] = useState<BotGroupRunStopView | null>(null);
+  const [deletedRequestedThread, setDeletedRequestedThread] = useState<{
+    readonly key: string;
+    readonly threadId: string;
+  } | null>(null);
   const activeScopeRef = useRef<{
     readonly environmentId: string | null;
     readonly groupId: string | null;
@@ -110,7 +115,13 @@ export function useBotGroupWorkspace(input: {
   const members = currentMembers?.members ?? [];
   const membersLoaded = currentMembers?.loaded === true;
   const membersError = currentMembers?.error ?? null;
-  const resolution = resolveBotGroupActiveThread(threads, requestedThreadId);
+  const effectiveRequestedThreadId =
+    deletedRequestedThread !== null &&
+    deletedRequestedThread.key === roomKey &&
+    deletedRequestedThread.threadId === requestedThreadId
+      ? null
+      : requestedThreadId;
+  const resolution = resolveBotGroupActiveThread(threads, effectiveRequestedThreadId);
   const activeThread = threadsLoaded ? resolution.thread : null;
   const activeThreadId = activeThread?.id ?? null;
   const topicMissing = threadsLoaded && resolution.missingRequested;
@@ -378,6 +389,46 @@ export function useBotGroupWorkspace(input: {
             : [...current.threads, result.value.thread],
         };
       });
+    }
+    return result;
+  };
+
+  const deleteTopic = async (threadId: string) => {
+    if (environmentId === null || groupId === null) return null;
+    const targetThreadId = threadId.trim();
+    if (targetThreadId.length === 0) return null;
+    const targetEnvironmentId = environmentId;
+    const targetGroupId = groupId;
+    const targetKey = roomKey;
+    const scopeGeneration = scopeGenerationRef.current;
+    const activeThreadBefore = activeThreadId;
+    const remainingThreads = threads.filter((thread) => thread.id !== targetThreadId);
+    const result = await resolveBotRpcInvoker(
+      targetEnvironmentId as EnvironmentId,
+    ).groupsThreadDelete({
+      groupId: targetGroupId,
+      threadId: targetThreadId,
+    });
+    if (
+      result.ok &&
+      scopeGenerationRef.current === scopeGeneration &&
+      sameBotGroupScope(
+        activeScopeRef.current,
+        { environmentId: environmentKey, groupId: targetGroupId, threadId: targetThreadId },
+        { includeThread: false },
+      )
+    ) {
+      setThreadsSnapshot((current) => {
+        if (current?.key !== targetKey) return current;
+        return {
+          ...current,
+          threads: current.threads.filter((thread) => thread.id !== targetThreadId),
+        };
+      });
+      if (activeThreadBefore === targetThreadId) {
+        setDeletedRequestedThread({ key: targetKey, threadId: targetThreadId });
+        input.onActiveTopicDeleted?.(remainingThreads[0]?.id);
+      }
     }
     return result;
   };
@@ -671,6 +722,7 @@ export function useBotGroupWorkspace(input: {
     refresh,
     loadMoreThreads,
     createGroupThread,
+    deleteTopic,
     addGroupMember,
     removeGroupMember,
     sendGroupMessage,

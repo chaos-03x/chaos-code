@@ -11560,6 +11560,13 @@ describe("group chat route search", () => {
       environmentId: "environment:one",
       create: true,
     });
+    expect(
+      botGroupRouteSearch({
+        environmentId: "environment:one",
+        groupId: "group-1",
+        topicId: undefined,
+      }),
+    ).toEqual({ environmentId: "environment:one", groupId: "group-1" });
   });
 });
 
@@ -14888,6 +14895,295 @@ describe("group room composer and member mentions", () => {
       await drain();
     });
     expect(document.body.textContent).not.toContain("Topic one failed");
+  });
+
+  const clickButton = async (selector: string): Promise<void> => {
+    const target = document.querySelector<HTMLButtonElement>(selector);
+    expect(target).not.toBeNull();
+    await act(async () => {
+      target?.click();
+      await drain();
+    });
+  };
+
+  const clickConfirmDialogButton = async (label: "Cancel" | "Confirm"): Promise<void> => {
+    const dialog = document.querySelector('[data-slot="alert-dialog-popup"]');
+    expect(dialog).not.toBeNull();
+    const button = [...(dialog?.querySelectorAll("button") ?? [])].find(
+      (candidate) => candidate.textContent?.trim() === label,
+    );
+    expect(button).not.toBeUndefined();
+    await act(async () => {
+      button?.click();
+      await drain();
+    });
+  };
+
+  it("confirms, cancels and deletes a non-active topic without changing the active topic", async () => {
+    const group = groupFixture({ name: "Ops Room" });
+    const threads = [
+      groupThreadFixture({ id: "group-thread-1", title: "General" }),
+      groupThreadFixture({ id: "group-thread-2", title: "Release" }),
+    ];
+    const deleteInputs: Array<{ readonly groupId: string; readonly threadId: string }> = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [group] } }),
+        groupsThreadsList: async () => ({ ok: true, value: { threads, nextCursor: null } }),
+        groupsMembersList: async () => ({ ok: true, value: { members: groupMembers() } }),
+        groupsMessagesList: async (input) => emptyMessagesPage(input.afterSequence ?? 0),
+        groupsThreadDelete: async (input) => {
+          deleteInputs.push({ groupId: input.groupId, threadId: input.threadId });
+          return {
+            ok: true,
+            value: { groupId: input.groupId, threadId: input.threadId, deleted: true },
+          };
+        },
+      }),
+    );
+    seedGroupStore();
+    const onSelectTopic = vi.fn();
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(
+          Fragment,
+          null,
+          createElement(BotGroupRoomPage, {
+            environmentId: String(ENVIRONMENT_ID),
+            groupId: group.id,
+            topicId: "group-thread-1",
+            onBack: () => {},
+            onSelectTopic,
+          }),
+          createElement(ConfirmDialogHost),
+        ),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    await clickButton('[data-testid="bot-group-manage-room"]');
+    expect(document.querySelector('[data-testid="bot-group-manage-sheet"]')).not.toBeNull();
+    const deleteButton = document.querySelector<HTMLButtonElement>(
+      '[data-testid="bot-group-topic-delete-group-thread-2"]',
+    );
+    expect(deleteButton).not.toBeNull();
+    expect(deleteButton?.getAttribute("aria-label")).toBe("Delete topic Release");
+    expect(deleteButton?.querySelector("svg")).not.toBeNull();
+
+    await clickButton('[data-testid="bot-group-topic-delete-group-thread-2"]');
+    const dialogText =
+      document.querySelector('[data-slot="alert-dialog-popup"]')?.textContent ?? "";
+    expect(dialogText).toContain('Delete the topic "Release"?');
+    expect(dialogText).toContain("messages will be deleted");
+    expect(dialogText).toContain("active replies will be stopped");
+    await clickConfirmDialogButton("Cancel");
+    expect(deleteInputs).toEqual([]);
+    expect(
+      document.querySelector('[data-testid="bot-group-topic-delete-group-thread-2"]'),
+    ).not.toBeNull();
+
+    await clickButton('[data-testid="bot-group-topic-delete-group-thread-2"]');
+    await clickConfirmDialogButton("Confirm");
+    expect(deleteInputs).toEqual([{ groupId: group.id, threadId: "group-thread-2" }]);
+    expect(onSelectTopic).not.toHaveBeenCalled();
+    expect(
+      document.querySelector('[data-testid="bot-group-topic-delete-group-thread-2"]'),
+    ).toBeNull();
+    expect(document.querySelector('[data-testid="bot-group-room-topic"]')?.textContent).toContain(
+      "General",
+    );
+  });
+
+  it("deleting the active topic falls back to the first remaining topic without topic not found", async () => {
+    const group = groupFixture({ name: "Ops Room" });
+    const threads = [
+      groupThreadFixture({ id: "group-thread-1", title: "General" }),
+      groupThreadFixture({ id: "group-thread-2", title: "Release" }),
+      groupThreadFixture({ id: "group-thread-3", title: "Archive" }),
+    ];
+    const deleteInputs: Array<{ readonly groupId: string; readonly threadId: string }> = [];
+    const messageThreadIds: Array<string> = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [group] } }),
+        groupsThreadsList: async () => ({ ok: true, value: { threads, nextCursor: null } }),
+        groupsMembersList: async () => ({ ok: true, value: { members: groupMembers() } }),
+        groupsMessagesList: async (input) => {
+          if (input.afterSequence === undefined) messageThreadIds.push(input.threadId);
+          return emptyMessagesPage(input.afterSequence ?? 0);
+        },
+        groupsThreadDelete: async (input) => {
+          deleteInputs.push({ groupId: input.groupId, threadId: input.threadId });
+          return {
+            ok: true,
+            value: { groupId: input.groupId, threadId: input.threadId, deleted: true },
+          };
+        },
+      }),
+    );
+    seedGroupStore();
+    const onSelectTopic = vi.fn();
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(
+          Fragment,
+          null,
+          createElement(BotGroupRoomPage, {
+            environmentId: String(ENVIRONMENT_ID),
+            groupId: group.id,
+            topicId: "group-thread-2",
+            onBack: () => {},
+            onSelectTopic,
+          }),
+          createElement(ConfirmDialogHost),
+        ),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    expect(document.body.textContent).toContain("Release");
+    await clickButton('[data-testid="bot-group-manage-room"]');
+    await clickButton('[data-testid="bot-group-topic-delete-group-thread-2"]');
+    await clickConfirmDialogButton("Confirm");
+
+    expect(deleteInputs).toEqual([{ groupId: group.id, threadId: "group-thread-2" }]);
+    expect(onSelectTopic).toHaveBeenCalledWith("group-thread-1");
+    expect(document.body.textContent).not.toContain("Topic not found");
+    const topicButtons = [
+      ...document.querySelectorAll<HTMLButtonElement>('[data-testid="bot-group-topics"] button'),
+    ];
+    expect(topicButtons.map((button) => button.textContent?.trim())).toEqual([
+      "General",
+      "Archive",
+    ]);
+    expect(
+      topicButtons
+        .find((button) => button.textContent?.trim() === "General")
+        ?.getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(document.querySelector('[data-testid="bot-group-room-topic"]')?.textContent).toContain(
+      "General",
+    );
+    expect(messageThreadIds).toContain("group-thread-1");
+  });
+
+  it("deleting the last remaining topic clears the active topic without topic not found", async () => {
+    const group = groupFixture({ name: "Ops Room" });
+    const thread = groupThreadFixture({ id: "group-thread-1", title: "General" });
+    const deleteInputs: Array<{ readonly groupId: string; readonly threadId: string }> = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [group] } }),
+        groupsThreadsList: async () => ({
+          ok: true,
+          value: { threads: [thread], nextCursor: null },
+        }),
+        groupsMembersList: async () => ({ ok: true, value: { members: groupMembers() } }),
+        groupsMessagesList: async (input) => emptyMessagesPage(input.afterSequence ?? 0),
+        groupsThreadDelete: async (input) => {
+          deleteInputs.push({ groupId: input.groupId, threadId: input.threadId });
+          return {
+            ok: true,
+            value: { groupId: input.groupId, threadId: input.threadId, deleted: true },
+          };
+        },
+      }),
+    );
+    seedGroupStore();
+    const onSelectTopic = vi.fn();
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(
+          Fragment,
+          null,
+          createElement(BotGroupRoomPage, {
+            environmentId: String(ENVIRONMENT_ID),
+            groupId: group.id,
+            topicId: thread.id,
+            onBack: () => {},
+            onSelectTopic,
+          }),
+          createElement(ConfirmDialogHost),
+        ),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    await clickButton('[data-testid="bot-group-manage-room"]');
+    await clickButton('[data-testid="bot-group-topic-delete-group-thread-1"]');
+    await clickConfirmDialogButton("Confirm");
+
+    expect(deleteInputs).toEqual([{ groupId: group.id, threadId: "group-thread-1" }]);
+    expect(onSelectTopic).toHaveBeenCalledWith(undefined);
+    expect(document.body.textContent).not.toContain("Topic not found");
+    expect(document.body.textContent).toContain("No topics yet");
+    expect(document.querySelector('[data-testid="bot-group-start-topic"]')).not.toBeNull();
+    expect(
+      document.querySelector('[data-testid="bot-group-topic-delete-group-thread-1"]'),
+    ).toBeNull();
+  });
+
+  it("keeps the topic when the delete RPC fails and shows its error", async () => {
+    const group = groupFixture({ name: "Ops Room" });
+    const threads = [
+      groupThreadFixture({ id: "group-thread-1", title: "General" }),
+      groupThreadFixture({ id: "group-thread-2", title: "Release" }),
+    ];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [group] } }),
+        groupsThreadsList: async () => ({ ok: true, value: { threads, nextCursor: null } }),
+        groupsMembersList: async () => ({ ok: true, value: { members: groupMembers() } }),
+        groupsMessagesList: async (input) => emptyMessagesPage(input.afterSequence ?? 0),
+        groupsThreadDelete: async () => ({
+          ok: false,
+          error: { kind: "unavailable", message: "Topic delete failed" },
+        }),
+      }),
+    );
+    seedGroupStore();
+    const onSelectTopic = vi.fn();
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(
+          Fragment,
+          null,
+          createElement(BotGroupRoomPage, {
+            environmentId: String(ENVIRONMENT_ID),
+            groupId: group.id,
+            topicId: "group-thread-1",
+            onBack: () => {},
+            onSelectTopic,
+          }),
+          createElement(ConfirmDialogHost),
+        ),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    await clickButton('[data-testid="bot-group-manage-room"]');
+    await clickButton('[data-testid="bot-group-topic-delete-group-thread-1"]');
+    await clickConfirmDialogButton("Confirm");
+
+    expect(onSelectTopic).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-testid="bot-group-topic-error"]')?.textContent).toContain(
+      "Topic delete failed",
+    );
+    expect(
+      document.querySelector('[data-testid="bot-group-topic-delete-group-thread-1"]'),
+    ).not.toBeNull();
   });
 });
 

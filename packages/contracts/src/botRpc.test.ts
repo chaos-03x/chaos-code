@@ -40,18 +40,18 @@ const decodeOffersPreviewResult = Schema.decodeSync(BotOffersPreviewResult);
 const decodeOffersConfirmResult = Schema.decodeSync(BotOffersConfirmResult);
 
 describe("Bot WebSocket RPC contracts", () => {
-  it("registers every BOT_WS_METHODS key in WS_METHODS and exposes all 98 methods on the group", () => {
+  it("registers every BOT_WS_METHODS key in WS_METHODS and exposes all 99 methods on the group", () => {
     const keys = Object.keys(BOT_WS_METHODS) as Array<keyof typeof BOT_WS_METHODS>;
     const wsMethods: Readonly<Record<string, string>> = WS_METHODS;
 
-    expect(keys).toHaveLength(98);
+    expect(keys).toHaveLength(99);
     for (const key of keys) {
       expect(wsMethods[key]).toBe(BOT_WS_METHODS[key]);
     }
 
     const requestTags = [...BotWsRpcGroup.requests.keys()];
-    expect(requestTags).toHaveLength(98);
-    expect(new Set(requestTags).size).toBe(98);
+    expect(requestTags).toHaveLength(99);
+    expect(new Set(requestTags).size).toBe(99);
     expect(requestTags.toSorted()).toEqual(Object.values(BOT_WS_METHODS).toSorted());
   });
 
@@ -292,6 +292,22 @@ describe("Bot WebSocket RPC contracts", () => {
     };
     expect(decodeResult({ group, initialThread: thread }).initialThread).toEqual(thread);
     expect(decodeResult({ group }).initialThread).toBeUndefined();
+  });
+
+  it("decodes the group topic delete input and result", () => {
+    const decodeInput = Schema.decodeSync(botRpc.BotGroupsThreadDeleteInput);
+    const decodeResult = Schema.decodeSync(botRpc.BotGroupsThreadDeleteResult);
+    expect(BOT_WS_METHODS.botGroupsThreadDelete).toBe("bots.groups.thread.delete");
+    expect(decodeInput({ groupId: " room-1 ", threadId: " topic-1 " })).toEqual({
+      groupId: "room-1",
+      threadId: "topic-1",
+    });
+    expect(() => decodeInput({ groupId: "room-1", threadId: "   " })).toThrow();
+    expect(decodeResult({ groupId: "room-1", threadId: "topic-1", deleted: true })).toEqual({
+      groupId: "room-1",
+      threadId: "topic-1",
+      deleted: true,
+    });
   });
 
   it("decodes the bots capability and stays compatible with official servers that omit it", () => {

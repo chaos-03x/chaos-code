@@ -105,6 +105,7 @@ export const BOT_WS_METHODS = {
   botGroupsList: "bots.groups.list",
   botGroupsCreate: "bots.groups.create",
   botGroupsThreadNew: "bots.groups.thread.new",
+  botGroupsThreadDelete: "bots.groups.thread.delete",
   botGroupsThreadsList: "bots.groups.threads.list",
   botGroupsMessagesList: "bots.groups.messages.list",
   botGroupsMessageSend: "bots.groups.message.send",
@@ -1928,6 +1929,19 @@ const BotGroupsThreadNewInput = Schema.Struct({
   title: Schema.optionalKey(TrimmedNonEmptyString),
 });
 
+export const BotGroupsThreadDeleteInput = Schema.Struct({
+  groupId: TrimmedNonEmptyString,
+  threadId: TrimmedNonEmptyString,
+});
+export type BotGroupsThreadDeleteInput = typeof BotGroupsThreadDeleteInput.Type;
+
+export const BotGroupsThreadDeleteResult = Schema.Struct({
+  groupId: Schema.String,
+  threadId: Schema.String,
+  deleted: Schema.Boolean,
+});
+export type BotGroupsThreadDeleteResult = typeof BotGroupsThreadDeleteResult.Type;
+
 export const BotGroupsThreadsListInput = Schema.Struct({
   groupId: TrimmedNonEmptyString,
   cursor: Schema.optionalKey(TrimmedNonEmptyString),
@@ -2329,6 +2343,12 @@ const WsBotGroupsThreadNewRpc = Rpc.make(BOT_WS_METHODS.botGroupsThreadNew, {
   error: BotRpcFailure,
 });
 
+const WsBotGroupsThreadDeleteRpc = Rpc.make(BOT_WS_METHODS.botGroupsThreadDelete, {
+  payload: BotGroupsThreadDeleteInput,
+  success: BotGroupsThreadDeleteResult,
+  error: BotRpcFailure,
+});
+
 const WsBotGroupsThreadsListRpc = Rpc.make(BOT_WS_METHODS.botGroupsThreadsList, {
   payload: BotGroupsThreadsListInput,
   success: BotGroupsThreadsListResult,
@@ -2528,6 +2548,7 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotGroupsListRpc,
   WsBotGroupsCreateRpc,
   WsBotGroupsThreadNewRpc,
+  WsBotGroupsThreadDeleteRpc,
   WsBotGroupsThreadsListRpc,
   WsBotGroupsMessagesListRpc,
   WsBotGroupsMessageSendRpc,

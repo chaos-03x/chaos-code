@@ -1,6 +1,6 @@
 import { useNavigate } from "@tanstack/react-router";
 
-import type { BotGroupRouteSearch } from "./botGroupNavigation";
+import { botGroupRouteSearch, type BotGroupRouteSearch } from "./botGroupNavigation";
 import { BotGroupRoomPage } from "./BotGroupRoomPage";
 import { BotGroupsDirectoryPage } from "./BotGroupsDirectoryPage";
 
@@ -20,11 +20,11 @@ export function BotGroupsRoutePage({ search }: { readonly search: BotGroupRouteS
         onBack={() => openSearch({ environmentId })}
         onSelectTopic={(topicId) =>
           openSearch(
-            {
+            botGroupRouteSearch({
               environmentId,
               groupId,
               topicId,
-            },
+            }),
             true,
           )
         }
