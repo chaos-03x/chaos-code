@@ -4483,12 +4483,30 @@ let aggregatedRequestSeq = 0;
 const resolvedBotThreadKeys = new Set<string>();
 const pendingBotThreadResolutions = new Map<string, Promise<boolean>>();
 
-export const useBotsStore = create<BotsStore>()((set, get) => {
+export const useBotsStore = create<BotsStore>()((set, get, store) => {
   const environmentGuard = createBotEnvironmentController();
+  store.subscribe((next, prev) => {
+    const envChanged = next.controller.environmentId !== prev.controller.environmentId;
+    if (envChanged && environmentGuard.state().environmentId !== next.controller.environmentId) {
+      environmentGuard.selectEnvironment(next.controller.environmentId);
+    }
+    if (
+      (envChanged || next.controller.selectedBotId !== prev.controller.selectedBotId) &&
+      environmentGuard.state().selectedBotId !== next.controller.selectedBotId
+    ) {
+      environmentGuard.selectBot(next.controller.selectedBotId);
+    }
+  });
   const idempotency = createBotIdempotencyRegistry();
   let changesSync: BotChangesSync | null = null;
   /** Group sends already in flight, so a retried click joins the first one instead of duplicating. */
-  const groupSends = new Map<string, Promise<BotRpcResult<BotGroupRouteView>>>();
+  interface InFlightGroupSend {
+    promise: Promise<BotRpcResult<BotGroupRouteView>>;
+    token: BotRequestToken;
+    selectedBotId: BotId | null;
+    selectionSeq: number;
+  }
+  const groupSends = new Map<string, InFlightGroupSend>();
   interface LarkQrSessionScope {
     readonly environmentId: EnvironmentId;
     readonly botId: BotId;
@@ -6920,15 +6938,42 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
     sendGroupMessage: async (input) => {
       const environmentId = get().controller.environmentId;
       if (environmentId === null) return noEnvironmentFailure();
+      const selectedBotId = get().controller.selectedBotId;
+      if (environmentGuard.state().environmentId !== environmentId) {
+        environmentGuard.selectEnvironment(environmentId);
+      }
+      if (environmentGuard.state().selectedBotId !== selectedBotId) {
+        environmentGuard.selectBot(selectedBotId);
+      }
+      const guardToken = environmentGuard.beginRequest({
+        environmentId,
+        ...(selectedBotId === null ? {} : { botId: selectedBotId }),
+      });
+      const selectionSeq = guardToken.selectionSeq;
       // Group messages are always sent as the owner; the server resolves who the owner is.
-      const intentKey = botGroupMessageIntentKey(input);
+      const intentKey = botGroupMessageIntentKey({
+        ...input,
+        environmentId: String(environmentId),
+      });
       const clientRequestId = idempotency.clientRequestIdFor(
         BOT_GROUP_MESSAGE_SEND_OPERATION,
         intentKey,
       );
-      const inFlight = groupSends.get(clientRequestId);
-      if (inFlight !== undefined) return inFlight;
-      const send = (async (): Promise<BotRpcResult<BotGroupRouteView>> => {
+      const inFlightKey = `${String(environmentId)}:${clientRequestId}`;
+      const existing = groupSends.get(inFlightKey);
+      if (existing !== undefined) {
+        existing.token = guardToken;
+        existing.selectedBotId = selectedBotId;
+        existing.selectionSeq = selectionSeq;
+        return existing.promise;
+      }
+      const entry: InFlightGroupSend = {
+        promise: null as unknown as Promise<BotRpcResult<BotGroupRouteView>>,
+        token: guardToken,
+        selectedBotId,
+        selectionSeq,
+      };
+      entry.promise = (async (): Promise<BotRpcResult<BotGroupRouteView>> => {
         // The same replay key travels to the server, so a retry that outlived this store
         // returns the first message instead of queueing a second one.
         const result = await defaultInvokerFor(environmentId).groupsMessageSend({
@@ -6937,11 +6982,17 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
           text: input.text,
           clientRequestId,
         });
+        const isScopeCurrent = (): boolean =>
+          environmentGuard.canApplyResult(entry.token) &&
+          environmentGuard.state().botSelectionSeq === entry.selectionSeq &&
+          get().controller.environmentId === environmentId &&
+          get().controller.selectedBotId === entry.selectedBotId;
         if (!result.ok) {
-          reportActionFailure(result.error);
+          if (isScopeCurrent()) reportActionFailure(result.error);
           return result;
         }
         idempotency.acknowledge(BOT_GROUP_MESSAGE_SEND_OPERATION, intentKey);
+        if (!isScopeCurrent()) return result;
         set((state) => ({
           controller: reduceBotsControllerState(state.controller, {
             type: "group-route-recorded",
@@ -6959,11 +7010,11 @@ export const useBotsStore = create<BotsStore>()((set, get) => {
         }));
         return result;
       })();
-      groupSends.set(clientRequestId, send);
+      groupSends.set(inFlightKey, entry);
       try {
-        return await send;
+        return await entry.promise;
       } finally {
-        groupSends.delete(clientRequestId);
+        if (groupSends.get(inFlightKey) === entry) groupSends.delete(inFlightKey);
       }
     },
     stopGroupRun: async (input) => {

@@ -265,6 +265,7 @@ import {
   beginBotMoveRequest,
   botCreateWireInput,
   botHomeSnapshotFromView,
+  botGroupSendScopeIsCurrent,
   completeBotMoveIfCurrent,
   createBotRpcClientPool,
   createThreadBotProbeCache,
@@ -2867,9 +2868,23 @@ describe("multi-bot group chat helpers", () => {
     const edited = buildBotGroupMessagePayload({ ...intent, text: "@alpha ship instead" });
     expect(edited.ok && edited.value.clientRequestId).not.toBe(first.value.clientRequestId);
     // The intent key is the shared one, keyed on the trimmed text the payload sends.
+    const groupIntentKey = botGroupMessageIntentKey({
+      environmentId: String(ENVIRONMENT_ID),
+      groupId: "group-1",
+      threadId: "thread-1",
+      text: "@alpha build",
+    });
+    expect(groupIntentKey).toBe(
+      JSON.stringify([String(ENVIRONMENT_ID), "group-1", "thread-1", "@alpha build"]),
+    );
     expect(
-      botGroupMessageIntentKey({ groupId: "group-1", threadId: "thread-1", text: "@alpha build" }),
-    ).toBe("group-1|thread-1|@alpha build");
+      botGroupMessageIntentKey({
+        environmentId: String(OTHER_ENVIRONMENT_ID),
+        groupId: "group-1",
+        threadId: "thread-1",
+        text: "@alpha build",
+      }),
+    ).not.toBe(groupIntentKey);
     const explicit = buildBotGroupMessagePayload({ ...intent, clientRequestId: "request-1" });
     expect(explicit.ok && explicit.value.clientRequestId).toBe("request-1");
     expect(buildBotGroupMessagePayload({ ...intent, text: "  " })).toEqual({
@@ -3757,6 +3772,12 @@ describe("R3 mobile bot regression guards", () => {
     expect(
       botGroupScopeMatches({ environmentId: null, groupId: null, threadId: null }, scope),
     ).toBe(false);
+    expect(botGroupSendScopeIsCurrent(scope, scope, 2, 2)).toBe(true);
+    expect(botGroupSendScopeIsCurrent(scope, { ...scope, environmentId: "env-2" }, 2, 2)).toBe(
+      false,
+    );
+    // A -> B -> A restores the same ids, so only the bumped generation distinguishes it.
+    expect(botGroupSendScopeIsCurrent(scope, scope, 3, 1)).toBe(false);
   });
 
   it("resolves recovery sentinels to a real environment before reconfirming", () => {

@@ -55,8 +55,12 @@ interface GroupMessagesSnapshot {
   readonly error: string | null;
 }
 
+interface InFlightGroupSend {
+  promise: Promise<BotRpcResult<BotGroupRouteView>>;
+  apply: (result: BotRpcResult<BotGroupRouteView>) => void;
+}
 const groupMessageIntents = createBotIdempotencyRegistry();
-const inFlightGroupSends = new Map<string, Promise<BotRpcResult<BotGroupRouteView>>>();
+const inFlightGroupSends = new Map<string, InFlightGroupSend>();
 
 /**
  * One room/topic workspace against its explicit environment. Async responses only apply while the
@@ -91,6 +95,7 @@ export function useBotGroupWorkspace(input: {
     key: "",
     value: 0,
   });
+  const scopeGenerationRef = useRef(0);
 
   const currentRoom = roomSnapshot?.key === roomKey ? roomSnapshot : null;
   const room = currentRoom?.room ?? null;
@@ -134,6 +139,7 @@ export function useBotGroupWorkspace(input: {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps async scope checks aligned with the routed room and topic
   useEffect(() => {
+    scopeGenerationRef.current += 1;
     activeScopeRef.current = { environmentId: environmentKey, groupId, threadId: activeThreadId };
   }, [environmentKey, groupId, activeThreadId]);
 
@@ -512,7 +518,9 @@ export function useBotGroupWorkspace(input: {
       groupId: input.groupId.trim(),
       threadId: input.threadId.trim(),
     };
+    const scopeGeneration = scopeGenerationRef.current;
     const intentKey = botGroupMessageIntentKey({
+      environmentId: targetScope.environmentId,
       groupId: targetScope.groupId,
       threadId: targetScope.threadId,
       text: trimmedText,
@@ -528,35 +536,50 @@ export function useBotGroupWorkspace(input: {
       clientRequestId,
     };
     const inFlightKey = `${environmentKey}:${clientRequestId}`;
-    const inFlight = inFlightGroupSends.get(inFlightKey);
-    if (inFlight !== undefined) return inFlight;
-    const pending = resolveBotRpcInvoker(targetEnvironmentId as EnvironmentId)
+    const applyResult = (result: BotRpcResult<BotGroupRouteView>): void => {
+      if (!result.ok) return;
+      if (
+        scopeGenerationRef.current === scopeGeneration &&
+        sameBotGroupScope(activeScopeRef.current, targetScope)
+      ) {
+        const targetMessagesKey = `${roomKey}\u0000${targetScope.threadId}`;
+        setMessagesSnapshot((current) =>
+          current?.key === targetMessagesKey
+            ? {
+                ...current,
+                messages: botGroupMergeMessages(current.messages, [result.value.message]),
+              }
+            : current,
+        );
+        setRunStop(null);
+        void useBotsStore.getState().refreshKnownGroupChats();
+      }
+    };
+    const existing = inFlightGroupSends.get(inFlightKey);
+    if (existing !== undefined) {
+      existing.apply = applyResult;
+      return existing.promise;
+    }
+    const entry: InFlightGroupSend = {
+      promise: null as unknown as Promise<BotRpcResult<BotGroupRouteView>>,
+      apply: applyResult,
+    };
+    entry.promise = resolveBotRpcInvoker(targetEnvironmentId as EnvironmentId)
       .groupsMessageSend(payload)
       .then((result) => {
-        if (!result.ok) return result;
-        groupMessageIntents.acknowledge(BOT_GROUP_MESSAGE_SEND_OPERATION, intentKey);
-        if (sameBotGroupScope(activeScopeRef.current, targetScope)) {
-          const targetMessagesKey = `${roomKey}\u0000${targetScope.threadId}`;
-          setMessagesSnapshot((current) =>
-            current?.key === targetMessagesKey
-              ? {
-                  ...current,
-                  messages: botGroupMergeMessages(current.messages, [result.value.message]),
-                }
-              : current,
-          );
-          setRunStop(null);
-          void useBotsStore.getState().refreshKnownGroupChats();
+        if (result.ok) {
+          groupMessageIntents.acknowledge(BOT_GROUP_MESSAGE_SEND_OPERATION, intentKey);
         }
+        entry.apply(result);
         return result;
       });
-    inFlightGroupSends.set(inFlightKey, pending);
-    void pending.finally(() => {
-      if (inFlightGroupSends.get(inFlightKey) === pending) {
+    inFlightGroupSends.set(inFlightKey, entry);
+    void entry.promise.finally(() => {
+      if (inFlightGroupSends.get(inFlightKey) === entry) {
         inFlightGroupSends.delete(inFlightKey);
       }
     });
-    return pending;
+    return entry.promise;
   };
 
   const stopGroupRun = async (input: { readonly groupId: string; readonly threadId: string }) => {

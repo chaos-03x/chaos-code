@@ -1620,6 +1620,480 @@ describe("bots live Stage 2-5 controller actions", () => {
     expect(results[0]?.ok).toBe(true);
   });
 
+  it("dispatches identical group sends independently across A -> B without leaking A results into B", async () => {
+    const otherEnvironmentId = EnvironmentId.make("environment:other");
+    const calls: Array<{
+      readonly environmentId: string;
+      readonly text: string;
+      readonly clientRequestId: string | undefined;
+    }> = [];
+    const aSuccess = Promise.withResolvers<BotRpcResult<BotGroupRouteView>>();
+    const aFailure = Promise.withResolvers<BotRpcResult<BotGroupRouteView>>();
+    const bSuccess = Promise.withResolvers<BotRpcResult<BotGroupRouteView>>();
+    setBotRpcInvokerFactoryForTest((environmentId) =>
+      mockInvoker({
+        list: async () => ({ ok: true, value: { bots: [] } }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        groupsMessageSend: async (input) => {
+          calls.push({
+            environmentId: String(environmentId),
+            text: input.text,
+            clientRequestId: input.clientRequestId,
+          });
+          if (String(environmentId) === String(ENVIRONMENT_ID)) {
+            return input.text === "Race" ? await aSuccess.promise : await aFailure.promise;
+          }
+          return await bSuccess.promise;
+        },
+      }),
+    );
+    seedSelectedBot();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID, otherEnvironmentId] });
+    const selectGroup = () =>
+      useBotsStore.setState((state) => ({
+        controller: {
+          ...state.controller,
+          selectedGroupId: "group-1",
+          selectedGroupThreadId: "group-thread-1",
+        },
+      }));
+    selectGroup();
+    const store = useBotsStore.getState();
+    const aRace = store.sendGroupMessage({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "Race",
+    });
+    const aError = store.sendGroupMessage({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "Stale error",
+    });
+    await drain();
+    expect(calls).toHaveLength(2);
+    expect(calls.every((call) => call.environmentId === String(ENVIRONMENT_ID))).toBe(true);
+
+    store.setEnvironment(otherEnvironmentId);
+    await drain();
+    selectGroup();
+    const bRace = useBotsStore.getState().sendGroupMessage({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "Race",
+    });
+    await drain();
+    expect(calls.map((call) => call.environmentId)).toEqual([
+      String(ENVIRONMENT_ID),
+      String(ENVIRONMENT_ID),
+      String(otherEnvironmentId),
+    ]);
+    expect(calls[0]?.clientRequestId).not.toBe(calls[2]?.clientRequestId);
+
+    aSuccess.resolve({
+      ok: true,
+      value: groupRouteFixture({
+        message: groupMessageFixture({ id: "message-a", sequence: 1, text: "Race" }),
+      }),
+    });
+    aFailure.resolve({
+      ok: false,
+      error: { kind: "unavailable", message: "stale A error" },
+    });
+    bSuccess.resolve({
+      ok: true,
+      value: groupRouteFixture({
+        message: groupMessageFixture({ id: "message-b", sequence: 2, text: "Race" }),
+      }),
+    });
+    await Promise.all([aRace, aError, bRace]);
+    await drain();
+
+    expect(calls).toHaveLength(3);
+    const controller = useBotsStore.getState().controller;
+    expect(controller.environmentId).toBe(otherEnvironmentId);
+    expect(controller.groupRoutes.map((route) => route.message.id)).toEqual(["message-b"]);
+    expect(controller.groupMessages.map((message) => message.id)).toEqual(["message-b"]);
+    expect(controller.notice).toBeNull();
+    expect(controller.error).toBeNull();
+  });
+
+  it("drops stale A -> B -> A group send success and failure after the generation changes", async () => {
+    const otherEnvironmentId = EnvironmentId.make("environment:other");
+    const staleSuccess = Promise.withResolvers<BotRpcResult<BotGroupRouteView>>();
+    const staleFailure = Promise.withResolvers<BotRpcResult<BotGroupRouteView>>();
+    const calls: Array<{ readonly text: string; readonly clientRequestId: string | undefined }> =
+      [];
+    let freshCalls = 0;
+    setBotRpcInvokerFactoryForTest((environmentId) =>
+      mockInvoker({
+        list: async () => ({ ok: true, value: { bots: [] } }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        groupsMessageSend: async (input) => {
+          calls.push({ text: input.text, clientRequestId: input.clientRequestId });
+          if (String(environmentId) !== String(ENVIRONMENT_ID)) {
+            return { ok: false, error: { kind: "unavailable", message: "unexpected B send" } };
+          }
+          if (input.text === "Stale success") return await staleSuccess.promise;
+          if (input.text === "Stale failure") return await staleFailure.promise;
+          freshCalls += 1;
+          return {
+            ok: true,
+            value: groupRouteFixture({
+              message: groupMessageFixture({ id: "fresh-message", sequence: 3, text: "Fresh A" }),
+            }),
+          };
+        },
+      }),
+    );
+    seedSelectedBot();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID, otherEnvironmentId] });
+    const selectGroup = () =>
+      useBotsStore.setState((state) => ({
+        controller: {
+          ...state.controller,
+          selectedGroupId: "group-1",
+          selectedGroupThreadId: "group-thread-1",
+        },
+      }));
+    selectGroup();
+    const store = useBotsStore.getState();
+    const staleSuccessSend = store.sendGroupMessage({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "Stale success",
+    });
+    const staleFailureSend = store.sendGroupMessage({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "Stale failure",
+    });
+    await drain();
+
+    store.setEnvironment(otherEnvironmentId);
+    await drain();
+    store.setEnvironment(ENVIRONMENT_ID);
+    await drain();
+    selectGroup();
+
+    const fresh = await useBotsStore.getState().sendGroupMessage({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "Fresh A",
+    });
+    expect(fresh.ok).toBe(true);
+    expect(freshCalls).toBe(1);
+    const before = useBotsStore.getState().controller;
+    expect(before.groupRoutes.map((route) => route.message.id)).toEqual(["fresh-message"]);
+    expect(before.groupMessages.map((message) => message.id)).toEqual(["fresh-message"]);
+    expect(before.notice).toBeNull();
+    expect(before.error).toBeNull();
+
+    staleSuccess.resolve({
+      ok: true,
+      value: groupRouteFixture({
+        message: groupMessageFixture({
+          id: "stale-message",
+          sequence: 4,
+          text: "Stale success",
+        }),
+      }),
+    });
+    staleFailure.resolve({
+      ok: false,
+      error: { kind: "unavailable", message: "stale A error" },
+    });
+    await Promise.all([staleSuccessSend, staleFailureSend]);
+    await drain();
+
+    const after = useBotsStore.getState().controller;
+    expect(after.groupRoutes.map((route) => route.message.id)).toEqual(["fresh-message"]);
+    expect(after.groupMessages.map((message) => message.id)).toEqual(["fresh-message"]);
+    expect(after.notice).toBeNull();
+    expect(after.error).toBeNull();
+    expect(after.status).toBe("ready");
+
+    const next = await useBotsStore.getState().sendGroupMessage({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "Stale success",
+    });
+    expect(next.ok).toBe(true);
+    expect(calls).toHaveLength(4);
+    expect(calls[3]?.clientRequestId).not.toBe(calls[0]?.clientRequestId);
+  });
+
+  it("joins identical-text group send across A -> B -> A and applies the route and message on return", async () => {
+    const pending = Promise.withResolvers<BotRpcResult<BotGroupRouteView>>();
+    let calls = 0;
+    const otherEnvironmentId = EnvironmentId.make("env-other");
+    setBotRpcInvokerFactoryForTest((environmentId) =>
+      mockInvoker({
+        list: async () => ({ ok: true, value: { bots: [] } }),
+        templatesList: async () => ({ ok: true, value: { templates: [] } }),
+        groupsMessageSend: async () => {
+          if (environmentId === ENVIRONMENT_ID) {
+            calls += 1;
+            return await pending.promise;
+          }
+          return { ok: true, value: groupRouteFixture() };
+        },
+      }),
+    );
+    seedSelectedBot();
+    useBotsStore.setState({ botCapableEnvironmentIds: [ENVIRONMENT_ID, otherEnvironmentId] });
+    const selectGroup = () =>
+      useBotsStore.setState((state) => ({
+        controller: {
+          ...state.controller,
+          selectedGroupId: "group-1",
+          selectedGroupThreadId: "group-thread-1",
+        },
+      }));
+    selectGroup();
+    const store = useBotsStore.getState();
+    const first = store.sendGroupMessage({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "Same text",
+    });
+    await drain();
+
+    store.setEnvironment(otherEnvironmentId);
+    await drain();
+    store.setEnvironment(ENVIRONMENT_ID);
+    await drain();
+    selectGroup();
+
+    const second = useBotsStore.getState().sendGroupMessage({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "Same text",
+    });
+    await drain();
+    expect(calls).toBe(1);
+
+    pending.resolve({
+      ok: true,
+      value: groupRouteFixture({
+        message: groupMessageFixture({ id: "joined-msg", sequence: 2, text: "Same text" }),
+      }),
+    });
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    const after = useBotsStore.getState().controller;
+    expect(after.groupRoutes.map((route) => route.message.id)).toEqual(["joined-msg"]);
+    expect(after.groupMessages.map((message) => message.id)).toEqual(["joined-msg"]);
+  });
+
+  it("drops a stale group send failure after switching bots on the same environment", async () => {
+    const pendingFailure = Promise.withResolvers<BotRpcResult<BotGroupRouteView>>();
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsMessageSend: async () => await pendingFailure.promise,
+      }),
+    );
+    seedSelectedBot();
+    const botTwo = BotId.make("bot-2");
+    useBotsStore.setState((state) => ({
+      controller: {
+        ...state.controller,
+        selectedBotId: BOT_ID,
+        selectedGroupId: "group-1",
+        selectedGroupThreadId: "group-thread-1",
+      },
+    }));
+    const inflight = useBotsStore.getState().sendGroupMessage({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "Will fail after bot switch",
+    });
+    await drain();
+    useBotsStore.setState((state) => ({
+      controller: {
+        ...state.controller,
+        selectedBotId: botTwo,
+        error: null,
+        notice: null,
+      },
+    }));
+    pendingFailure.resolve({ ok: false, error: { kind: "unavailable", message: "stale boom" } });
+    const result = await inflight;
+    expect(result.ok).toBe(false);
+    const after = useBotsStore.getState().controller;
+    expect(after.error).toBeNull();
+    expect(after.notice).toBeNull();
+  });
+
+  it("drops a stale group send failure across null -> bot B -> null selection changes", async () => {
+    const pendingFailure = Promise.withResolvers<BotRpcResult<BotGroupRouteView>>();
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsMessageSend: async () => await pendingFailure.promise,
+      }),
+    );
+    seedSelectedBot();
+    const botTwo = BotId.make("bot-2");
+    useBotsStore.setState((state) => ({
+      controller: {
+        ...state.controller,
+        selectedBotId: null,
+        selectedGroupId: "group-1",
+        selectedGroupThreadId: "group-thread-1",
+        error: null,
+        notice: null,
+      },
+    }));
+    const inflight = useBotsStore.getState().sendGroupMessage({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "Will fail after null round-trip",
+    });
+    await drain();
+
+    await useBotsStore.getState().selectBot(botTwo);
+    await drain();
+    await useBotsStore.getState().selectBot(null);
+    await drain();
+    useBotsStore.setState((state) => ({
+      controller: {
+        ...state.controller,
+        error: null,
+        notice: null,
+      },
+    }));
+
+    pendingFailure.resolve({
+      ok: false,
+      error: { kind: "unavailable", message: "stale null boom" },
+    });
+    const result = await inflight;
+    expect(result.ok).toBe(false);
+    const after = useBotsStore.getState().controller;
+    expect(after.error).toBeNull();
+    expect(after.notice).toBeNull();
+  });
+
+  it("drops stale group send failure and success across bot-created and bot-deleted null round-trips", async () => {
+    const pendingFailure = Promise.withResolvers<BotRpcResult<BotGroupRouteView>>();
+    const pendingSuccess = Promise.withResolvers<BotRpcResult<BotGroupRouteView>>();
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsMessageSend: async (input) =>
+          input.text === "fail" ? await pendingFailure.promise : await pendingSuccess.promise,
+      }),
+    );
+    seedBotsTestEnvironment();
+    const botTwo = BotId.make("bot-created-deleted");
+    useBotsStore.setState((state) => ({
+      controller: {
+        ...state.controller,
+        selectedBotId: null,
+        selectedGroupId: "group-1",
+        selectedGroupThreadId: "group-thread-1",
+        error: null,
+        notice: null,
+      },
+    }));
+    const inflightFailure = useBotsStore.getState().sendGroupMessage({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "fail",
+    });
+    const inflightSuccess = useBotsStore.getState().sendGroupMessage({
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "ok",
+    });
+    await drain();
+
+    useBotsStore.setState((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "bot-created",
+        bot: botRecord({ botId: botTwo }),
+        homeChat: chatFixture({ botId: botTwo, kind: "home" }),
+      }),
+    }));
+    expect(useBotsStore.getState().controller.selectedBotId).toBe(botTwo);
+    useBotsStore.setState((state) => ({
+      controller: reduceBotsControllerState(state.controller, {
+        type: "bot-deleted",
+        botId: botTwo,
+      }),
+    }));
+    expect(useBotsStore.getState().controller.selectedBotId).toBeNull();
+
+    pendingFailure.resolve({
+      ok: false,
+      error: { kind: "unavailable", message: "stale reducer boom" },
+    });
+    pendingSuccess.resolve({
+      ok: true,
+      value: groupRouteFixture({
+        message: groupMessageFixture({ id: "stale-reducer-msg", sequence: 3, text: "ok" }),
+      }),
+    });
+    const [rFail, rOk] = await Promise.all([inflightFailure, inflightSuccess]);
+    expect(rFail.ok).toBe(false);
+    expect(rOk.ok).toBe(true);
+    const after = useBotsStore.getState().controller;
+    expect(after.error).toBeNull();
+    expect(after.notice).toBeNull();
+    expect(after.groupRoutes).toEqual([]);
+    expect(after.groupMessages).toEqual([]);
+  });
+
+  it("reuses the group send clientRequestId after failure and rotates it after acknowledgement", async () => {
+    const inputs: Array<{ readonly text: string; readonly clientRequestId: string | undefined }> =
+      [];
+    let attempts = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsMessageSend: async (input) => {
+          attempts += 1;
+          inputs.push({ text: input.text, clientRequestId: input.clientRequestId });
+          if (attempts === 1) {
+            return { ok: false, error: { kind: "unavailable", message: "lost ack" } };
+          }
+          return {
+            ok: true,
+            value: groupRouteFixture({
+              message: groupMessageFixture({
+                id: `message-${attempts}`,
+                text: input.text,
+                clientRequestId: input.clientRequestId ?? "missing",
+              }),
+            }),
+          };
+        },
+      }),
+    );
+    seedSelectedBot();
+    useBotsStore.setState((state) => ({
+      controller: {
+        ...state.controller,
+        selectedGroupId: "group-1",
+        selectedGroupThreadId: "group-thread-1",
+      },
+    }));
+    const input = {
+      groupId: "group-1",
+      threadId: "group-thread-1",
+      text: "Retry after lost ack",
+    };
+    const first = await useBotsStore.getState().sendGroupMessage(input);
+    expect(first.ok).toBe(false);
+    const second = await useBotsStore.getState().sendGroupMessage(input);
+    expect(second.ok).toBe(true);
+    expect(inputs).toHaveLength(2);
+    expect(inputs[0]?.clientRequestId).toBe(inputs[1]?.clientRequestId);
+
+    const third = await useBotsStore.getState().sendGroupMessage(input);
+    expect(third.ok).toBe(true);
+    expect(inputs).toHaveLength(3);
+    expect(inputs[2]?.clientRequestId).not.toBe(inputs[1]?.clientRequestId);
+  });
+
   it("maps a group message draft onto the owner-authored wire payload with its replay key", () => {
     expect(
       botGroupMessageSendPayload({
@@ -1643,7 +2117,14 @@ describe("bots live Stage 2-5 controller actions", () => {
         text: "Check the build",
       }),
     ).not.toHaveProperty("clientRequestId");
-    expect(botGroupMessageIntentKey({ groupId: "g", threadId: "t", text: "a" })).toBe("g|t|a");
+    expect(
+      botGroupMessageIntentKey({
+        environmentId: "environment:test",
+        groupId: "g",
+        threadId: "t",
+        text: "a",
+      }),
+    ).toBe(JSON.stringify(["environment:test", "g", "t", "a"]));
   });
 
   it("switches machines directly through bots.switch.move, cancel and reconfirm without a manual preflight gate", async () => {
@@ -13925,6 +14406,110 @@ describe("group room composer and member mentions", () => {
       await drain();
     });
     expect(input.value).toBe("Later edit");
+  });
+
+  it("clears the send lock and drops a stale failure after switching topics", async () => {
+    const group = groupFixture();
+    const threadOne = groupThreadFixture({ id: "group-thread-1", title: "Topic One" });
+    const threadTwo = groupThreadFixture({ id: "group-thread-2", title: "Topic Two" });
+    const deferredOne = Promise.withResolvers<BotRpcResult<BotGroupRouteView>>();
+    const sentThreads: string[] = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [group] } }),
+        groupsThreadsList: async () => ({
+          ok: true,
+          value: { threads: [threadOne, threadTwo], nextCursor: null },
+        }),
+        groupsMembersList: async () => ({ ok: true, value: { members: [] } }),
+        groupsMessagesList: async () => ({
+          ok: true,
+          value: {
+            messages: [],
+            hasMore: false,
+            hasMoreOlder: false,
+            hasMoreNewer: false,
+            nextAfterSequence: 0,
+            latestSequence: 0,
+          },
+        }),
+        groupsMessageSend: async (input) => {
+          sentThreads.push(input.threadId);
+          if (input.threadId === threadOne.id) {
+            return deferredOne.promise;
+          }
+          return {
+            ok: true,
+            value: groupRouteFixture({
+              message: groupMessageFixture({
+                id: "topic-2-msg",
+                threadId: threadTwo.id,
+                text: input.text,
+              }),
+            }),
+          };
+        },
+      }),
+    );
+    seedGroupStore();
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(BotGroupRoomPage, {
+          environmentId: String(ENVIRONMENT_ID),
+          groupId: group.id,
+          topicId: threadOne.id,
+          onBack: () => {},
+          onSelectTopic: () => {},
+        }),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    const input = () =>
+      document.querySelector<HTMLTextAreaElement>('[data-testid="bot-group-message-input"]')!;
+    const sendButton = () =>
+      document.querySelector<HTMLButtonElement>('[data-testid="bot-group-send"]')!;
+    await typeInto(input(), "Topic one send");
+    await act(async () => {
+      sendButton().click();
+      await drain();
+    });
+    expect(sentThreads).toEqual([threadOne.id]);
+
+    await act(async () => {
+      roots.at(-1)?.render(
+        createElement(
+          OwnerWindowContext,
+          { value: window },
+          createElement(BotGroupRoomPage, {
+            environmentId: String(ENVIRONMENT_ID),
+            groupId: group.id,
+            topicId: threadTwo.id,
+            onBack: () => {},
+            onSelectTopic: () => {},
+          }),
+        ),
+      );
+      await drain();
+    });
+    await typeInto(input(), "Topic two send");
+    await act(async () => {
+      sendButton().click();
+      await drain();
+    });
+    expect(sentThreads).toEqual([threadOne.id, threadTwo.id]);
+
+    await act(async () => {
+      deferredOne.resolve({
+        ok: false,
+        error: { kind: "unavailable", message: "Topic one failed" },
+      });
+      await drain();
+    });
+    expect(document.body.textContent).not.toContain("Topic one failed");
   });
 });
 

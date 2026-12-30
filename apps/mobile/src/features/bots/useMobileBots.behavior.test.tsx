@@ -7248,6 +7248,143 @@ describe("BotHomeScreen render behavior", () => {
     expect(groupMessageInput(mounted.host)?.value).toBe("Later edit");
   });
 
+  it("clears the send lock and drops a stale failure after switching topics", async () => {
+    setHandler("bots.groups.list", () => ({ groups: [groupView()] }));
+    setHandler("bots.groups.threads.list", () => ({
+      threads: [groupThreadView(), groupThreadView({ id: "thread-2", title: "Next topic" })],
+      nextCursor: null,
+    }));
+    setHandler("bots.groups.members.list", () => ({ members: [] }));
+    setHandler("bots.groups.messages.list", () => ({
+      messages: [],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: 0,
+      latestSequence: 0,
+    }));
+    const sendOne = deferred<Record<string, unknown>>();
+    const sentThreads: string[] = [];
+    setHandler("bots.groups.message.send", (payload) => {
+      const threadId = (payload as { readonly threadId: string }).threadId;
+      sentThreads.push(threadId);
+      if (threadId === "thread-1") return sendOne.promise;
+      return {
+        message: groupMessageView(1, { threadId, text: "Topic two send", targets: [] }),
+        replayed: false,
+        targets: [],
+        hopDepth: 0,
+        nextHopDepth: 0,
+        loopStopped: false,
+        turnGeneration: 0,
+      };
+    });
+    setHandler("bots.chats.list", () => ({ chats: [] }));
+    configureComponentMocks({ botList: { bots: [makeBotSummary()] } });
+    const props = {
+      environmentId: ENVIRONMENT_ID,
+      groupId: "group-1",
+      active: true,
+      onBack: () => {},
+      onSelectTopic: () => {},
+    };
+    const mounted = await mount(
+      createElement(BotGroupRoomView, { ...props, requestedThreadId: "thread-1" }),
+    );
+    await mounted.flush();
+    await changeInput(groupMessageInput(mounted.host), "Topic one send");
+    await act(async () => {
+      byLabel(mounted.host, "Send").click();
+    });
+    await mounted.flush();
+    expect(sentThreads).toEqual(["thread-1"]);
+
+    await mounted.rerender(
+      createElement(BotGroupRoomView, { ...props, requestedThreadId: "thread-2" }),
+    );
+    await mounted.flush();
+    await changeInput(groupMessageInput(mounted.host), "Topic two send");
+    await act(async () => {
+      byLabel(mounted.host, "Send").click();
+    });
+    await mounted.flush();
+    expect(sentThreads).toEqual(["thread-1", "thread-2"]);
+
+    sendOne.reject(new Error("Topic one failed"));
+    await mounted.flush();
+    expect(mounted.host.textContent).not.toContain("Topic one failed");
+  });
+
+  it("joins identical-text send across A -> B -> A and applies the message on return", async () => {
+    setHandler("bots.groups.list", () => ({ groups: [groupView()] }));
+    setHandler("bots.groups.threads.list", () => ({
+      threads: [groupThreadView()],
+      nextCursor: null,
+    }));
+    setHandler("bots.groups.members.list", () => ({ members: [] }));
+    setHandler("bots.groups.messages.list", () => ({
+      messages: [],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: 0,
+      latestSequence: 0,
+    }));
+    const sendGate = deferred<Record<string, unknown>>();
+    let sendCalls = 0;
+    setHandler("bots.groups.message.send", () => {
+      sendCalls += 1;
+      return sendGate.promise;
+    });
+    setHandler("bots.chats.list", () => ({ chats: [] }));
+    configureComponentMocks({ botList: { bots: [makeBotSummary()] } });
+    const otherEnvironmentId = EnvironmentId.make("env-other");
+    const props = {
+      groupId: "group-1",
+      requestedThreadId: "thread-1",
+      active: true,
+      onBack: () => {},
+      onSelectTopic: () => {},
+    };
+    const mounted = await mount(
+      createElement(BotGroupRoomView, { ...props, environmentId: ENVIRONMENT_ID }),
+    );
+    await mounted.flush();
+    await changeInput(groupMessageInput(mounted.host), "Same text");
+    await act(async () => {
+      byLabel(mounted.host, "Send").click();
+    });
+    await mounted.flush();
+    expect(sendCalls).toBe(1);
+
+    await mounted.rerender(
+      createElement(BotGroupRoomView, { ...props, environmentId: otherEnvironmentId }),
+    );
+    await mounted.flush();
+    await mounted.rerender(
+      createElement(BotGroupRoomView, { ...props, environmentId: ENVIRONMENT_ID }),
+    );
+    await mounted.flush();
+    await changeInput(groupMessageInput(mounted.host), "Same text");
+    await act(async () => {
+      byLabel(mounted.host, "Send").click();
+    });
+    await mounted.flush();
+    expect(sendCalls).toBe(1);
+
+    sendGate.resolve({
+      message: groupMessageView(7, { text: "Same text", targets: [] }),
+      replayed: false,
+      targets: [],
+      hopDepth: 0,
+      nextHopDepth: 0,
+      loopStopped: false,
+      turnGeneration: 0,
+    });
+    await mounted.flush();
+    expect(mounted.host.textContent).toContain("Same text");
+  });
+
   it("follows the latest messages initially, holds position while reading earlier, preserves paging, and resets on topic switch", async () => {
     setHandler("bots.groups.list", () => ({ groups: [groupView()] }));
     setHandler("bots.groups.threads.list", () => ({

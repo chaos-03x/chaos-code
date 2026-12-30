@@ -231,13 +231,14 @@ export function botGroupMemberMentionLabel<TBot extends BotGroupBotLike>(
   return display.displayName.startsWith("@") ? display.displayName : `@${display.displayName}`;
 }
 
-/** One key per typed message; a retry of the same text reuses it, a new text gets a new one. */
+/** One key per environment-scoped typed message; a retry of the same text reuses it, a new text gets a new one. */
 export function botGroupMessageIntentKey(draft: {
+  readonly environmentId: string;
   readonly groupId: string;
   readonly threadId: string;
   readonly text: string;
 }): string {
-  return `${draft.groupId}|${draft.threadId}|${draft.text}`;
+  return JSON.stringify([draft.environmentId, draft.groupId, draft.threadId, draft.text]);
 }
 
 export interface BotGroupScopeLike {

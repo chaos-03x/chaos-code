@@ -308,6 +308,15 @@ export interface BotGroupTurnRecord {
   readonly status: BotGroupTurnStatus;
   readonly startedAt: string;
   readonly finishedAt: string | null;
+  /** The exact message that triggered this turn; absent on pre-upgrade queued turns. */
+  readonly triggerMessageId?: string | null | undefined;
+  readonly triggerSequence?: number | null | undefined;
+  readonly triggerSenderMachineId?: string | null | undefined;
+  readonly triggerSenderHandle?: string | null | undefined;
+  /** Persistent rotation state for reconciling `dispatched` turns across ticks and restarts. */
+  readonly dispatchedAt?: string | null | undefined;
+  readonly checkAttempt?: number | undefined;
+  readonly lastCheckedAt?: string | null | undefined;
   /** The live run a `dispatched` turn waits on, so a later tick can reconcile its reply. */
   readonly dispatchedThreadId?: string | null | undefined;
   readonly dispatchedRunId?: string | null | undefined;
@@ -464,6 +473,7 @@ export interface BotGroupDispatchTurn {
   readonly topicTitle: string | null;
   readonly turn: BotGroupTurnRecord;
   readonly messages: ReadonlyArray<BotGroupMessageRecord>;
+  readonly triggerMessage?: BotGroupMessageRecord | null;
   readonly members: ReadonlyArray<BotGroupMemberRecord>;
   readonly maxBotHopDepth: number;
 }
@@ -893,6 +903,28 @@ const parseTurns = (value: string): ReadonlyArray<BotGroupTurnRecord> => {
         status: record.status as BotGroupTurnStatus,
         startedAt: record.startedAt,
         finishedAt: typeof record.finishedAt === "string" ? record.finishedAt : null,
+        ...(typeof record.triggerMessageId === "string" && record.triggerMessageId.length > 0
+          ? { triggerMessageId: record.triggerMessageId }
+          : {}),
+        ...(typeof record.triggerSequence === "number" && Number.isFinite(record.triggerSequence)
+          ? { triggerSequence: record.triggerSequence }
+          : {}),
+        ...(typeof record.triggerSenderMachineId === "string" &&
+        record.triggerSenderMachineId.length > 0
+          ? { triggerSenderMachineId: record.triggerSenderMachineId }
+          : {}),
+        ...(typeof record.triggerSenderHandle === "string" && record.triggerSenderHandle.length > 0
+          ? { triggerSenderHandle: record.triggerSenderHandle }
+          : {}),
+        ...(typeof record.dispatchedAt === "string" && record.dispatchedAt.length > 0
+          ? { dispatchedAt: record.dispatchedAt }
+          : {}),
+        ...(typeof record.checkAttempt === "number" && Number.isFinite(record.checkAttempt)
+          ? { checkAttempt: Math.max(0, Math.trunc(record.checkAttempt)) }
+          : {}),
+        ...(typeof record.lastCheckedAt === "string"
+          ? { lastCheckedAt: record.lastCheckedAt }
+          : {}),
         ...(typeof record.dispatchedThreadId === "string"
           ? { dispatchedThreadId: record.dispatchedThreadId }
           : {}),
@@ -1137,6 +1169,18 @@ const findMessageByClientRequest = (
     LIMIT 1
   `.pipe(Effect.map((rows) => rows[0]));
 
+const findMessageById = (
+  sql: SqlClient.SqlClient,
+  groupId: string,
+  threadKey: string,
+  messageId: string,
+): Effect.Effect<MessageRow | undefined, SqlError.SqlError> =>
+  sql<MessageRow>`
+    SELECT * FROM bot_group_messages
+    WHERE group_id = ${groupId} AND thread_id = ${threadKey} AND message_id = ${messageId}
+    LIMIT 1
+  `.pipe(Effect.map((rows) => rows[0]));
+
 /**
  * The member rows a reply may belong to. Scoped by machine id when one is given, so a bot id
  * shared by two machines never resolves to the other machine's member.
@@ -1217,6 +1261,8 @@ const readRecentGroupMessages = (
 
 const turnKeyOf = (groupId: string, threadKey: string, turnId: string): string =>
   `${groupId}\u0000${threadKey}\u0000${turnId}`;
+
+const roomKeyOf = (groupId: string, threadKey: string): string => `${groupId}\u0000${threadKey}`;
 
 /** A turn driver's failure has to become a stored reason, not an Effect cause. */
 const causeMessage = (cause: Cause.Cause<unknown>): string => {
@@ -1702,6 +1748,7 @@ export const layerWithOptions = (
 
       // One group-turn driver at a time inside this process.
       const driveLock = yield* Semaphore.make(1);
+      let activeRoomCursor: string | null = null;
 
       const resolveBotGroupThreadTitle = (
         rawTitle: string,
@@ -2501,33 +2548,6 @@ export const layerWithOptions = (
         const nowIso = yield* currentIso;
         const state = yield* readTurnState(sql, input.groupId, threadKey);
         const generation = state.turnGeneration;
-        const newTurns: BotGroupTurnRecord[] = [];
-        for (const targetKey of targets) {
-          const target = members.find((member) => member.mentionKey === targetKey);
-          if (target === undefined) continue;
-          newTurns.push({
-            turnId: NodeCrypto.randomUUID(),
-            botId: target.botId,
-            machineId: target.machineId,
-            memberKey: target.mentionKey,
-            handle: target.handle,
-            generation,
-            hopDepth: nextHopDepth,
-            status: "active",
-            startedAt: nowIso,
-            finishedAt: null,
-          });
-        }
-        if (newTurns.length > 0) {
-          yield* writeTurnState(
-            sql,
-            input.groupId,
-            threadKey,
-            generation,
-            [...state.turns, ...newTurns],
-            nowIso,
-          );
-        }
         const sequence = yield* nextSequence(sql, input.groupId);
         const message = yield* insertMessage(sql, {
           groupId: input.groupId,
@@ -2546,6 +2566,41 @@ export const layerWithOptions = (
           clientRequestId: input.clientRequestId,
           createdAt: nowIso,
         });
+        const newTurns: BotGroupTurnRecord[] = [];
+        for (const targetKey of targets) {
+          const target = members.find((member) => member.mentionKey === targetKey);
+          if (target === undefined) continue;
+          newTurns.push({
+            turnId: NodeCrypto.randomUUID(),
+            botId: target.botId,
+            machineId: target.machineId,
+            memberKey: target.mentionKey,
+            handle: target.handle,
+            generation,
+            hopDepth: nextHopDepth,
+            status: "active",
+            startedAt: nowIso,
+            finishedAt: null,
+            triggerMessageId: message.id,
+            triggerSequence: message.sequence,
+            ...(senderMember === undefined
+              ? {}
+              : {
+                  triggerSenderMachineId: senderMember.machineId,
+                  triggerSenderHandle: senderMember.handle,
+                }),
+          });
+        }
+        if (newTurns.length > 0) {
+          yield* writeTurnState(
+            sql,
+            input.groupId,
+            threadKey,
+            generation,
+            [...state.turns, ...newTurns],
+            nowIso,
+          );
+        }
         return routeResultFromMessage(message, false);
       });
 
@@ -2950,6 +3005,25 @@ export const layerWithOptions = (
             }
             const nextHopDepth = targets.length > 0 ? messageDepth + 1 : messageDepth;
             const generation = state.turnGeneration;
+            const sequence = yield* nextSequence(sql, input.groupId);
+            const message = yield* insertMessage(sql, {
+              groupId: input.groupId,
+              threadKey,
+              sequence,
+              senderKind: "bot",
+              senderBotId: input.botId,
+              text: input.text,
+              mentions,
+              mentionedAll: false,
+              targets,
+              loopStopped,
+              hopDepth: messageDepth,
+              nextHopDepth,
+              turnGeneration: input.turnGeneration,
+              clientRequestId: input.clientRequestId,
+              createdAt: nowIso,
+            });
+            const completedTurn = state.turns[turnIndex];
             const updatedTurns = state.turns.map((turn, index) =>
               index === turnIndex
                 ? { ...turn, status: "completed" as const, finishedAt: nowIso }
@@ -2970,6 +3044,14 @@ export const layerWithOptions = (
                 status: "active",
                 startedAt: nowIso,
                 finishedAt: null,
+                triggerMessageId: message.id,
+                triggerSequence: message.sequence,
+                ...(completedTurn === undefined
+                  ? {}
+                  : {
+                      triggerSenderMachineId: completedTurn.machineId,
+                      triggerSenderHandle: completedTurn.handle,
+                    }),
               });
             }
             yield* writeTurnState(
@@ -2980,24 +3062,6 @@ export const layerWithOptions = (
               [...updatedTurns, ...newTurns],
               nowIso,
             );
-            const sequence = yield* nextSequence(sql, input.groupId);
-            const message = yield* insertMessage(sql, {
-              groupId: input.groupId,
-              threadKey,
-              sequence,
-              senderKind: "bot",
-              senderBotId: input.botId,
-              text: input.text,
-              mentions,
-              mentionedAll: false,
-              targets,
-              loopStopped,
-              hopDepth: messageDepth,
-              nextHopDepth,
-              turnGeneration: input.turnGeneration,
-              clientRequestId: input.clientRequestId,
-              createdAt: nowIso,
-            });
             return {
               ok: true as const,
               ...routeResultFromMessage(message, false),
@@ -3034,6 +3098,7 @@ export const layerWithOptions = (
                     ...turn,
                     status,
                     finishedAt: finished ? nowIso : turn.finishedAt,
+                    ...(status === "dispatched" ? { dispatchedAt: nowIso } : {}),
                     ...(dispatch === undefined
                       ? {}
                       : {
@@ -3131,6 +3196,24 @@ export const layerWithOptions = (
           readonly turn: BotGroupTurnRecord;
         }
 
+        const compareDispatchedCandidates = (left: TurnCandidate, right: TurnCandidate): number => {
+          const leftTime = left.turn.lastCheckedAt ?? left.turn.dispatchedAt ?? left.turn.startedAt;
+          const rightTime =
+            right.turn.lastCheckedAt ?? right.turn.dispatchedAt ?? right.turn.startedAt;
+          if (leftTime !== rightTime) return leftTime < rightTime ? -1 : 1;
+          const leftAttempt = left.turn.checkAttempt ?? 0;
+          const rightAttempt = right.turn.checkAttempt ?? 0;
+          if (leftAttempt !== rightAttempt) return leftAttempt - rightAttempt;
+          if (left.groupId !== right.groupId) return left.groupId < right.groupId ? -1 : 1;
+          if (left.threadKey !== right.threadKey) {
+            return left.threadKey < right.threadKey ? -1 : 1;
+          }
+          if (left.turn.turnId !== right.turn.turnId) {
+            return left.turn.turnId < right.turn.turnId ? -1 : 1;
+          }
+          return 0;
+        };
+
         const listTurnsByStatus = (status: BotGroupTurnStatus, localOnly: boolean) =>
           tx(
             Effect.gen(function* () {
@@ -3148,9 +3231,46 @@ export const layerWithOptions = (
                   found.push({ groupId: row.group_id, threadKey: row.thread_id, turn });
                 }
               }
+              if (status === "dispatched") found.sort(compareDispatchedCandidates);
               return found;
             }),
           );
+
+        const orderCandidatesRoundRobin = (
+          candidates: ReadonlyArray<TurnCandidate>,
+        ): ReadonlyArray<TurnCandidate> => {
+          if (candidates.length <= 1) return candidates;
+          const byRoom = new Map<string, TurnCandidate[]>();
+          for (const candidate of candidates) {
+            const roomKey = roomKeyOf(candidate.groupId, candidate.threadKey);
+            const room = byRoom.get(roomKey);
+            if (room === undefined) byRoom.set(roomKey, [candidate]);
+            else room.push(candidate);
+          }
+          const roomKeys = [...byRoom.keys()].sort((left, right) =>
+            left < right ? -1 : left > right ? 1 : 0,
+          );
+          const cursor = activeRoomCursor;
+          const startIndex =
+            cursor === null
+              ? 0
+              : (() => {
+                  const next = roomKeys.findIndex((key) => key > cursor);
+                  return next === -1 ? 0 : next;
+                })();
+          const orderedRoomKeys = [...roomKeys.slice(startIndex), ...roomKeys.slice(0, startIndex)];
+          const queues = orderedRoomKeys.map((roomKey) => byRoom.get(roomKey) ?? []);
+          let longest = 0;
+          for (const queue of queues) longest = Math.max(longest, queue.length);
+          const ordered: TurnCandidate[] = [];
+          for (let index = 0; index < longest; index += 1) {
+            for (const queue of queues) {
+              const candidate = queue[index];
+              if (candidate !== undefined) ordered.push(candidate);
+            }
+          }
+          return ordered;
+        };
 
         const prepareCandidate = (candidate: TurnCandidate) =>
           tx(
@@ -3158,16 +3278,62 @@ export const layerWithOptions = (
               const sql = yield* SqlClient.SqlClient;
               const group = yield* requireGroup(sql, candidate.groupId);
               const state = yield* readTurnState(sql, candidate.groupId, candidate.threadKey);
+              const currentTurn =
+                state.turns.find((entry) => entry.turnId === candidate.turn.turnId) ??
+                candidate.turn;
               const members = yield* loadDecoratedMemberRows(sql, candidate.groupId, true);
-              const messages = enrichMessagesWithTurnSenders(
-                yield* readRecentGroupMessages(
+              const recentMessages = yield* readRecentGroupMessages(
+                sql,
+                candidate.groupId,
+                candidate.threadKey,
+                RECENT_GROUP_TURN_MESSAGES,
+              );
+              const triggerMessageId = currentTurn.triggerMessageId;
+              let triggerMessageRow: MessageRow | undefined;
+              if (typeof triggerMessageId === "string" && triggerMessageId.length > 0) {
+                triggerMessageRow = yield* findMessageById(
                   sql,
                   candidate.groupId,
                   candidate.threadKey,
-                  RECENT_GROUP_TURN_MESSAGES,
+                  triggerMessageId,
+                );
+              }
+              const triggerRecord =
+                triggerMessageRow === undefined ? undefined : rowToMessage(triggerMessageRow);
+              const messagesById = new Map<string, BotGroupMessageRecord>();
+              for (const message of recentMessages) messagesById.set(message.id, message);
+              if (triggerRecord !== undefined) messagesById.set(triggerRecord.id, triggerRecord);
+              const enrichedMessages = enrichMessagesWithTurnSenders(
+                [...messagesById.values()].sort((left, right) =>
+                  left.sequence !== right.sequence
+                    ? left.sequence - right.sequence
+                    : left.id < right.id
+                      ? -1
+                      : left.id > right.id
+                        ? 1
+                        : 0,
                 ),
                 state.turns,
               );
+              const triggerSenderMachineId =
+                typeof currentTurn.triggerSenderMachineId === "string" &&
+                currentTurn.triggerSenderMachineId.length > 0
+                  ? currentTurn.triggerSenderMachineId
+                  : null;
+              const messages =
+                triggerSenderMachineId !== null &&
+                typeof triggerMessageId === "string" &&
+                triggerMessageId.length > 0
+                  ? enrichedMessages.map((message) =>
+                      message.id === triggerMessageId && message.senderKind === "bot"
+                        ? { ...message, senderMachineId: triggerSenderMachineId }
+                        : message,
+                    )
+                  : enrichedMessages;
+              const triggerMessage =
+                triggerRecord === undefined
+                  ? null
+                  : (messages.find((message) => message.id === triggerRecord.id) ?? null);
               const thread =
                 candidate.threadKey === ""
                   ? undefined
@@ -3177,6 +3343,7 @@ export const layerWithOptions = (
                 state,
                 members,
                 messages,
+                triggerMessage,
                 topicTitle: thread?.title ?? null,
               };
             }),
@@ -3188,6 +3355,7 @@ export const layerWithOptions = (
             readonly members: ReadonlyArray<BotGroupMemberRecord>;
             readonly messages: ReadonlyArray<BotGroupMessageRecord>;
             readonly topicTitle: string | null;
+            readonly triggerMessage?: BotGroupMessageRecord | null;
           },
           turn: BotGroupTurnRecord,
           threadKey: string,
@@ -3197,9 +3365,48 @@ export const layerWithOptions = (
           topicTitle: prepared.topicTitle,
           turn,
           messages: prepared.messages,
+          triggerMessage: prepared.triggerMessage ?? null,
           members: prepared.members,
           maxBotHopDepth,
         });
+
+        const recordDispatchedCheckAttempt = (
+          candidate: TurnCandidate,
+          checkedTurn: BotGroupTurnRecord,
+        ) =>
+          tx(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const state = yield* readTurnState(sql, candidate.groupId, candidate.threadKey);
+              if (state.turnGeneration !== checkedTurn.generation) return;
+              const current = state.turns.find((entry) => entry.turnId === checkedTurn.turnId);
+              if (
+                current === undefined ||
+                current.status !== "dispatched" ||
+                current.generation !== checkedTurn.generation
+              ) {
+                return;
+              }
+              const nowIso = yield* currentIso;
+              const turns = state.turns.map((entry) =>
+                entry.turnId === checkedTurn.turnId
+                  ? {
+                      ...entry,
+                      checkAttempt: (entry.checkAttempt ?? 0) + 1,
+                      lastCheckedAt: nowIso,
+                    }
+                  : entry,
+              );
+              yield* writeTurnState(
+                sql,
+                candidate.groupId,
+                candidate.threadKey,
+                state.turnGeneration,
+                turns,
+                nowIso,
+              );
+            }),
+          );
 
         /**
          * A dispatched turn's reply is written by its live run. This settles it once the run has
@@ -3247,7 +3454,10 @@ export const layerWithOptions = (
                   }).pipe(Effect.as({ status: "pending" as const })),
             ),
           );
-          if (checked.status === "pending") return "skipped" as const;
+          if (checked.status === "pending") {
+            yield* recordDispatchedCheckAttempt(candidate, turn);
+            return "skipped" as const;
+          }
           if (checked.status === "quiet") {
             const settled = yield* settleQuietBotTurn({
               groupId: candidate.groupId,
@@ -3437,18 +3647,20 @@ export const layerWithOptions = (
         if (executor !== undefined) {
           let processed = 0;
           while (processed < limit) {
-            const runnable = yield* listTurnsByStatus("active", false);
+            const listed = yield* listTurnsByStatus("active", true);
+            const runnable = orderCandidatesRoundRobin(listed);
             if (runnable.length === 0) break;
             let progressed = 0;
             for (const candidate of runnable) {
               if (processed >= limit) break;
               processed += 1;
               counts.scanned += 1;
+              activeRoomCursor = roomKeyOf(candidate.groupId, candidate.threadKey);
               const outcome = yield* runTurn(candidate, executor);
               tally(outcome);
               if (outcome === "replied" || outcome === "dispatched") progressed += 1;
             }
-            // Nothing settled this round: the rest is another machine's work or a settled turn.
+            // Nothing settled this round: the remaining candidates were already settled or stopped.
             if (progressed === 0) break;
           }
         }

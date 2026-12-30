@@ -8,6 +8,7 @@ import {
   botGroupMemberDisplay,
   botGroupMemberMentionKey,
   botGroupMemberMentionLabel,
+  botGroupMessageIntentKey,
   botGroupNamedBotMembers,
   botGroupThreadHasActiveReplies,
   newBotGroupCreationId,
@@ -366,6 +367,37 @@ describe("bot group room selection and scope identity", () => {
       thread: null,
       missingRequested: true,
     });
+  });
+});
+
+describe("bot group message intent keys", () => {
+  it("scopes identical drafts to their environment without delimiter collisions", () => {
+    const draft = {
+      environmentId: "env|1",
+      groupId: "group|1",
+      threadId: "thread|1",
+      text: "hello|world",
+    };
+    const key = botGroupMessageIntentKey(draft);
+    expect(key).toBe(JSON.stringify(["env|1", "group|1", "thread|1", "hello|world"]));
+    expect(botGroupMessageIntentKey({ ...draft })).toBe(key);
+    expect(botGroupMessageIntentKey({ ...draft, environmentId: "env|2" })).not.toBe(key);
+    expect(botGroupMessageIntentKey({ ...draft, groupId: "group|1|thread|1" })).not.toBe(key);
+    expect(
+      botGroupMessageIntentKey({
+        environmentId: "a|b",
+        groupId: "c",
+        threadId: "d",
+        text: "e",
+      }),
+    ).not.toBe(
+      botGroupMessageIntentKey({
+        environmentId: "a",
+        groupId: "b|c",
+        threadId: "d",
+        text: "e",
+      }),
+    );
   });
 });
 

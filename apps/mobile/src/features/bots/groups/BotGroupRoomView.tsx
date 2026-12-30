@@ -67,6 +67,7 @@ export function BotGroupRoomView(props: {
   const followLatestRef = useRef(true);
   const paginationAnchorRef = useRef<{ readonly earliestId: string | null } | null>(null);
   const sendInFlightRef = useRef(false);
+  const sendScopeGenRef = useRef(0);
 
   const activeGroupId = workspace.groupId;
   const activeThreadId = workspace.activeThreadId;
@@ -82,6 +83,16 @@ export function BotGroupRoomView(props: {
     draftScope === null
       ? null
       : `${draftScope.environmentId}\u0000${draftScope.groupId}\u0000${draftScope.threadId}`;
+  /* oxlint-disable react/exhaustive-effect-dependencies -- switching room or topic drops any prior send lock and stale error */
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- switching room or topic drops any prior send lock and stale error
+  useEffect(() => {
+    sendScopeGenRef.current += 1;
+    sendInFlightRef.current = false;
+    // oxlint-disable-next-line react/set-state-in-effect -- clear the previous topic's pending/error UI state when scope changes
+    setSending(false);
+    setSendError(null);
+  }, [draftScopeKey]);
+  /* oxlint-enable react/exhaustive-effect-dependencies */
   const draft = useSyncExternalStore(
     botGroupDrafts.subscribe,
     () => botGroupDrafts.getDraft(draftScope),
@@ -201,6 +212,7 @@ export function BotGroupRoomView(props: {
   const send = async () => {
     if (draftScope === null || sendInFlightRef.current) return;
     const scope = draftScope;
+    const sendGen = sendScopeGenRef.current;
     const submittedDraft = botGroupDrafts.getDraft(scope);
     const text = submittedDraft.text.trim();
     if (text.length === 0) return;
@@ -215,10 +227,16 @@ export function BotGroupRoomView(props: {
         text,
       });
     } catch (error) {
-      sendInFlightRef.current = false;
-      setSending(false);
+      if (sendScopeGenRef.current === sendGen) {
+        sendInFlightRef.current = false;
+        setSending(false);
+      }
       throw error;
     }
+    if (result !== null && result.ok && botGroupDrafts.getDraft(scope) === submittedDraft) {
+      botGroupDrafts.clear(scope);
+    }
+    if (sendScopeGenRef.current !== sendGen) return;
     sendInFlightRef.current = false;
     setSending(false);
     if (result === null) {
@@ -230,7 +248,6 @@ export function BotGroupRoomView(props: {
       return;
     }
     followLatestRef.current = true;
-    if (botGroupDrafts.getDraft(scope) === submittedDraft) botGroupDrafts.clear(scope);
   };
 
   const stop = async () => {

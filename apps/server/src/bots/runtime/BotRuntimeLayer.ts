@@ -6317,7 +6317,7 @@ interface BotGroupTurnExecutorServices {
 }
 
 /** The room turn as its bot reads it: who is here, what was said and who may act next. */
-function botGroupTurnPrompt(turn: BotGroupService.BotGroupDispatchTurn): string {
+export function botGroupTurnPrompt(turn: BotGroupService.BotGroupDispatchTurn): string {
   const mentionOf = (handle: string): string => {
     const trimmed = handle.trim().replace(/^@+/u, "");
     return trimmed.length === 0 ? "@bot" : `@${trimmed}`;
@@ -6332,20 +6332,46 @@ function botGroupTurnPrompt(turn: BotGroupService.BotGroupDispatchTurn): string 
   const speakerOf = (message: BotGroupService.BotGroupMessageRecord): string => {
     if (message.senderKind === "user") return "owner";
     if (message.senderBotId === null) return "@bot";
-    const exact =
-      message.senderMachineId === null || message.senderMachineId === undefined
-        ? undefined
-        : turn.members.find(
-            (member) =>
-              member.botId === message.senderBotId && member.machineId === message.senderMachineId,
-          );
-    if (exact !== undefined) return mentionOf(exact.handle);
+    if (message.senderMachineId !== null && message.senderMachineId !== undefined) {
+      const exact = turn.members.find(
+        (member) =>
+          member.botId === message.senderBotId && member.machineId === message.senderMachineId,
+      );
+      if (exact !== undefined) return mentionOf(exact.handle);
+      if (
+        message.id === turn.triggerMessage?.id &&
+        typeof turn.turn.triggerSenderHandle === "string" &&
+        turn.turn.triggerSenderHandle.trim().length > 0
+      ) {
+        return mentionOf(turn.turn.triggerSenderHandle);
+      }
+      return mentionOf("bot");
+    }
     const matches = turn.members.filter((member) => member.botId === message.senderBotId);
     if (matches.length === 1) return mentionOf(matches[0]!.handle);
     const botName = matches.find((member) => (member.botName ?? "").length > 0)?.botName;
     return mentionOf(botName ?? "bot");
   };
-  const history = turn.messages.map((message) => `${speakerOf(message)}: ${message.text}`);
+  const messagesById = new Map<string, BotGroupService.BotGroupMessageRecord>();
+  for (const message of turn.messages) messagesById.set(message.id, message);
+  const chronologicalMessages = [...messagesById.values()].sort((left, right) =>
+    left.sequence !== right.sequence
+      ? left.sequence - right.sequence
+      : left.id < right.id
+        ? -1
+        : left.id > right.id
+          ? 1
+          : 0,
+  );
+  const history = chronologicalMessages.map((message) => `${speakerOf(message)}: ${message.text}`);
+  const triggerMessage = turn.triggerMessage ?? null;
+  const triggerMessageId = turn.turn.triggerMessageId ?? null;
+  const triggerSection =
+    triggerMessage !== null
+      ? `Triggering message you must answer: ${speakerOf(triggerMessage)}: ${triggerMessage.text}`
+      : triggerMessageId === null || triggerMessageId.length === 0
+        ? "This queued turn predates trigger tracking, so its original message id is unavailable. Verify which message in the topic requires a reply instead of assuming the last message."
+        : "The triggering message could not be loaded from this topic. Verify which message in the topic requires a reply instead of assuming the last message.";
   const topicLine =
     turn.threadId === null
       ? "This is the room's original topic."
@@ -6357,6 +6383,7 @@ function botGroupTurnPrompt(turn: BotGroupService.BotGroupDispatchTurn): string 
     history.length === 0
       ? "No messages yet."
       : `Room messages in this topic, oldest first:\n${history.join("\n")}`,
+    triggerSection,
     `Reply once as ${selfMention} in your final message; it lands in this exact room topic and settles this turn. Never call bot_room_post for this topic and never use t3_thread_send to post into this managed group chat thread. Mention another member by their @name above only when they should act next; mention no one when the work is done.`,
     `Bot hop ${turn.turn.hopDepth} of ${turn.maxBotHopDepth}.`,
   ].join("\n\n");

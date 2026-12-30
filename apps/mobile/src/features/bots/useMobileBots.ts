@@ -800,10 +800,11 @@ const botSwitchMoves = createBotIdempotencyRegistry();
 // One request id per status toggle intent: a retried pause/resume replays instead of repeating.
 const botStatusUpdates = createBotIdempotencyRegistry();
 // A second tap on Send joins the first in-flight RPC instead of posting the same text twice.
-const botGroupMessageSends = new Map<
-  string,
-  Promise<BotCallResult<BotGroupsMessageSendResult> | null>
->();
+interface InFlightBotGroupSend {
+  promise: Promise<BotCallResult<BotGroupsMessageSendResult> | null>;
+  apply: (result: BotCallResult<BotGroupsMessageSendResult>) => void;
+}
+const botGroupMessageSends = new Map<string, InFlightBotGroupSend>();
 
 type BotChangesListener = (changes: ReadonlyArray<BotResourceChangeView>) => void;
 type BotChangesResetListener = () => void;
@@ -967,6 +968,16 @@ function acceptBotTemplateResult(token: BotRequestToken): boolean {
 
 export function acceptBotHomeResult(token: BotRequestToken): boolean {
   return botHomeGuard.markApplied(token);
+}
+
+/** A delayed group send may apply only while both its scope and scope generation are current. */
+export function botGroupSendScopeIsCurrent(
+  active: BotGroupActiveScope,
+  scope: BotGroupScopeToken,
+  generation: number,
+  expectedGeneration: number,
+): boolean {
+  return generation === expectedGeneration && botGroupScopeMatches(active, scope);
 }
 
 /** Starts a move completion guard for the bot and environment that initiated the move. */
@@ -2198,6 +2209,7 @@ export function useBotHome(
     groupId: null,
     threadId: null,
   });
+  const groupSendScopeGenerationRef = useRef(0);
 
   const setGroupAfterSequence = (next: number) => {
     groupMessagesAfterSequenceRef.current = next;
@@ -2210,6 +2222,7 @@ export function useBotHome(
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the async scope token aligned with the selected bot, group and thread
   useEffect(() => {
+    groupSendScopeGenerationRef.current += 1;
     activeGroupScopeRef.current = {
       environmentId: environmentId === null ? null : String(environmentId),
       groupId: selectedGroupId,
@@ -2219,6 +2232,7 @@ export function useBotHome(
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a newly selected bot must not inherit the previous one's scratch state
   useEffect(() => {
+    groupSendScopeGenerationRef.current += 1;
     activeGroupScopeRef.current = {
       environmentId: environmentId === null ? null : String(environmentId),
       groupId: null,
@@ -3526,28 +3540,63 @@ export function useBotHome(
     return result;
   };
 
-  /** The owner is the only sender a client may name; `senderKind: "user"` is not a parameter. */
-  const sendGroupMessageOnce = async (
-    input: {
-      readonly groupId: string;
-      readonly threadId: string;
-      readonly text: string;
-    },
-    intentKey: string,
-  ): Promise<BotCallResult<BotGroupsMessageSendResult> | null> => {
+  /** A double tap joins the first send's RPC, so one message never posts two routes. */
+  const sendGroupMessage = async (input: {
+    readonly groupId: string;
+    readonly threadId: string;
+    readonly text: string;
+  }): Promise<BotCallResult<BotGroupsMessageSendResult> | null> => {
     if (environmentId === null) return null;
+    const targetEnvironmentId = environmentId;
+    const scopeGeneration = groupSendScopeGenerationRef.current;
     const scope: BotGroupScopeToken = {
-      environmentId: String(environmentId),
+      environmentId: String(targetEnvironmentId),
       groupId: selectedGroupId ?? input.groupId,
       threadId: selectedGroupThreadId ?? input.threadId,
     };
+    // The shared key is exact text, so trim first: the payload trims, and the key must match it.
+    const intentKey = botGroupMessageIntentKey({
+      environmentId: String(targetEnvironmentId),
+      groupId: input.groupId.trim(),
+      threadId: input.threadId.trim(),
+      text: input.text.trim(),
+    });
     const clientRequestId = botGroupMessages.clientRequestIdFor(
       BOT_GROUP_MESSAGE_OPERATION,
       intentKey,
     );
     const payload = buildBotGroupMessagePayload({ ...input, clientRequestId });
     if (!payload.ok) return validationFailure(payload.message);
-    const result = await runBotAction(environmentId, (client) =>
+    const applyResult = (result: BotCallResult<BotGroupsMessageSendResult>): void => {
+      if (!result.ok) return;
+      if (
+        !botGroupSendScopeIsCurrent(
+          activeGroupScopeRef.current,
+          scope,
+          groupSendScopeGenerationRef.current,
+          scopeGeneration,
+        )
+      ) {
+        return;
+      }
+      const sent = result.value.message;
+      if (sent.groupId === scope.groupId && sent.threadId === scope.threadId) {
+        setGroupMessages((current) => mergeBotGroupMessages(current, [sent]));
+      }
+      setGroupRunStop(null);
+      refresh();
+    };
+    const inFlightKey = `${String(targetEnvironmentId)}:${clientRequestId}`;
+    const existing = botGroupMessageSends.get(inFlightKey);
+    if (existing !== undefined) {
+      existing.apply = applyResult;
+      return existing.promise;
+    }
+    const entry: InFlightBotGroupSend = {
+      promise: null as unknown as Promise<BotCallResult<BotGroupsMessageSendResult> | null>,
+      apply: applyResult,
+    };
+    entry.promise = runBotAction(targetEnvironmentId, (client) =>
       client[BOT_WS_METHODS.groupsMessageSend]({
         groupId: payload.value.groupId,
         threadId: payload.value.threadId,
@@ -3557,52 +3606,28 @@ export function useBotHome(
         // The server replays this id instead of posting the retried text twice.
         clientRequestId: payload.value.clientRequestId,
       }),
-    );
-    if (result.ok) {
-      // The server accepted this text; the next send of it is a new intent, not a replay.
-      botGroupMessages.acknowledge(BOT_GROUP_MESSAGE_OPERATION, intentKey);
-      if (!botGroupScopeMatches(activeGroupScopeRef.current, scope)) return result;
-      const sent = result.value.message;
-      if (sent.groupId === scope.groupId && sent.threadId === scope.threadId) {
-        setGroupMessages((current) => mergeBotGroupMessages(current, [sent]));
+    ).then((result) => {
+      if (result.ok) {
+        // The server accepted this text; the next send of it is a new intent, not a replay.
+        botGroupMessages.acknowledge(BOT_GROUP_MESSAGE_OPERATION, intentKey);
       }
-      setGroupRunStop(null);
-      refresh();
-    }
-    return result;
-  };
-
-  /** A double tap joins the first send's RPC, so one message never posts two routes. */
-  const sendGroupMessage = async (input: {
-    readonly groupId: string;
-    readonly threadId: string;
-    readonly text: string;
-  }): Promise<BotCallResult<BotGroupsMessageSendResult> | null> => {
-    if (environmentId === null) return null;
-    // The shared key is exact text, so trim first: the payload trims, and the key must match it.
-    const intentKey = botGroupMessageIntentKey({
-      groupId: input.groupId.trim(),
-      threadId: input.threadId.trim(),
-      text: input.text.trim(),
+      entry.apply(result);
+      return result;
     });
-    const inFlightKey = `${String(environmentId)}:${intentKey}`;
-    const inFlight = botGroupMessageSends.get(inFlightKey);
-    if (inFlight !== undefined) return inFlight;
-    const pending = sendGroupMessageOnce(input, intentKey);
-    botGroupMessageSends.set(inFlightKey, pending);
-    void pending.then(
+    botGroupMessageSends.set(inFlightKey, entry);
+    void entry.promise.then(
       () => {
-        if (botGroupMessageSends.get(inFlightKey) === pending) {
+        if (botGroupMessageSends.get(inFlightKey) === entry) {
           botGroupMessageSends.delete(inFlightKey);
         }
       },
       () => {
-        if (botGroupMessageSends.get(inFlightKey) === pending) {
+        if (botGroupMessageSends.get(inFlightKey) === entry) {
           botGroupMessageSends.delete(inFlightKey);
         }
       },
     );
-    return pending;
+    return entry.promise;
   };
 
   const stopGroupRun = async (input: {
@@ -4411,6 +4436,7 @@ export function useBotGroupWorkspace(input: {
     groupId: null,
     threadId: null,
   });
+  const scopeGenerationRef = useRef(0);
   const afterSequenceRef = useRef<{ readonly key: string; readonly value: number }>({
     key: "",
     value: 0,
@@ -4461,10 +4487,21 @@ export function useBotGroupWorkspace(input: {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps async scope checks and member-cache refresh aligned with the routed room
   useEffect(() => {
+    const nextEnvironmentId = enabled ? environmentKey : null;
+    const nextGroupId = enabled ? groupId : null;
+    const nextThreadId = enabled ? activeThreadId : null;
+    const previousScope = activeScopeRef.current;
+    if (
+      previousScope.environmentId !== nextEnvironmentId ||
+      previousScope.groupId !== nextGroupId ||
+      previousScope.threadId !== nextThreadId
+    ) {
+      scopeGenerationRef.current += 1;
+    }
     activeScopeRef.current = {
-      environmentId: enabled ? environmentKey : null,
-      groupId: enabled ? groupId : null,
-      threadId: enabled ? activeThreadId : null,
+      environmentId: nextEnvironmentId,
+      groupId: nextGroupId,
+      threadId: nextThreadId,
     };
     refreshMembersRef.current = members.length > 0 ? members : (room?.members ?? []);
   }, [enabled, environmentKey, groupId, activeThreadId, members, room]);
@@ -4851,11 +4888,18 @@ export function useBotGroupWorkspace(input: {
     if (environmentId === null) return null;
     const targetEnvironmentId = environmentId;
     const targetKey = roomKey;
-    const messagesKeyForScope = `${roomKey}\u0000${input.threadId.trim()}`;
-    const trimmedText = input.text.trim();
-    const intentKey = botGroupMessageIntentKey({
+    const targetScope = {
+      environmentId: environmentKey,
       groupId: input.groupId.trim(),
       threadId: input.threadId.trim(),
+    };
+    const messagesKeyForScope = `${roomKey}\u0000${targetScope.threadId}`;
+    const trimmedText = input.text.trim();
+    const scopeGeneration = scopeGenerationRef.current;
+    const intentKey = botGroupMessageIntentKey({
+      environmentId: targetScope.environmentId,
+      groupId: targetScope.groupId,
+      threadId: targetScope.threadId,
       text: trimmedText,
     });
     const clientRequestId = botGroupMessages.clientRequestIdFor(
@@ -4869,20 +4913,16 @@ export function useBotGroupWorkspace(input: {
       clientRequestId,
     });
     if (!payload.ok) return validationFailure(payload.message);
-    const inFlightKey = `${String(targetEnvironmentId)}:${intentKey}`;
-    const inFlight = botGroupMessageSends.get(inFlightKey);
-    if (inFlight !== undefined) return inFlight;
-    const pending = runBotAction(targetEnvironmentId, (client) =>
-      client[BOT_WS_METHODS.groupsMessageSend](payload.value),
-    ).then((result) => {
-      if (!result.ok) return result;
-      botGroupMessages.acknowledge(BOT_GROUP_MESSAGE_OPERATION, intentKey);
+    const inFlightKey = `${String(targetEnvironmentId)}:${clientRequestId}`;
+    const applyResult = (result: BotCallResult<BotGroupsMessageSendResult>): void => {
+      if (!result.ok) return;
       if (
-        sameBotGroupScope(activeScopeRef.current, {
-          environmentId: environmentKey,
-          groupId: input.groupId.trim(),
-          threadId: input.threadId.trim(),
-        })
+        botGroupSendScopeIsCurrent(
+          activeScopeRef.current,
+          targetScope,
+          scopeGenerationRef.current,
+          scopeGeneration,
+        )
       ) {
         setMessagesSnapshot((current) =>
           current?.key === messagesKeyForScope
@@ -4898,22 +4938,39 @@ export function useBotGroupWorkspace(input: {
           targetKey === roomKey ? refreshMembersRef.current : [],
         );
       }
+    };
+    const existing = botGroupMessageSends.get(inFlightKey);
+    if (existing !== undefined) {
+      existing.apply = applyResult;
+      return existing.promise;
+    }
+    const entry: InFlightBotGroupSend = {
+      promise: null as unknown as Promise<BotCallResult<BotGroupsMessageSendResult> | null>,
+      apply: applyResult,
+    };
+    entry.promise = runBotAction(targetEnvironmentId, (client) =>
+      client[BOT_WS_METHODS.groupsMessageSend](payload.value),
+    ).then((result) => {
+      if (result.ok) {
+        botGroupMessages.acknowledge(BOT_GROUP_MESSAGE_OPERATION, intentKey);
+      }
+      entry.apply(result);
       return result;
     });
-    botGroupMessageSends.set(inFlightKey, pending);
-    void pending.then(
+    botGroupMessageSends.set(inFlightKey, entry);
+    void entry.promise.then(
       () => {
-        if (botGroupMessageSends.get(inFlightKey) === pending) {
+        if (botGroupMessageSends.get(inFlightKey) === entry) {
           botGroupMessageSends.delete(inFlightKey);
         }
       },
       () => {
-        if (botGroupMessageSends.get(inFlightKey) === pending) {
+        if (botGroupMessageSends.get(inFlightKey) === entry) {
           botGroupMessageSends.delete(inFlightKey);
         }
       },
     );
-    return pending;
+    return entry.promise;
   };
 
   const stopGroupRun = async (input: {
