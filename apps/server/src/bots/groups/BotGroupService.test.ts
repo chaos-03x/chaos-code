@@ -2045,16 +2045,22 @@ describe("BotGroupService", () => {
             assert.equal(bothBounds.field, "beforeSequence");
           }
 
-          const unknownThread = yield* service.listMessagesPage({
+          const unknownThread = yield* service
+            .listMessagesPage({
+              groupId: "paged-group",
+              threadId: "missing",
+            })
+            .pipe(Effect.flip);
+          assert.equal(unknownThread._tag, "BotGroupThreadNotFoundError");
+          if (unknownThread._tag === "BotGroupThreadNotFoundError") {
+            assert.equal(unknownThread.groupId, "paged-group");
+            assert.equal(unknownThread.threadId, "missing");
+          }
+          const roomLevel = yield* service.listMessagesPage({
             groupId: "paged-group",
-            threadId: "missing",
+            threadId: "",
           });
-          assert.deepEqual(unknownThread.messages, []);
-          assert.isFalse(unknownThread.hasMore);
-          assert.isFalse(unknownThread.hasMoreOlder);
-          assert.isFalse(unknownThread.hasMoreNewer);
-          assert.equal(unknownThread.nextAfterSequence, 0);
-          assert.equal(unknownThread.latestSequence, 0);
+          assert.deepEqual(roomLevel.messages, []);
         }),
       ),
     ),

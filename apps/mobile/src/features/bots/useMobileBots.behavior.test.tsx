@@ -7171,6 +7171,401 @@ describe("BotHomeScreen render behavior", () => {
     expect(mounted.host.textContent).toContain("Start topic");
   });
 
+  it("refetches page one and keeps More topics after deleting the last loaded topic", async () => {
+    setHandler("bots.groups.list", () => ({ groups: [groupView()] }));
+    let threadsCalls = 0;
+    setHandler("bots.groups.threads.list", () => {
+      threadsCalls += 1;
+      return threadsCalls === 1
+        ? {
+            threads: [groupThreadView({ id: "thread-1", groupId: "group-1", title: "Ship it" })],
+            nextCursor: "cursor-1",
+          }
+        : {
+            threads: [groupThreadView({ id: "thread-2", groupId: "group-1", title: "Plan it" })],
+            nextCursor: "cursor-1",
+          };
+    });
+    setHandler("bots.groups.members.list", () => ({
+      members: [
+        {
+          groupId: "group-1",
+          botId: String(BOT_ID),
+          machineId: "local",
+          handle: "Alpha",
+          sessionId: null,
+          mentionKey: "@ops-alpha",
+          active: true,
+          joinedAt: SNAPSHOT_TIMESTAMP,
+          leftAt: null,
+        },
+      ],
+    }));
+    setHandler("bots.groups.messages.list", () => ({
+      messages: [],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: 0,
+      latestSequence: 0,
+    }));
+    const deleteInputs: unknown[] = [];
+    setHandler("bots.groups.thread.delete", (payload) => {
+      deleteInputs.push(payload);
+      const input = payload as { readonly groupId: string; readonly threadId: string };
+      return { groupId: input.groupId, threadId: input.threadId, deleted: true };
+    });
+    setHandler("bots.chats.list", () => ({ chats: [] }));
+    configureComponentMocks({ botList: { bots: [makeBotSummary()] } });
+    const onSelectTopic = vi.fn();
+    const mounted = await mount(
+      createElement(BotGroupRoomView, {
+        environmentId: ENVIRONMENT_ID,
+        groupId: "group-1",
+        requestedThreadId: "thread-1",
+        active: true,
+        onBack: () => {},
+        onSelectTopic,
+      }),
+    );
+    await mounted.flush();
+    await click(byLabel(mounted.host, "Manage room"));
+    await click(mounted.host.querySelector('[data-testid="bot-group-topic-delete-thread-1"]'));
+    const confirm = mocks.alertRequests.at(-1);
+    const deleteButton = confirm?.buttons?.find((button) => button.text === "Delete");
+    await act(async () => {
+      deleteButton?.onPress?.();
+    });
+    await mounted.flush();
+    expect(deleteInputs).toEqual([{ groupId: "group-1", threadId: "thread-1" }]);
+    expect(threadsCalls).toBe(2);
+    expect(callsFor("bots.groups.threads.list").at(-1)?.payload).toEqual({
+      groupId: "group-1",
+      limit: 30,
+    });
+    expect(onSelectTopic).toHaveBeenCalledWith("thread-2");
+    expect(mounted.host.textContent).not.toContain("No topics yet.");
+    expect(mounted.host.textContent).not.toContain("Start topic");
+    expect(mounted.host.textContent).toContain("Plan it");
+    expect(mounted.host.textContent).toContain("More topics");
+  });
+
+  it("shows a retry state instead of the empty room when the delete refetch fails", async () => {
+    setHandler("bots.groups.list", () => ({ groups: [groupView()] }));
+    let threadsCalls = 0;
+    setHandler("bots.groups.threads.list", () => {
+      threadsCalls += 1;
+      if (threadsCalls === 1) {
+        return {
+          threads: [groupThreadView({ id: "thread-1", groupId: "group-1", title: "Ship it" })],
+          nextCursor: "cursor-1",
+        };
+      }
+      if (threadsCalls === 2) throw new Error("Topics temporarily unavailable");
+      return {
+        threads: [groupThreadView({ id: "thread-2", groupId: "group-1", title: "Plan it" })],
+        nextCursor: null,
+      };
+    });
+    setHandler("bots.groups.members.list", () => ({ members: [] }));
+    setHandler("bots.groups.messages.list", () => ({
+      messages: [],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: 0,
+      latestSequence: 0,
+    }));
+    setHandler("bots.groups.thread.delete", (payload) => {
+      const input = payload as { readonly groupId: string; readonly threadId: string };
+      return { groupId: input.groupId, threadId: input.threadId, deleted: true };
+    });
+    setHandler("bots.chats.list", () => ({ chats: [] }));
+    configureComponentMocks({ botList: { bots: [makeBotSummary()] } });
+    const mounted = await mount(
+      createElement(BotGroupRoomView, {
+        environmentId: ENVIRONMENT_ID,
+        groupId: "group-1",
+        requestedThreadId: "thread-1",
+        active: true,
+        onBack: () => {},
+        onSelectTopic: () => {},
+      }),
+    );
+    await mounted.flush();
+    await click(byLabel(mounted.host, "Manage room"));
+    await click(mounted.host.querySelector('[data-testid="bot-group-topic-delete-thread-1"]'));
+    const confirm = mocks.alertRequests.at(-1);
+    const deleteButton = confirm?.buttons?.find((button) => button.text === "Delete");
+    await act(async () => {
+      deleteButton?.onPress?.();
+    });
+    await mounted.flush();
+    expect(threadsCalls).toBe(2);
+    expect(mounted.host.textContent).toContain("Topics temporarily unavailable");
+    expect(mounted.host.textContent).not.toContain("Start topic");
+    await click(byText(mounted.host, "Retry"));
+    await mounted.flush();
+    expect(threadsCalls).toBe(3);
+    expect(mounted.host.textContent).toContain("Plan it");
+    expect(mounted.host.textContent).not.toContain("Topics temporarily unavailable");
+  });
+
+  it("refreshes topics, clears stale messages, and preserves the draft when another client deletes the topic", async () => {
+    vi.useFakeTimers();
+    try {
+      setHandler("bots.groups.list", () => ({ groups: [groupView()] }));
+      let deleted = false;
+      let threadsCalls = 0;
+      setHandler("bots.groups.threads.list", () => {
+        threadsCalls += 1;
+        return {
+          threads: deleted
+            ? [groupThreadView({ id: "thread-2", groupId: "group-1", title: "Plan it" })]
+            : [
+                groupThreadView({ id: "thread-1", groupId: "group-1", title: "Ship it" }),
+                groupThreadView({ id: "thread-2", groupId: "group-1", title: "Plan it" }),
+              ],
+          nextCursor: null,
+        };
+      });
+      setHandler("bots.groups.members.list", () => ({
+        members: [
+          {
+            groupId: "group-1",
+            botId: String(BOT_ID),
+            machineId: "local",
+            handle: "Alpha",
+            sessionId: null,
+            mentionKey: "@ops-alpha",
+            active: true,
+            joinedAt: SNAPSHOT_TIMESTAMP,
+            leftAt: null,
+          },
+        ],
+      }));
+      setHandler("bots.groups.messages.list", (payload) => {
+        const input = payload as { readonly afterSequence?: number };
+        if (input.afterSequence === undefined) {
+          return {
+            messages: [
+              groupMessageView(1, {
+                id: "stale-message",
+                groupId: "group-1",
+                threadId: "thread-1",
+                text: "Stale message",
+              }),
+            ],
+            hasMore: false,
+            hasMoreOlder: false,
+            hasMoreNewer: false,
+            nextAfterSequence: 1,
+            latestSequence: 1,
+          };
+        }
+        if (deleted) {
+          throw Object.assign(
+            new Error("Bot group thread thread-1 was not found in group group-1."),
+            { _tag: "BotNotFoundError" },
+          );
+        }
+        return {
+          messages: [],
+          hasMore: false,
+          hasMoreOlder: false,
+          hasMoreNewer: false,
+          nextAfterSequence: input.afterSequence,
+          latestSequence: input.afterSequence,
+        };
+      });
+      const sendCalls: unknown[] = [];
+      setHandler("bots.groups.message.send", (payload) => {
+        sendCalls.push(payload);
+        const input = payload as { readonly text: string };
+        return {
+          message: groupMessageView(6, { text: input.text, targets: [] }),
+          replayed: false,
+          targets: [],
+          hopDepth: 0,
+          nextHopDepth: 0,
+          loopStopped: false,
+          turnGeneration: 0,
+        };
+      });
+      setHandler("bots.chats.list", () => ({ chats: [] }));
+      configureComponentMocks({ botList: { bots: [makeBotSummary()] } });
+      const onSelectTopic = vi.fn();
+      const mounted = await mount(
+        createElement(BotGroupRoomView, {
+          environmentId: ENVIRONMENT_ID,
+          groupId: "group-1",
+          requestedThreadId: "thread-1",
+          active: true,
+          onBack: () => {},
+          onSelectTopic,
+        }),
+      );
+      await mounted.flush();
+      expect(mounted.host.textContent).toContain("Stale message");
+      await changeInput(groupMessageInput(mounted.host), "Keep this draft");
+      deleted = true;
+      const threadsBefore = threadsCalls;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await mounted.flush();
+      expect(threadsCalls).toBeGreaterThan(threadsBefore);
+      expect(mounted.host.textContent).not.toContain("Stale message");
+      expect(mounted.host.textContent).toContain("Topic not found");
+      expect(onSelectTopic).not.toHaveBeenCalled();
+      expect(sendCalls).toHaveLength(0);
+      expect(
+        botGroupDrafts.getDraft({
+          environmentId: String(ENVIRONMENT_ID),
+          groupId: "group-1",
+          threadId: "thread-1",
+        }).text,
+      ).toBe("Keep this draft");
+      const openButton = [...mounted.host.querySelectorAll("button")].find((button) =>
+        button.textContent?.includes("Plan it"),
+      );
+      expect(openButton).toBeDefined();
+      await act(async () => {
+        openButton?.click();
+      });
+      await mounted.flush();
+      expect(onSelectTopic).toHaveBeenCalledWith("thread-2");
+      expect(sendCalls).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("updates the room list when another topic is selected during an in-flight delete", async () => {
+    setHandler("bots.groups.list", () => ({ groups: [groupView()] }));
+    setHandler("bots.groups.threads.list", () => ({
+      threads: [
+        groupThreadView({ id: "thread-1", groupId: "group-1", title: "Ship it" }),
+        groupThreadView({ id: "thread-2", groupId: "group-1", title: "Plan it" }),
+      ],
+      nextCursor: null,
+    }));
+    setHandler("bots.groups.members.list", () => ({ members: [] }));
+    setHandler("bots.groups.messages.list", () => ({
+      messages: [],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: 0,
+      latestSequence: 0,
+    }));
+    const deleteGate = deferred<Record<string, unknown>>();
+    setHandler("bots.groups.thread.delete", () => deleteGate.promise);
+    setHandler("bots.chats.list", () => ({ chats: [] }));
+    configureComponentMocks({ botList: { bots: [makeBotSummary()] } });
+    const onSelectTopic = vi.fn();
+    const props = {
+      environmentId: ENVIRONMENT_ID,
+      groupId: "group-1",
+      active: true,
+      onBack: () => {},
+      onSelectTopic,
+    };
+    const mounted = await mount(
+      createElement(BotGroupRoomView, { ...props, requestedThreadId: "thread-1" }),
+    );
+    await mounted.flush();
+    await click(byLabel(mounted.host, "Manage room"));
+    await click(mounted.host.querySelector('[data-testid="bot-group-topic-delete-thread-1"]'));
+    const confirm = mocks.alertRequests.at(-1);
+    const deleteButton = confirm?.buttons?.find((button) => button.text === "Delete");
+    await act(async () => {
+      deleteButton?.onPress?.();
+    });
+    await mounted.flush();
+    await mounted.rerender(
+      createElement(BotGroupRoomView, { ...props, requestedThreadId: "thread-2" }),
+    );
+    await mounted.flush();
+    deleteGate.resolve({ groupId: "group-1", threadId: "thread-1", deleted: true });
+    await mounted.flush();
+    expect(onSelectTopic).not.toHaveBeenCalled();
+    expect(
+      mounted.host.querySelector('[data-testid="bot-group-topic-delete-thread-1"]'),
+    ).toBeNull();
+    expect(
+      mounted.host.querySelector('[data-testid="bot-group-topic-delete-thread-2"]'),
+    ).not.toBeNull();
+    expect(mounted.host.textContent).toContain("Plan it");
+    expect(mounted.host.textContent).not.toContain("Topic not found");
+  });
+
+  it("drops a stale delete result after the room switches to another environment", async () => {
+    const otherGroup = groupView({ id: "group-1", name: "Other Room" });
+    setHandler("bots.groups.list", (_payload, environmentId) => ({
+      groups: [environmentId === String(OTHER_ENVIRONMENT_ID) ? otherGroup : groupView()],
+    }));
+    setHandler("bots.groups.threads.list", (_payload, environmentId) => ({
+      threads:
+        environmentId === String(OTHER_ENVIRONMENT_ID)
+          ? [
+              groupThreadView({
+                id: "thread-1",
+                groupId: "group-1",
+                title: "Other General",
+              }),
+            ]
+          : [groupThreadView({ id: "thread-1", groupId: "group-1", title: "Ship it" })],
+      nextCursor: null,
+    }));
+    setHandler("bots.groups.members.list", () => ({ members: [] }));
+    setHandler("bots.groups.messages.list", () => ({
+      messages: [],
+      hasMore: false,
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      nextAfterSequence: 0,
+      latestSequence: 0,
+    }));
+    const deleteGate = deferred<Record<string, unknown>>();
+    setHandler("bots.groups.thread.delete", () => deleteGate.promise);
+    setHandler("bots.chats.list", () => ({ chats: [] }));
+    configureComponentMocks({ botList: { bots: [makeBotSummary()] } });
+    const onSelectTopic = vi.fn();
+    const props = {
+      groupId: "group-1",
+      requestedThreadId: "thread-1",
+      active: true,
+      onBack: () => {},
+      onSelectTopic,
+    };
+    const mounted = await mount(
+      createElement(BotGroupRoomView, { ...props, environmentId: ENVIRONMENT_ID }),
+    );
+    await mounted.flush();
+    await click(byLabel(mounted.host, "Manage room"));
+    await click(mounted.host.querySelector('[data-testid="bot-group-topic-delete-thread-1"]'));
+    const confirm = mocks.alertRequests.at(-1);
+    const deleteButton = confirm?.buttons?.find((button) => button.text === "Delete");
+    await act(async () => {
+      deleteButton?.onPress?.();
+    });
+    await mounted.flush();
+    await mounted.rerender(
+      createElement(BotGroupRoomView, { ...props, environmentId: OTHER_ENVIRONMENT_ID }),
+    );
+    await mounted.flush();
+    expect(mounted.host.textContent).toContain("Other Room");
+    expect(mounted.host.textContent).toContain("Other General");
+    deleteGate.resolve({ groupId: "group-1", threadId: "thread-1", deleted: true });
+    await mounted.flush();
+    expect(onSelectTopic).not.toHaveBeenCalled();
+    expect(mounted.host.textContent).toContain("Other Room");
+    expect(mounted.host.textContent).toContain("Other General");
+    expect(mounted.host.textContent).not.toContain("No topics yet");
+    expect(mounted.host.textContent).not.toContain("Topic not found");
+  });
+
   it("types @ to filter named members, inserts routable mentions at the caret, and dismisses naturally", async () => {
     const memberFor = (botId: string, handle: string, mentionKey: string) => ({
       groupId: "group-room-a",

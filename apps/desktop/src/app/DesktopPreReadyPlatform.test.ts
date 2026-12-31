@@ -70,6 +70,27 @@ vi.mock("node:child_process", () => ({
 import * as DesktopConfig from "./DesktopConfig.ts";
 import * as DesktopPreReadyPlatform from "./DesktopPreReadyPlatform.ts";
 
+const MAC_STATE_DIR = "/Users/alice/.chaos-code/userdata";
+const MAC_CATALOG_PATH = `${MAC_STATE_DIR}/connection-catalog.json`;
+const MAC_REGISTRY_PATH = `${MAC_STATE_DIR}/saved-environments.json`;
+const legacyKeychainCatalog = JSON.stringify({
+  version: 1,
+  encryptedCatalog: Buffer.from("v10:keychain-catalog").toString("base64"),
+});
+const legacyKeychainRegistry = JSON.stringify({
+  version: 1,
+  records: [
+    {
+      encryptedBearerToken: Buffer.from("v10:keychain-token").toString("base64"),
+    },
+  ],
+});
+const localCatalog = JSON.stringify({
+  version: 1,
+  encryptedCatalog: Buffer.from("CCLK1:local-catalog").toString("base64"),
+});
+let macExecutableCounter = 0;
+
 describe("DesktopPreReadyPlatform", () => {
   beforeEach(() => {
     appendSwitchMock.mockReset();
@@ -301,4 +322,76 @@ describe("DesktopPreReadyPlatform", () => {
       }),
     ).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())));
   });
+
+  it.effect.each<{
+    label: string;
+    files: Readonly<Record<string, string>>;
+    expectedMockKeychain: boolean;
+  }>([
+    { label: "a fresh install", files: {}, expectedMockKeychain: true },
+    {
+      label: "a legacy Keychain catalog",
+      files: { [MAC_CATALOG_PATH]: legacyKeychainCatalog },
+      expectedMockKeychain: false,
+    },
+    {
+      label: "a legacy Keychain registry without a catalog",
+      files: { [MAC_REGISTRY_PATH]: legacyKeychainRegistry },
+      expectedMockKeychain: false,
+    },
+    {
+      label: "a CCLK1 catalog with a leftover Keychain registry",
+      files: {
+        [MAC_CATALOG_PATH]: localCatalog,
+        [MAC_REGISTRY_PATH]: legacyKeychainRegistry,
+      },
+      expectedMockKeychain: true,
+    },
+  ])(
+    "$label appends use-mock-keychain: $expectedMockKeychain",
+    ({ files, expectedMockKeychain }) => {
+      vi.stubEnv("VITE_DEV_SERVER_URL", "");
+      vi.stubEnv("CHAOS_CODE_HOME", "");
+      vi.stubEnv("T3CODE_HOME", "");
+      vi.stubEnv("CHAOS_MACOS_USE_KEYCHAIN", "");
+      getSwitchValueMock.mockReturnValue("");
+      readFileSyncMock.mockImplementation((path: string) => {
+        const contents = files[path];
+        if (contents !== undefined) return contents;
+        throw new Error(`ENOENT: no such file or directory, open '${path}'`);
+      });
+      spawnSyncMock.mockReturnValue({
+        error: undefined,
+        status: 0,
+        stdout: "Executable=Chaos\nSignature=adhoc\nTeamIdentifier=not set\n",
+        stderr: "",
+      });
+      const execPath = process.execPath;
+      macExecutableCounter += 1;
+      process.execPath = `/Applications/Chaos-MockKeychain-${macExecutableCounter}.app/Contents/MacOS/Chaos`;
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          yield* Layer.build(
+            DesktopPreReadyPlatform.layer.pipe(
+              Layer.provide(Layer.succeed(HostProcess.Platform, "darwin")),
+              Layer.provide(Layer.succeed(HostProcess.HomeDirectory, "/Users/alice")),
+              Layer.provide(DesktopConfig.layerTest({})),
+            ),
+          );
+          assert.equal(
+            appendSwitchMock.mock.calls.some(([name]) => name === "use-mock-keychain"),
+            expectedMockKeychain,
+          );
+        }),
+      ).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            process.execPath = execPath;
+            vi.unstubAllEnvs();
+          }),
+        ),
+      );
+    },
+  );
 });

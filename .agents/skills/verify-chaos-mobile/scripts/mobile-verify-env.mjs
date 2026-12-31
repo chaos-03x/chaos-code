@@ -1043,10 +1043,12 @@ function releasePortClaim(port, runId) {
   if (!ownership.owned) return false;
   NodeFS.rmSync(directory, { recursive: true, force: true });
   try {
-    if (NodeFS.readdirSync(PORT_CLAIM_ROOT).length === 0) {
-      NodeFS.rmSync(PORT_CLAIM_ROOT, { recursive: true, force: true });
+    NodeFS.rmdirSync(PORT_CLAIM_ROOT);
+  } catch (error) {
+    if (error?.code !== "ENOENT" && error?.code !== "ENOTEMPTY" && error?.code !== "EEXIST") {
+      throw error;
     }
-  } catch {}
+  }
   return !NodeFS.existsSync(directory);
 }
 

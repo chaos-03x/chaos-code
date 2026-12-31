@@ -3,6 +3,7 @@ import {
   botGroupMemberDisplay,
   botGroupMemberMentionKey,
   botGroupMemberMentionLabel,
+  resolveBotGroupTopicsPhase,
   type BotGroupMentionDraft,
   type BotGroupMentionTrigger,
 } from "@t3tools/client-runtime/bots";
@@ -357,6 +358,13 @@ export function BotGroupRoomView(props: {
       />
     ) : null;
 
+  const topicsPhase = resolveBotGroupTopicsPhase({
+    loaded: workspace.threadsLoaded,
+    threadCount: workspace.threads.length,
+    nextCursor: workspace.threadsNextCursor,
+    error: workspace.threadsError,
+  });
+
   if (workspace.roomError !== null) {
     return (
       <View className="flex-1 bg-screen" testID="bot-group-room">
@@ -408,6 +416,18 @@ export function BotGroupRoomView(props: {
     );
   }
 
+  if (topicsPhase.kind === "error") {
+    return (
+      <View className="flex-1 bg-screen" testID="bot-group-room">
+        {header}
+        <View className="flex-1 gap-3 px-4 py-6">
+          <Notice tone="danger" message={topicsPhase.message} />
+          <Button label={gt`Retry`} tone="secondary" onPress={workspace.refresh} />
+        </View>
+      </View>
+    );
+  }
+
   if (workspace.topicMissing) {
     const firstThread = workspace.threads[0] ?? null;
     return (
@@ -433,7 +453,7 @@ export function BotGroupRoomView(props: {
     );
   }
 
-  if (workspace.room !== null && workspace.threadsLoaded && workspace.threads.length === 0) {
+  if (workspace.room !== null && topicsPhase.kind === "empty") {
     return (
       <View className="flex-1 bg-screen" testID="bot-group-room">
         {header}
@@ -466,6 +486,16 @@ export function BotGroupRoomView(props: {
   if (workspace.room === null || activeThread === null) {
     return (
       <View className="flex-1 bg-screen" testID="bot-group-room">
+        {header}
+        {workspace.threadsNextCursor === null ? null : (
+          <View className="flex-row justify-end px-3 py-1.5">
+            <TopicPill
+              label={gt`More topics`}
+              selected={false}
+              onPress={() => void workspace.loadMoreThreads()}
+            />
+          </View>
+        )}
         <View className="flex-1 items-center justify-center gap-2">
           <AppActivityIndicator colorClassName="accent-icon-muted" />
         </View>

@@ -489,6 +489,8 @@ export type BotGroupTurnExecutionResult =
       readonly runId?: string | undefined;
       readonly environmentId?: string | undefined;
     }
+  /** The room, topic or turn ceased to be eligible before anything was sent. */
+  | { readonly status: "stopped" }
   | { readonly status: "failed"; readonly error: string };
 
 export class BotGroupTurnExecutorError extends Schema.TaggedError<BotGroupTurnExecutorError>()(
@@ -2532,6 +2534,12 @@ export const layerWithOptions = (
         return yield* tx(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
+            const threadKey = normalizeThreadKey(input.threadId);
+            // A named topic that was deleted is not an empty message page; clients use this
+            // not_found to refresh the topic list and drop stale messages.
+            if (threadKey !== "") {
+              yield* requireThread(sql, input.groupId, threadKey);
+            }
             return yield* listMessagesPageWithSql(sql, input);
           }),
         );
@@ -3262,6 +3270,23 @@ export const layerWithOptions = (
         );
       });
 
+      /** A deleted topic or room settles as stopped in the driver instead of failing the batch. */
+      const settleQuietTurnOrStopped = (input: SettleQuietBotTurnInput) =>
+        settleQuietBotTurn(input).pipe(
+          Effect.catchTags({
+            BotGroupThreadNotFoundError: () => Effect.succeed(false),
+            BotGroupNotFoundError: () => Effect.succeed(false),
+          }),
+        );
+
+      const recordBotReplyOrStopped = (input: RecordBotReplyInput) =>
+        recordBotReply(input).pipe(
+          Effect.catchTags({
+            BotGroupThreadNotFoundError: () => Effect.succeed(null),
+            BotGroupNotFoundError: () => Effect.succeed(null),
+          }),
+        );
+
       /**
        * Drives the room's turns: first it reconciles this machine's `dispatched` turns so their
        * finished runs' replies land, then it runs the active turns. Every turn is re-read before
@@ -3526,7 +3551,12 @@ export const layerWithOptions = (
           reconciledBy: BotGroupDispatchedTurnChecker,
         ) {
           handled.add(turnKeyOf(candidate.groupId, candidate.threadKey, candidate.turn.turnId));
-          const prepared = yield* prepareCandidate(candidate);
+          const prepared = yield* prepareCandidate(candidate).pipe(
+            Effect.catchTags({
+              BotGroupNotFoundError: () => Effect.succeed(null),
+            }),
+          );
+          if (prepared === null) return "stopped" as const;
           const turn = prepared.state.turns.find((entry) => entry.turnId === candidate.turn.turnId);
           if (turn === undefined || turn.status !== "dispatched") return "skipped" as const;
           if (!isLocalMachine(turn.machineId)) return "skipped" as const;
@@ -3568,7 +3598,7 @@ export const layerWithOptions = (
             return "skipped" as const;
           }
           if (checked.status === "quiet") {
-            const settled = yield* settleQuietBotTurn({
+            const settled = yield* settleQuietTurnOrStopped({
               groupId: candidate.groupId,
               threadId: candidate.threadKey === "" ? null : candidate.threadKey,
               turnId: turn.turnId,
@@ -3593,7 +3623,7 @@ export const layerWithOptions = (
           }
           // Recording the reply completes the turn and wakes every member it mentions, so the
           // next drive pass dispatches them in this same call.
-          const recorded = yield* recordBotReply({
+          const recorded = yield* recordBotReplyOrStopped({
             groupId: candidate.groupId,
             threadId: candidate.threadKey === "" ? null : candidate.threadKey,
             botId: turn.botId,
@@ -3603,6 +3633,7 @@ export const layerWithOptions = (
             clientRequestId: `group-turn:${turn.turnId}`,
             text,
           });
+          if (recorded === null) return "stopped" as const;
           if (!recorded.ok) {
             // A superseded or cancelled turn needs no settling. Every other refusal (an ambiguous
             // member machine, a conflicting client request) must fail the turn right here: the
@@ -3655,7 +3686,12 @@ export const layerWithOptions = (
           turnExecutor: BotGroupTurnExecutor,
         ) {
           handled.add(turnKeyOf(candidate.groupId, candidate.threadKey, candidate.turn.turnId));
-          const prepared = yield* prepareCandidate(candidate);
+          const prepared = yield* prepareCandidate(candidate).pipe(
+            Effect.catchTags({
+              BotGroupNotFoundError: () => Effect.succeed(null),
+            }),
+          );
+          if (prepared === null) return "stopped" as const;
           const turn = prepared.state.turns.find((entry) => entry.turnId === candidate.turn.turnId);
           if (turn === undefined || !RUNNABLE_TURN_STATUSES.has(turn.status)) {
             return "skipped" as const;
@@ -3668,7 +3704,7 @@ export const layerWithOptions = (
           if (member === undefined) {
             // deleteBot deactivates members without cancelling turns; never dispatch to a
             // deleted or departed bot, fail the orphaned turn instead.
-            yield* setGroupTurnStatus(
+            const settled = yield* setGroupTurnStatus(
               candidate.groupId,
               candidate.threadKey,
               turn.turnId,
@@ -3677,7 +3713,7 @@ export const layerWithOptions = (
               "failed",
               true,
             );
-            return "failed" as const;
+            return settled ? ("failed" as const) : ("stopped" as const);
           }
           const execution = yield* turnExecutor(
             dispatchContext(prepared, turn, candidate.threadKey),
@@ -3691,8 +3727,9 @@ export const layerWithOptions = (
                   }),
             ),
           );
+          if (execution.status === "stopped") return "stopped" as const;
           if (execution.status === "quiet") {
-            const settled = yield* settleQuietBotTurn({
+            const settled = yield* settleQuietTurnOrStopped({
               groupId: candidate.groupId,
               threadId: candidate.threadKey === "" ? null : candidate.threadKey,
               turnId: turn.turnId,
@@ -3703,7 +3740,7 @@ export const layerWithOptions = (
             return settled ? ("quiet" as const) : ("stopped" as const);
           }
           if (execution.status === "replied") {
-            const recorded = yield* recordBotReply({
+            const recorded = yield* recordBotReplyOrStopped({
               groupId: candidate.groupId,
               threadId: candidate.threadKey === "" ? null : candidate.threadKey,
               botId: turn.botId,
@@ -3713,7 +3750,7 @@ export const layerWithOptions = (
               clientRequestId: `group-turn:${turn.turnId}`,
               text: execution.text,
             });
-            if (!recorded.ok) return "stopped" as const;
+            if (recorded === null || !recorded.ok) return "stopped" as const;
             if (recorded.loopStopped) loopStopped = true;
             return "replied" as const;
           }

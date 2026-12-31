@@ -19,6 +19,9 @@ import {
   resolveBotGroupMemberLabels,
   botGroupMemberIdentity,
   botGroupMemberStableKey,
+  isBotGroupTopicNotFoundFailure,
+  planBotGroupThreadDelete,
+  resolveBotGroupTopicsPhase,
 } from "./botGroups.ts";
 
 const LEGACY_BOT_ID = "0b0f5a2e-6a1d-4a6e-9f5f-2f6a8f0c9d11";
@@ -542,5 +545,99 @@ describe("bot group reply activity", () => {
         members,
       }),
     ).toBe(false);
+  });
+});
+
+describe("bot group topic list transitions", () => {
+  const threads = [{ id: "t1" }, { id: "t2" }];
+
+  it("removes a deleted topic and falls back to the first remaining loaded topic", () => {
+    expect(
+      planBotGroupThreadDelete({
+        threads,
+        nextCursor: null,
+        deletedThreadId: "t1",
+      }),
+    ).toEqual({
+      kind: "remove",
+      threads: [{ id: "t2" }],
+      nextCursor: null,
+      fallbackThreadId: "t2",
+    });
+    expect(
+      planBotGroupThreadDelete({
+        threads: [{ id: "t1" }],
+        nextCursor: "next-page",
+        deletedThreadId: "t1",
+      }),
+    ).toEqual({ kind: "refetch" });
+    expect(
+      planBotGroupThreadDelete({
+        threads: [{ id: "t1" }],
+        nextCursor: null,
+        deletedThreadId: "t1",
+      }),
+    ).toEqual({
+      kind: "remove",
+      threads: [],
+      nextCursor: null,
+      fallbackThreadId: null,
+    });
+  });
+
+  it("surfaces errors and unconfirmed empties before the empty state", () => {
+    expect(
+      resolveBotGroupTopicsPhase({
+        loaded: true,
+        threadCount: 0,
+        nextCursor: null,
+        error: "Could not load topics",
+      }),
+    ).toEqual({ kind: "error", message: "Could not load topics" });
+    expect(
+      resolveBotGroupTopicsPhase({
+        loaded: true,
+        threadCount: 0,
+        nextCursor: null,
+        error: null,
+      }),
+    ).toEqual({ kind: "empty" });
+    expect(
+      resolveBotGroupTopicsPhase({
+        loaded: true,
+        threadCount: 0,
+        nextCursor: "next-page",
+        error: null,
+      }),
+    ).toEqual({ kind: "loading" });
+    expect(
+      resolveBotGroupTopicsPhase({
+        loaded: true,
+        threadCount: 2,
+        nextCursor: "next-page",
+        error: null,
+      }),
+    ).toEqual({ kind: "topics" });
+    expect(
+      resolveBotGroupTopicsPhase({
+        loaded: false,
+        threadCount: 0,
+        nextCursor: null,
+        error: null,
+      }),
+    ).toEqual({ kind: "loading" });
+  });
+
+  it("detects topic not-found failures from both web and mobile error shapes", () => {
+    expect(isBotGroupTopicNotFoundFailure({ kind: "not_found", message: "missing" })).toBe(true);
+    expect(
+      isBotGroupTopicNotFoundFailure({
+        message: "missing",
+        cause: { _tag: "BotNotFoundError", message: "missing" },
+      }),
+    ).toBe(true);
+    expect(isBotGroupTopicNotFoundFailure({ _tag: "BotGroupThreadNotFoundError" })).toBe(true);
+    expect(isBotGroupTopicNotFoundFailure({ kind: "unavailable", message: "offline" })).toBe(false);
+    expect(isBotGroupTopicNotFoundFailure(null)).toBe(false);
   });
 });

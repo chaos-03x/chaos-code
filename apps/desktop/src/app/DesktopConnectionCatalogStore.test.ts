@@ -122,6 +122,96 @@ const withStore = <A, E, R>(
     return yield* effect.pipe(Effect.provide(layerFor(baseDir, encryptionAvailable)));
   }).pipe(Effect.provide(NodeServices.layer));
 
+const decodeEncryptedCatalogDocument = Schema.decodeSync(
+  Schema.fromJsonString(
+    Schema.Struct({ version: Schema.Literal(1), encryptedCatalog: Schema.String }),
+  ),
+);
+
+const encryptedCatalogFormat = (raw: string) =>
+  ElectronSafeStorage.inspectEncodedSecretFormat(
+    decodeEncryptedCatalogDocument(raw).encryptedCatalog,
+  );
+
+const bearerCatalog = (token: string) =>
+  JSON.stringify({
+    schemaVersion: 1,
+    targets: [
+      {
+        _tag: "BearerConnectionTarget",
+        environmentId: "remote-environment",
+        label: "Remote",
+        connectionId: "bearer:remote-environment",
+      },
+    ],
+    profiles: [
+      {
+        _tag: "BearerConnectionProfile",
+        connectionId: "bearer:remote-environment",
+        environmentId: "remote-environment",
+        label: "Remote",
+        httpBaseUrl: "https://remote.example.com/",
+        wsBaseUrl: "wss://remote.example.com/",
+      },
+    ],
+    credentials: [
+      {
+        connectionId: "bearer:remote-environment",
+        credential: { _tag: "BearerConnectionCredential", token },
+      },
+    ],
+    remoteDpopTokens: [],
+    disabledEnvironmentIds: [],
+    pinnedEnvironmentIds: [],
+  });
+
+function keychainBridgeFor(options?: {
+  readonly available?: boolean;
+  readonly decryptError?: unknown;
+  readonly onDecrypt?: () => void;
+}): ElectronSafeStorage.KeychainSafeStorageBridge {
+  return {
+    isEncryptionAvailable: () => options?.available ?? true,
+    encryptString: (value) => Buffer.from(`v10:${value}`, "utf8"),
+    decryptString: (value) => {
+      options?.onDecrypt?.();
+      if (options?.decryptError !== undefined) throw options.decryptError;
+      const decoded = Buffer.from(value).toString("utf8");
+      if (!decoded.startsWith("v10:")) {
+        throw new Error("not a keychain secret");
+      }
+      return decoded.slice(4);
+    },
+  };
+}
+
+const localSafeStorageFor = (
+  baseDir: string,
+  keychain: ElectronSafeStorage.KeychainSafeStorageBridge,
+) =>
+  ElectronSafeStorage.makeMacAdHocLocalStorage({
+    homeDirectory: baseDir,
+    env: { CHAOS_CODE_HOME: baseDir },
+    keychainSafeStorage: keychain,
+  });
+
+const keychainSafeStorageFor = (
+  baseDir: string,
+  keychain: ElectronSafeStorage.KeychainSafeStorageBridge,
+) =>
+  ElectronSafeStorage.makeHybridSafeStorageService({
+    homeDirectory: baseDir,
+    env: { CHAOS_CODE_HOME: baseDir },
+    writeFormat: "keychain",
+    keychain,
+  });
+
+const runStore = <A, E, R>(
+  baseDir: string,
+  safeStorage: ElectronSafeStorage.ElectronSafeStorage["Service"],
+  effect: Effect.Effect<A, E, R | DesktopConnectionCatalogStore.DesktopConnectionCatalogStore>,
+) => effect.pipe(Effect.provide(layerForService(baseDir, safeStorage)));
+
 describe("DesktopConnectionCatalogStore", () => {
   const emptyCatalog =
     '{"schemaVersion":1,"targets":[],"profiles":[],"credentials":[],"remoteDpopTokens":[],"disabledEnvironmentIds":[]}';
@@ -459,5 +549,661 @@ describe("DesktopConnectionCatalogStore", () => {
       assert.isTrue(backupsAfterSet[0]?.endsWith(".undecryptable"));
       assert.deepStrictEqual(yield* store.get, Option.some(fresh));
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "migrates a legacy Keychain catalog to CCLK1 and reads it without Keychain next launch",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-desktop-connection-catalog-test-",
+        });
+        const catalogPath = path.join(baseDir, "userdata", "connection-catalog.json");
+        const original = bearerCatalog("legacy-keychain-token");
+
+        yield* runStore(
+          baseDir,
+          keychainSafeStorageFor(baseDir, keychainBridgeFor()),
+          Effect.gen(function* () {
+            const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+            assert.isTrue(yield* store.set(original));
+          }),
+        );
+        assert.equal(
+          encryptedCatalogFormat(yield* fileSystem.readFileString(catalogPath)),
+          "keychain",
+        );
+
+        let keychainDecrypts = 0;
+        yield* runStore(
+          baseDir,
+          localSafeStorageFor(
+            baseDir,
+            keychainBridgeFor({
+              onDecrypt: () => {
+                keychainDecrypts += 1;
+              },
+            }),
+          ),
+          Effect.gen(function* () {
+            const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+            assert.deepStrictEqual(yield* store.get, Option.some(original));
+          }),
+        );
+        assert.equal(keychainDecrypts, 1);
+        assert.equal(
+          encryptedCatalogFormat(yield* fileSystem.readFileString(catalogPath)),
+          "local",
+        );
+
+        let keychainCalls = 0;
+        yield* runStore(
+          baseDir,
+          localSafeStorageFor(baseDir, {
+            isEncryptionAvailable: () => {
+              keychainCalls += 1;
+              return false;
+            },
+            encryptString: () => {
+              keychainCalls += 1;
+              return Buffer.from("v10:unused");
+            },
+            decryptString: () => {
+              keychainCalls += 1;
+              throw new Error("Keychain must not be used for CCLK1 catalogs");
+            },
+          }),
+          Effect.gen(function* () {
+            const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+            assert.deepStrictEqual(yield* store.get, Option.some(original));
+          }),
+        );
+        assert.equal(keychainCalls, 0);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("migrates CCLK1 to Keychain on a signed build and back to CCLK1", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-desktop-connection-catalog-test-",
+      });
+      const catalogPath = path.join(baseDir, "userdata", "connection-catalog.json");
+      const original = bearerCatalog("toggle-token");
+
+      yield* runStore(
+        baseDir,
+        localSafeStorageFor(baseDir, keychainBridgeFor()),
+        Effect.gen(function* () {
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          assert.isTrue(yield* store.set(original));
+        }),
+      );
+      assert.equal(encryptedCatalogFormat(yield* fileSystem.readFileString(catalogPath)), "local");
+
+      yield* runStore(
+        baseDir,
+        keychainSafeStorageFor(baseDir, keychainBridgeFor()),
+        Effect.gen(function* () {
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          assert.deepStrictEqual(yield* store.get, Option.some(original));
+        }),
+      );
+      assert.equal(
+        encryptedCatalogFormat(yield* fileSystem.readFileString(catalogPath)),
+        "keychain",
+      );
+
+      yield* runStore(
+        baseDir,
+        localSafeStorageFor(baseDir, keychainBridgeFor()),
+        Effect.gen(function* () {
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          assert.deepStrictEqual(yield* store.get, Option.some(original));
+        }),
+      );
+      assert.equal(encryptedCatalogFormat(yield* fileSystem.readFileString(catalogPath)), "local");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("migrates a plaintext catalog to the configured format", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-desktop-connection-catalog-test-",
+      });
+      const stateDir = path.join(baseDir, "userdata");
+      const catalogPath = path.join(stateDir, "connection-catalog.json");
+      const original = bearerCatalog("plain-token");
+      yield* fileSystem.makeDirectory(stateDir, { recursive: true });
+      yield* fileSystem.writeFileString(
+        catalogPath,
+        JSON.stringify({
+          version: 1,
+          encryptedCatalog: Base64.encode(textEncoder.encode(original)),
+        }),
+      );
+      assert.equal(encryptedCatalogFormat(yield* fileSystem.readFileString(catalogPath)), "plain");
+
+      yield* runStore(
+        baseDir,
+        localSafeStorageFor(baseDir, keychainBridgeFor()),
+        Effect.gen(function* () {
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          assert.deepStrictEqual(yield* store.get, Option.some(original));
+        }),
+      );
+      assert.equal(encryptedCatalogFormat(yield* fileSystem.readFileString(catalogPath)), "local");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([
+    {
+      label: "bearer credential",
+      tamper: (catalog: string) =>
+        catalog.replace('"token":"legacy-token"', '"token":"tampered-token"'),
+    },
+    {
+      label: "profile",
+      tamper: (catalog: string) =>
+        catalog.replace('"label":"Remote","httpBaseUrl"', '"label":"Tampered","httpBaseUrl"'),
+    },
+  ])("rejects a migration whose $label readback does not match", ({ tamper }) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-desktop-connection-catalog-test-",
+      });
+      const stateDir = path.join(baseDir, "userdata");
+      const catalogPath = path.join(stateDir, "connection-catalog.json");
+      const original = bearerCatalog("legacy-token");
+      assert.notEqual(tamper(original), original);
+
+      yield* runStore(
+        baseDir,
+        keychainSafeStorageFor(baseDir, keychainBridgeFor()),
+        Effect.gen(function* () {
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          assert.isTrue(yield* store.set(original));
+        }),
+      );
+      const originalRaw = yield* fileSystem.readFileString(catalogPath);
+
+      const baseStorage = localSafeStorageFor(baseDir, keychainBridgeFor());
+      let tamperNextEncrypt = true;
+      const tamperingStorage: ElectronSafeStorage.ElectronSafeStorage["Service"] = {
+        ...baseStorage,
+        encryptString: (value) =>
+          baseStorage.encryptString(tamperNextEncrypt ? tamper(value) : value),
+      };
+      const error = yield* Effect.flip(
+        runStore(
+          baseDir,
+          tamperingStorage,
+          Effect.gen(function* () {
+            const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+            return yield* store.get;
+          }),
+        ),
+      );
+      assert.equal(error._tag, "DesktopConnectionCatalogStoreWriteError");
+      if (error._tag === "DesktopConnectionCatalogStoreWriteError") {
+        assert.equal(error.operation, "verify-migrated-catalog");
+      }
+      assert.equal(yield* fileSystem.readFileString(catalogPath), originalRaw);
+      assert.deepEqual((yield* fileSystem.readDirectory(stateDir)).sort(), [
+        "connection-catalog.json",
+      ]);
+
+      tamperNextEncrypt = false;
+      yield* runStore(
+        baseDir,
+        tamperingStorage,
+        Effect.gen(function* () {
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          assert.deepStrictEqual(yield* store.get, Option.some(original));
+        }),
+      );
+      assert.equal(encryptedCatalogFormat(yield* fileSystem.readFileString(catalogPath)), "local");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "preserves a Keychain catalog when authorization is cancelled and retries next launch",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-desktop-connection-catalog-test-",
+        });
+        const stateDir = path.join(baseDir, "userdata");
+        const catalogPath = path.join(stateDir, "connection-catalog.json");
+        const original = bearerCatalog("cancelled-token");
+
+        yield* runStore(
+          baseDir,
+          keychainSafeStorageFor(baseDir, keychainBridgeFor()),
+          Effect.gen(function* () {
+            const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+            assert.isTrue(yield* store.set(original));
+          }),
+        );
+        const originalRaw = yield* fileSystem.readFileString(catalogPath);
+
+        const cancelledStorage = localSafeStorageFor(
+          baseDir,
+          keychainBridgeFor({
+            decryptError: Object.assign(new Error("User canceled the operation"), { code: -128 }),
+          }),
+        );
+        yield* runStore(
+          baseDir,
+          cancelledStorage,
+          Effect.gen(function* () {
+            const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+            const getError = yield* Effect.flip(store.get);
+            assert.equal(getError._tag, "DesktopConnectionCatalogStoreStorageError");
+            if (getError._tag !== "DesktopConnectionCatalogStoreStorageError") return;
+            assert.equal(getError.reason, "authorization_cancelled");
+            assert.isDefined(getError.backupPath);
+            const backupPath = getError.backupPath;
+            if (backupPath === undefined) return;
+            assert.equal(yield* fileSystem.readFileString(backupPath), originalRaw);
+
+            const setError = yield* Effect.flip(store.set(emptyCatalog));
+            assert.equal(setError._tag, "DesktopConnectionCatalogStoreStorageError");
+            if (setError._tag !== "DesktopConnectionCatalogStoreStorageError") return;
+            assert.equal(setError.reason, "authorization_cancelled");
+            assert.equal(setError.backupPath, backupPath);
+
+            const retryError = yield* Effect.flip(store.get);
+            assert.equal(retryError._tag, "DesktopConnectionCatalogStoreStorageError");
+            if (retryError._tag !== "DesktopConnectionCatalogStoreStorageError") return;
+            assert.equal(retryError.reason, "authorization_cancelled");
+            assert.equal(retryError.backupPath, backupPath);
+
+            const backups = (yield* fileSystem.readDirectory(stateDir)).filter((name) =>
+              name.endsWith(".undecryptable"),
+            );
+            assert.equal(backups.length, 1);
+            const backupName = backups[0];
+            if (backupName !== undefined) {
+              assert.equal(
+                yield* fileSystem.readFileString(path.join(stateDir, backupName)),
+                originalRaw,
+              );
+            }
+          }),
+        );
+        assert.equal(yield* fileSystem.readFileString(catalogPath), originalRaw);
+
+        yield* runStore(
+          baseDir,
+          localSafeStorageFor(baseDir, keychainBridgeFor()),
+          Effect.gen(function* () {
+            const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+            assert.deepStrictEqual(yield* store.get, Option.some(original));
+            assert.isTrue(yield* store.set(emptyCatalog));
+            assert.deepStrictEqual(yield* store.get, Option.some(emptyCatalog));
+          }),
+        );
+        assert.equal(
+          encryptedCatalogFormat(yield* fileSystem.readFileString(catalogPath)),
+          "local",
+        );
+        const backupsAfter = (yield* fileSystem.readDirectory(stateDir)).filter((name) =>
+          name.endsWith(".undecryptable"),
+        );
+        assert.equal(backupsAfter.length, 1);
+        const backupName = backupsAfter[0];
+        if (backupName !== undefined) {
+          assert.equal(
+            yield* fileSystem.readFileString(path.join(stateDir, backupName)),
+            originalRaw,
+          );
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([
+    {
+      label: "Keychain encryption is unavailable",
+      bridge: () => keychainBridgeFor({ available: false }),
+    },
+    {
+      label: "Keychain decryption fails without an authorization signal",
+      bridge: () =>
+        keychainBridgeFor({
+          decryptError: new Error("Error while decrypting the ciphertext."),
+        }),
+    },
+  ])("protects the catalog and reports backend_mismatch when $label", ({ bridge }) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-desktop-connection-catalog-test-",
+      });
+      const stateDir = path.join(baseDir, "userdata");
+      const catalogPath = path.join(stateDir, "connection-catalog.json");
+      const original = bearerCatalog("mismatch-token");
+
+      yield* runStore(
+        baseDir,
+        keychainSafeStorageFor(baseDir, keychainBridgeFor()),
+        Effect.gen(function* () {
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          assert.isTrue(yield* store.set(original));
+        }),
+      );
+      const originalRaw = yield* fileSystem.readFileString(catalogPath);
+
+      yield* runStore(
+        baseDir,
+        localSafeStorageFor(baseDir, bridge()),
+        Effect.gen(function* () {
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          const getError = yield* Effect.flip(store.get);
+          assert.equal(getError._tag, "DesktopConnectionCatalogStoreStorageError");
+          if (getError._tag !== "DesktopConnectionCatalogStoreStorageError") return;
+          assert.equal(getError.reason, "backend_mismatch");
+          assert.isDefined(getError.backupPath);
+
+          const setError = yield* Effect.flip(store.set(emptyCatalog));
+          assert.equal(setError._tag, "DesktopConnectionCatalogStoreStorageError");
+          if (setError._tag !== "DesktopConnectionCatalogStoreStorageError") return;
+          assert.equal(setError.reason, "backend_mismatch");
+        }),
+      );
+      assert.equal(yield* fileSystem.readFileString(catalogPath), originalRaw);
+      const backups = (yield* fileSystem.readDirectory(stateDir)).filter((name) =>
+        name.endsWith(".undecryptable"),
+      );
+      assert.equal(backups.length, 1);
+      const backupName = backups[0];
+      if (backupName !== undefined) {
+        assert.equal(
+          yield* fileSystem.readFileString(path.join(stateDir, backupName)),
+          originalRaw,
+        );
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("preserves a tampered CCLK1 catalog as corrupt and starts fresh", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-desktop-connection-catalog-test-",
+      });
+      const stateDir = path.join(baseDir, "userdata");
+      const catalogPath = path.join(stateDir, "connection-catalog.json");
+
+      yield* runStore(
+        baseDir,
+        localSafeStorageFor(baseDir, keychainBridgeFor()),
+        Effect.gen(function* () {
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          assert.isTrue(yield* store.set(bearerCatalog("corrupt-token")));
+        }),
+      );
+      const document = decodeEncryptedCatalogDocument(
+        yield* fileSystem.readFileString(catalogPath),
+      );
+      const encrypted = yield* Effect.fromResult(Base64.decode(document.encryptedCatalog));
+      const tampered = Buffer.from(encrypted);
+      tampered[tampered.length - 1] = tampered[tampered.length - 1]! ^ 0xff;
+      const tamperedRaw = `${JSON.stringify({
+        version: 1,
+        encryptedCatalog: Base64.encode(tampered),
+      })}\n`;
+      yield* fileSystem.writeFileString(catalogPath, tamperedRaw);
+
+      yield* runStore(
+        baseDir,
+        localSafeStorageFor(baseDir, keychainBridgeFor()),
+        Effect.gen(function* () {
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          assert.deepStrictEqual(yield* store.get, Option.none());
+          assert.isTrue(yield* store.set(emptyCatalog));
+          assert.deepStrictEqual(yield* store.get, Option.some(emptyCatalog));
+        }),
+      );
+      const backups = (yield* fileSystem.readDirectory(stateDir)).filter((name) =>
+        name.endsWith(".undecryptable"),
+      );
+      assert.equal(backups.length, 1);
+      const backupName = backups[0];
+      if (backupName !== undefined) {
+        assert.equal(
+          yield* fileSystem.readFileString(path.join(stateDir, backupName)),
+          tamperedRaw,
+        );
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("preserves an unrecognized catalog format as corrupt and starts fresh", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-desktop-connection-catalog-test-",
+      });
+      const stateDir = path.join(baseDir, "userdata");
+      const catalogPath = path.join(stateDir, "connection-catalog.json");
+      const unknownRaw = `${JSON.stringify({
+        version: 1,
+        encryptedCatalog: Base64.encode(Buffer.from([0xff, 0xfe, 0x00, 0x01])),
+      })}\n`;
+      yield* fileSystem.makeDirectory(stateDir, { recursive: true });
+      yield* fileSystem.writeFileString(catalogPath, unknownRaw);
+
+      yield* runStore(
+        baseDir,
+        localSafeStorageFor(baseDir, keychainBridgeFor()),
+        Effect.gen(function* () {
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          assert.deepStrictEqual(yield* store.get, Option.none());
+          assert.isTrue(yield* store.set(emptyCatalog));
+        }),
+      );
+      const backups = (yield* fileSystem.readDirectory(stateDir)).filter((name) =>
+        name.endsWith(".undecryptable"),
+      );
+      assert.equal(backups.length, 1);
+      const backupName = backups[0];
+      if (backupName !== undefined) {
+        assert.equal(yield* fileSystem.readFileString(path.join(stateDir, backupName)), unknownRaw);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("migrates a Keychain legacy registry token into a CCLK1 catalog", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-desktop-connection-catalog-test-",
+      });
+      const stateDir = path.join(baseDir, "userdata");
+      const catalogPath = path.join(stateDir, "connection-catalog.json");
+      const registryPath = path.join(stateDir, "saved-environments.json");
+      const record: PersistedSavedEnvironmentRecord = {
+        environmentId: EnvironmentId.make("legacy-bearer"),
+        label: "Legacy Bearer",
+        httpBaseUrl: "https://legacy.example.com/",
+        wsBaseUrl: "wss://legacy.example.com/",
+        createdAt: "2026-06-03T00:00:00.000Z",
+        lastConnectedAt: null,
+      };
+      const registryContents = `${yield* encodeLegacySavedEnvironments({
+        version: 1,
+        records: [
+          {
+            ...record,
+            encryptedBearerToken: Base64.encode(textEncoder.encode("v10:legacy-token")),
+          },
+        ],
+      })}\n`;
+      yield* fileSystem.makeDirectory(stateDir, { recursive: true });
+      yield* fileSystem.writeFileString(registryPath, registryContents);
+
+      let keychainDecrypts = 0;
+      const migrated = yield* runStore(
+        baseDir,
+        localSafeStorageFor(
+          baseDir,
+          keychainBridgeFor({
+            onDecrypt: () => {
+              keychainDecrypts += 1;
+            },
+          }),
+        ),
+        Effect.gen(function* () {
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          return yield* store.get;
+        }),
+      );
+      assert.isTrue(Option.isSome(migrated));
+      if (Option.isNone(migrated)) return;
+      const catalog = yield* decodeConnectionCatalog(migrated.value);
+      assert.equal(catalog.profiles.length, 1);
+      assert.equal(catalog.profiles[0]?._tag, "BearerConnectionProfile");
+      assert.equal(catalog.profiles[0]?.environmentId, "legacy-bearer");
+      assert.equal(catalog.credentials.length, 1);
+      assert.equal(catalog.credentials[0]?.connectionId, "bearer:legacy-bearer");
+      assert.equal(catalog.credentials[0]?.credential._tag, "BearerConnectionCredential");
+      if (catalog.credentials[0]?.credential._tag === "BearerConnectionCredential") {
+        assert.equal(catalog.credentials[0].credential.token, "legacy-token");
+      }
+      assert.equal(keychainDecrypts, 1);
+      assert.equal(encryptedCatalogFormat(yield* fileSystem.readFileString(catalogPath)), "local");
+      assert.equal(yield* fileSystem.readFileString(registryPath), registryContents);
+
+      let keychainCalls = 0;
+      yield* runStore(
+        baseDir,
+        localSafeStorageFor(baseDir, {
+          isEncryptionAvailable: () => {
+            keychainCalls += 1;
+            return false;
+          },
+          encryptString: () => {
+            keychainCalls += 1;
+            return Buffer.from("v10:unused");
+          },
+          decryptString: () => {
+            keychainCalls += 1;
+            throw new Error("Keychain must not be used for CCLK1 catalogs");
+          },
+        }),
+        Effect.gen(function* () {
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          assert.deepStrictEqual(yield* store.get, migrated);
+        }),
+      );
+      assert.equal(keychainCalls, 0);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "preserves the legacy registry when Keychain authorization is cancelled and retries next launch",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-desktop-connection-catalog-test-",
+        });
+        const stateDir = path.join(baseDir, "userdata");
+        const catalogPath = path.join(stateDir, "connection-catalog.json");
+        const registryPath = path.join(stateDir, "saved-environments.json");
+        const record: PersistedSavedEnvironmentRecord = {
+          environmentId: EnvironmentId.make("legacy-bearer"),
+          label: "Legacy Bearer",
+          httpBaseUrl: "https://legacy.example.com/",
+          wsBaseUrl: "wss://legacy.example.com/",
+          createdAt: "2026-06-03T00:00:00.000Z",
+          lastConnectedAt: null,
+        };
+        const registryContents = `${yield* encodeLegacySavedEnvironments({
+          version: 1,
+          records: [
+            {
+              ...record,
+              encryptedBearerToken: Base64.encode(textEncoder.encode("v10:legacy-token")),
+            },
+          ],
+        })}\n`;
+        yield* fileSystem.makeDirectory(stateDir, { recursive: true });
+        yield* fileSystem.writeFileString(registryPath, registryContents);
+
+        yield* runStore(
+          baseDir,
+          localSafeStorageFor(
+            baseDir,
+            keychainBridgeFor({
+              decryptError: Object.assign(new Error("User canceled the operation"), { code: -128 }),
+            }),
+          ),
+          Effect.gen(function* () {
+            const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+            const getError = yield* Effect.flip(store.get);
+            assert.equal(getError._tag, "DesktopConnectionCatalogStoreStorageError");
+            if (getError._tag !== "DesktopConnectionCatalogStoreStorageError") return;
+            assert.equal(getError.reason, "authorization_cancelled");
+            assert.isUndefined(getError.backupPath);
+
+            const setError = yield* Effect.flip(store.set(emptyCatalog));
+            assert.equal(setError._tag, "DesktopConnectionCatalogStoreStorageError");
+            if (setError._tag !== "DesktopConnectionCatalogStoreStorageError") return;
+            assert.equal(setError.reason, "authorization_cancelled");
+            assert.isUndefined(setError.backupPath);
+          }),
+        );
+        assert.isFalse(yield* fileSystem.exists(catalogPath));
+        assert.equal(yield* fileSystem.readFileString(registryPath), registryContents);
+
+        let keychainDecrypts = 0;
+        yield* runStore(
+          baseDir,
+          localSafeStorageFor(
+            baseDir,
+            keychainBridgeFor({
+              onDecrypt: () => {
+                keychainDecrypts += 1;
+              },
+            }),
+          ),
+          Effect.gen(function* () {
+            const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+            const migrated = yield* store.get;
+            assert.isTrue(Option.isSome(migrated));
+            if (Option.isNone(migrated)) return;
+            const catalog = yield* decodeConnectionCatalog(migrated.value);
+            assert.equal(catalog.credentials.length, 1);
+            assert.equal(catalog.credentials[0]?.connectionId, "bearer:legacy-bearer");
+            assert.equal(catalog.credentials[0]?.credential._tag, "BearerConnectionCredential");
+            if (catalog.credentials[0]?.credential._tag === "BearerConnectionCredential") {
+              assert.equal(catalog.credentials[0].credential.token, "legacy-token");
+            }
+            assert.isTrue(yield* store.set(emptyCatalog));
+          }),
+        );
+        assert.equal(keychainDecrypts, 1);
+        assert.equal(
+          encryptedCatalogFormat(yield* fileSystem.readFileString(catalogPath)),
+          "local",
+        );
+        assert.equal(yield* fileSystem.readFileString(registryPath), registryContents);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

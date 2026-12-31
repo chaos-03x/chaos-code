@@ -17,6 +17,16 @@ const electronSafeStorageErrorFields = {
   cause: Schema.Defect(),
 };
 
+export const ElectronSafeStorageDecryptReason = Schema.Literals([
+  "backend_mismatch",
+  "authorization_cancelled",
+  "corrupt_file",
+]);
+export type ElectronSafeStorageDecryptReason = typeof ElectronSafeStorageDecryptReason.Type;
+
+export const SecretStorageFormat = Schema.Literals(["local", "keychain", "plain", "unknown"]);
+export type SecretStorageFormat = typeof SecretStorageFormat.Type;
+
 export class ElectronSafeStorageAvailabilityError extends Schema.TaggedError<ElectronSafeStorageAvailabilityError>()(
   "ElectronSafeStorageAvailabilityError",
   {
@@ -43,10 +53,13 @@ export class ElectronSafeStorageDecryptError extends Schema.TaggedError<Electron
   "ElectronSafeStorageDecryptError",
   {
     ...electronSafeStorageErrorFields,
+    reason: Schema.optionalKey(ElectronSafeStorageDecryptReason),
   },
 ) {
   override get message(): string {
-    return "Electron safe storage failed to decrypt a string.";
+    return this.reason === undefined
+      ? "Electron safe storage failed to decrypt a string."
+      : `Electron safe storage failed to decrypt a string (${this.reason}).`;
   }
 }
 
@@ -61,6 +74,8 @@ export class ElectronSafeStorage extends Context.Service<
       value: Uint8Array,
     ) => Effect.Effect<string, ElectronSafeStorageDecryptError>;
     readonly selectedStorageBackend: Effect.Effect<Option.Option<string>>;
+    /** Preferred write backend; persisted blob formats are still detected before reading. */
+    readonly secretStorageFormat?: "local" | "keychain";
   }
 >()("@t3tools/desktop/electron/ElectronSafeStorage") {}
 
@@ -70,6 +85,12 @@ export interface MacAdHocLocalKeyStorageInput {
   readonly execPath: string;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly readCodesignOutput?: (execPath: string) => string;
+}
+
+export interface KeychainSafeStorageBridge {
+  readonly isEncryptionAvailable: () => boolean;
+  readonly encryptString: (value: string) => Uint8Array;
+  readonly decryptString: (value: Uint8Array) => string;
 }
 
 const MAC_KEYCHAIN_OPT_OUT_ENV = "CHAOS_MACOS_USE_KEYCHAIN";
@@ -82,6 +103,20 @@ const LOCAL_SECRET_AUTH_TAG_BYTES = 16;
 const LOCAL_SECRET_MAGIC = Buffer.from("CCLK1:", "utf8");
 const LOCAL_SECRET_ENVELOPE_PREFIX_BYTES =
   LOCAL_SECRET_MAGIC.length + LOCAL_SECRET_IV_BYTES + LOCAL_SECRET_AUTH_TAG_BYTES;
+const CHROMIUM_KEYCHAIN_PREFIX_BYTES = 3;
+const CHROMIUM_KEYCHAIN_PREFIXES = new Set(["v10", "v11", "v20"]);
+const KEYCHAIN_AUTHORIZATION_FAILURE_CODES = new Set([
+  "-128",
+  "-25293",
+  "-25308",
+  "EACCES",
+  "EPERM",
+  "ERR_SEC_USER_CANCELED",
+  "ERR_SEC_AUTH_FAILED",
+  "ERR_SEC_INTERACTION_NOT_ALLOWED",
+]);
+const KEYCHAIN_AUTHORIZATION_FAILURE_PATTERN =
+  /(cancel|denied|not authoriz|unauthoriz|authorization|interaction not allowed|user interaction|keychain.*locked|errsec|eacces|eperm)/i;
 
 interface MacLocalKeyStorageDecision {
   readonly execPath: string;
@@ -160,10 +195,80 @@ export function shouldUseMacAdHocLocalKeyStorage(input: MacAdHocLocalKeyStorageI
   return result;
 }
 
+export function inspectSecretBlobFormat(value: Uint8Array): SecretStorageFormat {
+  const buffer = Buffer.from(value);
+  if (
+    buffer.length >= LOCAL_SECRET_MAGIC.length &&
+    buffer.subarray(0, LOCAL_SECRET_MAGIC.length).equals(LOCAL_SECRET_MAGIC)
+  ) {
+    return "local";
+  }
+  if (
+    buffer.length >= CHROMIUM_KEYCHAIN_PREFIX_BYTES &&
+    CHROMIUM_KEYCHAIN_PREFIXES.has(
+      buffer.subarray(0, CHROMIUM_KEYCHAIN_PREFIX_BYTES).toString("ascii"),
+    )
+  ) {
+    return "keychain";
+  }
+  if (isPrintableUtf8(buffer)) return "plain";
+  return "unknown";
+}
+
+export function inspectEncodedSecretFormat(encoded: string): SecretStorageFormat {
+  return inspectSecretBlobFormat(Buffer.from(encoded, "base64"));
+}
+
+function isPrintableUtf8(buffer: Buffer): boolean {
+  if (buffer.length === 0) return false;
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+    if (text.length === 0) return false;
+    for (const character of text) {
+      const codePoint = character.codePointAt(0)!;
+      if (codePoint === 9 || codePoint === 10 || codePoint === 13) continue;
+      if (codePoint < 32 || codePoint === 127) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function errorCode(error: unknown): string | undefined {
   return typeof error === "object" && error !== null && "code" in error
     ? ((error as { readonly code?: unknown }).code as string | undefined)
     : undefined;
+}
+
+function errorCodeValue(error: unknown): string | number | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error)) return undefined;
+  const code = (error as { readonly code?: unknown }).code;
+  return typeof code === "string" || typeof code === "number" ? code : undefined;
+}
+
+function errorMessage(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (typeof error === "object" && error !== null && "message" in error) {
+    return String((error as { readonly message?: unknown }).message ?? "");
+  }
+  return "";
+}
+
+/**
+ * Electron/Chromium collapses most macOS Keychain failures into one generic decrypt error. Explicit
+ * cancel/auth codes and messages are distinguished; other failures are treated as a backend mismatch
+ * so the catalog is preserved instead of being reset as corrupt.
+ */
+export function classifyKeychainDecryptError(error: unknown): ElectronSafeStorageDecryptReason {
+  const code = errorCodeValue(error);
+  if (
+    (code !== undefined && KEYCHAIN_AUTHORIZATION_FAILURE_CODES.has(String(code))) ||
+    KEYCHAIN_AUTHORIZATION_FAILURE_PATTERN.test(errorMessage(error))
+  ) {
+    return "authorization_cancelled";
+  }
+  return "backend_mismatch";
 }
 
 function resolveChaosHomeDirectory(
@@ -205,12 +310,18 @@ function readLocalSecretKey(keyPath: string): Buffer {
   }
 }
 
-function loadOrCreateLocalSecretKey(keyPath: string): Buffer {
+function readExistingLocalSecretKey(keyPath: string): Buffer | null {
   try {
     return readLocalSecretKey(keyPath);
   } catch (error) {
-    if (errorCode(error) !== "ENOENT") throw error;
+    if (errorCode(error) === "ENOENT") return null;
+    throw error;
   }
+}
+
+function loadOrCreateLocalSecretKey(keyPath: string): Buffer {
+  const existing = readExistingLocalSecretKey(keyPath);
+  if (existing !== null) return existing;
 
   NodeFS.mkdirSync(NodePath.dirname(keyPath), { recursive: true, mode: 0o700 });
   const key = NodeCrypto.randomBytes(LOCAL_SECRET_KEY_BYTES);
@@ -280,52 +391,202 @@ function decryptWithLocalKey(key: Buffer, encrypted: Uint8Array): string {
   ]).toString("utf8");
 }
 
-function createLocalKeyStorage(keyPath: string) {
-  let cachedKey: Buffer | null = null;
-  const loadKey = (): Buffer => {
-    cachedKey ??= loadOrCreateLocalSecretKey(keyPath);
-    return cachedKey;
-  };
+class SafeStorageDecryptFailure {
+  readonly reason: ElectronSafeStorageDecryptReason;
+  readonly originalCause: unknown;
+
+  constructor(reason: ElectronSafeStorageDecryptReason, originalCause: unknown) {
+    this.reason = reason;
+    this.originalCause = originalCause;
+  }
+}
+
+function getElectronSafeStorage(): typeof Electron.safeStorage {
+  const safeStorage = (Electron as { readonly safeStorage?: typeof Electron.safeStorage })
+    .safeStorage;
+  if (safeStorage === undefined) {
+    throw new Error("Electron safeStorage is unavailable.");
+  }
+  return safeStorage;
+}
+
+function createElectronSafeStorageBridge(): KeychainSafeStorageBridge {
   return {
-    encryptString: (value: string): Uint8Array => encryptWithLocalKey(loadKey(), value),
-    decryptString: (value: Uint8Array): string => decryptWithLocalKey(loadKey(), value),
+    isEncryptionAvailable: () => getElectronSafeStorage().isEncryptionAvailable(),
+    encryptString: (value) => getElectronSafeStorage().encryptString(value),
+    decryptString: (value) => getElectronSafeStorage().decryptString(Buffer.from(value)),
   };
 }
+
+/** @public */
+export const makeHybridSafeStorageService = (input: {
+  readonly homeDirectory: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly writeFormat: "local" | "keychain";
+  readonly keychain: KeychainSafeStorageBridge;
+  readonly selectedStorageBackend?: Effect.Effect<Option.Option<string>>;
+}): ElectronSafeStorage["Service"] => {
+  const keyPath = NodePath.join(
+    resolveChaosHomeDirectory(input.homeDirectory, input.env),
+    LOCAL_SECRET_KEY_FILE_NAME,
+  );
+  let cachedLocalKey: Buffer | null = null;
+  const localKeyForEncrypt = (): Buffer => {
+    cachedLocalKey ??= loadOrCreateLocalSecretKey(keyPath);
+    return cachedLocalKey;
+  };
+  const localKeyForDecrypt = (): Buffer | null => {
+    if (cachedLocalKey !== null) return cachedLocalKey;
+    const existing = readExistingLocalSecretKey(keyPath);
+    if (existing === null) return null;
+    cachedLocalKey = existing;
+    return existing;
+  };
+
+  const decryptStoredSecret = (value: Uint8Array): string => {
+    const buffer = Buffer.from(value);
+    const format = inspectSecretBlobFormat(buffer);
+    switch (format) {
+      case "local": {
+        let key: Buffer | null;
+        try {
+          key = localKeyForDecrypt();
+        } catch (cause) {
+          throw new SafeStorageDecryptFailure("backend_mismatch", cause);
+        }
+        if (key === null) {
+          throw new SafeStorageDecryptFailure(
+            "backend_mismatch",
+            new Error(`Local secret key at ${keyPath} is missing.`),
+          );
+        }
+        try {
+          return decryptWithLocalKey(key, buffer);
+        } catch (cause) {
+          throw new SafeStorageDecryptFailure("corrupt_file", cause);
+        }
+      }
+      case "keychain": {
+        let available: boolean;
+        try {
+          available = input.keychain.isEncryptionAvailable();
+        } catch (cause) {
+          throw new SafeStorageDecryptFailure("backend_mismatch", cause);
+        }
+        if (!available) {
+          throw new SafeStorageDecryptFailure(
+            "backend_mismatch",
+            new Error("System keychain encryption is unavailable."),
+          );
+        }
+        try {
+          return input.keychain.decryptString(buffer);
+        } catch (cause) {
+          throw new SafeStorageDecryptFailure(classifyKeychainDecryptError(cause), cause);
+        }
+      }
+      case "plain":
+        return buffer.toString("utf8");
+      case "unknown": {
+        if (input.writeFormat === "keychain" && buffer.length > 0) {
+          let available: boolean;
+          try {
+            available = input.keychain.isEncryptionAvailable();
+          } catch (cause) {
+            throw new SafeStorageDecryptFailure("backend_mismatch", cause);
+          }
+          if (!available) {
+            throw new SafeStorageDecryptFailure(
+              "backend_mismatch",
+              new Error("System keychain encryption is unavailable."),
+            );
+          }
+          try {
+            return input.keychain.decryptString(buffer);
+          } catch (cause) {
+            const reason = classifyKeychainDecryptError(cause);
+            throw new SafeStorageDecryptFailure(
+              reason === "authorization_cancelled" ? "authorization_cancelled" : "corrupt_file",
+              cause,
+            );
+          }
+        }
+        throw new SafeStorageDecryptFailure(
+          "corrupt_file",
+          new Error("Stored secret has an unrecognized encryption format."),
+        );
+      }
+    }
+  };
+
+  const encryptString =
+    input.writeFormat === "local"
+      ? (value: string): Uint8Array => encryptWithLocalKey(localKeyForEncrypt(), value)
+      : (value: string): Uint8Array => input.keychain.encryptString(value);
+
+  return {
+    isEncryptionAvailable:
+      input.writeFormat === "local"
+        ? Effect.succeed(true)
+        : Effect.try({
+            try: () => input.keychain.isEncryptionAvailable(),
+            catch: (cause) => new ElectronSafeStorageAvailabilityError({ cause }),
+          }),
+    encryptString: Effect.fn("ElectronSafeStorage.encryptString")(function (value) {
+      return Effect.try({
+        try: () => encryptString(value),
+        catch: (cause) => new ElectronSafeStorageEncryptError({ cause }),
+      });
+    }),
+    decryptString: Effect.fn("ElectronSafeStorage.decryptString")(function (value) {
+      return Effect.try({
+        try: () => decryptStoredSecret(value),
+        catch: (cause) => {
+          if (cause instanceof SafeStorageDecryptFailure) {
+            return new ElectronSafeStorageDecryptError({
+              cause: cause.originalCause,
+              reason: cause.reason,
+            });
+          }
+          return new ElectronSafeStorageDecryptError({ cause, reason: "corrupt_file" });
+        },
+      });
+    }),
+    selectedStorageBackend: input.selectedStorageBackend ?? Effect.succeedNone,
+    secretStorageFormat: input.writeFormat,
+  };
+};
 
 /** @public */
 export const makeMacAdHocLocalStorage = (input: {
   readonly homeDirectory: string;
   readonly env: Readonly<Record<string, string | undefined>>;
-}): ElectronSafeStorage["Service"] => {
-  const storage = createLocalKeyStorage(
-    NodePath.join(
-      resolveChaosHomeDirectory(input.homeDirectory, input.env),
-      LOCAL_SECRET_KEY_FILE_NAME,
-    ),
-  );
-  return {
-    isEncryptionAvailable: Effect.succeed(true),
-    encryptString: Effect.fn("ElectronSafeStorage.encryptString.localMacAdHoc")(function (value) {
-      return Effect.try({
-        try: () => storage.encryptString(value),
-        catch: (cause) => new ElectronSafeStorageEncryptError({ cause }),
-      });
-    }),
-    decryptString: Effect.fn("ElectronSafeStorage.decryptString.localMacAdHoc")(function (value) {
-      return Effect.try({
-        try: () => storage.decryptString(value),
-        catch: (cause) => new ElectronSafeStorageDecryptError({ cause }),
-      });
-    }),
-    selectedStorageBackend: Effect.succeed(Option.none<string>()),
-  };
-};
+  readonly keychainSafeStorage?: KeychainSafeStorageBridge;
+}): ElectronSafeStorage["Service"] =>
+  makeHybridSafeStorageService({
+    homeDirectory: input.homeDirectory,
+    env: input.env,
+    writeFormat: "local",
+    keychain: input.keychainSafeStorage ?? createElectronSafeStorageBridge(),
+  });
+
+const electronSelectedStorageBackend = Effect.sync((): Option.Option<string> => {
+  try {
+    const safeStorage = (Electron as { readonly safeStorage?: typeof Electron.safeStorage })
+      .safeStorage;
+    if (safeStorage === undefined) return Option.none();
+    return Option.fromNullishOr(safeStorage.getSelectedStorageBackend());
+  } catch {
+    return Option.none();
+  }
+});
 
 /** @public */
 export const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   const environment = yield* HostProcess.Environment;
   const executablePath = yield* HostProcess.ExecutablePath;
+  const homeDirectory = yield* HostProcess.HomeDirectory;
   const usesLocalKeyStorage = shouldUseMacAdHocLocalKeyStorage({
     platform,
     isPackaged: Electron.app.isPackaged,
@@ -333,7 +594,6 @@ export const make = Effect.gen(function* () {
     env: environment,
   });
   if (usesLocalKeyStorage) {
-    const homeDirectory = yield* HostProcess.HomeDirectory;
     return ElectronSafeStorage.of(
       makeMacAdHocLocalStorage({
         homeDirectory,
@@ -342,34 +602,15 @@ export const make = Effect.gen(function* () {
     );
   }
 
-  return ElectronSafeStorage.of({
-    isEncryptionAvailable: Effect.try({
-      try: () => Electron.safeStorage.isEncryptionAvailable(),
-      catch: (cause) => new ElectronSafeStorageAvailabilityError({ cause }),
+  return ElectronSafeStorage.of(
+    makeHybridSafeStorageService({
+      homeDirectory,
+      env: environment,
+      writeFormat: "keychain",
+      keychain: createElectronSafeStorageBridge(),
+      ...(platform === "linux" ? { selectedStorageBackend: electronSelectedStorageBackend } : {}),
     }),
-    encryptString: Effect.fn("ElectronSafeStorage.encryptString")(function (value) {
-      return Effect.try({
-        try: () => Electron.safeStorage.encryptString(value),
-        catch: (cause) => new ElectronSafeStorageEncryptError({ cause }),
-      });
-    }),
-    decryptString: Effect.fn("ElectronSafeStorage.decryptString")(function (value) {
-      return Effect.try({
-        try: () => Electron.safeStorage.decryptString(Buffer.from(value)),
-        catch: (cause) => new ElectronSafeStorageDecryptError({ cause }),
-      });
-    }),
-    selectedStorageBackend: Effect.sync(() => {
-      if (platform !== "linux") {
-        return Option.none();
-      }
-      try {
-        return Option.fromNullishOr(Electron.safeStorage.getSelectedStorageBackend());
-      } catch {
-        return Option.none();
-      }
-    }),
-  });
+  );
 });
 
 export const layer = Layer.effect(ElectronSafeStorage, make);

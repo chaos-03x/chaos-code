@@ -467,3 +467,82 @@ export function resolveBotGroupActiveThread<T extends { readonly id: string }>(
   const match = threads.find((thread) => thread.id === requested) ?? null;
   return { thread: match, missingRequested: match === null };
 }
+
+function failureLooksLikeTopicNotFound(failure: unknown, depth: number): boolean {
+  if (depth > 4 || typeof failure !== "object" || failure === null) return false;
+  const record = failure as Record<string, unknown>;
+  if (record._tag === "BotNotFoundError" || record.name === "BotNotFoundError") return true;
+  if (
+    record._tag === "BotGroupThreadNotFoundError" ||
+    record.name === "BotGroupThreadNotFoundError"
+  ) {
+    return true;
+  }
+  if (record.kind === "not_found") return true;
+  return failureLooksLikeTopicNotFound(record.cause, depth + 1);
+}
+
+/**
+ * Whether an RPC failure says the named topic no longer exists. Web classifies failures with
+ * `kind: "not_found"`; mobile keeps the tagged contract error as `cause`.
+ */
+export function isBotGroupTopicNotFoundFailure(failure: unknown): boolean {
+  return failureLooksLikeTopicNotFound(failure, 0);
+}
+
+export type BotGroupThreadDeletePlan<TThread extends { readonly id: string }> =
+  | {
+      readonly kind: "remove";
+      readonly threads: ReadonlyArray<TThread>;
+      readonly nextCursor: string | null;
+      /** First remaining topic to fall back to when the deleted topic was active. */
+      readonly fallbackThreadId: string | null;
+    }
+  | { readonly kind: "refetch" };
+
+/**
+ * After a topic was deleted, either remove it from the loaded page or — when that emptied a page
+ * that still has more pages — ask the caller to reload page one. An empty room is only confirmed
+ * when the server reports no next cursor.
+ */
+export function planBotGroupThreadDelete<TThread extends { readonly id: string }>(input: {
+  readonly threads: ReadonlyArray<TThread>;
+  readonly nextCursor: string | null;
+  readonly deletedThreadId: string;
+}): BotGroupThreadDeletePlan<TThread> {
+  const deletedId = scopePart(input.deletedThreadId);
+  const remaining = input.threads.filter((thread) => thread.id !== deletedId);
+  if (remaining.length === 0 && input.nextCursor !== null) return { kind: "refetch" };
+  return {
+    kind: "remove",
+    threads: remaining,
+    nextCursor: input.nextCursor,
+    fallbackThreadId: remaining[0]?.id ?? null,
+  };
+}
+
+export type BotGroupTopicsPhase =
+  | { readonly kind: "loading" }
+  | { readonly kind: "error"; readonly message: string }
+  | { readonly kind: "empty" }
+  | { readonly kind: "topics" };
+
+/**
+ * Which topic-list surface a room renders. A failed reload always wins so it shows Retry instead
+ * of claiming the room is empty ("No topics yet"); empty is only confirmed when the server has no
+ * next page. An empty loaded page with a next cursor is still loading/refetching.
+ */
+export function resolveBotGroupTopicsPhase(input: {
+  readonly loaded: boolean;
+  readonly threadCount: number;
+  readonly nextCursor: string | null;
+  readonly error: string | null;
+}): BotGroupTopicsPhase {
+  const error = input.error?.trim() ?? "";
+  if (error.length > 0) return { kind: "error", message: input.error ?? error };
+  if (!input.loaded) return { kind: "loading" };
+  if (input.threadCount === 0) {
+    return input.nextCursor === null ? { kind: "empty" } : { kind: "loading" };
+  }
+  return { kind: "topics" };
+}

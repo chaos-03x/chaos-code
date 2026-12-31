@@ -55,6 +55,30 @@ export class BotConversationError extends Schema.TaggedError<BotConversationErro
   },
 ) {}
 
+/**
+ * A group chat preparation lost its room eligibility before the binding was finalized: the topic
+ * was deleted, the member seat left, or the turn it served is no longer current.
+ */
+export class BotGroupChatIneligibleError extends Schema.TaggedError<BotGroupChatIneligibleError>()(
+  "BotGroupChatIneligibleError",
+  {
+    groupId: Schema.String,
+    threadId: Schema.String,
+    reason: Schema.Literals([
+      "group_not_found",
+      "topic_not_found",
+      "member_inactive",
+      "turn_invalid",
+    ]),
+  },
+) {
+  override get message(): string {
+    return `Bot group chat ${this.groupId}/${this.threadId} is no longer eligible: ${this.reason}.`;
+  }
+}
+
+export const isBotGroupChatIneligibleError = Schema.is(BotGroupChatIneligibleError);
+
 export interface BotConversationCreateInput {
   readonly name?: string | undefined;
   readonly mascot?: string | null | undefined;
@@ -142,6 +166,18 @@ export interface BotGroupChatLookupInput {
 
 export interface BotGroupChatReadyInput extends BotGroupChatLookupInput {
   readonly title?: string | null | undefined;
+  /** The group turn this preparation serves; validated with `generation` while it is in flight. */
+  readonly turnId?: string | undefined;
+  readonly generation?: number | undefined;
+}
+
+interface BotGroupEligibilityGuard {
+  readonly groupId: string;
+  readonly groupThreadId: string;
+  readonly botId: string;
+  readonly machineId: string;
+  readonly turnId?: string | undefined;
+  readonly generation?: number | undefined;
 }
 
 export interface BotSideChatCloseResult {
@@ -243,7 +279,10 @@ export class BotConversationService extends Context.Service<
     /** Each (group, thread, bot) gets its own `group` chat and native thread, never Home. */
     readonly ensureGroupChatReady: (
       input: BotGroupChatReadyInput,
-    ) => Effect.Effect<BotChatLocationView, BotRepository.BotRepositoryError>;
+    ) => Effect.Effect<
+      BotChatLocationView,
+      BotRepository.BotRepositoryError | BotGroupChatIneligibleError
+    >;
     readonly getGroupChatView: (
       input: BotGroupChatLookupInput,
     ) => Effect.Effect<BotChatLocationView | null, BotRepository.BotRepositoryError>;
@@ -509,6 +548,97 @@ const viewFor = (
     locationState: location === null ? undefined : location.state,
   };
 };
+
+const tableExistsWithSql = (sql: SqlClient.SqlClient, table: string) =>
+  sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${table} LIMIT 1
+  `.pipe(Effect.map((rows) => rows.length > 0));
+
+const ineligibleGroupChat = (
+  input: { readonly groupId: string; readonly groupThreadId: string },
+  reason: BotGroupChatIneligibleError["reason"],
+) =>
+  new BotGroupChatIneligibleError({
+    groupId: input.groupId,
+    threadId: input.groupThreadId,
+    reason,
+  });
+
+/** Named topics require their room, topic, active member seat and (when supplied) current turn. */
+const checkGroupChatEligibilityWithSql = Effect.fn(
+  "BotConversationService.checkGroupChatEligibilityWithSql",
+)(function* (sql: SqlClient.SqlClient, input: BotGroupEligibilityGuard) {
+  const groupThreadId = input.groupThreadId.trim();
+  if (groupThreadId.length === 0) return null;
+  if (!(yield* tableExistsWithSql(sql, "bot_groups"))) return null;
+  const groupRows = yield* sql<{ readonly group_id: string }>`
+      SELECT group_id FROM bot_groups WHERE group_id = ${input.groupId} LIMIT 1
+    `;
+  if (groupRows.length === 0) return ineligibleGroupChat(input, "group_not_found");
+  const memberRows = (yield* tableExistsWithSql(sql, "bot_group_members"))
+    ? yield* sql<{ readonly present: number }>`
+        SELECT 1 AS present FROM bot_group_members WHERE group_id = ${input.groupId} LIMIT 1
+      `
+    : [];
+  const threadRows = (yield* tableExistsWithSql(sql, "bot_group_threads"))
+    ? yield* sql<{ readonly present: number }>`
+        SELECT 1 AS present FROM bot_group_threads WHERE group_id = ${input.groupId} LIMIT 1
+      `
+    : [];
+  if (memberRows.length === 0 && threadRows.length === 0) return null;
+  const topicRows = yield* sql<{ readonly thread_id: string }>`
+      SELECT thread_id FROM bot_group_threads
+      WHERE group_id = ${input.groupId} AND thread_id = ${groupThreadId}
+      LIMIT 1
+    `;
+  if (topicRows.length === 0) return ineligibleGroupChat(input, "topic_not_found");
+  const machineId = input.machineId.trim();
+  const memberSeatRows =
+    machineId.length === 0
+      ? yield* sql<{ readonly active: number }>`
+          SELECT active FROM bot_group_members
+          WHERE group_id = ${input.groupId} AND bot_id = ${input.botId}
+          ORDER BY active DESC LIMIT 1
+        `
+      : yield* sql<{ readonly active: number }>`
+          SELECT active FROM bot_group_members
+          WHERE group_id = ${input.groupId}
+            AND machine_id = ${machineId}
+            AND bot_id = ${input.botId}
+          LIMIT 1
+        `;
+  if (Number(memberSeatRows[0]?.active ?? 0) !== 1) {
+    return ineligibleGroupChat(input, "member_inactive");
+  }
+  if (input.turnId === undefined && input.generation === undefined) return null;
+  const turnId = input.turnId?.trim() ?? "";
+  const generation = input.generation;
+  if (turnId.length === 0 || generation === undefined || !Number.isInteger(generation)) {
+    return ineligibleGroupChat(input, "turn_invalid");
+  }
+  if (!(yield* tableExistsWithSql(sql, "bot_group_turn_state"))) {
+    return ineligibleGroupChat(input, "turn_invalid");
+  }
+  const turnRows = yield* sql<{ readonly present: number }>`
+      SELECT 1 AS present
+      FROM bot_group_turn_state AS state,
+           json_each(state.active_turns_json) AS turn
+      WHERE state.group_id = ${input.groupId}
+        AND state.thread_id = ${groupThreadId}
+        AND state.turn_generation = ${generation}
+        AND json_extract(turn.value, '$.turnId') = ${turnId}
+        AND json_extract(turn.value, '$.generation') = ${generation}
+        AND json_extract(turn.value, '$.botId') = ${input.botId}
+        AND (
+          ${machineId.length === 0 ? 1 : 0} = 1
+          OR json_extract(turn.value, '$.machineId') = ${machineId}
+        )
+        AND json_extract(turn.value, '$.status') IN ('active', 'dispatched')
+      LIMIT 1
+    `;
+  if (turnRows.length === 0) return ineligibleGroupChat(input, "turn_invalid");
+  return null;
+});
 
 type LaunchOutcome =
   | {
@@ -920,7 +1050,8 @@ const make = Effect.gen(function* () {
 
   type MarkReadyResult =
     | { readonly kind: "ready" }
-    | { readonly kind: "conflict"; readonly winning: ChatBindingRow };
+    | { readonly kind: "conflict"; readonly winning: ChatBindingRow }
+    | { readonly kind: "ineligible"; readonly error: BotGroupChatIneligibleError };
 
   const markReady = (input: {
     readonly chat: BotRepository.ChatRecord;
@@ -928,6 +1059,7 @@ const make = Effect.gen(function* () {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
     readonly modelSelection: ModelSelection | undefined;
+    readonly groupGuard?: BotGroupEligibilityGuard | undefined;
   }): Effect.Effect<
     MarkReadyResult,
     BotRepository.BotRepositoryStorageError | BotRepository.BotRepositoryDomainError
@@ -936,6 +1068,14 @@ const make = Effect.gen(function* () {
       "markChatBindingReady",
       Effect.flatMap(SqlClient.SqlClient, (sql) =>
         Effect.gen(function* () {
+          // The native launch happened outside this transaction. Re-check room eligibility in the
+          // same transaction that finalizes the binding so a concurrent topic deletion or member
+          // leave cannot be overwritten by a stale ready row.
+          const ineligible =
+            input.groupGuard === undefined
+              ? null
+              : yield* checkGroupChatEligibilityWithSql(sql, input.groupGuard);
+          if (ineligible !== null) return { kind: "ineligible" as const, error: ineligible };
           const nowIso = DateTime.formatIso(yield* DateTime.now);
           const operationId = bindingOperationId(input.chat.chatId, input.generation);
           const currentRows = yield* sql<ChatBindingRow>`
@@ -1388,8 +1528,22 @@ const make = Effect.gen(function* () {
       readonly runtimeMode?: RuntimeMode | undefined;
       readonly interactionMode?: ProviderInteractionMode | undefined;
       readonly allowRecoveringLocalCoordinator?: boolean | undefined;
+      readonly groupGuard?: BotGroupEligibilityGuard | undefined;
+      readonly onGroupIneligible?: ((error: BotGroupChatIneligibleError) => void) | undefined;
     }) {
       const existing = yield* readBindingRow(input.chat.chatId);
+      if (input.groupGuard !== undefined) {
+        const ineligible = yield* run(
+          "checkGroupChatEligibility",
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            checkGroupChatEligibilityWithSql(sql, input.groupGuard!),
+          ),
+        );
+        if (ineligible !== null) {
+          input.onGroupIneligible?.(ineligible);
+          return viewFor(input.chat, existing);
+        }
+      }
       const localEnvironmentId = yield* resolveLocalEnvironmentId();
       const authority = yield* BotTurnRouter.resolveAuthoritativeChatTarget({
         database,
@@ -1483,13 +1637,17 @@ const make = Effect.gen(function* () {
           return viewFor(input.chat, row);
         }
         const remote = ensured.value;
-        yield* markReady({
+        const ready = yield* markReady({
           chat: input.chat,
           generation: input.generation,
           environmentId: EnvironmentId.make(remote.environmentId),
           threadId: ThreadId.make(remote.threadId),
           modelSelection: explicitChatSelection,
+          ...(input.groupGuard === undefined ? {} : { groupGuard: input.groupGuard }),
         });
+        if (ready.kind === "ineligible") {
+          input.onGroupIneligible?.(ready.error);
+        }
         const row = yield* readBindingRow(input.chat.chatId);
         return viewFor(input.chat, row);
       }
@@ -1532,20 +1690,42 @@ const make = Effect.gen(function* () {
           environmentId: outcome.environmentId,
           threadId: outcome.threadId,
           modelSelection: explicitChatSelection,
+          ...(input.groupGuard === undefined ? {} : { groupGuard: input.groupGuard }),
         });
-        if (ready.kind === "conflict") {
+        if (ready.kind === "ineligible") {
           yield* compensateOrphanChatThread({
             chatId: input.chat.chatId,
             threadId: outcome.threadId,
+            generation: input.generation,
+          });
+          input.onGroupIneligible?.(ready.error);
+        } else if (ready.kind === "conflict") {
+          yield* compensateOrphanChatThread({
+            chatId: input.chat.chatId,
+            threadId: outcome.threadId,
+            generation: input.generation,
           });
         }
       } else {
-        yield* markFailed({
-          chat: input.chat,
-          generation: input.generation,
-          environmentId: outcome.environmentId,
-          failure: outcome.failure,
-        });
+        const ineligible =
+          input.groupGuard === undefined
+            ? null
+            : yield* run(
+                "checkGroupChatEligibility",
+                Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                  checkGroupChatEligibilityWithSql(sql, input.groupGuard!),
+                ),
+              );
+        if (ineligible !== null) {
+          input.onGroupIneligible?.(ineligible);
+        } else {
+          yield* markFailed({
+            chat: input.chat,
+            generation: input.generation,
+            environmentId: outcome.environmentId,
+            failure: outcome.failure,
+          });
+        }
       }
       const row = yield* readBindingRow(input.chat.chatId);
       return viewFor(input.chat, row);
@@ -1662,37 +1842,63 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const ensureChatReadyUnlocked = Effect.fn("BotConversationService.ensureChatReadyUnlocked")(
+    function* (
+      botId: string,
+      chatId: string,
+      options?: {
+        readonly runtimeMode?: RuntimeMode | undefined;
+        readonly interactionMode?: ProviderInteractionMode | undefined;
+        readonly groupGuard?: BotGroupEligibilityGuard | undefined;
+        readonly onGroupIneligible?: ((error: BotGroupChatIneligibleError) => void) | undefined;
+      },
+    ) {
+      const bot = yield* repository.getBot(botId);
+      const chats = yield* repository.listChats(botId);
+      const chat = chats.find((candidate) => candidate.chatId === chatId);
+      if (chat === undefined) {
+        return yield* new BotRepository.BotNotFoundError({ entity: "chat", id: chatId });
+      }
+      if (chat.status !== "open") {
+        if (options?.groupGuard !== undefined && options.onGroupIneligible !== undefined) {
+          const ineligible = yield* run(
+            "checkGroupChatEligibility",
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              checkGroupChatEligibilityWithSql(sql, options.groupGuard!),
+            ),
+          );
+          if (ineligible !== null) {
+            options.onGroupIneligible(ineligible);
+            return viewFor(chat, yield* readBindingRow(chatId));
+          }
+        }
+        return yield* new BotRepository.BotValidationError({
+          field: "chatId",
+          reason: `chat ${chatId} is ${chat.status}; only an open chat can be made ready`,
+        });
+      }
+      const existing = yield* readBindingRow(chatId);
+      const generation = nextGenerationFor(existing);
+      return yield* ensureChatThreadReady({
+        bot,
+        chat,
+        generation,
+        ...(options?.runtimeMode === undefined ? {} : { runtimeMode: options.runtimeMode }),
+        ...(options?.interactionMode === undefined
+          ? {}
+          : { interactionMode: options.interactionMode }),
+        ...(options?.groupGuard === undefined ? {} : { groupGuard: options.groupGuard }),
+        ...(options?.onGroupIneligible === undefined
+          ? {}
+          : { onGroupIneligible: options.onGroupIneligible }),
+      });
+    },
+  );
+
   const ensureChatReady: BotConversationService["Service"]["ensureChatReady"] = Effect.fn(
     "BotConversationService.ensureChatReady",
   )(function* (botId, chatId, options) {
-    return yield* withChatReadyLock(
-      chatId,
-      Effect.gen(function* () {
-        const bot = yield* repository.getBot(botId);
-        const chats = yield* repository.listChats(botId);
-        const chat = chats.find((candidate) => candidate.chatId === chatId);
-        if (chat === undefined) {
-          return yield* new BotRepository.BotNotFoundError({ entity: "chat", id: chatId });
-        }
-        if (chat.status !== "open") {
-          return yield* new BotRepository.BotValidationError({
-            field: "chatId",
-            reason: `chat ${chatId} is ${chat.status}; only an open chat can be made ready`,
-          });
-        }
-        const existing = yield* readBindingRow(chatId);
-        const generation = nextGenerationFor(existing);
-        return yield* ensureChatThreadReady({
-          bot,
-          chat,
-          generation,
-          ...(options?.runtimeMode === undefined ? {} : { runtimeMode: options.runtimeMode }),
-          ...(options?.interactionMode === undefined
-            ? {}
-            : { interactionMode: options.interactionMode }),
-        });
-      }),
-    );
+    return yield* withChatReadyLock(chatId, ensureChatReadyUnlocked(botId, chatId, options));
   });
 
   const ensureActivationChatReady: BotConversationService["Service"]["ensureActivationChatReady"] =
@@ -1779,7 +1985,11 @@ const make = Effect.gen(function* () {
     });
 
   const compensateOrphanChatThread = Effect.fn("BotConversationService.compensateOrphanChatThread")(
-    function* (input: { readonly chatId: string; readonly threadId: ThreadId }) {
+    function* (input: {
+      readonly chatId: string;
+      readonly threadId: ThreadId;
+      readonly generation: number;
+    }) {
       const management = yield* Effect.serviceOption(
         ThreadManagementService.ThreadManagementService,
       );
@@ -1787,7 +1997,9 @@ const make = Effect.gen(function* () {
       yield* management.value
         .dispatch({
           type: "thread.delete",
-          commandId: CommandId.make(`${bindingOperationId(input.chatId, 1)}:orphan-cleanup`),
+          commandId: CommandId.make(
+            `${bindingOperationId(input.chatId, input.generation)}:orphan-cleanup`,
+          ),
           threadId: input.threadId,
         })
         .pipe(
@@ -2121,9 +2333,11 @@ const make = Effect.gen(function* () {
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
           ? Effect.interrupt
-          : compensateOrphanChatThread({ chatId: newChatId, threadId: outcome.threadId }).pipe(
-              Effect.andThen(Effect.failCause(cause)),
-            ),
+          : compensateOrphanChatThread({
+              chatId: newChatId,
+              threadId: outcome.threadId,
+              generation: 1,
+            }).pipe(Effect.andThen(Effect.failCause(cause))),
       ),
     );
 
@@ -2173,16 +2387,62 @@ const make = Effect.gen(function* () {
     return viewFor(toChatRecord(chat), row);
   });
 
+  /**
+   * Drops only rows this invocation created for an ineligible group chat. A pre-existing chat and
+   * its mapping are left alone; only the preparing binding generation this call wrote is cleared.
+   */
+  const cleanupIneligibleGroupChat = (input: {
+    readonly chatId: string;
+    readonly removeChat: boolean;
+  }) =>
+    run(
+      "cleanupIneligibleGroupChat",
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        Effect.gen(function* () {
+          if (input.removeChat) {
+            yield* sql`DELETE FROM bot_group_member_chats WHERE chat_id = ${input.chatId}`;
+            yield* sql`DELETE FROM chat_bindings WHERE chat_id = ${input.chatId}`;
+            yield* sql`DELETE FROM bot_changes WHERE resource_kind = 'chat' AND resource_id = ${input.chatId}`;
+            yield* sql`DELETE FROM chats WHERE chat_id = ${input.chatId} AND kind = 'group'`;
+            return;
+          }
+          yield* sql`
+            DELETE FROM chat_bindings
+            WHERE chat_id = ${input.chatId} AND status = 'preparing'
+          `;
+        }),
+      ),
+    ).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("Failed to clean up an ineligible group chat", {
+              chatId: input.chatId,
+              cause,
+            }).pipe(Effect.asVoid),
+      ),
+    );
+
   const ensureGroupChatReady: BotConversationService["Service"]["ensureGroupChatReady"] = Effect.fn(
     "BotConversationService.ensureGroupChatReady",
   )(function* (input) {
     const bot = yield* repository.getBot(input.botId);
     const title = trimOrNull(input.title) ?? `Group ${input.groupId}`;
     const machineId = input.machineId ?? "";
-    const resolvedChatId = yield* run(
+    const guard: BotGroupEligibilityGuard = {
+      groupId: input.groupId,
+      groupThreadId: input.groupThreadId,
+      botId: input.botId,
+      machineId,
+      ...(input.turnId === undefined ? {} : { turnId: input.turnId }),
+      ...(input.generation === undefined ? {} : { generation: input.generation }),
+    };
+    const resolved = yield* run(
       "ensureGroupChatReady",
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
+        const ineligible = yield* checkGroupChatEligibilityWithSql(sql, guard);
+        if (ineligible !== null) return { kind: "ineligible" as const, error: ineligible };
         const existing = yield* sql<{ readonly chat_id: string }>`
             SELECT chat_id
             FROM bot_group_member_chats
@@ -2193,7 +2453,13 @@ const make = Effect.gen(function* () {
             LIMIT 1
           `;
         const mapped = existing[0];
-        if (mapped !== undefined) return mapped.chat_id;
+        if (mapped !== undefined) {
+          return {
+            kind: "ok" as const,
+            chatId: mapped.chat_id,
+            createdChat: false,
+          };
+        }
 
         const nowIso = DateTime.formatIso(yield* DateTime.now);
         const candidateChatId = `chat-${NodeCrypto.randomUUID()}`;
@@ -2272,11 +2538,31 @@ const make = Effect.gen(function* () {
         }
         if (winner !== candidateChatId) {
           yield* sql`DELETE FROM chats WHERE chat_id = ${candidateChatId}`;
+          return { kind: "ok" as const, chatId: winner, createdChat: false };
         }
-        return winner;
+        return { kind: "ok" as const, chatId: winner, createdChat: true };
       }),
     );
-    return yield* ensureChatReady(input.botId, resolvedChatId);
+    if (resolved.kind === "ineligible") return yield* resolved.error;
+    const ineligibleErrors: Array<BotGroupChatIneligibleError> = [];
+    const view = yield* withChatReadyLock(
+      resolved.chatId,
+      ensureChatReadyUnlocked(input.botId, resolved.chatId, {
+        groupGuard: guard,
+        onGroupIneligible: (error) => {
+          ineligibleErrors.push(error);
+        },
+      }),
+    );
+    const ineligibleError = ineligibleErrors[0];
+    if (ineligibleError !== undefined) {
+      yield* cleanupIneligibleGroupChat({
+        chatId: resolved.chatId,
+        removeChat: resolved.createdChat,
+      });
+      return yield* ineligibleError;
+    }
+    return view;
   });
 
   const getGroupChatView: BotConversationService["Service"]["getGroupChatView"] = Effect.fn(

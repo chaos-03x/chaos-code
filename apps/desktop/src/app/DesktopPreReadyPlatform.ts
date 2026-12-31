@@ -8,6 +8,9 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
+import { fromLenientJson } from "@t3tools/shared/schemaJson";
 
 import * as Electron from "electron";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -16,6 +19,7 @@ import * as DesktopEarlyElectronStartup from "./DesktopEarlyElectronStartup.ts";
 import type { DesktopWaylandOutputWorkerData } from "./DesktopWaylandOutputWorker.ts";
 import { trimmedString, xdgBaseDirectory } from "./DesktopConfig.ts";
 import { resolveDesktopAppBranding } from "./DesktopEnvironment.ts";
+import { resolveDesktopBaseDir, resolveDesktopStateDir } from "./DesktopStatePaths.ts";
 import {
   appImageUrlHandlerPath,
   executableLinkPath,
@@ -24,7 +28,10 @@ import {
   renderUrlHandlerDesktopEntry,
   replacedVersionedAppImagePath,
 } from "./DesktopLinuxUrlHandler.ts";
-import { shouldUseMacAdHocLocalKeyStorage } from "../electron/ElectronSafeStorage.ts";
+import {
+  inspectEncodedSecretFormat,
+  shouldUseMacAdHocLocalKeyStorage,
+} from "../electron/ElectronSafeStorage.ts";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 
 export interface DesktopPreReadyCommandLineReader {
@@ -106,6 +113,91 @@ const LinuxDesktopEntryConfig = Config.all({
   relaunchedByUpdater: trimmedString("APPIMAGE_SILENT_INSTALL"),
 });
 
+const EarlyConnectionCatalogDocument = Schema.Struct({
+  encryptedCatalog: Schema.optionalKey(Schema.String),
+});
+const decodeEarlyConnectionCatalogDocument = Schema.decodeSync(
+  fromLenientJson(EarlyConnectionCatalogDocument),
+);
+const EarlySavedEnvironmentRecord = Schema.Struct({
+  encryptedBearerToken: Schema.optionalKey(Schema.String),
+});
+const EarlySavedEnvironmentsDocument = Schema.Struct({
+  records: Schema.optionalKey(Schema.Array(EarlySavedEnvironmentRecord)),
+});
+const decodeEarlySavedEnvironmentsDocument = Schema.decodeSync(
+  fromLenientJson(EarlySavedEnvironmentsDocument),
+);
+
+const trimmedOption = (value: string | undefined): Option.Option<string> => {
+  const trimmed = value?.trim();
+  return trimmed !== undefined && trimmed.length > 0 ? Option.some(trimmed) : Option.none();
+};
+
+export function resolvePreReadyStateDirectory(input: {
+  readonly homeDirectory: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+}): string {
+  const chaosCodeHome = trimmedOption(input.env.CHAOS_CODE_HOME);
+  const t3Home = trimmedOption(input.env.T3CODE_HOME);
+  const baseDir = resolveDesktopBaseDir({
+    homeDirectory: input.homeDirectory,
+    joinPath: NodePath.join,
+    chaosCodeHome,
+    t3Home,
+  });
+  return resolveDesktopStateDir({
+    baseDir,
+    isDevelopment: Option.isSome(trimmedOption(input.env.VITE_DEV_SERVER_URL)),
+    joinPath: NodePath.join,
+    chaosCodeHome,
+    t3Home,
+  });
+}
+
+// Chromium/Keychain encrypted secrets need one launch with real Keychain access so they can be
+// detected and migrated to CCLK1; once the catalog is local, mock-keychain stays on permanently.
+export function hasLegacyMacKeychainSecrets(input: {
+  readonly homeDirectory: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly readFileString?: (path: string) => string;
+}): boolean {
+  const readFileString =
+    input.readFileString ?? ((path: string) => NodeFS.readFileSync(path, "utf8"));
+  const stateDir = resolvePreReadyStateDirectory(input);
+  const readOptional = (path: string): string | null => {
+    try {
+      return readFileString(path);
+    } catch {
+      return null;
+    }
+  };
+  const catalogRaw = readOptional(NodePath.join(stateDir, "connection-catalog.json"));
+  if (catalogRaw !== null) {
+    try {
+      const catalog = decodeEarlyConnectionCatalogDocument(catalogRaw);
+      return (
+        catalog.encryptedCatalog !== undefined &&
+        inspectEncodedSecretFormat(catalog.encryptedCatalog) === "keychain"
+      );
+    } catch {
+      return false;
+    }
+  }
+  const registryRaw = readOptional(NodePath.join(stateDir, "saved-environments.json"));
+  if (registryRaw === null) return false;
+  try {
+    const registry = decodeEarlySavedEnvironmentsDocument(registryRaw);
+    return (registry.records ?? []).some(
+      (record) =>
+        record.encryptedBearerToken !== undefined &&
+        inspectEncodedSecretFormat(record.encryptedBearerToken) === "keychain",
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** @public */
 export const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
@@ -119,7 +211,8 @@ export const make = Effect.gen(function* () {
         isPackaged: Electron.app.isPackaged,
         execPath: process.execPath,
         env: process.env,
-      })
+      }) &&
+      !hasLegacyMacKeychainSecrets({ homeDirectory, env: process.env })
     ) {
       Electron.app.commandLine.appendSwitch("use-mock-keychain");
     }

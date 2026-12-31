@@ -5,6 +5,7 @@ import {
   botGroupMemberMentionLabel,
   detectBotGroupMentionTrigger,
   filterAndRankBotGroupMentionCandidates,
+  resolveBotGroupTopicsPhase,
   type BotGroupMentionDraft,
   type BotGroupMentionTrigger,
 } from "@t3tools/client-runtime/bots";
@@ -639,6 +640,13 @@ export function BotGroupRoomPage(props: {
     </SidebarInset>
   );
 
+  const topicsPhase = resolveBotGroupTopicsPhase({
+    loaded: workspace.threadsLoaded,
+    threadCount: workspace.threads.length,
+    nextCursor: workspace.threadsNextCursor,
+    error: workspace.threadsError,
+  });
+
   if (workspace.roomError !== null) {
     return shell(
       <div className="flex flex-1 flex-col gap-3 p-4">
@@ -680,6 +688,23 @@ export function BotGroupRoomPage(props: {
     );
   }
 
+  if (topicsPhase.kind === "error") {
+    return shell(
+      <div className="flex flex-1 flex-col gap-3 p-4">
+        <Alert variant="error" size="compact" data-testid="bot-group-topics-error">
+          <CircleAlertIcon aria-hidden />
+          <AlertDescription>{topicsPhase.message}</AlertDescription>
+          <AlertAction>
+            <Button size="micro" variant="ghost-muted" onClick={workspace.refresh}>
+              <RefreshCwIcon aria-hidden />
+              {gt`Retry`}
+            </Button>
+          </AlertAction>
+        </Alert>
+      </div>,
+    );
+  }
+
   if (workspace.topicMissing) {
     const firstThread = workspace.threads[0] ?? null;
     return shell(
@@ -701,7 +726,7 @@ export function BotGroupRoomPage(props: {
     );
   }
 
-  if (workspace.room !== null && workspace.threadsLoaded && workspace.threads.length === 0) {
+  if (workspace.room !== null && topicsPhase.kind === "empty") {
     return shell(
       <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
         <MessagesSquareIcon aria-hidden className="size-5 text-muted-foreground" />
@@ -732,8 +757,23 @@ export function BotGroupRoomPage(props: {
 
   if (workspace.room === null || workspace.activeThread === null) {
     return shell(
-      <div className="flex flex-1 items-center justify-center gap-2 text-muted-foreground text-sm">
-        <Spinner size="sm" />
+      <div className="flex flex-1 flex-col">
+        {workspace.threadsNextCursor === null ? null : (
+          <div className="flex shrink-0 items-center justify-end gap-2 border-border border-b px-3 py-1.5">
+            <Button
+              type="button"
+              size="micro"
+              variant="ghost-muted"
+              className="shrink-0"
+              onClick={() => void workspace.loadMoreThreads()}
+            >
+              {gt`More topics`}
+            </Button>
+          </div>
+        )}
+        <div className="flex flex-1 items-center justify-center gap-2 text-muted-foreground text-sm">
+          <Spinner size="sm" />
+        </div>
       </div>,
     );
   }

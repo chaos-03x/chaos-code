@@ -1732,12 +1732,10 @@ export const makeBotRunOutcomeDeliverers = (
               errorCode: "group_not_found",
               errorMessage: error.message,
             }),
-          BotGroupThreadNotFoundError: (error) =>
-            Effect.succeed({
-              status: "permanent_failure" as const,
-              errorCode: "group_thread_not_found",
-              errorMessage: error.message,
-            }),
+          BotGroupThreadNotFoundError: () =>
+            // The topic was deleted while the outcome was in flight; its turn is gone, so there
+            // is no room left to receive the late reply and nothing to retry.
+            Effect.succeed({ status: "delivered" as const }),
         }),
       );
     }
@@ -6390,6 +6388,64 @@ export function botGroupTurnPrompt(turn: BotGroupService.BotGroupDispatchTurn): 
 }
 
 /**
+ * Whether a group turn's room still exists and the turn is still current. Used before dispatch
+ * and after a dispatch error to converge deletion races to `stopped` instead of failing the room.
+ * Legacy rooms with no topic id keep the original root-room behavior.
+ */
+const groupTurnIsEligible = (
+  database: BotPersistence.BotDatabase["Service"],
+  turn: BotGroupService.BotGroupDispatchTurn,
+): Effect.Effect<boolean> =>
+  database
+    .transaction(
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        Effect.gen(function* () {
+          const threadId = turn.threadId?.trim() ?? "";
+          if (threadId.length === 0) return true;
+          if (!(yield* tableExistsWithSql(sql, "bot_groups"))) return true;
+          if (!(yield* tableExistsWithSql(sql, "bot_group_threads"))) return true;
+          const groupRows = yield* sql<{ readonly group_id: string }>`
+            SELECT group_id FROM bot_groups WHERE group_id = ${turn.group.id} LIMIT 1
+          `;
+          if (groupRows.length === 0) return false;
+          const threadRows = yield* sql<{ readonly thread_id: string }>`
+            SELECT thread_id FROM bot_group_threads
+            WHERE group_id = ${turn.group.id} AND thread_id = ${threadId}
+            LIMIT 1
+          `;
+          if (threadRows.length === 0) return false;
+          if (yield* tableExistsWithSql(sql, "bot_group_members")) {
+            const memberRows = yield* sql<{ readonly active: number }>`
+              SELECT active FROM bot_group_members
+              WHERE group_id = ${turn.group.id}
+                AND machine_id = ${turn.turn.machineId}
+                AND bot_id = ${turn.turn.botId}
+              LIMIT 1
+            `;
+            if (Number(memberRows[0]?.active ?? 0) !== 1) return false;
+          }
+          if (yield* tableExistsWithSql(sql, "bot_group_turn_state")) {
+            const turnRows = yield* sql<{ readonly present: number }>`
+              SELECT 1 AS present
+              FROM bot_group_turn_state AS state,
+                   json_each(state.active_turns_json) AS item
+              WHERE state.group_id = ${turn.group.id}
+                AND state.thread_id = ${threadId}
+                AND state.turn_generation = ${turn.turn.generation}
+                AND json_extract(item.value, '$.turnId') = ${turn.turn.turnId}
+                AND json_extract(item.value, '$.generation') = ${turn.turn.generation}
+                AND json_extract(item.value, '$.status') IN ('active', 'dispatched')
+              LIMIT 1
+            `;
+            if (turnRows.length === 0) return false;
+          }
+          return true;
+        }),
+      ),
+    )
+    .pipe(Effect.orElseSucceed(() => true));
+
+/**
  * The production group-turn driver: it wakes a bot's own chat thread only when that bot is
  * active and coordinated here, so a paused, recovering or remote bot never gets a local run.
  */
@@ -6432,15 +6488,26 @@ const makeBotGroupTurnExecutor = (
       turn.topicTitle === null || turn.topicTitle.length === 0
         ? turn.group.name
         : `${turn.group.name} · ${turn.topicTitle}`;
-    const groupChat = yield* services.conversation
+    const ensured = yield* services.conversation
       .ensureGroupChatReady({
         botId: bot.botId,
         groupId: turn.group.id,
         groupThreadId: turn.threadId ?? "",
         machineId: turn.turn.machineId,
         title: groupChatTitle,
+        turnId: turn.turn.turnId,
+        generation: turn.turn.generation,
       })
-      .pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
+      .pipe(Effect.exit);
+    if (Exit.isFailure(ensured)) {
+      if (Cause.hasInterruptsOnly(ensured.cause)) return yield* Effect.interrupt;
+      const cause = Cause.squash(ensured.cause);
+      if (BotConversationService.isBotGroupChatIneligibleError(cause)) {
+        return { status: "stopped" as const };
+      }
+      return yield* failed(errorMessageOf(cause));
+    }
+    const groupChat = ensured.value;
     if (
       groupChat.locationState !== "ready" ||
       groupChat.threadId === null ||
@@ -6456,7 +6523,7 @@ const makeBotGroupTurnExecutor = (
     if (remoteCoordinatorMachineId !== null) {
       const commandId = `bot-group-turn:${turn.turn.turnId}`;
       const userMessageId = `bot-group-turn-message:${turn.turn.turnId}`;
-      const result = yield* executeBotTurnWithServices(
+      const executed = yield* executeBotTurnWithServices(
         {
           environmentId: services.environmentId,
           database: services.database,
@@ -6489,7 +6556,15 @@ const makeBotGroupTurnExecutor = (
               userMessageId,
               deliverySuppressed: true,
             },
-      ).pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
+      ).pipe(Effect.exit);
+      if (Exit.isFailure(executed)) {
+        if (Cause.hasInterruptsOnly(executed.cause)) return yield* Effect.interrupt;
+        if (!(yield* groupTurnIsEligible(services.database, turn))) {
+          return { status: "stopped" as const };
+        }
+        return yield* failed(errorMessageOf(Cause.squash(executed.cause)));
+      }
+      const result = executed.value;
       if (result.settlement === "failed") {
         return {
           status: "failed" as const,
@@ -6544,12 +6619,16 @@ const makeBotGroupTurnExecutor = (
         generation: turn.turn.generation,
       },
     };
+    // Check before dispatch again: the topic may have been deleted after the binding finalized.
+    if (!(yield* groupTurnIsEligible(services.database, turn))) {
+      return { status: "stopped" as const };
+    }
     if (services.runOutcomes !== undefined) {
       yield* services.runOutcomes
         .registerPending({ ...outcomeInput, runId: null })
         .pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
     }
-    const sent = yield* sendBotThreadTurn(
+    const sentExit = yield* sendBotThreadTurn(
       {
         threadManagement: services.threadManagement,
         threadControl: services.threadControl,
@@ -6569,7 +6648,15 @@ const makeBotGroupTurnExecutor = (
         // is gone mid-flight, refuse instead of silently binding whatever thread it now points at.
         allowInitialBind: false,
       },
-    ).pipe(Effect.mapError((cause) => failed(errorMessageOf(cause))));
+    ).pipe(Effect.exit);
+    if (Exit.isFailure(sentExit)) {
+      if (Cause.hasInterruptsOnly(sentExit.cause)) return yield* Effect.interrupt;
+      if (!(yield* groupTurnIsEligible(services.database, turn))) {
+        return { status: "stopped" as const };
+      }
+      return yield* failed(errorMessageOf(Cause.squash(sentExit.cause)));
+    }
+    const sent = sentExit.value;
     const runId = sent.run?.id ? String(sent.run.id) : null;
     if (services.runOutcomes !== undefined && runId !== null) {
       yield* services.runOutcomes.registerPending({ ...outcomeInput, runId }).pipe(

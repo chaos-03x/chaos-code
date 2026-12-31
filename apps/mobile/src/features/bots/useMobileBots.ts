@@ -76,12 +76,14 @@ import {
   createBotRpcClientPool,
   environmentSupportsBots,
   filterTemplatesByCategoryAndQuery,
+  isBotGroupTopicNotFoundFailure,
   isBotRpcTransportFailure,
   loadBotWorkspaceSnapshot,
   normalizeBotRpcSocketUrl,
   observeKnownBotChats,
   observeKnownBotGroupChats,
   openBotHomeWriteIntents,
+  planBotGroupThreadDelete,
   reconcileKnownBotIds,
   recordedHomeMachineIdFromText,
   rememberKnownBotChat,
@@ -4443,6 +4445,87 @@ interface MobileGroupMessagesSnapshot {
   readonly error: string | null;
 }
 
+type MobileSnapshotUpdater<T> = (updater: (current: T | null) => T | null) => void;
+
+const beginThreadsReload = (
+  setThreadsSnapshot: MobileSnapshotUpdater<MobileGroupThreadsSnapshot>,
+  targetKey: string,
+) => {
+  setThreadsSnapshot((current) =>
+    current?.key === targetKey
+      ? { key: targetKey, threads: [], nextCursor: null, loaded: false, error: null }
+      : current,
+  );
+};
+
+const reloadThreadsFirstPage = (
+  targetEnvironmentId: EnvironmentId,
+  targetGroupId: string,
+  targetKey: string,
+  setThreadsSnapshot: MobileSnapshotUpdater<MobileGroupThreadsSnapshot>,
+  activeScopeRef: { readonly current: BotGroupActiveScope },
+): Promise<BotCallResult<BotGroupThreadsListResult>> =>
+  runBotAction(targetEnvironmentId, (client) =>
+    client[BOT_WS_METHODS.groupsThreadsList]({ groupId: targetGroupId, limit: 30 }),
+  ).then((page) => {
+    if (
+      sameBotGroupScope(
+        activeScopeRef.current,
+        { environmentId: String(targetEnvironmentId), groupId: targetGroupId },
+        { includeThread: false },
+      )
+    ) {
+      setThreadsSnapshot((current) => {
+        if (current?.key !== targetKey) return current;
+        if (!page.ok) {
+          return {
+            key: targetKey,
+            threads: [],
+            nextCursor: null,
+            loaded: true,
+            error: page.error.message,
+          };
+        }
+        return {
+          key: targetKey,
+          threads: page.value.threads,
+          nextCursor: page.value.nextCursor,
+          loaded: true,
+          error: null,
+        };
+      });
+    }
+    return page;
+  });
+
+const handleTopicNotFound = (input: {
+  readonly targetEnvironmentId: EnvironmentId;
+  readonly targetGroupId: string;
+  readonly targetKey: string;
+  readonly messagesKey: string;
+  readonly setMessagesSnapshot: MobileSnapshotUpdater<MobileGroupMessagesSnapshot>;
+  readonly setThreadsSnapshot: MobileSnapshotUpdater<MobileGroupThreadsSnapshot>;
+  readonly afterSequenceRef: { current: { readonly key: string; readonly value: number } };
+  readonly activeScopeRef: { readonly current: BotGroupActiveScope };
+}) => {
+  // Clear the stale topic page and reload the room's topics; its draft stays in the topic store
+  // and is never auto-sent to a fallback topic.
+  input.setMessagesSnapshot((current) =>
+    current?.key === input.messagesKey
+      ? { key: input.messagesKey, messages: [], hasMoreOlder: false, loaded: true, error: null }
+      : current,
+  );
+  input.afterSequenceRef.current = { key: input.messagesKey, value: 0 };
+  beginThreadsReload(input.setThreadsSnapshot, input.targetKey);
+  void reloadThreadsFirstPage(
+    input.targetEnvironmentId,
+    input.targetGroupId,
+    input.targetKey,
+    input.setThreadsSnapshot,
+    input.activeScopeRef,
+  );
+};
+
 export const deleteBotGroupTopic = async (
   environmentId: EnvironmentId | null,
   input: { readonly groupId: string; readonly threadId: string },
@@ -4657,6 +4740,19 @@ export function useBotGroupWorkspace(input: {
       }),
     ).then((result) => {
       if (cancelled) return;
+      if (!result.ok && isBotGroupTopicNotFoundFailure(result.error)) {
+        handleTopicNotFound({
+          targetEnvironmentId,
+          targetGroupId,
+          targetKey: `${String(targetEnvironmentId)}\u0000${targetGroupId}`,
+          messagesKey: key,
+          setMessagesSnapshot,
+          setThreadsSnapshot,
+          afterSequenceRef,
+          activeScopeRef,
+        });
+        return;
+      }
       setMessagesSnapshot((current) => {
         if (current?.key !== key) return current;
         if (!result.ok) {
@@ -4725,7 +4821,21 @@ export function useBotGroupWorkspace(input: {
           polling = false;
           return;
         }
-        if (!result.ok) break;
+        if (!result.ok) {
+          if (isBotGroupTopicNotFoundFailure(result.error)) {
+            handleTopicNotFound({
+              targetEnvironmentId,
+              targetGroupId: scope.groupId,
+              targetKey: `${String(targetEnvironmentId)}\u0000${scope.groupId}`,
+              messagesKey: key,
+              setMessagesSnapshot,
+              setThreadsSnapshot,
+              afterSequenceRef,
+              activeScopeRef,
+            });
+          }
+          break;
+        }
         const pageValue = result.value;
         if (pageValue.messages.length > 0) {
           received = true;
@@ -4828,39 +4938,70 @@ export function useBotGroupWorkspace(input: {
     const targetEnvironmentId = environmentId;
     const targetGroupId = groupId;
     const targetKey = roomKey;
-    const scopeGeneration = scopeGenerationRef.current;
-    const activeThreadBefore = activeThreadId;
-    const remainingThreads = threads.filter((thread) => thread.id !== targetThreadId);
     const result = await deleteBotGroupTopic(targetEnvironmentId, {
       groupId: targetGroupId,
       threadId: targetThreadId,
     });
+    if (result === null || !result.ok) return result;
+    // Guard only the room list by environment+room: switching topics inside the same room while
+    // the delete is in flight still removes the topic; another room/environment drops the answer.
     if (
-      result !== null &&
-      result.ok &&
-      scopeGenerationRef.current === scopeGeneration &&
-      sameBotGroupScope(
+      !sameBotGroupScope(
         activeScopeRef.current,
-        {
-          environmentId: environmentKey,
-          groupId: targetGroupId,
-          threadId: targetThreadId,
-        },
+        { environmentId: environmentKey, groupId: targetGroupId },
         { includeThread: false },
       )
     ) {
-      setThreadsSnapshot((current) =>
-        current?.key === targetKey
-          ? {
-              ...current,
-              threads: current.threads.filter((thread) => thread.id !== targetThreadId),
-            }
-          : current,
-      );
-      if (activeThreadBefore === targetThreadId) {
+      return result;
+    }
+    const currentlyActive = sameBotGroupScope(activeScopeRef.current, {
+      environmentId: environmentKey,
+      groupId: targetGroupId,
+      threadId: targetThreadId,
+    });
+    const plan = planBotGroupThreadDelete({
+      threads,
+      nextCursor: threadsNextCursor,
+      deletedThreadId: targetThreadId,
+    });
+    if (plan.kind === "refetch") {
+      beginThreadsReload(setThreadsSnapshot, targetKey);
+      if (currentlyActive) {
         setDeletedRequestedThread({ key: targetKey, threadId: targetThreadId });
-        input.onActiveTopicDeleted?.(remainingThreads[0]?.id ?? null);
       }
+      const page = await reloadThreadsFirstPage(
+        targetEnvironmentId,
+        targetGroupId,
+        targetKey,
+        setThreadsSnapshot,
+        activeScopeRef,
+      );
+      if (
+        page.ok &&
+        currentlyActive &&
+        sameBotGroupScope(
+          activeScopeRef.current,
+          { environmentId: environmentKey, groupId: targetGroupId },
+          { includeThread: false },
+        )
+      ) {
+        input.onActiveTopicDeleted?.(page.value.threads[0]?.id ?? null);
+      }
+      return result;
+    }
+    setThreadsSnapshot((current) =>
+      current?.key === targetKey
+        ? {
+            ...current,
+            threads: current.threads.filter((thread) => thread.id !== targetThreadId),
+          }
+        : current,
+    );
+    // Navigation only follows a topic the user is still viewing; a same-room topic switch keeps
+    // the new active topic while the deleted one disappears from the list.
+    if (currentlyActive) {
+      setDeletedRequestedThread({ key: targetKey, threadId: targetThreadId });
+      input.onActiveTopicDeleted?.(plan.fallbackThreadId ?? null);
     }
     return result;
   };

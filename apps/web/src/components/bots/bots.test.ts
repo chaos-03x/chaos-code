@@ -56,7 +56,7 @@ import {
   schedulePresetToCron,
   sortBotsForHeader,
 } from "@t3tools/client-runtime/bots";
-import { act, createElement, Fragment } from "react";
+import { act, createElement, Fragment, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -15184,6 +15184,413 @@ describe("group room composer and member mentions", () => {
     expect(
       document.querySelector('[data-testid="bot-group-topic-delete-group-thread-1"]'),
     ).not.toBeNull();
+  });
+
+  it("refetches page one after deleting the last loaded topic while more topics exist", async () => {
+    const group = groupFixture({ name: "Ops Room" });
+    const threadOne = groupThreadFixture({ id: "group-thread-1", title: "General" });
+    const threadTwo = groupThreadFixture({ id: "group-thread-2", title: "Release" });
+    let threadsCalls = 0;
+    const deleteInputs: unknown[] = [];
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [group] } }),
+        groupsThreadsList: async () => {
+          threadsCalls += 1;
+          return threadsCalls === 1
+            ? { ok: true, value: { threads: [threadOne], nextCursor: "next-page" } }
+            : { ok: true, value: { threads: [threadTwo], nextCursor: "next-page" } };
+        },
+        groupsMembersList: async () => ({ ok: true, value: { members: groupMembers() } }),
+        groupsMessagesList: async (input) => emptyMessagesPage(input.afterSequence ?? 0),
+        groupsThreadDelete: async (input) => {
+          deleteInputs.push(input);
+          return {
+            ok: true,
+            value: { groupId: input.groupId, threadId: input.threadId, deleted: true },
+          };
+        },
+      }),
+    );
+    seedGroupStore();
+    const onSelectTopic = vi.fn();
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(
+          Fragment,
+          null,
+          createElement(BotGroupRoomPage, {
+            environmentId: String(ENVIRONMENT_ID),
+            groupId: group.id,
+            topicId: threadOne.id,
+            onBack: () => {},
+            onSelectTopic,
+          }),
+          createElement(ConfirmDialogHost),
+        ),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    await clickButton('[data-testid="bot-group-manage-room"]');
+    await clickButton('[data-testid="bot-group-topic-delete-group-thread-1"]');
+    await clickConfirmDialogButton("Confirm");
+
+    expect(deleteInputs).toEqual([{ groupId: group.id, threadId: threadOne.id }]);
+    expect(threadsCalls).toBe(2);
+    expect(onSelectTopic).toHaveBeenCalledWith(threadTwo.id);
+    expect(document.body.textContent).not.toContain("No topics yet");
+    expect(document.body.textContent).toContain("Release");
+    expect(document.body.textContent).toContain("More topics");
+  });
+
+  it("shows a retry state instead of the empty room when the delete refetch fails", async () => {
+    const group = groupFixture({ name: "Ops Room" });
+    const threadOne = groupThreadFixture({ id: "group-thread-1", title: "General" });
+    const threadTwo = groupThreadFixture({ id: "group-thread-2", title: "Release" });
+    let threadsCalls = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [group] } }),
+        groupsThreadsList: async () => {
+          threadsCalls += 1;
+          if (threadsCalls === 1) {
+            return { ok: true, value: { threads: [threadOne], nextCursor: "next-page" } };
+          }
+          if (threadsCalls === 2) {
+            return {
+              ok: false,
+              error: { kind: "unavailable", message: "Topics temporarily unavailable" },
+            };
+          }
+          return { ok: true, value: { threads: [threadTwo], nextCursor: null } };
+        },
+        groupsMembersList: async () => ({ ok: true, value: { members: groupMembers() } }),
+        groupsMessagesList: async (input) => emptyMessagesPage(input.afterSequence ?? 0),
+        groupsThreadDelete: async (input) => ({
+          ok: true,
+          value: { groupId: input.groupId, threadId: input.threadId, deleted: true },
+        }),
+      }),
+    );
+    seedGroupStore();
+    const onSelectTopic = vi.fn();
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(
+          Fragment,
+          null,
+          createElement(BotGroupRoomPage, {
+            environmentId: String(ENVIRONMENT_ID),
+            groupId: group.id,
+            topicId: threadOne.id,
+            onBack: () => {},
+            onSelectTopic,
+          }),
+          createElement(ConfirmDialogHost),
+        ),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    await clickButton('[data-testid="bot-group-manage-room"]');
+    await clickButton('[data-testid="bot-group-topic-delete-group-thread-1"]');
+    await clickConfirmDialogButton("Confirm");
+
+    expect(threadsCalls).toBe(2);
+    const errorBanner = document.querySelector('[data-testid="bot-group-topics-error"]');
+    expect(errorBanner?.textContent).toContain("Topics temporarily unavailable");
+    expect(document.querySelector('[data-testid="bot-group-start-topic"]')).toBeNull();
+    expect(onSelectTopic).not.toHaveBeenCalled();
+    const retry = errorBanner?.querySelector<HTMLButtonElement>("button");
+    await act(async () => {
+      retry?.click();
+      await drain();
+    });
+    expect(document.body.textContent).toContain("Release");
+    expect(document.body.textContent).not.toContain("Topics temporarily unavailable");
+  });
+
+  it("refreshes topics, clears stale messages, and preserves the draft when another client deletes the topic", async () => {
+    vi.useFakeTimers();
+    try {
+      const group = groupFixture({ name: "Ops Room" });
+      const threadOne = groupThreadFixture({ id: "group-thread-1", title: "General" });
+      const threadTwo = groupThreadFixture({ id: "group-thread-2", title: "Release" });
+      let deleted = false;
+      let threadsCalls = 0;
+      const sendCalls: unknown[] = [];
+      setBotRpcInvokerFactoryForTest(() =>
+        mockInvoker({
+          groupsList: async () => ({ ok: true, value: { groups: [group] } }),
+          groupsThreadsList: async () => {
+            threadsCalls += 1;
+            return deleted
+              ? { ok: true, value: { threads: [threadTwo], nextCursor: null } }
+              : { ok: true, value: { threads: [threadOne, threadTwo], nextCursor: null } };
+          },
+          groupsMembersList: async () => ({ ok: true, value: { members: groupMembers() } }),
+          groupsMessagesList: async (input) =>
+            input.afterSequence === undefined
+              ? {
+                  ok: true,
+                  value: {
+                    messages: [
+                      groupMessageFixture({
+                        id: "stale-message",
+                        threadId: threadOne.id,
+                        text: "Stale message",
+                      }),
+                    ],
+                    hasMore: false,
+                    hasMoreOlder: false,
+                    hasMoreNewer: false,
+                    nextAfterSequence: 1,
+                    latestSequence: 1,
+                  },
+                }
+              : deleted
+                ? {
+                    ok: false,
+                    error: {
+                      kind: "not_found",
+                      message: "Bot group thread group-thread-1 was not found in group group-1.",
+                    },
+                  }
+                : emptyMessagesPage(input.afterSequence),
+          groupsMessageSend: async (input) => {
+            sendCalls.push(input);
+            return { ok: true, value: groupRouteFixture({}) };
+          },
+        }),
+      );
+      seedGroupStore();
+      const onSelectTopic = vi.fn();
+      await mount(
+        createElement(
+          OwnerWindowContext,
+          { value: window },
+          createElement(BotGroupRoomPage, {
+            environmentId: String(ENVIRONMENT_ID),
+            groupId: group.id,
+            topicId: threadOne.id,
+            onBack: () => {},
+            onSelectTopic,
+          }),
+        ),
+      );
+      await act(async () => {
+        await drain();
+      });
+      const input = document.querySelector<HTMLTextAreaElement>(
+        '[data-testid="bot-group-message-input"]',
+      );
+      await typeInto(input as HTMLTextAreaElement, "Keep this draft");
+      expect(document.body.textContent).toContain("Stale message");
+      deleted = true;
+      const threadsBefore = threadsCalls;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+        await drain();
+      });
+      expect(threadsCalls).toBeGreaterThan(threadsBefore);
+      expect(document.body.textContent).not.toContain("Stale message");
+      expect(document.body.textContent).toContain("Topic not found");
+      expect(document.body.textContent).toContain("Open Release");
+      expect(onSelectTopic).not.toHaveBeenCalled();
+      expect(sendCalls).toHaveLength(0);
+      expect(
+        botGroupDrafts.getDraft({
+          environmentId: String(ENVIRONMENT_ID),
+          groupId: group.id,
+          threadId: threadOne.id,
+        }).text,
+      ).toBe("Keep this draft");
+      const openButton = [...document.querySelectorAll<HTMLButtonElement>("button")].find(
+        (button) => button.textContent?.includes("Open Release"),
+      );
+      expect(openButton).toBeDefined();
+      await act(async () => {
+        openButton?.click();
+        await drain();
+      });
+      expect(onSelectTopic).toHaveBeenCalledWith(threadTwo.id);
+      expect(sendCalls).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("updates the room list when another topic is selected during an in-flight delete", async () => {
+    const group = groupFixture({ name: "Ops Room" });
+    const threadOne = groupThreadFixture({ id: "group-thread-1", title: "General" });
+    const threadTwo = groupThreadFixture({ id: "group-thread-2", title: "Release" });
+    const deleteGate =
+      Promise.withResolvers<
+        BotRpcResult<{ groupId: string; threadId: string; deleted: boolean }>
+      >();
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => ({ ok: true, value: { groups: [group] } }),
+        groupsThreadsList: async () => ({
+          ok: true,
+          value: { threads: [threadOne, threadTwo], nextCursor: null },
+        }),
+        groupsMembersList: async () => ({ ok: true, value: { members: groupMembers() } }),
+        groupsMessagesList: async (input) => emptyMessagesPage(input.afterSequence ?? 0),
+        groupsThreadDelete: async () => deleteGate.promise,
+      }),
+    );
+    seedGroupStore();
+    const selectCalls: Array<string | undefined> = [];
+    let setTopicExternal: (id: string) => void = () => {};
+    function SwitchingRoom() {
+      const [topicId, setTopicId] = useState<string | undefined>(threadOne.id);
+      setTopicExternal = (id) => setTopicId(id);
+      return createElement(BotGroupRoomPage, {
+        environmentId: String(ENVIRONMENT_ID),
+        groupId: group.id,
+        topicId,
+        onBack: () => {},
+        onSelectTopic: (id) => {
+          selectCalls.push(id);
+          setTopicId(id);
+        },
+      });
+    }
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(
+          Fragment,
+          null,
+          createElement(SwitchingRoom),
+          createElement(ConfirmDialogHost),
+        ),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    await clickButton('[data-testid="bot-group-manage-room"]');
+    await clickButton('[data-testid="bot-group-topic-delete-group-thread-1"]');
+    await clickConfirmDialogButton("Confirm");
+    await act(async () => {
+      setTopicExternal(threadTwo.id);
+      await drain();
+    });
+    await act(async () => {
+      deleteGate.resolve({
+        ok: true,
+        value: { groupId: group.id, threadId: threadOne.id, deleted: true },
+      });
+      await drain();
+    });
+    expect(
+      document.querySelector('[data-testid="bot-group-topic-delete-group-thread-1"]'),
+    ).toBeNull();
+    expect(
+      document.querySelector('[data-testid="bot-group-topic-delete-group-thread-2"]'),
+    ).not.toBeNull();
+    expect(selectCalls).toEqual([]);
+    expect(document.body.textContent).not.toContain("Topic not found");
+    expect(document.body.textContent).toContain("Release");
+  });
+
+  it("drops a stale delete result after the room switches to another environment", async () => {
+    const group = groupFixture({ name: "Ops Room" });
+    const otherGroup = groupFixture({ name: "Other Room" });
+    const threadOne = groupThreadFixture({ id: "group-thread-1", title: "General" });
+    const otherEnvironmentThread = groupThreadFixture({
+      id: "group-thread-1",
+      title: "Other General",
+    });
+    const OTHER_ENV = EnvironmentId.make("environment:other");
+    const deleteGate =
+      Promise.withResolvers<
+        BotRpcResult<{ groupId: string; threadId: string; deleted: boolean }>
+      >();
+    setBotRpcInvokerFactoryForTest((environmentId) =>
+      String(environmentId) === String(OTHER_ENV)
+        ? mockInvoker({
+            groupsList: async () => ({ ok: true, value: { groups: [otherGroup] } }),
+            groupsThreadsList: async () => ({
+              ok: true,
+              value: { threads: [otherEnvironmentThread], nextCursor: null },
+            }),
+            groupsMembersList: async () => ({ ok: true, value: { members: groupMembers() } }),
+            groupsMessagesList: async (input) => emptyMessagesPage(input.afterSequence ?? 0),
+          })
+        : mockInvoker({
+            groupsList: async () => ({ ok: true, value: { groups: [group] } }),
+            groupsThreadsList: async () => ({
+              ok: true,
+              value: { threads: [threadOne], nextCursor: null },
+            }),
+            groupsMembersList: async () => ({ ok: true, value: { members: groupMembers() } }),
+            groupsMessagesList: async (input) => emptyMessagesPage(input.afterSequence ?? 0),
+            groupsThreadDelete: async () => deleteGate.promise,
+          }),
+    );
+    seedGroupStore();
+    const selectCalls: Array<string | undefined> = [];
+    let setEnvExternal: (env: EnvironmentId) => void = () => {};
+    function SwitchingEnvironmentRoom() {
+      const [environmentId, setEnvironmentId] = useState<EnvironmentId>(ENVIRONMENT_ID);
+      setEnvExternal = (env) => setEnvironmentId(env);
+      return createElement(BotGroupRoomPage, {
+        environmentId: String(environmentId),
+        groupId: group.id,
+        topicId: threadOne.id,
+        onBack: () => {},
+        onSelectTopic: (id) => {
+          selectCalls.push(id);
+        },
+      });
+    }
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(
+          Fragment,
+          null,
+          createElement(SwitchingEnvironmentRoom),
+          createElement(ConfirmDialogHost),
+        ),
+      ),
+    );
+    await act(async () => {
+      await drain();
+    });
+    await clickButton('[data-testid="bot-group-manage-room"]');
+    await clickButton('[data-testid="bot-group-topic-delete-group-thread-1"]');
+    await clickConfirmDialogButton("Confirm");
+    await act(async () => {
+      setEnvExternal(OTHER_ENV);
+      await drain();
+    });
+    expect(document.body.textContent).toContain("Other Room");
+    expect(document.body.textContent).toContain("Other General");
+    await act(async () => {
+      deleteGate.resolve({
+        ok: true,
+        value: { groupId: group.id, threadId: threadOne.id, deleted: true },
+      });
+      await drain();
+    });
+    expect(selectCalls).toEqual([]);
+    expect(document.body.textContent).toContain("Other Room");
+    expect(document.body.textContent).toContain("Other General");
+    expect(document.body.textContent).not.toContain("No topics yet");
+    expect(document.body.textContent).not.toContain("Topic not found");
   });
 });
 
