@@ -132,10 +132,19 @@ type RealModelHarnessHelper = {
   readonly parseArgs: (argv: ReadonlyArray<string>) => RealModelOptions;
   readonly isQuietReplyText: (text: unknown) => boolean;
   readonly isCleanHeartbeatReply: (text: unknown) => boolean;
+  readonly extractInvokedToolNamesFromPayload: (
+    type: string,
+    payload: Record<string, unknown> | null,
+  ) => ReadonlyArray<string>;
 };
 
-const { SCENARIO_TITLES, parseArgs, isQuietReplyText, isCleanHeartbeatReply } =
-  verifyBotRealModel as unknown as RealModelHarnessHelper;
+const {
+  SCENARIO_TITLES,
+  parseArgs,
+  isQuietReplyText,
+  isCleanHeartbeatReply,
+  extractInvokedToolNamesFromPayload,
+} = verifyBotRealModel as unknown as RealModelHarnessHelper;
 
 describe("real-model scenario selection", () => {
   it("keeps the default scenario list at 1..8 unchanged", () => {
@@ -174,6 +183,42 @@ describe("real-model reply helpers", () => {
     expect(isCleanHeartbeatReply("Healthy heartbeat ignored.")).toBe(true);
     expect(isCleanHeartbeatReply("Heartbeat failed with an exception")).toBe(false);
     expect(isCleanHeartbeatReply("")).toBe(false);
+  });
+});
+
+describe("extractInvokedToolNamesFromPayload", () => {
+  it("ignores search output and extracts only actual calls from execute input.code and subagents", () => {
+    expect(
+      extractInvokedToolNamesFromPayload("dynamic_tool", {
+        toolName: "execute",
+        input: { code: 'return await search({ query: "bot_item_reassign bot_worker_dispatch" });' },
+        output:
+          '["tools[\\"t3-code\\"].bot_item_reassign :: Transfer", "tools[\\"t3-code\\"].bot_worker_dispatch :: Dispatch"]',
+      }),
+    ).toEqual([]);
+    expect(
+      extractInvokedToolNamesFromPayload("dynamic_tool", {
+        toolName: "execute",
+        input: {
+          code: 'return await tools["t3-code-abc"].bot_item_reassign({ itemId: "i1" });',
+        },
+        output: "{}",
+      }),
+    ).toEqual(["bot_item_reassign"]);
+    expect(
+      extractInvokedToolNamesFromPayload("dynamic_tool", {
+        toolName: "execute",
+        input: {
+          code: 'await tools["t3-code"]["bot_worker_dispatch"]({ itemId: "i1" });',
+        },
+      }),
+    ).toEqual(["bot_worker_dispatch"]);
+    expect(extractInvokedToolNamesFromPayload("subagent", {})).toEqual(["delegate_task"]);
+    expect(
+      extractInvokedToolNamesFromPayload("checkpoint", {
+        toolName: "bot_item_reassign",
+      }),
+    ).toEqual([]);
   });
 });
 

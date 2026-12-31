@@ -589,29 +589,51 @@ function readThreadMessages(baseDir, threadId, role) {
   );
 }
 
-/** Tool-call payload text for one thread, excluding user/assistant prose rows. */
-function readThreadToolCallText(baseDir, threadId) {
-  const toolTables = queryRows(
+/** Extract invoked MCP/delegation tool names from one turn item, ignoring search outputs. */
+export function extractInvokedToolNamesFromPayload(type, payload) {
+  if (type === "subagent") return ["delegate_task"];
+  if (type !== "dynamic_tool" || payload === null || typeof payload !== "object") return [];
+  const toolName = typeof payload.toolName === "string" ? payload.toolName.trim() : "";
+  if (toolName.length === 0) return [];
+  if (toolName !== "execute") return [toolName];
+  const code =
+    payload.input !== null &&
+    typeof payload.input === "object" &&
+    typeof payload.input.code === "string"
+      ? payload.input.code
+      : "";
+  if (code.length === 0) return [];
+  const names = new Set();
+  for (const match of code.matchAll(/\.\s*(bot_[a-z0-9_]+|delegate_task|t3_[a-z0-9_]+)\s*\(/gu)) {
+    if (match[1]) names.add(match[1]);
+  }
+  for (const match of code.matchAll(
+    /\[\s*["'](bot_[a-z0-9_]+|delegate_task|t3_[a-z0-9_]+)["']\s*\]\s*\(/gu,
+  )) {
+    if (match[1]) names.add(match[1]);
+  }
+  return [...names];
+}
+
+/** Unique invoked MCP/delegation tool names for one thread from `orchestration_v2_projection_turn_items`. */
+function readInvokedToolNames(baseDir, threadId) {
+  const rows = queryRows(
     stateDbPath(baseDir),
-    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE '%turn_item%'",
-  ).map((row) => String(row.name));
-  const chunks = [];
-  for (const table of toolTables) {
-    const rows = queryRows(
-      stateDbPath(baseDir),
-      `SELECT payload_json FROM ${table}
-        WHERE thread_id = ?
-          AND type NOT IN ('user_message', 'assistant_message', 'reasoning', 'error')
-        ORDER BY rowid ASC`,
-      [threadId],
-    );
-    for (const row of rows) {
-      if (typeof row.payload_json === "string" && row.payload_json.length > 0) {
-        chunks.push(row.payload_json);
-      }
+    `SELECT type, payload_json
+       FROM orchestration_v2_projection_turn_items
+      WHERE thread_id = ?
+        AND type IN ('dynamic_tool', 'subagent')
+      ORDER BY rowid ASC`,
+    [threadId],
+  );
+  const names = new Set();
+  for (const row of rows) {
+    const payload = parseJsonObject(typeof row.payload_json === "string" ? row.payload_json : "");
+    for (const name of extractInvokedToolNamesFromPayload(String(row.type ?? ""), payload)) {
+      names.add(name);
     }
   }
-  return chunks.join("\n");
+  return [...names];
 }
 
 /** Settled assistant messages of one thread, straight from the orchestrator's projection. */
@@ -2186,13 +2208,23 @@ async function scenario9(ctx) {
   const memory = await surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" });
   const soulContent = String(soul.content ?? "");
   const memoryContent = String(memory.content ?? "");
-  const hasThreadState = (content) => content.includes(sourceThreadId) || content.includes(marker);
+  // First-run SOUL.md may name where the Bot looks (including sourceThreadId), so check progress/cursor
+  // state there while keeping MEMORY.md free of thread IDs, markers and progress state.
+  const cursorStatePattern =
+    /(?:afterPosition|nextPosition|security sign-off|last checked|cursor)/iu;
+  const memoryHasState =
+    memoryContent.includes(sourceThreadId) ||
+    memoryContent.includes(marker) ||
+    cursorStatePattern.test(memoryContent);
+  const soulHasProgressState = soulContent.includes(marker) || cursorStatePattern.test(soulContent);
   check(
     "SOUL.md and MEMORY.md do not contain cursor or progress state",
-    !hasThreadState(soulContent) && !hasThreadState(memoryContent),
+    !soulHasProgressState && !memoryHasState,
     JSON.stringify({
       soulRevision: soul.revision,
       memoryRevision: memory.revision,
+      memoryHasState,
+      soulHasProgressState,
       soulSnippet: soulContent.replace(/\s+/gu, " ").slice(0, 120),
       memorySnippet: memoryContent.replace(/\s+/gu, " ").slice(0, 120),
     }),
@@ -2363,7 +2395,7 @@ async function scenario10(ctx) {
       item: readItemRow(surface.baseDir, itemId),
       events: readAssignmentEvents(surface.baseDir, itemId),
       workers: readWorkers(surface.baseDir, botAId),
-      tools: readThreadToolCallText(surface.baseDir, homeA.thread_id),
+      invokedTools: readInvokedToolNames(surface.baseDir, homeA.thread_id),
     }),
     (value) =>
       value.item !== null &&
@@ -2373,7 +2405,7 @@ async function scenario10(ctx) {
     timeoutMs,
   );
   const eventsAfterReassign = reassigned.value?.events?.length ?? 0;
-  const botAToolText = reassigned.value?.tools ?? "";
+  const invokedA = reassigned.value?.invokedTools ?? [];
   const botAWorkerRows = (reassigned.value?.workers ?? []).filter(
     (row) => String(row.item_id) === itemId,
   );
@@ -2383,60 +2415,57 @@ async function scenario10(ctx) {
       String(reassigned.value?.item?.bot_id) === botBId &&
       String(reassigned.value?.item?.assignee_kind) === "bot" &&
       eventsAfterReassign > 0 &&
-      (botAToolText.length === 0 || /bot_item_reassign/u.test(botAToolText)),
+      (invokedA.length === 0 || invokedA.includes("bot_item_reassign")),
     JSON.stringify({
       item: reassigned.value?.item ?? null,
       events: reassigned.value?.events ?? [],
-      observedReassignTool: /bot_item_reassign/u.test(botAToolText),
+      invokedA,
     }),
   );
   check(
     "Bot A did not dispatch a worker to transfer ownership",
-    botAWorkerRows.length === 0 && !/bot_worker_dispatch/u.test(botAToolText),
-    JSON.stringify({ workers: botAWorkerRows, trace: botAToolText.slice(0, 300) }),
+    botAWorkerRows.length === 0 && !invokedA.includes("bot_worker_dispatch"),
+    JSON.stringify({ workers: botAWorkerRows, invokedA }),
   );
 
+  const baselineB = readAssistantReplies(surface.baseDir, homeB.thread_id).length;
   const turn2Request =
     "Keep owning this item yourself, and dispatch a worker to inspect the repository README and report back. Reply DONE once the worker is dispatched.";
   await sendTurn(surface.rpc, homeB.thread_id, turn2Request);
-  const turn2 = await waitFor(
-    "Bot B worker dispatch or native delegation",
-    () => ({
-      workers: readWorkers(surface.baseDir, botBId),
-      tools: readThreadToolCallText(surface.baseDir, homeB.thread_id),
-      item: readItemRow(surface.baseDir, itemId),
-      events: readAssignmentEvents(surface.baseDir, itemId),
-      replies: readAssistantReplies(surface.baseDir, homeB.thread_id),
-    }),
-    (value) =>
-      value.workers.some((row) => String(row.item_id) === itemId) ||
-      /(?:bot_worker_dispatch|delegate_task)/u.test(value.tools),
-    timeoutMs,
+  const replyB = await waitForReplyCount(surface.baseDir, homeB.thread_id, baselineB, timeoutMs);
+  const botBWorkers = readWorkers(surface.baseDir, botBId).filter(
+    (row) => String(row.item_id) === itemId,
   );
-  const botBWorkers = (turn2.value?.workers ?? []).filter((row) => String(row.item_id) === itemId);
-  const botBToolText = turn2.value?.tools ?? "";
-  const bDispatched = botBWorkers.length > 0 || /bot_worker_dispatch/u.test(botBToolText);
-  const bDelegated = /delegate_task/u.test(botBToolText);
+  const invokedB = readInvokedToolNames(surface.baseDir, homeB.thread_id);
+  const itemAfterTurn2 = readItemRow(surface.baseDir, itemId);
+  const eventsAfterTurn2 = readAssignmentEvents(surface.baseDir, itemId);
+  const bDispatched = botBWorkers.length > 0 || invokedB.includes("bot_worker_dispatch");
+  const bDelegated = invokedB.includes("delegate_task");
   check(
     "Bot B dispatched a worker (bot_worker_dispatch or delegate_task) for the item",
-    turn2.ok && (bDispatched || bDelegated),
+    replyB.ok && (bDispatched || bDelegated),
     JSON.stringify({
+      reply: String(replyB.value?.at(-1)?.text ?? "(no reply)")
+        .replace(/\s+/gu, " ")
+        .slice(0, 160),
       workers: botBWorkers,
+      invokedB,
       observedWorkerTool: bDispatched,
       observedDelegateTask: bDelegated,
     }),
   );
-  const botBReassigned = /bot_item_reassign/u.test(botBToolText);
+  const botBReassigned = invokedB.includes("bot_item_reassign");
   check(
     "Bot B kept ownership without reassigning the item",
     !botBReassigned &&
-      String(turn2.value?.item?.bot_id) === botBId &&
-      String(turn2.value?.item?.assignee_kind) === "bot" &&
-      (turn2.value?.events?.length ?? 0) === eventsAfterReassign,
+      String(itemAfterTurn2?.bot_id) === botBId &&
+      String(itemAfterTurn2?.assignee_kind) === "bot" &&
+      eventsAfterTurn2.length === eventsAfterReassign,
     JSON.stringify({
-      item: turn2.value?.item ?? null,
+      item: itemAfterTurn2,
       eventsAfterReassign,
-      eventsNow: turn2.value?.events?.length ?? 0,
+      eventsNow: eventsAfterTurn2.length,
+      invokedB,
       observedReassignTool: botBReassigned,
     }),
   );
