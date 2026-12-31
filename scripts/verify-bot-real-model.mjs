@@ -2106,17 +2106,17 @@ async function scenario9(ctx) {
     worktreePath: null,
     createdBy: "user",
     creationSource: "web",
-    initialMessage: {
-      messageId: `message:real-model:release-1:${surface.suffix}`,
-      text: `Release v2.4 status: staging deploy is green. Marker ${marker}. Blocker: waiting on security sign-off.`,
-      attachments: [],
-    },
   });
+  await sendTurn(
+    surface.rpc,
+    sourceThreadId,
+    `Release v2.4 status: staging deploy is green. Marker ${marker}. Blocker: waiting on security sign-off.`,
+  );
   await waitFor(
     "release status thread first message",
     () => readThreadMessages(surface.baseDir, sourceThreadId, "user"),
     (rows) => rows.length >= 1,
-    timeoutMs,
+    Math.min(timeoutMs, 60_000),
   );
   await sendTurn(
     surface.rpc,
@@ -2127,7 +2127,7 @@ async function scenario9(ctx) {
     "release status thread second message",
     () => readThreadMessages(surface.baseDir, sourceThreadId, "user"),
     (rows) => rows.length >= 2,
-    timeoutMs,
+    Math.min(timeoutMs, 60_000),
   );
   check(
     "a real native release status thread exists with two messages",
