@@ -662,6 +662,10 @@ const make = Effect.gen(function* () {
       .pipe(Effect.orDie);
   }
 
+  const serverEnvironmentAtMake = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+  const serverSettingsAtMake = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const providerRegistryAtMake = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+
   // One ensureChatReady launch at a time per chat, so two callers never launch competing threads.
   const chatReadyLocks = new Map<string, Semaphore.Semaphore>();
   const withChatReadyLock = Effect.fn("BotConversationService.withChatReadyLock")(function* <
@@ -688,7 +692,10 @@ const make = Effect.gen(function* () {
 
   const resolveLocalEnvironmentId = Effect.fn("BotConversationService.resolveLocalEnvironmentId")(
     function* () {
-      const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+      const environmentAtCall = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+      const environment = Option.isSome(environmentAtCall)
+        ? environmentAtCall
+        : serverEnvironmentAtMake;
       if (Option.isNone(environment)) return EnvironmentId.make("local");
       return yield* environment.value.getEnvironmentId.pipe(
         Effect.orElseSucceed(() => EnvironmentId.make("local")),
@@ -701,7 +708,8 @@ const make = Effect.gen(function* () {
   )(function* () {
     // A configured server default is the user's explicit "Server default" choice. Do not replace
     // it with a provider snapshot default (or silently fall back when it is unavailable).
-    const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+    const settingsAtCall = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+    const settings = Option.isSome(settingsAtCall) ? settingsAtCall : serverSettingsAtMake;
     if (Option.isSome(settings)) {
       const configured = yield* settings.value.getSettings.pipe(
         Effect.map((current) => current.defaultModelSelection),
@@ -709,7 +717,8 @@ const make = Effect.gen(function* () {
       );
       if (configured !== null) return configured satisfies ModelSelection;
     }
-    const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    const registryAtCall = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    const registry = Option.isSome(registryAtCall) ? registryAtCall : providerRegistryAtMake;
     if (Option.isNone(registry)) return undefined;
     const providers = yield* registry.value.getProviders.pipe(
       Effect.orElseSucceed(() => [] as ReadonlyArray<ServerProvider>),

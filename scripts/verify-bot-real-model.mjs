@@ -22,7 +22,7 @@ import {
 const REPO_ROOT = NodePath.resolve(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)), "..");
 // The same entry point the cross-machine integration proof spawns.
 const BIN_PATH = NodePath.join(REPO_ROOT, "apps/server/src/bin.ts");
-const READY_MARKER = "T3 Code server is ready.";
+const READY_MARKERS = ["Chaos server is ready.", "T3 Code server is ready."];
 // A dev URL keeps the server in web mode without serving a Vite bundle; nothing loads it.
 const CASE_DEV_URL = "http://127.0.0.1:5733";
 const ORCHESTRATION_PROTOCOL_VERSION = 2;
@@ -245,18 +245,25 @@ function startServer({ label, baseDir, port }) {
   return handle;
 }
 
+const redactCredentials = (text) =>
+  text
+    .replace(/Token:\s*\S+/gu, "Token: [REDACTED]")
+    .replace(/token=[^\s&"']+/gu, "token=[REDACTED]")
+    .replace(/credential=[^\s&"']+/gu, "credential=[REDACTED]")
+    .replace(/Authorization:\s*Bearer\s+\S+/gu, "Authorization: Bearer [REDACTED]");
+
 async function waitForReady(handle, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    if (handle.output.includes(READY_MARKER)) return handle;
+    if (READY_MARKERS.some((marker) => handle.output.includes(marker))) return handle;
     if (handle.child.exitCode !== null || handle.child.signalCode !== null) {
       throw new Error(
-        `${handle.label} exited before it was ready (code ${String(handle.child.exitCode)}):\n${handle.output.slice(-3000)}`,
+        `${handle.label} exited before it was ready (code ${String(handle.child.exitCode)}):\n${redactCredentials(handle.output.slice(-3000))}`,
       );
     }
     if (Date.now() >= deadline) {
       throw new Error(
-        `${handle.label} was not ready within ${timeoutMs}ms:\n${handle.output.slice(-3000)}`,
+        `${handle.label} was not ready within ${timeoutMs}ms:\n${redactCredentials(handle.output.slice(-3000))}`,
       );
     }
     await sleep(250);

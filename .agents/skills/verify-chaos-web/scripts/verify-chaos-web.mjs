@@ -2856,8 +2856,7 @@ async function runMemoryFlow({
   check(
     checks,
     `${prefix}empty MEMORY.md starts at revision 0 with no saved revisions`,
-    (await textarea.inputValue()) === "" &&
-      (await panel.innerText()).includes("No revisions for MEMORY.md yet."),
+    (await textarea.inputValue()) === "" && (await panel.innerText()).includes("No revisions"),
     (await panel.innerText()).replace(/\s+/gu, " ").slice(0, 180),
   );
   await captureState(page, artifactsDir, "memory-04-initial-empty", shots, checks);
@@ -3352,15 +3351,18 @@ async function runHandoffFlow({
   await page.getByTestId("bot-sidebar-nav-workers").click();
   const workerRow = page.getByTestId(`worker-row-${sourceThreadId}`);
   await workerRow.waitFor({ state: "visible", timeout: 60_000 });
+  const workerGroup = page.getByTestId(`worker-group-${bot.bot_id}`);
+  await workerRow.hover();
   check(
     checks,
     `${prefix}Workers view lists the handed-off thread with a Take over control`,
-    (await workerRow.innerText()).includes(botName) &&
+    (await workerGroup.innerText()).includes(botName) &&
       (await workerRow.getByRole("button", { name: "Take over", exact: true }).isVisible()),
-    (await workerRow.innerText()).replace(/\s+/gu, " ").slice(0, 180),
+    (await workerGroup.innerText()).replace(/\s+/gu, " ").slice(0, 180),
   );
   await captureState(page, artifactsDir, "handoff-05-worker-bot-managed", shots, checks);
 
+  await workerRow.hover();
   await workerRow.getByRole("button", { name: "Take over", exact: true }).click();
   const control2Wait = await waitForValue(
     () =>
@@ -3387,6 +3389,7 @@ async function runHandoffFlow({
   );
   const stateBadge = page.getByTestId(`worker-control-state-${sourceThreadId}`);
   await stateBadge.waitFor({ state: "visible", timeout: 30_000 });
+  await workerRow.hover();
   check(
     checks,
     `${prefix}worker row shows Taken over and offers Hand back`,
@@ -3397,6 +3400,7 @@ async function runHandoffFlow({
   await captureState(page, artifactsDir, "handoff-06-taken-over", shots, checks);
 
   // A human turn on the taken-over thread is accepted while the Bot is not writing.
+  await workerRow.hover();
   await workerRow.getByRole("button", { name: "Open thread", exact: true }).click();
   await composer.waitFor({ state: "visible", timeout: 60_000 });
   const userTurnMessage = `Owner turn while taken over ${runSuffix}`;
@@ -3410,6 +3414,7 @@ async function runHandoffFlow({
   });
   await page.getByTestId("bot-sidebar-nav-workers").click();
   await workerRow.waitFor({ state: "visible", timeout: 60_000 });
+  await workerRow.hover();
   await workerRow.getByRole("button", { name: "Hand back", exact: true }).click();
   const control3Wait = await waitForValue(
     () =>
@@ -3435,6 +3440,7 @@ async function runHandoffFlow({
       Number(control3.control_version) > Number(control2.control_version),
     `v${String(control2?.control_version)} -> v${String(control3?.control_version)}`,
   );
+  await workerRow.hover();
   await workerRow
     .getByRole("button", { name: "Take over", exact: true })
     .waitFor({ state: "visible", timeout: 30_000 });

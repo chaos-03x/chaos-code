@@ -64,6 +64,7 @@ import * as BotRunOutcomeService from "../execution/BotRunOutcomeService.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
 import * as BotGroupService from "../groups/BotGroupService.ts";
 import * as BotHandoffService from "../handoff/BotHandoffService.ts";
+import * as BotWebhookService from "../webhooks/BotWebhookService.ts";
 import * as BotMcpService from "../mcp/BotMcpService.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotOffers from "../offers/BotOffers.ts";
@@ -2944,6 +2945,8 @@ interface BotTestHarnessOptions {
   readonly peerLinksList?: ReadonlyArray<PeerLinkSummary> | undefined;
   readonly peerLinks?: PeerLinks.PeerLinks["Service"] | undefined;
   readonly nativeConversation?: boolean | undefined;
+  /** Webhook service provided only at layer construction, never in the request fiber context. */
+  readonly botWebhooks?: BotWebhookService.BotWebhookService["Service"] | undefined;
   /**
    * Scripted native projection state per thread, so a worker can prove its `runStatus` comes
    * from the thread's real run rather than from its control state.
@@ -3370,10 +3373,14 @@ const withBotWsClient = <A, E>(
       userAgent: undefined,
       surface: undefined,
     });
-    const appLayer = Ws.layerBotOnlyWsRpc(session).pipe(
-      Layer.provideMerge(baseLayer),
-      Layer.provideMerge(middlewareLayer),
-    );
+    const rpcLayer = Ws.layerBotOnlyWsRpc(session);
+    const appLayer = (
+      options.botWebhooks === undefined
+        ? rpcLayer
+        : rpcLayer.pipe(
+            Layer.provide(Layer.succeed(BotWebhookService.BotWebhookService, options.botWebhooks)),
+          )
+    ).pipe(Layer.provideMerge(baseLayer), Layer.provideMerge(middlewareLayer));
     return yield* Effect.gen(function* () {
       const client = yield* RpcTest.makeClient(Ws.BotOnlyWsRpcGroup);
       return yield* use({ client, stateDir, sendCalls });
@@ -3644,6 +3651,68 @@ it.effect("enforces bot and filesystem scopes over real ws.ts handlers", () =>
         }),
     );
   }),
+);
+
+it.effect(
+  "serves bot webhook RPCs when BotWebhookService is only provided at layer build time",
+  () =>
+    Effect.gen(function* () {
+      const calls: Array<string> = [];
+      const webhookView = (hookId: string, botId: string, automationId: string) => ({
+        hookId,
+        botId,
+        automationId,
+        chatId: null,
+        enabled: true,
+        url: null,
+        localPath: `/webhooks/${hookId}/test-token`,
+        reachability: "local_only" as const,
+        reachabilityNote: "Local only",
+        hmacEnabled: false,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        rotatedAt: null,
+      });
+      const webhooks = {
+        getWebhook: (input: { readonly botId: string; readonly automationId: string }) =>
+          Effect.sync(() => {
+            calls.push(`get:${input.botId}:${input.automationId}`);
+            return webhookView("bwh_test", input.botId, input.automationId);
+          }),
+        createWebhook: (input: { readonly botId: string; readonly automationId: string }) =>
+          Effect.sync(() => {
+            calls.push(`create:${input.botId}:${input.automationId}`);
+            return { webhook: webhookView("bwh_created", input.botId, input.automationId) };
+          }),
+      } as unknown as BotWebhookService.BotWebhookService["Service"];
+
+      yield* withBotWsClient(
+        [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        ({ client }) =>
+          Effect.gen(function* () {
+            // The layer hides the service from its output, so request execution has no copy.
+            const requestTimeService = yield* Effect.serviceOption(
+              BotWebhookService.BotWebhookService,
+            );
+            assert.isTrue(Option.isNone(requestTimeService));
+            const read = yield* client[WS_METHODS.botWebhooksGet]({
+              botId: "bot-webhook-test",
+              automationId: "automation-webhook-test",
+            });
+            assert.equal(read.webhook?.hookId, "bwh_test");
+            const created = yield* client[WS_METHODS.botWebhooksCreate]({
+              botId: "bot-webhook-test",
+              automationId: "automation-webhook-test",
+            });
+            assert.equal(created.webhook.hookId, "bwh_created");
+            assert.deepEqual(calls, [
+              "get:bot-webhook-test:automation-webhook-test",
+              "create:bot-webhook-test:automation-webhook-test",
+            ]);
+          }),
+        { botWebhooks: webhooks },
+      );
+    }),
 );
 
 it.effect("rejects forged item comment and group message authorship over ws.ts", () =>
@@ -4291,47 +4360,51 @@ it.effect("drains pending outbox actions and completes a committed coordinator s
 it.effect(
   "handoff uses the real timeline position, validates targetChatId, and queues notify",
   () =>
-    withBotWsClient([AuthOrchestrationReadScope, AuthOrchestrationOperateScope], ({ client }) =>
-      Effect.gen(function* () {
-        const bots = yield* BotService.BotService;
-        const outbox = yield* BotActionOutbox.BotActionOutbox;
-        const { bot, homeChat } = yield* bots.createBotBlank({ name: "Handoff WS Bot" });
-        const invalidTarget = yield* Effect.exit(
-          client[WS_METHODS.botHandoffThread]({
-            clientRequestId: "handoff-invalid-chat",
+    withBotWsClient(
+      [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      ({ client }) =>
+        Effect.gen(function* () {
+          const bots = yield* BotService.BotService;
+          const outbox = yield* BotActionOutbox.BotActionOutbox;
+          const { bot, homeChat } = yield* bots.createBotBlank({ name: "Handoff WS Bot" });
+          const invalidTarget = yield* Effect.exit(
+            client[WS_METHODS.botHandoffThread]({
+              clientRequestId: "handoff-invalid-chat",
+              botId: bot.botId,
+              environmentId,
+              threadId: ThreadId.make("thread:handoff-source"),
+              targetChatId: "chat-does-not-exist",
+            }),
+          );
+          expectFailureTag(invalidTarget, "BotNotFoundError");
+
+          const result = yield* client[WS_METHODS.botHandoffThread]({
+            clientRequestId: "handoff-valid-chat",
             botId: bot.botId,
             environmentId,
             threadId: ThreadId.make("thread:handoff-source"),
-            targetChatId: "chat-does-not-exist",
-          }),
-        );
-        expectFailureTag(invalidTarget, "BotNotFoundError");
-
-        const result = yield* client[WS_METHODS.botHandoffThread]({
-          clientRequestId: "handoff-valid-chat",
-          botId: bot.botId,
-          environmentId,
-          threadId: ThreadId.make("thread:handoff-source"),
-          targetChatId: homeChat.chatId,
-          goal: "Finish the exercise",
-        });
-        assert.equal(result.replayed, false);
-        // Queued is not delivered: the response says so instead of pretending the bot saw it.
-        assert.equal(result.deliveryStatus, "pending_delivery");
-        const actionId = `handoff-notify:${result.handoffId}`;
-        const queued = yield* outbox.get(actionId);
-        const action = Option.getOrUndefined(queued);
-        assert.isDefined(action);
-        assert.equal(action?.commandType, "handoff.notify");
-        assert.equal(action?.status, "pending");
-        assert.equal(action?.targetEnvironmentId, environmentId);
-        const payload = JSON.parse(action?.payloadJson ?? "{}") as {
-          readonly messagePosition?: number;
-          readonly sourceThreadId?: string;
-        };
-        assert.equal(payload.messagePosition, 7);
-        assert.equal(payload.sourceThreadId, "thread:handoff-source");
-      }),
+            targetChatId: homeChat.chatId,
+            goal: "Finish the exercise",
+          });
+          assert.equal(result.replayed, false);
+          // Queued is not delivered: the response says so instead of pretending the bot saw it.
+          assert.equal(result.deliveryStatus, "pending_delivery");
+          const actionId = `handoff-notify:${result.handoffId}`;
+          const queued = yield* outbox.get(actionId);
+          const action = Option.getOrUndefined(queued);
+          assert.isDefined(action);
+          assert.equal(action?.commandType, "handoff.notify");
+          assert.equal(action?.status, "pending");
+          assert.equal(action?.targetEnvironmentId, environmentId);
+          const payload = JSON.parse(action?.payloadJson ?? "{}") as {
+            readonly messagePosition?: number;
+            readonly sourceThreadId?: string;
+          };
+          assert.equal(payload.messagePosition, 7);
+          assert.equal(payload.sourceThreadId, "thread:handoff-source");
+        }),
+      // Force the notify's ensureChatReady launch to fail so the queue path stays under test.
+      { threadLaunchControl: { failNext: true } },
     ),
 );
 
@@ -7129,8 +7202,9 @@ it.effect(
 
 it.effect(
   "a queued handoff notification promotes pending_delivery only after its real receipt",
-  () =>
-    withBotWsClient(
+  () => {
+    const threadLaunchControl = { failNext: false };
+    return withBotWsClient(
       stage2Scopes,
       ({ client }) =>
         Effect.gen(function* () {
@@ -7163,6 +7237,8 @@ it.effect(
               )
               .pipe(Effect.map((rows) => rows[0]));
 
+          // Fail only the notify's readiness launch so the handoff queues until the explicit call.
+          threadLaunchControl.failNext = true;
           const result = yield* client[WS_METHODS.botHandoffThread]({
             clientRequestId: "handoff-pending-delivery",
             botId,
@@ -7198,8 +7274,13 @@ it.effect(
           assert.equal(after?.status, "completed");
           assert.equal(after?.delivery_status, "delivered");
         }),
-      { nativeConversation: true, wiredAutomation: false },
-    ),
+      {
+        nativeConversation: true,
+        wiredAutomation: false,
+        threadLaunchControl,
+      },
+    );
+  },
 );
 
 /**
@@ -7563,8 +7644,9 @@ it.effect(
 
 it.effect(
   "stage 2 adversarial P0-2: an unbound handoff queues on the service's chat, not Home",
-  () =>
-    withBotWsClient(
+  () => {
+    const threadLaunchControl = { failNext: false };
+    return withBotWsClient(
       stage2Scopes,
       ({ client }) =>
         Effect.gen(function* () {
@@ -7578,6 +7660,8 @@ it.effect(
             chatId: created.homeChat.chatId,
             threadId: "thread:handoff-split-home",
           });
+          // Keep the notify queued so the payload proves which chat it targets.
+          threadLaunchControl.failNext = true;
           const result = yield* client[WS_METHODS.botHandoffThread]({
             clientRequestId: "handoff-split-brain",
             botId,
@@ -7592,14 +7676,19 @@ it.effect(
           const payload = JSON.parse(queued.payloadJson) as { readonly chatId?: string };
           assert.equal(payload.chatId, result.chatId);
         }),
-      { wiredAutomation: false },
-    ),
+      {
+        wiredAutomation: false,
+        threadLaunchControl,
+      },
+    );
+  },
 );
 
 it.effect(
   "stage 2 adversarial P0-3: actions.recheck promotes a frozen handoff.notify from its real receipt",
-  () =>
-    withBotWsClient(
+  () => {
+    const threadLaunchControl = { failNext: false };
+    return withBotWsClient(
       stage2Scopes,
       ({ client }) =>
         Effect.gen(function* () {
@@ -7614,6 +7703,8 @@ it.effect(
             kind: "side",
             title: "Frozen target",
           });
+          // Freeze a real queued notify: its first readiness launch fails during delivery.
+          threadLaunchControl.failNext = true;
           const result = yield* client[WS_METHODS.botHandoffThread]({
             clientRequestId: "frozen-handoff",
             botId,
@@ -7691,8 +7782,12 @@ it.effect(
           assert.equal(promoted?.status, "completed");
           assert.equal(promoted?.delivery_status, "delivered");
         }),
-      { wiredAutomation: false },
-    ),
+      {
+        wiredAutomation: false,
+        threadLaunchControl,
+      },
+    );
+  },
 );
 
 it.effect(

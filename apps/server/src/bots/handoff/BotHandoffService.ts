@@ -1045,11 +1045,14 @@ const normalizeHandoffNotifyOutcome = (
 const notifyPromise = (
   notify: HandoffNotify,
   input: HandoffNotification,
+  runPromiseExit: (
+    effect: Effect.Effect<HandoffNotifyOutcome, Error, never>,
+  ) => Promise<Exit.Exit<HandoffNotifyOutcome, Error>> = Effect.runPromiseExit,
 ): Promise<HandoffNotifyOutcome> => {
   const result = notify(input);
   if (Effect.isEffect(result)) {
     const effect = result as Effect.Effect<HandoffNotifyOutcome, Error, never>;
-    return Effect.runPromiseExit(effect).then((exit) => {
+    return runPromiseExit(effect).then((exit) => {
       if (Exit.isSuccess(exit)) return exit.value;
       throw Cause.squash(exit.cause);
     });
@@ -1503,7 +1506,9 @@ const make = Effect.gen(function* () {
     const handoffId = row.handoff_id;
 
     const flow = Effect.gen(function* () {
-      const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
+      const runContext = yield* Effect.context<never>();
+      const runPromise = Effect.runPromiseWith(runContext);
+      const runPromiseExit = Effect.runPromiseExitWith(runContext);
       let botId = row.bot_id;
       let chatId: string | null = row.chat_id;
       const kickoffSource = goal === null ? "handoff_no_goal" : "handoff_goal";
@@ -1765,7 +1770,7 @@ const make = Effect.gen(function* () {
             await runPromise(moveEffect);
           },
           notify: async () => {
-            const raw = await notifyPromise(input.notifyBot, notification);
+            const raw = await notifyPromise(input.notifyBot, notification, runPromiseExit);
             delivery = normalizeHandoffNotifyOutcome(raw);
             return delivery.sessionRef;
           },

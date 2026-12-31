@@ -720,6 +720,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const config = yield* ServerConfig.ServerConfig;
       const botAnswer = yield* BotAnswerService.BotAnswerService;
+      const botWebhooksOption = yield* Effect.serviceOption(BotWebhookService.BotWebhookService);
       const currentEnvironmentId = yield* serverEnvironment.getEnvironmentId;
       const threadCommandExecutor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
       // An explicit local control transition serializes with message.dispatch on the same
@@ -808,15 +809,13 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           [AuthOrchestrationOperateScope],
           withBotMaintenanceWrite(BotRuntimeLayer.asBotRpc(effect)),
         );
-      const requireBotWebhooks = Effect.gen(function* () {
-        const service = yield* Effect.serviceOption(BotWebhookService.BotWebhookService);
-        if (Option.isNone(service)) {
-          return yield* new BotRuntimeError({
+      const requireBotWebhooks = Effect.fromOption(
+        botWebhooksOption,
+        () =>
+          new BotRuntimeError({
             message: "Bot webhooks are unavailable on this server.",
-          });
-        }
-        return service.value;
-      });
+          }),
+      );
       const botRecordView = (bot: BotRepository.BotRecord) => {
         const describeBotModelDefaults = (
           botConversation as Partial<
@@ -2742,7 +2741,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                       Effect.logWarning("Could not make the handoff chat ready", {
                         botId: input.botId,
                         chatId: notification.chatId,
-                        cause,
+                        cause: Cause.pretty(cause),
                       }),
                     ),
                   );

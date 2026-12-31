@@ -3446,6 +3446,7 @@ export const layerTerminalWsRpc = TerminalWsRpcGroup.toLayer(
   }),
 );
 
+import * as BotWebhookService from "./bots/webhooks/BotWebhookService.ts";
 import { layerBotOnlyWsRpc } from "./bots/runtime/BotWsRpcHandlers.ts";
 export { layerBotOnlyWsRpc, BotOnlyWsRpcGroup } from "./bots/runtime/BotWsRpcHandlers.ts";
 
@@ -5344,6 +5345,7 @@ export const layer = Layer.unwrap(
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
     const sql = yield* SqlClient.SqlClient;
+    const botWebhooks = yield* Effect.serviceOption(BotWebhookService.BotWebhookService);
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
         Effect.provide(
@@ -5358,6 +5360,12 @@ export const layer = Layer.unwrap(
                   reportProfiles,
                   connection.settingsClient,
                   connection.directFileAttachments,
+                ).pipe(
+                  Layer.provide(
+                    Option.isSome(botWebhooks)
+                      ? Layer.succeed(BotWebhookService.BotWebhookService, botWebhooks.value)
+                      : Layer.empty,
+                  ),
                 ),
               ),
             ).pipe(

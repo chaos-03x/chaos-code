@@ -2121,6 +2121,57 @@ describe("BotHandoffService", () => {
   );
 
   it.effect(
+    "notifyBot effects keep caller services so the receiving chat becomes ready on this environment",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const bots = yield* BotService.BotService;
+            const conversation = yield* Effect.serviceOption(
+              BotConversationService.BotConversationService,
+            );
+            assert.isTrue(Option.isSome(conversation));
+            if (Option.isNone(conversation)) return;
+            const existing = yield* bots.createBotBlank({ name: "Notify Ready Bot" });
+            const notifications: Array<BotHandoffService.HandoffNotification> = [];
+            const result = yield* handoff.handOffThread({
+              sourceEnvironmentId: sourceEnvironment,
+              sourceThreadId: ThreadId.make("thread-notify-ready"),
+              messagePosition: 2,
+              target: { kind: "existing", botId: existing.bot.botId },
+              goal: "Make the receiving chat ready from notify",
+              clientRequestId: "handoff-notify-ready",
+              notifyBot: (notification) => {
+                notifications.push(notification);
+                return Effect.gen(function* () {
+                  const ready = yield* conversation.value.ensureChatReady(
+                    notification.botId,
+                    notification.chatId,
+                  );
+                  assert.equal(ready.locationState, "ready");
+                  return "session-notify-ready";
+                });
+              },
+            });
+            assert.equal(result.replayed, false);
+            assert.equal(result.deliveryStatus, "delivered");
+            assert.equal(result.sessionId, "session-notify-ready");
+            assert.equal(notifications.length, 1);
+            const binding = yield* chatBindingRow(result.chatId);
+            assert.equal(binding?.status, "ready");
+            assert.equal(binding?.is_current, 1);
+            assert.equal(binding?.environment_id, String(sourceEnvironment));
+            assert.isAbove(binding?.thread_id.length ?? 0, 0);
+            assert.match(binding?.thread_id ?? "", /^thread:bot-handoff-native-/);
+          }),
+          { conversation: true },
+        ),
+      ),
+  );
+
+  it.effect(
     "a new_blank handoff fails before ownership move or notify when its Home thread cannot launch",
     () =>
       withTempDir((stateDir) =>
