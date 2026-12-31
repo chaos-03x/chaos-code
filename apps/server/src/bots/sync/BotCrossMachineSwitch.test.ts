@@ -1367,6 +1367,7 @@ it.effect(
           switchId: "switch-process",
           clientRequestId: "move-process",
           sourceOffline: true,
+          sourceReachability: "unreachable",
           requiredTools: ["read_file"],
           homeSnapshot: home,
         });

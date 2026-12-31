@@ -75,6 +75,11 @@ export interface UpdateBotWebhookSignatureInput extends BotWebhookTargetInput {
   readonly rotateSecret?: boolean | undefined;
 }
 
+export interface RebindBotWebhookChatInput extends BotWebhookTargetInput {
+  /** Null follows the Bot's current open Home; otherwise a pinned open home/side chat id. */
+  readonly chatId: string | null;
+}
+
 export interface BotWebhookMutationResult {
   readonly webhook: BotWebhookView;
   /** Present only when this call explicitly set or generated a new HMAC secret. */
@@ -105,6 +110,11 @@ export type BotWebhookDeliveryResult =
   | { readonly _tag: "disabled" }
   | { readonly _tag: "rate_limited" }
   | { readonly _tag: "expired" }
+  | {
+      readonly _tag: "target_chat_closed";
+      readonly chatId: string;
+      readonly runId: string | null;
+    }
   | { readonly _tag: "error" };
 
 interface BotWebhookRow {
@@ -139,6 +149,7 @@ interface ChatTargetRow {
 
 const newHookId = (): string => `${BOT_WEBHOOK_HOOK_PREFIX}${NodeCrypto.randomUUID()}`;
 const newDeliveryRowId = (): string => `bwd_${NodeCrypto.randomUUID()}`;
+const newRunId = (): string => `run-${NodeCrypto.randomUUID()}`;
 const newTokenSecretRef = (hookId: string): string =>
   `bot-webhook-token-${hookId}-${NodeCrypto.randomUUID()}`;
 const newHmacSecretRef = (hookId: string): string =>
@@ -188,6 +199,14 @@ const sanitizeHeaders = (headers: Readonly<Record<string, string>>): Record<stri
     sanitized[lower] = value;
   }
   return sanitized;
+};
+
+const serializeJson = (value: unknown): string => {
+  try {
+    return JSON.stringify(value) ?? "{}";
+  } catch {
+    return "{}";
+  }
 };
 
 const truncateBody = (
@@ -245,6 +264,9 @@ export class BotWebhookService extends Context.Service<
     ) => Effect.Effect<BotWebhookMutationResult, BotWebhookServiceError>;
     readonly updateWebhookSignature: (
       input: UpdateBotWebhookSignatureInput,
+    ) => Effect.Effect<BotWebhookMutationResult, BotWebhookServiceError>;
+    readonly rebindWebhookChat: (
+      input: RebindBotWebhookChatInput,
     ) => Effect.Effect<BotWebhookMutationResult, BotWebhookServiceError>;
     readonly deleteWebhook: (
       input: BotWebhookTargetInput,
@@ -711,6 +733,49 @@ export const layer = Layer.effect(
         return { webhook: yield* toView(updated), hmacSecret: secret };
       });
 
+    const rebindWebhookChat: BotWebhookService["Service"]["rebindWebhookChat"] = Effect.fn(
+      "BotWebhookService.rebindWebhookChat",
+    )(function* (input) {
+      const chatId =
+        input.chatId === null || input.chatId.trim().length === 0 ? null : input.chatId.trim();
+      const updatedAt = yield* nowIso;
+      const updated = yield* withSql(
+        "rebindWebhookChat",
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const current = yield* selectWebhookRow(sql, {
+            botId: input.botId,
+            automationId: input.automationId,
+          });
+          if (current === null) {
+            return yield* new BotRepository.BotNotFoundError({
+              entity: "automation",
+              id: input.automationId,
+            });
+          }
+          yield* validateOwnershipSql(sql, {
+            botId: input.botId,
+            automationId: input.automationId,
+            chatId,
+          });
+          const rows = yield* sql<BotWebhookRow>`
+            UPDATE bot_webhooks
+            SET chat_id = ${chatId}, updated_at = ${updatedAt}
+            WHERE hook_id = ${current.hook_id}
+              AND bot_id = ${input.botId}
+              AND automation_id = ${input.automationId}
+            RETURNING *
+          `;
+          const row = rows[0];
+          if (row === undefined) {
+            return yield* failMissingOrConflict(sql, input, current.hook_id);
+          }
+          return row;
+        }),
+      );
+      return { webhook: yield* toView(updated) };
+    });
+
     const deleteWebhook: BotWebhookService["Service"]["deleteWebhook"] = Effect.fn(
       "BotWebhookService.deleteWebhook",
     )(function* (input) {
@@ -740,6 +805,7 @@ export const layer = Layer.effect(
       row: BotWebhookRow,
     ) {
       if (row.chat_id !== null) {
+        // A pinned target must stay on that chat: never fall back to Home when it closes.
         const selected = yield* sql<ChatTargetRow>`
           SELECT chat_id, kind, status FROM chats
           WHERE chat_id = ${row.chat_id}
@@ -748,8 +814,15 @@ export const layer = Layer.effect(
             AND status = 'open'
           LIMIT 1
         `;
-        if (selected[0] !== undefined) return selected[0];
+        const chat = selected[0];
+        if (chat !== undefined) return { ok: true as const, chat, pinned: true as const };
+        return {
+          ok: false as const,
+          reason: "target_chat_closed" as const,
+          chatId: row.chat_id,
+        };
       }
+      // Default Home follows the Bot's current open Home across Home resets.
       const homes = yield* sql<ChatTargetRow>`
         SELECT chat_id, kind, status FROM chats
         WHERE bot_id = ${row.bot_id}
@@ -758,7 +831,9 @@ export const layer = Layer.effect(
         ORDER BY created_at DESC, chat_id DESC
         LIMIT 1
       `;
-      return homes[0] ?? null;
+      const chat = homes[0];
+      if (chat !== undefined) return { ok: true as const, chat, pinned: false as const };
+      return { ok: false as const, reason: "home_chat_missing" as const, chatId: null };
     });
 
     const deliverWebhook: BotWebhookService["Service"]["deliverWebhook"] = Effect.fn(
@@ -1008,10 +1083,6 @@ export const layer = Layer.effect(
           "deliverWebhook.targetChat",
           Effect.flatMap(SqlClient.SqlClient, (sql) => resolveTargetChat(sql, row)),
         );
-        if (targetChat === null) {
-          return { _tag: "error" } as const;
-        }
-
         const headers = sanitizeHeaders(request.headers);
         const body = truncateBody(request.body);
         const query = (request.query ?? "").slice(0, WEBHOOK_QUERY_MAX_CHARS);
@@ -1027,14 +1098,122 @@ export const layer = Layer.effect(
             bodyBytes: body.bytes,
           },
         };
+        if (!targetChat.ok) {
+          if (targetChat.reason === "target_chat_closed") {
+            // Record a non-waking failure scoped to this delivery attempt instead of routing
+            // through recordExternalEvent: that would burn the event dedupe key for a retry after
+            // rebinding and could route a reassigned item to another Bot's chat. The pending claim
+            // stays unsettled so the sender can retry the same delivery id after a rebind.
+            const closedOutcome = yield* withSql(
+              "deliverWebhook.recordTargetClosed",
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                const activeRows = yield* sql<{ readonly active_epoch: number }>`
+                  SELECT b.active_epoch AS active_epoch
+                  FROM bot_webhooks AS w
+                  JOIN automations AS a ON a.automation_id = w.automation_id
+                  JOIN bots AS b ON b.bot_id = w.bot_id
+                  WHERE w.hook_id = ${row.hook_id}
+                    AND w.enabled = 1
+                    AND w.revoked_at IS NULL
+                    AND a.bot_id = w.bot_id
+                    AND a.kind = 'event'
+                    AND trim(lower(COALESCE(a.event_source, ''))) = 'webhook'
+                    AND a.enabled = 1
+                    AND a.status = 'active'
+                    AND b.status = 'active'
+                  LIMIT 1
+                `;
+                const active = activeRows[0];
+                if (active === undefined) {
+                  return { _tag: "disabled" as const };
+                }
+                const runId = newRunId();
+                const dedupeKey = `webhook_target_closed:${deliveryRowId}`;
+                const epoch = Number(active.active_epoch ?? 1);
+                const inserted = yield* sql<{ readonly run_id: string }>`
+                  INSERT INTO bot_automation_runs (
+                    run_id,
+                    automation_id,
+                    bot_id,
+                    trigger,
+                    dedupe_key,
+                    status,
+                    scheduled_for,
+                    execution_chat_id,
+                    wake_bot,
+                    model_woken,
+                    delivery_status,
+                    context_json,
+                    event_source,
+                    event_id,
+                    error_code,
+                    error_message,
+                    epoch,
+                    created_at,
+                    updated_at,
+                    finished_at
+                  ) VALUES (
+                    ${runId},
+                    ${row.automation_id},
+                    ${row.bot_id},
+                    'event',
+                    ${dedupeKey},
+                    'dispatch_failed',
+                    ${createdAt},
+                    ${targetChat.chatId},
+                    0,
+                    0,
+                    'failed',
+                    ${serializeJson(eventPayload)},
+                    'webhook',
+                    ${storedDeliveryId},
+                    'target_chat_missing',
+                    ${"The webhook's target chat is closed; rebind the webhook to an open chat."},
+                    ${epoch},
+                    ${createdAt},
+                    ${createdAt},
+                    ${createdAt}
+                  )
+                  ON CONFLICT (automation_id, dedupe_key) DO NOTHING
+                  RETURNING run_id
+                `;
+                const insertedRun = inserted[0];
+                if (insertedRun !== undefined) {
+                  return { _tag: "recorded" as const, runId: insertedRun.run_id };
+                }
+                const existingRows = yield* sql<{ readonly run_id: string }>`
+                  SELECT run_id FROM bot_automation_runs
+                  WHERE automation_id = ${row.automation_id} AND dedupe_key = ${dedupeKey}
+                  LIMIT 1
+                `;
+                return {
+                  _tag: "recorded" as const,
+                  runId: existingRows[0]?.run_id ?? runId,
+                };
+              }),
+            );
+            if (closedOutcome._tag === "disabled") {
+              return { _tag: "disabled" } as const;
+            }
+            return {
+              _tag: "target_chat_closed",
+              chatId: targetChat.chatId,
+              runId: closedOutcome.runId,
+            } as const;
+          }
+          return { _tag: "error" } as const;
+        }
+        const pinned = targetChat.pinned;
+        const selectedChat = targetChat.chat;
         const outcome = yield* automationServiceOption.value
           .recordExternalEvent(row.automation_id, {
             source: "webhook",
             eventId: storedDeliveryId,
             payload: eventPayload,
-            executionChatId: targetChat.chat_id,
-            targetKind: targetChat.kind === "home" ? "home" : "user-named",
-            allowHomeFallback: true,
+            executionChatId: selectedChat.chat_id,
+            targetKind: selectedChat.kind === "home" ? "home" : "user-named",
+            allowHomeFallback: !pinned,
           })
           .pipe(
             Effect.map((value) => ({ ok: true as const, value })),
@@ -1059,6 +1238,37 @@ export const layer = Layer.effect(
             _tag: "accepted",
             deliveryId: responseDeliveryId,
             outcome: "duplicate",
+          } as const;
+        }
+        // The pinned chat may have closed between resolving it and recording the event.
+        if (
+          pinned &&
+          result.run !== undefined &&
+          result.run !== null &&
+          result.run.errorCode === "target_chat_missing"
+        ) {
+          // Keep the failed run for audit, but move it off the event dedupe key so a retry of the
+          // same delivery id after rebinding can still run.
+          const failedRun = result.run;
+          yield* withSql(
+            "deliverWebhook.unburnTargetClosedDedupe",
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql<{ readonly run_id: string }>`
+                UPDATE bot_automation_runs
+                SET dedupe_key = ${`webhook_target_closed:${deliveryRowId}`}
+                WHERE run_id = ${failedRun.runId}
+                  AND automation_id = ${row.automation_id}
+                  AND error_code = 'target_chat_missing'
+                  AND dedupe_key = ${`event:webhook:${storedDeliveryId}`}
+                RETURNING run_id
+              `,
+            ),
+          );
+          return {
+            _tag: "target_chat_closed",
+            chatId: selectedChat.chat_id,
+            runId: failedRun.runId,
           } as const;
         }
         if (!result.accepted) {
@@ -1113,6 +1323,7 @@ export const layer = Layer.effect(
       createWebhook,
       rotateWebhook,
       updateWebhookSignature,
+      rebindWebhookChat,
       deleteWebhook,
       deliverWebhook,
     });

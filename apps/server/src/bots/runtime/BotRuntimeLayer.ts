@@ -9933,6 +9933,46 @@ export const layerServerIntegrations: Layer.Layer<
           const bot = yield* repository
             .getBot(input.automation.botId)
             .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+          if (bot.status !== "active") {
+            return yield* dispatchError(
+              bot.status === "paused"
+                ? `Target bot ${bot.botId} is paused; the automation cannot wake it.`
+                : `Target bot ${bot.botId} is ${bot.status}; the automation cannot wake it.`,
+              bot.status === "paused" ? "target_bot_paused" : "target_bot_not_active",
+            );
+          }
+          const targetItemId = input.targetItemId ?? input.run.itemId;
+          if (targetItemId !== null && targetItemId.length > 0) {
+            const itemId = targetItemId;
+            yield* database.transaction(
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                const recipient = yield* resolveItemRecipientWithSql(sql, itemId);
+                if (recipient.kind === "owner") {
+                  return yield* dispatchError(
+                    `Item ${itemId} is assigned to the owner; the automation will not wake bot ${bot.botId}.`,
+                    "item_assigned_to_owner",
+                  );
+                }
+                if (recipient.kind === "bot" && recipient.botId !== bot.botId) {
+                  return yield* dispatchError(
+                    `Item ${itemId} is now assigned to bot ${recipient.botId}, not ${bot.botId}.`,
+                    "stale_reassignment_recipient",
+                  );
+                }
+                if (
+                  input.targetAssignmentVersion !== undefined &&
+                  "assignmentVersion" in recipient &&
+                  recipient.assignmentVersion !== input.targetAssignmentVersion
+                ) {
+                  return yield* dispatchError(
+                    `Item ${itemId} assignment version changed from v${input.targetAssignmentVersion} to v${recipient.assignmentVersion}.`,
+                    "stale_reassignment_version",
+                  );
+                }
+              }),
+            );
+          }
           const chats = yield* repository
             .listChats(bot.botId)
             .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
@@ -9958,8 +9998,21 @@ export const layerServerIntegrations: Layer.Layer<
             ),
           );
           if (coordinator !== null && coordinator.status !== "active") {
+            const code =
+              coordinator.status === "paused_switching" || coordinator.status === "recovering"
+                ? "target_coordinator_switching"
+                : "target_not_coordinator";
             return yield* dispatchError(
               `Bot ${bot.botId} coordinator is ${coordinator.status}; the automation cannot wake it.`,
+              code,
+            );
+          }
+          const currentEpoch =
+            coordinator !== null ? Number(coordinator.active_epoch) : Number(bot.activeEpoch);
+          if (input.targetBotEpoch !== undefined && currentEpoch !== input.targetBotEpoch) {
+            return yield* dispatchError(
+              `Bot ${bot.botId} epoch is ${currentEpoch}, not ${input.targetBotEpoch}.`,
+              "stale_target_epoch",
             );
           }
           if (

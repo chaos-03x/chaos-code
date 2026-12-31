@@ -5,6 +5,7 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -56,20 +57,48 @@ const runSql = <A, E>(
 ): Effect.Effect<A, E | SqlError.SqlError> =>
   use.pipe(Effect.provide(Layer.fresh(NodeSqliteClient.layer({ filename }))));
 
+const probeChecks = (
+  overrides: Partial<Coordinator.PreflightChecks> = {},
+): Coordinator.PreflightChecks => ({
+  connected: true,
+  modelAvailable: true,
+  repoMapped: true,
+  requiredTools: [],
+  availableTools: [],
+  authValid: true,
+  unresolvedHomeConflicts: [],
+  ...overrides,
+});
+
 const makeTransport = (
   env: SwitchEnv,
   transfers: Array<Coordinator.BotSwitchPeerTransferSnapshotInput>,
+  overrides?: {
+    readonly probeTarget?: Coordinator.BotSwitchPeerTransport["probeTarget"];
+    readonly supportsMachine?: Coordinator.BotSwitchPeerTransport["supportsMachine"];
+    readonly demoteSourceSchedules?: Coordinator.BotSwitchPeerTransport["demoteSourceSchedules"];
+  },
 ): Coordinator.BotSwitchPeerTransport => ({
-  probeTarget: () =>
-    Effect.succeed({
-      connected: true,
-      modelAvailable: true,
-      repoMapped: true,
-      requiredTools: [],
-      availableTools: [],
-      authValid: true,
-      unresolvedHomeConflicts: [],
-    } satisfies Coordinator.PreflightChecks),
+  probeTarget:
+    overrides?.probeTarget ??
+    ((input) =>
+      input.targetMachineId === "machine-A"
+        ? Effect.fail(
+            new Coordinator.BotSwitchPeerError({
+              machineId: "machine-A",
+              operation: "probeTarget",
+              reason: "Request failed: connect ECONNREFUSED 127.0.0.1:43123",
+            }),
+          )
+        : Effect.succeed(
+            probeChecks({
+              requiredTools: [...(input.requiredTools ?? [])],
+              availableTools: [...(input.requiredTools ?? [])],
+            }),
+          )),
+  ...(overrides?.supportsMachine === undefined
+    ? {}
+    : { supportsMachine: overrides.supportsMachine }),
   transferSnapshotAndMaterialize: (input) =>
     Effect.sync(() => {
       transfers.push(input);
@@ -91,7 +120,8 @@ const makeTransport = (
     }),
   abortSnapshotActivation: () =>
     Effect.succeed({ aborted: true as const, clearedCoordinator: false }),
-  demoteSourceSchedules: () => Effect.succeed({ demoted: false }),
+  demoteSourceSchedules:
+    overrides?.demoteSourceSchedules ?? (() => Effect.succeed({ demoted: false })),
   restoreSourceSchedules: () => Effect.void,
 });
 
@@ -494,4 +524,469 @@ it.effect("non-Home moveBot succeeds only when Home reachability is explicitly c
       }),
     { localMachineId: "machine-B" },
   ),
+);
+
+it.effect(
+  "sourceOffline moveBot refuses when the source recovers, then switches online cleanly",
+  () =>
+    withSwitch((env) =>
+      Effect.gen(function* () {
+        const home = yield* Home.BotHomeSnapshot;
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        yield* home.syncFile("bot-recover", "SOUL.md", "# Recover\n");
+        yield* coordinator.registerCoordinator("bot-recover", "machine-A", { initialEpoch: 1 });
+        yield* coordinator.preflight(
+          "bot-recover",
+          "machine-B",
+          passingProbe({ sourceReachability: "unreachable", homeReachable: true }),
+        );
+        const transfers: Array<Coordinator.BotSwitchPeerTransferSnapshotInput> = [];
+        const demoted: Array<string> = [];
+        const transport = makeTransport(env, transfers, {
+          probeTarget: (input) =>
+            Effect.succeed(
+              probeChecks({
+                requiredTools: [...(input.requiredTools ?? [])],
+                availableTools: [...(input.requiredTools ?? [])],
+              }),
+            ),
+          demoteSourceSchedules: (input) =>
+            Effect.sync(() => {
+              demoted.push(input.machineId);
+              return { demoted: true };
+            }),
+        });
+
+        const refused = yield* coordinator
+          .moveBot({
+            botId: "bot-recover",
+            targetMachineId: "machine-B",
+            switchId: "switch-recover-offline",
+            expectedEpoch: 1,
+            sourceOffline: true,
+            clientRequestId: "move-recover",
+            peerTransport: transport,
+            homeSnapshot: home,
+          })
+          .pipe(Effect.flip);
+        assert.equal(refused._tag, "BotSwitchConflictError");
+        if (refused._tag === "BotSwitchConflictError") {
+          assert.include(refused.reason, "source_reachable");
+        }
+        const afterRefusal = Option.getOrThrow(
+          yield* coordinator.getCoordinatorState("bot-recover"),
+        );
+        assert.equal(afterRefusal.activeMachineId, "machine-A");
+        assert.equal(afterRefusal.activeEpoch, 1);
+        assert.equal(afterRefusal.status, "active");
+        assert.isNull(afterRefusal.pendingSwitchId);
+        assert.lengthOf(transfers, 0);
+        assert.isTrue(Option.isNone(yield* coordinator.getSwitch("switch-recover-offline")));
+
+        const moved = yield* coordinator.moveBot({
+          botId: "bot-recover",
+          targetMachineId: "machine-B",
+          switchId: "switch-recover-offline",
+          expectedEpoch: 1,
+          sourceOffline: false,
+          clientRequestId: "move-recover",
+          peerTransport: transport,
+          homeSnapshot: home,
+        });
+        assert.isFalse(moved.replayed);
+        assert.equal(moved.state.activeMachineId, "machine-B");
+        assert.equal(moved.state.activeEpoch, 2);
+        assert.deepStrictEqual(demoted, ["machine-A"]);
+        assert.lengthOf(transfers, 1);
+      }),
+    ),
+);
+
+it.effect(
+  "sourceOffline moveBot refuses when the caller or a live probe still reaches the source",
+  () =>
+    withSwitch((env) =>
+      Effect.gen(function* () {
+        const home = yield* Home.BotHomeSnapshot;
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        yield* home.syncFile("bot-client-only", "SOUL.md", "# Client only\n");
+        yield* coordinator.registerCoordinator("bot-client-only", "machine-A", {
+          initialEpoch: 1,
+        });
+        const transfers: Array<Coordinator.BotSwitchPeerTransferSnapshotInput> = [];
+        const transport = makeTransport(env, transfers, {
+          probeTarget: (input) =>
+            Effect.succeed(
+              probeChecks({
+                requiredTools: [...(input.requiredTools ?? [])],
+                availableTools: [...(input.requiredTools ?? [])],
+              }),
+            ),
+        });
+
+        const fromCaller = yield* coordinator
+          .moveBot({
+            botId: "bot-client-only",
+            targetMachineId: "machine-B",
+            switchId: "switch-client-only-caller",
+            expectedEpoch: 1,
+            sourceOffline: true,
+            sourceReachability: "reachable",
+            clientRequestId: "move-client-only-caller",
+            peerTransport: transport,
+            homeSnapshot: home,
+          })
+          .pipe(Effect.flip);
+        assert.equal(fromCaller._tag, "BotSwitchConflictError");
+        if (fromCaller._tag === "BotSwitchConflictError") {
+          assert.include(fromCaller.reason, "source_reachable");
+        }
+
+        const fromProbe = yield* coordinator
+          .moveBot({
+            botId: "bot-client-only",
+            targetMachineId: "machine-B",
+            switchId: "switch-client-only-probe",
+            expectedEpoch: 1,
+            sourceOffline: true,
+            clientRequestId: "move-client-only-probe",
+            peerTransport: transport,
+            homeSnapshot: home,
+          })
+          .pipe(Effect.flip);
+        assert.equal(fromProbe._tag, "BotSwitchConflictError");
+        if (fromProbe._tag === "BotSwitchConflictError") {
+          assert.include(fromProbe.reason, "source_reachable");
+        }
+
+        const state = Option.getOrThrow(yield* coordinator.getCoordinatorState("bot-client-only"));
+        assert.equal(state.activeMachineId, "machine-A");
+        assert.equal(state.activeEpoch, 1);
+        assert.equal(state.status, "active");
+        assert.isNull(state.pendingSwitchId);
+        assert.lengthOf(transfers, 0);
+        assert.isTrue(Option.isNone(yield* coordinator.getSwitch("switch-client-only-caller")));
+        assert.isTrue(Option.isNone(yield* coordinator.getSwitch("switch-client-only-probe")));
+      }),
+    ),
+);
+
+it.effect(
+  "sourceOffline moveBot rejects auth failures and unknown reachability instead of treating them as offline",
+  () =>
+    withSwitch((env) =>
+      Effect.gen(function* () {
+        const home = yield* Home.BotHomeSnapshot;
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        const setupBot = (botId: string) =>
+          Effect.gen(function* () {
+            yield* home.syncFile(botId, "SOUL.md", `# ${botId}\n`);
+            yield* coordinator.registerCoordinator(botId, "machine-A", { initialEpoch: 1 });
+          });
+
+        yield* setupBot("bot-auth-401");
+        const unauthorizedTransport = makeTransport(env, [], {
+          probeTarget: (input) =>
+            input.targetMachineId === "machine-A"
+              ? Effect.fail(
+                  new Coordinator.BotSwitchPeerError({
+                    machineId: "machine-A",
+                    operation: "probeTarget",
+                    reason: 'Target answered HTTP 401: {"error":"unauthorized"}',
+                    code: "unauthorized",
+                  }),
+                )
+              : Effect.succeed(probeChecks()),
+        });
+        const unauthorized = yield* coordinator
+          .moveBot({
+            botId: "bot-auth-401",
+            targetMachineId: "machine-B",
+            switchId: "switch-auth-401",
+            expectedEpoch: 1,
+            sourceOffline: true,
+            clientRequestId: "move-auth-401",
+            peerTransport: unauthorizedTransport,
+            homeSnapshot: home,
+          })
+          .pipe(Effect.flip);
+        assert.equal(unauthorized._tag, "BotSwitchConflictError");
+        if (unauthorized._tag === "BotSwitchConflictError") {
+          assert.include(unauthorized.reason, "source_reachability_uncertain");
+        }
+
+        yield* setupBot("bot-invalid-auth");
+        const invalidAuthTransport = makeTransport(env, [], {
+          probeTarget: (input) =>
+            Effect.succeed(
+              probeChecks(input.targetMachineId === "machine-A" ? { authValid: false } : {}),
+            ),
+        });
+        const invalidAuth = yield* coordinator
+          .moveBot({
+            botId: "bot-invalid-auth",
+            targetMachineId: "machine-B",
+            switchId: "switch-invalid-auth",
+            expectedEpoch: 1,
+            sourceOffline: true,
+            clientRequestId: "move-invalid-auth",
+            peerTransport: invalidAuthTransport,
+            homeSnapshot: home,
+          })
+          .pipe(Effect.flip);
+        assert.equal(invalidAuth._tag, "BotSwitchConflictError");
+        if (invalidAuth._tag === "BotSwitchConflictError") {
+          assert.include(invalidAuth.reason, "source_auth_failed");
+        }
+
+        yield* setupBot("bot-unknown-link");
+        const missingLinkTransport = makeTransport(env, [], {
+          probeTarget: (input) =>
+            input.targetMachineId === "machine-A"
+              ? Effect.fail(
+                  new Coordinator.BotSwitchPeerError({
+                    machineId: "machine-A",
+                    operation: "probeTarget",
+                    reason: "No usable peer link: peer link not found",
+                  }),
+                )
+              : Effect.succeed(probeChecks()),
+        });
+        const unknownLink = yield* coordinator
+          .moveBot({
+            botId: "bot-unknown-link",
+            targetMachineId: "machine-B",
+            switchId: "switch-unknown-link",
+            expectedEpoch: 1,
+            sourceOffline: true,
+            sourceReachability: "unknown",
+            clientRequestId: "move-unknown-link",
+            peerTransport: missingLinkTransport,
+            homeSnapshot: home,
+          })
+          .pipe(Effect.flip);
+        assert.equal(unknownLink._tag, "BotSwitchConflictError");
+        if (unknownLink._tag === "BotSwitchConflictError") {
+          assert.include(unknownLink.reason, "source_reachability_uncertain");
+        }
+
+        yield* setupBot("bot-unknown-no-probe");
+        const noProbeTransport = makeTransport(env, [], {
+          supportsMachine: (machineId) => machineId !== "machine-A",
+          probeTarget: () => Effect.succeed(probeChecks()),
+        });
+        const unknownNoProbe = yield* coordinator
+          .moveBot({
+            botId: "bot-unknown-no-probe",
+            targetMachineId: "machine-B",
+            switchId: "switch-unknown-no-probe",
+            expectedEpoch: 1,
+            sourceOffline: true,
+            sourceReachability: "unknown",
+            clientRequestId: "move-unknown-no-probe",
+            peerTransport: noProbeTransport,
+            homeSnapshot: home,
+          })
+          .pipe(Effect.flip);
+        assert.equal(unknownNoProbe._tag, "BotSwitchConflictError");
+        if (unknownNoProbe._tag === "BotSwitchConflictError") {
+          assert.include(unknownNoProbe.reason, "source_reachability_uncertain");
+        }
+
+        for (const [botId, switchId] of [
+          ["bot-auth-401", "switch-auth-401"],
+          ["bot-invalid-auth", "switch-invalid-auth"],
+          ["bot-unknown-link", "switch-unknown-link"],
+          ["bot-unknown-no-probe", "switch-unknown-no-probe"],
+        ] as const) {
+          const state = Option.getOrThrow(yield* coordinator.getCoordinatorState(botId));
+          assert.equal(state.activeMachineId, "machine-A");
+          assert.equal(state.activeEpoch, 1);
+          assert.equal(state.status, "active");
+          assert.isNull(state.pendingSwitchId);
+          assert.isTrue(Option.isNone(yield* coordinator.getSwitch(switchId)));
+        }
+      }),
+    ),
+);
+
+it.effect(
+  "sourceOffline moveBot classifies connectivity before auth and fails closed on transient or unknown probes",
+  () =>
+    withSwitch((env) =>
+      Effect.gen(function* () {
+        const home = yield* Home.BotHomeSnapshot;
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        const setupBot = (botId: string) =>
+          Effect.gen(function* () {
+            yield* home.syncFile(botId, "SOUL.md", `# ${botId}\n`);
+            yield* coordinator.registerCoordinator(botId, "machine-A", { initialEpoch: 1 });
+          });
+        const failingSourceProbe =
+          (reason: string, code?: string): Coordinator.BotSwitchPeerTransport["probeTarget"] =>
+          (input) =>
+            input.targetMachineId === "machine-A"
+              ? Effect.fail(
+                  new Coordinator.BotSwitchPeerError({
+                    machineId: "machine-A",
+                    operation: "probeTarget",
+                    reason,
+                    ...(code === undefined ? {} : { code }),
+                  }),
+                )
+              : Effect.succeed(probeChecks());
+
+        // A refused port whose digits contain 401 (127.0.0.1:40123) is connectivity, never auth.
+        yield* setupBot("bot-econnrefused-401");
+        const movedWith401Port = yield* coordinator.moveBot({
+          botId: "bot-econnrefused-401",
+          targetMachineId: "machine-B",
+          switchId: "switch-econnrefused-401",
+          expectedEpoch: 1,
+          sourceOffline: true,
+          sourceReachability: "unknown",
+          clientRequestId: "move-econnrefused-401",
+          peerTransport: makeTransport(env, [], {
+            probeTarget: failingSourceProbe("Request failed: connect ECONNREFUSED 127.0.0.1:40123"),
+          }),
+          homeSnapshot: home,
+        });
+        assert.isFalse(movedWith401Port.replayed);
+        assert.equal(movedWith401Port.state.activeMachineId, "machine-B");
+        assert.equal(movedWith401Port.state.activeEpoch, 2);
+
+        yield* setupBot("bot-authority-econnrefused");
+        const movedWithAuthorityText = yield* coordinator.moveBot({
+          botId: "bot-authority-econnrefused",
+          targetMachineId: "machine-B",
+          switchId: "switch-authority-econnrefused",
+          expectedEpoch: 1,
+          sourceOffline: true,
+          clientRequestId: "move-authority-econnrefused",
+          peerTransport: makeTransport(env, [], {
+            probeTarget: failingSourceProbe(
+              "Request failed: authority gateway connect ECONNREFUSED 127.0.0.1:43123",
+            ),
+          }),
+          homeSnapshot: home,
+        });
+        assert.isFalse(movedWithAuthorityText.replayed);
+        assert.equal(movedWithAuthorityText.state.activeMachineId, "machine-B");
+        assert.equal(movedWithAuthorityText.state.activeEpoch, 2);
+
+        yield* setupBot("bot-unknown-transient");
+        for (const [label, reason] of [
+          ["timeout", "Request failed: The operation was aborted due to timeout"],
+          ["http-503", 'Target answered HTTP 503: {"error":"bots_disabled"}'],
+        ] as const) {
+          const switchId = `switch-unknown-${label}`;
+          const refused = yield* coordinator
+            .moveBot({
+              botId: "bot-unknown-transient",
+              targetMachineId: "machine-B",
+              switchId,
+              expectedEpoch: 1,
+              sourceOffline: true,
+              sourceReachability: "unknown",
+              clientRequestId: `move-unknown-${label}`,
+              peerTransport: makeTransport(env, [], {
+                probeTarget: failingSourceProbe(reason),
+              }),
+              homeSnapshot: home,
+            })
+            .pipe(Effect.flip);
+          assert.equal(refused._tag, "BotSwitchConflictError", label);
+          if (refused._tag === "BotSwitchConflictError") {
+            assert.include(refused.reason, "source_reachability_uncertain", label);
+          }
+          const state = Option.getOrThrow(
+            yield* coordinator.getCoordinatorState("bot-unknown-transient"),
+          );
+          assert.equal(state.activeMachineId, "machine-A", label);
+          assert.equal(state.activeEpoch, 1, label);
+          assert.equal(state.status, "active", label);
+          assert.isNull(state.pendingSwitchId, label);
+          assert.isTrue(Option.isNone(yield* coordinator.getSwitch(switchId)), label);
+        }
+
+        yield* setupBot("bot-undefined-no-probe");
+        const noProbeTransport = makeTransport(env, [], {
+          supportsMachine: () => false,
+          probeTarget: () => Effect.succeed(probeChecks()),
+        });
+        const undefinedNoProbe = yield* coordinator
+          .moveBot({
+            botId: "bot-undefined-no-probe",
+            targetMachineId: "machine-B",
+            switchId: "switch-undefined-no-probe",
+            expectedEpoch: 1,
+            sourceOffline: true,
+            clientRequestId: "move-undefined-no-probe",
+            peerTransport: noProbeTransport,
+            homeSnapshot: home,
+          })
+          .pipe(Effect.flip);
+        assert.equal(undefinedNoProbe._tag, "BotSwitchConflictError");
+        if (undefinedNoProbe._tag === "BotSwitchConflictError") {
+          assert.include(undefinedNoProbe.reason, "source_reachability_uncertain");
+        }
+        const stateAfterNoProbe = Option.getOrThrow(
+          yield* coordinator.getCoordinatorState("bot-undefined-no-probe"),
+        );
+        assert.equal(stateAfterNoProbe.activeMachineId, "machine-A");
+        assert.equal(stateAfterNoProbe.activeEpoch, 1);
+        assert.equal(stateAfterNoProbe.status, "active");
+        assert.isNull(stateAfterNoProbe.pendingSwitchId);
+        assert.isTrue(Option.isNone(yield* coordinator.getSwitch("switch-undefined-no-probe")));
+      }),
+    ),
+);
+
+it.effect(
+  "sourceOffline duplicate confirm with the same switchId and clientRequestId replays after the source recovers",
+  () =>
+    withSwitch((env) =>
+      Effect.gen(function* () {
+        const home = yield* Home.BotHomeSnapshot;
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        yield* home.syncFile("bot-replay", "SOUL.md", "# Replay\n");
+        yield* coordinator.registerCoordinator("bot-replay", "machine-A", { initialEpoch: 1 });
+        const transfers: Array<Coordinator.BotSwitchPeerTransferSnapshotInput> = [];
+        const offlineTransport = makeTransport(env, transfers);
+        const input = {
+          botId: "bot-replay",
+          targetMachineId: "machine-B",
+          switchId: "switch-replay-offline",
+          expectedEpoch: 1,
+          sourceOffline: true,
+          clientRequestId: "move-replay-offline",
+          homeSnapshot: home,
+        } as const;
+        const first = yield* coordinator.moveBot({ ...input, peerTransport: offlineTransport });
+        assert.isFalse(first.replayed);
+        assert.equal(first.newEpoch, 2);
+        assert.equal(first.state.activeMachineId, "machine-B");
+        assert.lengthOf(transfers, 1);
+
+        let recoveredProbes = 0;
+        const recoveredTransport = makeTransport(env, transfers, {
+          probeTarget: () =>
+            Effect.sync(() => {
+              recoveredProbes += 1;
+              return probeChecks();
+            }),
+        });
+        const replay = yield* coordinator.moveBot({
+          ...input,
+          sourceReachability: "reachable",
+          peerTransport: recoveredTransport,
+        });
+        assert.isTrue(replay.replayed);
+        assert.equal(replay.switchId, "switch-replay-offline");
+        assert.equal(replay.newEpoch, 2);
+        assert.equal(replay.state.activeMachineId, "machine-B");
+        assert.equal(recoveredProbes, 0);
+        assert.lengthOf(transfers, 1);
+      }),
+    ),
 );

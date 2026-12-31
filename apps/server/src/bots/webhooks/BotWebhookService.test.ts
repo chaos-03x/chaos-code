@@ -79,7 +79,17 @@ const layerHarness = (
     stateDir,
     BotSchema.BOT_FULL_MIGRATIONS,
   ).pipe(Layer.provide(NodeServices.layer));
-  const layerRepository = BotRepository.layer.pipe(Layer.provideMerge(layerDatabase));
+  const layerLocalEnvironment = Layer.succeed(
+    ServerEnvironment.ServerEnvironment,
+    ServerEnvironment.ServerEnvironment.of({
+      getEnvironmentId: Effect.succeed(EnvironmentId.make("env-local")),
+      getDescriptor: Effect.succeed({ environmentId: EnvironmentId.make("env-local") } as never),
+    }),
+  );
+  const layerRepository = BotRepository.layer.pipe(
+    Layer.provideMerge(layerDatabase),
+    Layer.provideMerge(layerLocalEnvironment),
+  );
   const layerAutomation = BotAutomationService.layerWithOptions({
     dispatch: (input) =>
       Effect.sync(() => {
@@ -236,7 +246,7 @@ const deliveryRows = (harness: Harness, hookId: string) =>
           SELECT delivery_row_id, delivery_id, outcome, run_id
           FROM bot_webhook_deliveries
           WHERE hook_id = ${hookId}
-          ORDER BY created_at ASC, delivery_row_id ASC
+          ORDER BY rowid ASC
         `,
     ),
   );
@@ -455,6 +465,31 @@ describe("BotWebhookService", () => {
             }),
           );
           assert.equal(closedChat._tag, "BotValidationError");
+
+          const reboundClosed = yield* Effect.flip(
+            harness.webhooks.rebindWebhookChat({
+              botId: bot.botId,
+              automationId: automation.automationId,
+              chatId: closedSide.chatId,
+            }),
+          );
+          assert.equal(reboundClosed._tag, "BotValidationError");
+          const noWebhookAutomation = yield* harness.automations.saveAutomation({
+            botId: bot.botId,
+            name: "No webhook yet",
+            triggerKind: "event",
+            eventSource: "webhook",
+            timeZone: "UTC",
+            config: { prompt: "Handle webhook." },
+          });
+          const missingWebhook = yield* Effect.flip(
+            harness.webhooks.rebindWebhookChat({
+              botId: bot.botId,
+              automationId: noWebhookAutomation.automationId,
+              chatId: null,
+            }),
+          );
+          assert.equal(missingWebhook._tag, "BotNotFoundError");
 
           assert.isNull(
             yield* harness.webhooks.getWebhook({
@@ -782,7 +817,7 @@ describe("BotWebhookService", () => {
   );
 
   it.effect(
-    "routes to the selected side chat, falls back to Home when it closes, and frames untrusted payloads",
+    "routes to the selected side chat and refuses to fall back to Home when it closes",
     () =>
       withHarness({}, (harness) =>
         Effect.gen(function* () {
@@ -842,18 +877,140 @@ describe("BotWebhookService", () => {
           assert.lengthOf(prompt.match(/<\/untrusted_webhook_payload>/g) ?? [], 1);
 
           yield* harness.repository.closeChat(side.chatId);
-          const fallback = yield* harness.webhooks.deliverWebhook({
+          const closed = yield* harness.webhooks.deliverWebhook({
             hookId: webhook.hookId,
             token,
             method: "POST",
             headers: { "x-delivery-id": "payload-2" },
             body: new TextEncoder().encode("{}"),
           });
-          assert.equal(fallback._tag, "accepted");
+          assert.equal(closed._tag, "target_chat_closed");
+          if (closed._tag === "target_chat_closed") {
+            assert.equal(closed.chatId, side.chatId);
+            assert.isString(closed.runId);
+          }
+          // The model is not woken and Home is not polluted.
+          assert.lengthOf(harness.dispatches, 1);
+          assert.equal(harness.dispatches[0]?.executionChatId, side.chatId);
+          assert.equal(harness.dispatches[0]?.executionChatId === home.chatId, false);
+          const runs = yield* harness.automations.listRuns(automation.automationId);
+          const failed = runs.find(
+            (run) => run.runId === (closed._tag === "target_chat_closed" ? closed.runId : null),
+          );
+          assert.isDefined(failed);
+          assert.equal(failed?.errorCode, "target_chat_missing");
+          assert.isTrue(failed?.dedupeKey.startsWith("webhook_target_closed:"));
+          // The pending claim was released, so retrying the same delivery id is not a false
+          // duplicate and still reports the closed target.
+          assert.deepEqual(
+            (yield* deliveryRows(harness, webhook.hookId)).map((row) => row.delivery_id),
+            ["direct:payload-1"],
+          );
+          const retried = yield* harness.webhooks.deliverWebhook({
+            hookId: webhook.hookId,
+            token,
+            method: "POST",
+            headers: { "x-delivery-id": "payload-2" },
+            body: new TextEncoder().encode("{}"),
+          });
+          assert.equal(retried._tag, "target_chat_closed");
+          assert.lengthOf(harness.dispatches, 1);
+          assert.deepEqual(
+            (yield* deliveryRows(harness, webhook.hookId)).map((row) => row.delivery_id),
+            ["direct:payload-1"],
+          );
+
+          // Rebinding to a new open chat lets the exact same delivery id retry and dispatch once.
+          const rebound = yield* harness.repository.createChat({
+            botId: bot.botId,
+            kind: "side",
+            title: "Rebound",
+          });
+          const reboundWebhook = yield* harness.webhooks.rebindWebhookChat({
+            botId: bot.botId,
+            automationId: automation.automationId,
+            chatId: rebound.chatId,
+          });
+          assert.equal(reboundWebhook.webhook.chatId, rebound.chatId);
+          const acceptedRetry = yield* harness.webhooks.deliverWebhook({
+            hookId: webhook.hookId,
+            token,
+            method: "POST",
+            headers: { "x-delivery-id": "payload-2" },
+            body: new TextEncoder().encode("{}"),
+          });
+          assert.equal(acceptedRetry._tag, "accepted");
+          if (acceptedRetry._tag === "accepted") {
+            assert.equal(acceptedRetry.outcome, "accepted");
+            assert.equal(acceptedRetry.deliveryId, "payload-2");
+            assert.isNotNull(acceptedRetry.runId);
+          }
           assert.lengthOf(harness.dispatches, 2);
-          assert.equal(harness.dispatches[1]?.executionChatId, home.chatId);
+          assert.equal(harness.dispatches[1]?.executionChatId, rebound.chatId);
+          const rowsAfterRebind = yield* deliveryRows(harness, webhook.hookId);
+          assert.deepEqual(
+            rowsAfterRebind.map((row) => row.delivery_id),
+            ["direct:payload-1", "direct:payload-2"],
+          );
+          const acceptedRow = rowsAfterRebind.find((row) => row.delivery_id === "direct:payload-2");
+          assert.equal(acceptedRow?.outcome, "accepted");
+          assert.equal(
+            acceptedRow?.run_id,
+            acceptedRetry._tag === "accepted" ? acceptedRetry.runId : null,
+          );
+          const eventRun = (yield* harness.automations.listRuns(automation.automationId)).find(
+            (run) => run.dedupeKey === "event:webhook:direct:payload-2",
+          );
+          assert.isDefined(eventRun);
+          assert.equal(eventRun?.errorCode, null);
+
+          // Rebinding to null follows the Bot's current open Home.
+          const homeRebind = yield* harness.webhooks.rebindWebhookChat({
+            botId: bot.botId,
+            automationId: automation.automationId,
+            chatId: null,
+          });
+          assert.isNull(homeRebind.webhook.chatId);
+          const toHome = yield* harness.webhooks.deliverWebhook({
+            hookId: webhook.hookId,
+            token,
+            method: "POST",
+            headers: { "x-delivery-id": "payload-3" },
+            body: new TextEncoder().encode("{}"),
+          });
+          assert.equal(toHome._tag, "accepted");
+          assert.lengthOf(harness.dispatches, 3);
+          assert.equal(harness.dispatches[2]?.executionChatId, home.chatId);
         }),
       ),
+  );
+
+  it.effect("default Home webhooks follow the new Home after a Home reset", () =>
+    withHarness({}, (harness) =>
+      Effect.gen(function* () {
+        const { bot, home, automation } = yield* createBotAutomation(harness);
+        const { webhook } = yield* harness.webhooks.createWebhook({
+          botId: bot.botId,
+          automationId: automation.automationId,
+        });
+        assert.isNull(webhook.chatId);
+        const reset = yield* harness.repository.resetHomeChat({
+          botId: bot.botId,
+          title: "Fresh Home",
+        });
+        assert.notEqual(reset.homeChat.chatId, home.chatId);
+        const delivered = yield* harness.webhooks.deliverWebhook({
+          hookId: webhook.hookId,
+          token: tokenFromPath(webhook.localPath),
+          method: "POST",
+          headers: { "x-delivery-id": "home-reset-1" },
+          body: new TextEncoder().encode("{}"),
+        });
+        assert.equal(delivered._tag, "accepted");
+        assert.lengthOf(harness.dispatches, 1);
+        assert.equal(harness.dispatches[0]?.executionChatId, reset.homeChat.chatId);
+      }),
+    ),
   );
 
   it.effect(
@@ -953,6 +1110,263 @@ describe("BotWebhookService", () => {
           assert.equal(botPaused.status, 409);
           assert.equal(botPaused.headers.get("x-t3-hook-outcome"), "disabled");
           assert.lengthOf(harness.dispatches, 3);
+        }),
+      ),
+  );
+
+  it.effect(
+    "answers HTTP deliveries to a closed pinned side chat with 409 target_chat_closed",
+    () =>
+      withRouteHandler(({ handler, harness }) =>
+        Effect.gen(function* () {
+          const { bot, automation } = yield* createBotAutomation(harness);
+          const side = yield* harness.repository.createChat({
+            botId: bot.botId,
+            kind: "side",
+            title: "Imports",
+          });
+          const { webhook } = yield* harness.webhooks.createWebhook({
+            botId: bot.botId,
+            automationId: automation.automationId,
+            chatId: side.chatId,
+          });
+          yield* harness.repository.closeChat(side.chatId);
+          const response = yield* Effect.promise(() =>
+            handler(
+              new Request(`http://env.local${webhook.localPath}`, {
+                method: "POST",
+                body: "{}",
+                headers: { "x-delivery-id": "pinned-closed-http" },
+              }),
+            ),
+          );
+          assert.equal(response.status, 409);
+          assert.equal(response.headers.get("x-t3-hook-outcome"), "target_chat_closed");
+          assert.deepEqual(yield* Effect.promise(() => response.json()), {
+            error: "target_chat_closed",
+            message: "The webhook's target chat is closed; rebind the webhook to an open chat.",
+          });
+          assert.lengthOf(harness.dispatches, 0);
+          const runs = yield* harness.automations.listRuns(automation.automationId);
+          assert.lengthOf(runs, 1);
+          assert.equal(runs[0]?.errorCode, "target_chat_missing");
+        }),
+      ),
+  );
+
+  it.effect("does not wake a reassigned Bot when the pinned target chat is closed", () =>
+    withHarness({}, (harness) =>
+      Effect.gen(function* () {
+        const botA = yield* harness.repository.createBot({ name: "Webhook Bot A" });
+        const botB = yield* harness.repository.createBot({ name: "Webhook Bot B" });
+        const item = yield* harness.repository.createItem({
+          botId: botA.botId,
+          title: "Watch work",
+        });
+        const automation = yield* harness.automations.saveAutomation({
+          botId: botA.botId,
+          name: "Item webhook",
+          triggerKind: "event",
+          eventSource: "webhook",
+          timeZone: "UTC",
+          config: { prompt: "Handle the webhook.", itemId: item.itemId },
+        });
+        const side = yield* harness.repository.createChat({
+          botId: botA.botId,
+          kind: "side",
+          title: "Closed target",
+        });
+        const { webhook } = yield* harness.webhooks.createWebhook({
+          botId: botA.botId,
+          automationId: automation.automationId,
+          chatId: side.chatId,
+        });
+        yield* harness.repository.reassignItem({
+          itemId: item.itemId,
+          expectedVersion: 1,
+          target: { kind: "bot", botId: botB.botId },
+          callerNamespace: "ws:owner",
+          actor: { kind: "owner", id: "ws:owner" },
+        });
+        yield* harness.repository.closeChat(side.chatId);
+        const result = yield* harness.webhooks.deliverWebhook({
+          hookId: webhook.hookId,
+          token: tokenFromPath(webhook.localPath),
+          method: "POST",
+          headers: { "x-delivery-id": "reassigned-closed" },
+          body: new TextEncoder().encode("{}"),
+        });
+        assert.equal(result._tag, "target_chat_closed");
+        if (result._tag === "target_chat_closed") {
+          assert.equal(result.chatId, side.chatId);
+          assert.isString(result.runId);
+        }
+        assert.lengthOf(harness.dispatches, 0);
+        const runs = yield* harness.automations.listRuns(automation.automationId);
+        assert.lengthOf(runs, 1);
+        assert.equal(runs[0]?.errorCode, "target_chat_missing");
+        assert.equal(runs[0]?.botId, botA.botId);
+      }),
+    ),
+  );
+
+  it.effect(
+    "unburns the event dedupe key when a reassigned item makes the pinned webhook target unavailable",
+    () =>
+      withHarness({}, (harness) =>
+        Effect.gen(function* () {
+          const botA = yield* harness.repository.createBot({ name: "Webhook Bot A" });
+          const botB = yield* harness.repository.createBot({ name: "Webhook Bot B" });
+          const item = yield* harness.repository.createItem({
+            botId: botA.botId,
+            title: "Watch work",
+          });
+          const automation = yield* harness.automations.saveAutomation({
+            botId: botA.botId,
+            name: "Item webhook",
+            triggerKind: "event",
+            eventSource: "webhook",
+            timeZone: "UTC",
+            config: { prompt: "Handle the webhook.", itemId: item.itemId },
+          });
+          const side = yield* harness.repository.createChat({
+            botId: botA.botId,
+            kind: "side",
+            title: "Pinned target",
+          });
+          const { webhook } = yield* harness.webhooks.createWebhook({
+            botId: botA.botId,
+            automationId: automation.automationId,
+            chatId: side.chatId,
+          });
+          const token = tokenFromPath(webhook.localPath);
+          const moved = yield* harness.repository.reassignItem({
+            itemId: item.itemId,
+            expectedVersion: 1,
+            target: { kind: "bot", botId: botB.botId },
+            callerNamespace: "ws:owner",
+            actor: { kind: "owner", id: "ws:owner" },
+          });
+
+          // The side chat is still open, so deliverWebhook resolves it and recordExternalEvent
+          // fails with target_chat_missing because the item now belongs to another Bot.
+          const closed = yield* harness.webhooks.deliverWebhook({
+            hookId: webhook.hookId,
+            token,
+            method: "POST",
+            headers: { "x-delivery-id": "reassigned-open-target" },
+            body: new TextEncoder().encode("{}"),
+          });
+          assert.equal(closed._tag, "target_chat_closed");
+          if (closed._tag === "target_chat_closed") {
+            assert.equal(closed.chatId, side.chatId);
+            assert.isString(closed.runId);
+          }
+          assert.lengthOf(harness.dispatches, 0);
+          assert.deepEqual(yield* deliveryRows(harness, webhook.hookId), []);
+          const failedRuns = yield* harness.automations.listRuns(automation.automationId);
+          const failed = failedRuns.find(
+            (run) => run.runId === (closed._tag === "target_chat_closed" ? closed.runId : null),
+          );
+          assert.isDefined(failed);
+          assert.equal(failed?.errorCode, "target_chat_missing");
+          assert.isTrue(failed?.dedupeKey.startsWith("webhook_target_closed:"));
+          assert.notEqual(failed?.dedupeKey, "event:webhook:direct:reassigned-open-target");
+
+          // Reassigning back and rebinding to an open chat lets the exact same delivery id run.
+          yield* harness.repository.reassignItem({
+            itemId: item.itemId,
+            expectedVersion: moved.item.version,
+            target: { kind: "bot", botId: botA.botId },
+            callerNamespace: "ws:owner",
+            actor: { kind: "owner", id: "ws:owner" },
+          });
+          const rebound = yield* harness.repository.createChat({
+            botId: botA.botId,
+            kind: "side",
+            title: "Rebound",
+          });
+          yield* harness.webhooks.rebindWebhookChat({
+            botId: botA.botId,
+            automationId: automation.automationId,
+            chatId: rebound.chatId,
+          });
+          const accepted = yield* harness.webhooks.deliverWebhook({
+            hookId: webhook.hookId,
+            token,
+            method: "POST",
+            headers: { "x-delivery-id": "reassigned-open-target" },
+            body: new TextEncoder().encode("{}"),
+          });
+          assert.equal(accepted._tag, "accepted");
+          if (accepted._tag === "accepted") {
+            assert.equal(accepted.outcome, "accepted");
+            assert.equal(accepted.deliveryId, "reassigned-open-target");
+            assert.isNotNull(accepted.runId);
+          }
+          assert.lengthOf(harness.dispatches, 1);
+          assert.equal(harness.dispatches[0]?.executionChatId, rebound.chatId);
+          const rows = yield* deliveryRows(harness, webhook.hookId);
+          assert.deepEqual(
+            rows.map((row) => row.delivery_id),
+            ["direct:reassigned-open-target"],
+          );
+          assert.equal(rows[0]?.outcome, "accepted");
+          const runsAfterRetry = yield* harness.automations.listRuns(automation.automationId);
+          assert.isDefined(runsAfterRetry.find((run) => run.runId === failed?.runId));
+          const eventRun = runsAfterRetry.find(
+            (run) => run.dedupeKey === "event:webhook:direct:reassigned-open-target",
+          );
+          assert.isDefined(eventRun);
+          assert.equal(eventRun?.errorCode, null);
+        }),
+      ),
+  );
+
+  it.effect(
+    "returns disabled when the automation or Bot is paused while the pinned chat is closed",
+    () =>
+      withHarness({}, (harness) =>
+        Effect.gen(function* () {
+          const { bot, automation } = yield* createBotAutomation(harness);
+          const side = yield* harness.repository.createChat({
+            botId: bot.botId,
+            kind: "side",
+            title: "Closed target",
+          });
+          const { webhook } = yield* harness.webhooks.createWebhook({
+            botId: bot.botId,
+            automationId: automation.automationId,
+            chatId: side.chatId,
+          });
+          yield* harness.repository.closeChat(side.chatId);
+          const token = tokenFromPath(webhook.localPath);
+          const body = new TextEncoder().encode("{}");
+
+          yield* harness.automations.setAutomationEnabled(automation.automationId, false);
+          const pausedAutomation = yield* harness.webhooks.deliverWebhook({
+            hookId: webhook.hookId,
+            token,
+            method: "POST",
+            headers: { "x-delivery-id": "closed-paused-automation" },
+            body,
+          });
+          assert.equal(pausedAutomation._tag, "disabled");
+
+          yield* harness.automations.setAutomationEnabled(automation.automationId, true);
+          yield* harness.repository.updateBot({ botId: bot.botId, status: "paused" });
+          const pausedBot = yield* harness.webhooks.deliverWebhook({
+            hookId: webhook.hookId,
+            token,
+            method: "POST",
+            headers: { "x-delivery-id": "closed-paused-bot" },
+            body,
+          });
+          assert.equal(pausedBot._tag, "disabled");
+
+          assert.lengthOf(harness.dispatches, 0);
+          assert.lengthOf(yield* harness.automations.listRuns(automation.automationId), 0);
+          assert.deepEqual(yield* deliveryRows(harness, webhook.hookId), []);
         }),
       ),
   );

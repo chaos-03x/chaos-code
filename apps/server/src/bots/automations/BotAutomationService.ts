@@ -141,6 +141,33 @@ export class BotAutomationDispatchError extends Schema.TaggedError<BotAutomation
   }
 }
 
+const isBotAutomationDispatchError = Schema.is(BotAutomationDispatchError);
+
+const botAutomationDispatchFailure = (
+  failure: unknown,
+): { readonly code?: string; readonly message?: string } => {
+  if (isBotAutomationDispatchError(failure)) {
+    const reason = failure.reason;
+    const message =
+      reason !== undefined && reason.length > 0
+        ? reason
+        : failure.message.length > 0
+          ? failure.message
+          : undefined;
+    return {
+      ...(failure.code !== undefined && failure.code.length > 0 ? { code: failure.code } : {}),
+      ...(message === undefined ? {} : { message }),
+    };
+  }
+  if (typeof failure === "object" && failure !== null) {
+    const record = failure as { readonly message?: unknown };
+    if (typeof record.message === "string" && record.message.length > 0) {
+      return { message: record.message };
+    }
+  }
+  return {};
+};
+
 export type BotAutomationServiceError =
   | BotAutomationOwnershipError
   | BotAutomationConnectorMissingError
@@ -825,6 +852,9 @@ export interface BotAutomationServiceOptions {
         readonly deliveryChatId: string | null;
         readonly wakeBot: boolean;
         readonly targetDestination: "chat" | "home";
+        readonly targetAssignmentVersion?: number | undefined;
+        readonly targetBotEpoch?: number | undefined;
+        readonly targetItemId?: string | null | undefined;
       }) => Effect.Effect<void | BotAutomationDispatchReceipt, BotAutomationDispatchError>)
     | undefined;
   /** Runs one real read-only Look around model turn for a bot. */
@@ -1361,6 +1391,49 @@ const insertRun = Effect.fn("BotAutomationService.insertRun")(function* (
   return { inserted: true as const, run: rowToRun(row) };
 });
 
+interface WaitRunInsertInput {
+  readonly automation: BotRepository.AutomationRecord;
+  readonly by: number;
+  readonly itemId: string | null;
+  readonly status: BotAutomationRunStatus;
+  readonly epoch: number;
+  readonly nowIso: string;
+  readonly errorCode?: string | undefined;
+  readonly errorMessage?: string | undefined;
+  readonly endReason?: string | undefined;
+  readonly deliveryStatus?: BotAutomationRunRecord["deliveryStatus"] | undefined;
+  readonly finished?: boolean | undefined;
+}
+
+const insertWaitRun = Effect.fn("BotAutomationService.insertWaitRun")(function* (
+  sql: SqlClient.SqlClient,
+  input: WaitRunInsertInput,
+) {
+  const config = readConfig(input.automation.config);
+  return yield* insertRun(sql, {
+    automationId: input.automation.automationId,
+    botId: input.automation.botId,
+    trigger: "wait",
+    dedupeKey: `wait:${input.by}`,
+    status: input.status,
+    scheduledFor: isoFromMillis(input.by),
+    wakeBot: config.wakeBot ?? true,
+    ...(input.deliveryStatus === undefined ? {} : { deliveryStatus: input.deliveryStatus }),
+    itemId: input.itemId,
+    context: {
+      ...input.automation.config,
+      itemId: input.itemId,
+      waitId: config.waitId ?? config.once?.waitId ?? null,
+      ...(input.endReason === undefined ? {} : { endReason: input.endReason }),
+    },
+    ...(input.errorCode === undefined ? {} : { errorCode: input.errorCode }),
+    ...(input.errorMessage === undefined ? {} : { errorMessage: input.errorMessage }),
+    epoch: input.epoch,
+    createdAt: input.nowIso,
+    ...(input.finished === true ? { finishedAt: input.nowIso } : {}),
+  });
+});
+
 const listRunRows = Effect.fn("BotAutomationService.listRunRows")(function* (
   sql: SqlClient.SqlClient,
   filter: ListRunsFilter,
@@ -1399,7 +1472,10 @@ const markRunDispatching = Effect.fn("BotAutomationService.markRunDispatching")(
       status = 'dispatching',
       started_at = COALESCE(started_at, ${nowIso}),
       updated_at = ${nowIso},
-      epoch = ${epoch}
+      epoch = ${epoch},
+      error_code = NULL,
+      error_message = NULL,
+      finished_at = NULL
     WHERE run_id = ${runId} AND status = 'pending'
     RETURNING *
   `;
@@ -1579,6 +1655,163 @@ const markRunTerminal = Effect.fn("BotAutomationService.markRunTerminal")(functi
   `;
   return rows[0] === undefined ? null : rowToRun(rows[0]);
 });
+
+const markRunDeferredPending = Effect.fn("BotAutomationService.markRunDeferredPending")(function* (
+  sql: SqlClient.SqlClient,
+  runId: string,
+  errorCode: string,
+  errorMessage: string,
+  nowIso: string,
+) {
+  const rows = yield* sql<RunRow>`
+    UPDATE bot_automation_runs
+    SET
+      status = 'pending',
+      model_woken = 0,
+      delivery_status = 'pending',
+      error_code = ${errorCode},
+      error_message = ${errorMessage},
+      finished_at = NULL,
+      updated_at = ${nowIso}
+    WHERE run_id = ${runId} AND status IN ('pending', 'dispatching')
+    RETURNING *
+  `;
+  return rows[0] === undefined ? null : rowToRun(rows[0]);
+});
+
+const archiveWaitAutomation = Effect.fn("BotAutomationService.archiveWaitAutomation")(function* (
+  sql: SqlClient.SqlClient,
+  automationId: string,
+  nowIso: string,
+) {
+  yield* sql`
+    UPDATE automations
+    SET enabled = 0, status = 'archived', updated_at = ${nowIso}
+    WHERE automation_id = ${automationId}
+  `;
+});
+
+const waitAutomationAlreadyEnded = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  automationId: string,
+) {
+  const existingRuns = yield* sql<RunRow>`
+    SELECT * FROM bot_automation_runs
+    WHERE automation_id = ${automationId}
+    ORDER BY created_at ASC, run_id ASC
+  `;
+  return existingRuns.some((row) => {
+    const run = rowToRun(row);
+    return (
+      run.trigger === "wait" ||
+      run.trigger === "event" ||
+      run.trigger === "manual" ||
+      run.status === "skipped_expired" ||
+      run.status === "skipped_closed" ||
+      run.status === "skipped_declined"
+    );
+  });
+});
+
+/** Codes that mean a reassigned wait run is deferred for its target, not missed. */
+const DEFERRED_RECIPIENT_CODES = [
+  "target_bot_paused",
+  "target_not_coordinator",
+  "target_coordinator_switching",
+  "target_coordinator_authority_unconfirmed",
+  "stale_reassignment_recipient",
+  "stale_reassignment_version",
+  "stale_target_epoch",
+  "item_assigned_to_owner",
+  "source_bot_paused",
+] as const;
+/** Dispatch-hook rejections that return the run to pending instead of failing the wait. */
+const DEFERRABLE_DISPATCH_CODES = [
+  ...DEFERRED_RECIPIENT_CODES,
+  "target_bot_not_active",
+  "coordinator_unavailable",
+] as const;
+type DeferrableDispatchCode = (typeof DEFERRABLE_DISPATCH_CODES)[number];
+
+const DEFERRABLE_DISPATCH_CODE_SET: ReadonlySet<string> = new Set(DEFERRABLE_DISPATCH_CODES);
+
+const isDeferrableDispatchCode = (
+  code: string | null | undefined,
+): code is DeferrableDispatchCode =>
+  code !== null && code !== undefined && DEFERRABLE_DISPATCH_CODE_SET.has(code);
+
+/** One-shot waits deferred by any deferrable code bypass the catch-up/resume expiry checks. */
+const isDeferredWaitRun = (
+  run: Pick<BotAutomationRunRecord, "trigger" | "errorCode">,
+  automation: Pick<BotRepository.AutomationRecord, "kind" | "config">,
+): boolean =>
+  run.trigger === "wait" && isWaitAutomation(automation) && isDeferrableDispatchCode(run.errorCode);
+
+interface EventRoutingOverride {
+  readonly executionChatId?: string | null;
+  readonly targetKind?: AutomationTargetKind;
+  readonly allowHomeFallback?: boolean;
+}
+
+const AUTOMATION_TARGET_KINDS: ReadonlySet<string> = new Set<AutomationTargetKind>([
+  "home",
+  "side",
+  "automation",
+  "user-named",
+  "group-member",
+  "system-wait",
+]);
+
+/** Reads the per-event routing override persisted on the run, ignoring malformed fields. */
+const readEventRouting = (
+  context: Readonly<Record<string, unknown>>,
+): EventRoutingOverride | undefined => {
+  const raw = context.eventRouting;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const candidate = raw as Record<string, unknown>;
+  const executionChatId =
+    candidate.executionChatId === null || typeof candidate.executionChatId === "string"
+      ? candidate.executionChatId
+      : undefined;
+  const targetKind =
+    typeof candidate.targetKind === "string" && AUTOMATION_TARGET_KINDS.has(candidate.targetKind)
+      ? (candidate.targetKind as AutomationTargetKind)
+      : undefined;
+  const allowHomeFallback =
+    typeof candidate.allowHomeFallback === "boolean" ? candidate.allowHomeFallback : undefined;
+  if (
+    executionChatId === undefined &&
+    targetKind === undefined &&
+    allowHomeFallback === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(executionChatId === undefined ? {} : { executionChatId }),
+    ...(targetKind === undefined ? {} : { targetKind }),
+    ...(allowHomeFallback === undefined ? {} : { allowHomeFallback }),
+  };
+};
+
+/** One routing helper for the first dispatch and every deferred retry. */
+const applyEventRouting = (
+  config: BotAutomationConfig,
+  eventRouting: EventRoutingOverride | undefined,
+): BotAutomationConfig =>
+  eventRouting === undefined
+    ? config
+    : {
+        ...config,
+        ...(eventRouting.executionChatId === undefined
+          ? {}
+          : { executionChatId: eventRouting.executionChatId }),
+        ...(eventRouting.targetKind === undefined ? {} : { targetKind: eventRouting.targetKind }),
+        ...(eventRouting.allowHomeFallback === undefined
+          ? {}
+          : { allowHomeFallback: eventRouting.allowHomeFallback }),
+      };
 
 const getAutomationRow = Effect.fn("BotAutomationService.getAutomationRow")(function* (
   sql: SqlClient.SqlClient,
@@ -2145,6 +2378,176 @@ const resolveBotExecutionEligibility = Effect.fn(
     } satisfies BotExecutionEligibility;
   }
   return eligibility;
+});
+
+interface EffectiveRecipient {
+  readonly kind: "owner" | "bot";
+  readonly effectiveBotId: string;
+  readonly itemId: string | null;
+  readonly chatId: string | null;
+  readonly assignmentVersion: number;
+  readonly reassigned: boolean;
+}
+
+/**
+ * Resolves who a run's associated item currently belongs to. The source automation keeps its
+ * own lifecycle checks; this only decides the recipient of this run.
+ */
+const resolveEffectiveRecipient = Effect.fn("BotAutomationService.resolveEffectiveRecipient")(
+  function* (
+    sql: SqlClient.SqlClient,
+    automation: Pick<BotRepository.AutomationRecord, "botId" | "config">,
+  ) {
+    const config = readConfig(automation.config);
+    const itemId = config.itemId ?? config.once?.itemId ?? null;
+    if (itemId === null || itemId.length === 0) {
+      return {
+        kind: "bot",
+        effectiveBotId: automation.botId,
+        itemId: null,
+        chatId: null,
+        assignmentVersion: 0,
+        reassigned: false,
+      } satisfies EffectiveRecipient;
+    }
+    const recipient = yield* resolveItemRecipientWithSql(sql, itemId);
+    if (recipient.kind === "owner") {
+      return {
+        kind: "owner",
+        effectiveBotId: automation.botId,
+        itemId,
+        chatId: null,
+        assignmentVersion: recipient.assignmentVersion,
+        reassigned: false,
+      } satisfies EffectiveRecipient;
+    }
+    if (recipient.kind === "bot") {
+      return {
+        kind: "bot",
+        effectiveBotId: recipient.botId,
+        itemId,
+        chatId: recipient.chatId,
+        assignmentVersion: recipient.assignmentVersion,
+        reassigned: recipient.botId !== automation.botId,
+      } satisfies EffectiveRecipient;
+    }
+    return {
+      kind: "bot",
+      effectiveBotId: automation.botId,
+      itemId,
+      chatId: null,
+      assignmentVersion: 0,
+      reassigned: false,
+    } satisfies EffectiveRecipient;
+  },
+);
+
+/** Checks the reassigned target bot's own lifecycle and coordinator, never the source's epoch. */
+const checkRecipientEligibility = Effect.fn("BotAutomationService.checkRecipientEligibility")(
+  function* (
+    sql: SqlClient.SqlClient,
+    recipient: EffectiveRecipient,
+    getRecipientEligibility: (
+      botId: string,
+    ) => Effect.Effect<
+      BotExecutionEligibility,
+      SqlError.SqlError | BotPersistence.BotDatabaseError | BotPersistence.BotDatabaseDisabledError
+    >,
+    localMachineId: string | undefined,
+  ) {
+    if (recipient.kind !== "bot" || !recipient.reassigned) {
+      return { state: "ready" as const, targetEpoch: 0 };
+    }
+    const targetEligibility = yield* getRecipientEligibility(recipient.effectiveBotId);
+    const resolved = yield* resolveBotExecutionEligibility(
+      sql,
+      recipient.effectiveBotId,
+      localMachineId,
+      { authorityConfirmed: targetEligibility.eligible },
+    );
+    const targetEpoch = resolved.activeEpoch;
+    if (resolved.eligible) {
+      return { state: "ready" as const, targetEpoch };
+    }
+    switch (resolved.reason) {
+      case "bot_paused":
+        return {
+          state: "defer" as const,
+          code: "target_bot_paused",
+          message: "Target bot is paused; waiting to resume.",
+        };
+      case "coordinator_paused_switching":
+      case "coordinator_recovering":
+        return {
+          state: "defer" as const,
+          code: "target_coordinator_switching",
+          message: "Target bot is switching machines; waiting for the switch to finish.",
+        };
+      case "coordinator_other_machine":
+      case "coordinator_not_active":
+        return {
+          state: "defer" as const,
+          code: "target_not_coordinator",
+          message: "Target bot is not coordinated by this machine; waiting for its coordinator.",
+        };
+      case "coordinator_authority_unconfirmed":
+        return {
+          state: "defer" as const,
+          code: "target_coordinator_authority_unconfirmed",
+          message: "Target bot's Home authority could not be confirmed; waiting to resume.",
+        };
+      case "bot_archived":
+        return {
+          state: "skip_terminal" as const,
+          code: "target_bot_archived",
+          message: "Target bot is archived; the run was skipped.",
+        };
+      case "bot_missing":
+      case "bot_not_active":
+        return {
+          state: "skip_terminal" as const,
+          code: "target_bot_not_active",
+          message: "Target bot is not active; the run was skipped.",
+        };
+    }
+  },
+);
+
+type RecipientCheckFailure =
+  | { readonly state: "defer"; readonly code: string; readonly message: string }
+  | { readonly state: "skip_terminal"; readonly code: string; readonly message: string };
+
+/** Applies a recipient eligibility failure to an existing run and archives ended waits. */
+const applyRecipientFailure = Effect.fn("BotAutomationService.applyRecipientFailure")(function* (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly automation: Pick<BotRepository.AutomationRecord, "automationId" | "kind" | "config">;
+    readonly runId: string;
+    readonly check: RecipientCheckFailure;
+    readonly nowIso: string;
+  },
+) {
+  if (input.check.state === "defer") {
+    return yield* markRunDeferredPending(
+      sql,
+      input.runId,
+      input.check.code,
+      input.check.message,
+      input.nowIso,
+    );
+  }
+  const skipped = yield* markRunTerminal(
+    sql,
+    input.runId,
+    "skipped_closed",
+    input.check.code,
+    input.check.message,
+    input.nowIso,
+  );
+  if (isWaitAutomation(input.automation)) {
+    yield* archiveWaitAutomation(sql, input.automation.automationId, input.nowIso);
+  }
+  return skipped;
 });
 
 /**
@@ -2998,6 +3401,12 @@ export const layerWithOptions = (
               };
             }
             const currentRun = rowToRun(current);
+            const recipient = yield* resolveEffectiveRecipient(sql, automation);
+            const reassignedWait =
+              recipient.kind === "bot" &&
+              recipient.reassigned &&
+              currentRun.trigger === "wait" &&
+              isWaitAutomation(automation);
             const eligibility = yield* resolveBotExecutionEligibility(
               sql,
               automation.botId,
@@ -3013,6 +3422,9 @@ export const layerWithOptions = (
                 "The bot no longer exists, so the run was skipped.",
                 nowIso,
               );
+              if (reassignedWait) {
+                yield* archiveWaitAutomation(sql, automation.automationId, nowIso);
+              }
               return { claimed: false as const, run: failed ?? currentRun };
             }
             if (!eligibility.eligible) {
@@ -3027,6 +3439,16 @@ export const layerWithOptions = (
                 );
                 return { claimed: false as const, run: failed ?? currentRun };
               }
+              if (reassignedWait && eligibility.reason === "bot_paused") {
+                const deferred = yield* markRunDeferredPending(
+                  sql,
+                  runId,
+                  "source_bot_paused",
+                  "Source bot is paused; the reassigned wait will fire when it resumes.",
+                  nowIso,
+                );
+                return { claimed: false as const, run: deferred ?? currentRun };
+              }
               if (
                 eligibility.reason === "bot_paused" ||
                 eligibility.reason === "bot_archived" ||
@@ -3040,6 +3462,9 @@ export const layerWithOptions = (
                   "The bot is not active, so the run was skipped.",
                   nowIso,
                 );
+                if (reassignedWait) {
+                  yield* archiveWaitAutomation(sql, automation.automationId, nowIso);
+                }
                 return { claimed: false as const, run: failed ?? currentRun };
               }
               return { claimed: false as const, run: currentRun };
@@ -3055,7 +3480,27 @@ export const layerWithOptions = (
               );
               return { claimed: false as const, run: failed ?? currentRun };
             }
-            if (currentRun.trigger !== "manual") {
+            let targetEpoch: number | undefined;
+            if (recipient.kind === "bot" && recipient.reassigned) {
+              const check = yield* checkRecipientEligibility(
+                sql,
+                recipient,
+                getEligibility,
+                localMachineId,
+              );
+              if (check.state === "defer" || check.state === "skip_terminal") {
+                const updated = yield* applyRecipientFailure(sql, {
+                  automation,
+                  runId,
+                  check,
+                  nowIso,
+                });
+                return { claimed: false as const, run: updated ?? currentRun };
+              }
+              targetEpoch = check.targetEpoch;
+            }
+            const deferredWait = isDeferredWaitRun(currentRun, automation);
+            if (currentRun.trigger !== "manual" && !deferredWait) {
               const floorMs = automationResumeFloorMs(readConfig(automation.config));
               const boundary = yield* getBotResumeBoundary(sql, automation.botId);
               const scheduledMs =
@@ -3064,7 +3509,7 @@ export const layerWithOptions = (
                 nowMillis;
               if (
                 (floorMs !== undefined && scheduledMs < floorMs) ||
-                isBeforeResumeBoundary(scheduledMs, boundary)
+                (!reassignedWait && isBeforeResumeBoundary(scheduledMs, boundary))
               ) {
                 const failed = yield* markRunTerminal(
                   sql,
@@ -3090,7 +3535,9 @@ export const layerWithOptions = (
               return { claimed: false as const, run: skipped ?? currentRun };
             }
             const next = yield* markRunDispatching(sql, runId, eligibility.activeEpoch, nowIso);
-            return { claimed: next !== null, run: next };
+            return next === null
+              ? { claimed: false as const, run: currentRun }
+              : { claimed: true as const, run: next, recipient, targetEpoch };
           }),
         );
         if (!claimed.claimed) {
@@ -3103,6 +3550,13 @@ export const layerWithOptions = (
         if (run === null) {
           return yield* new BotRepository.BotNotFoundError({ entity: "automation", id: runId });
         }
+        const recipient = claimed.recipient;
+        const capturedTargetEpoch = claimed.targetEpoch;
+        const reassignedWait =
+          recipient.kind === "bot" &&
+          recipient.reassigned &&
+          run.trigger === "wait" &&
+          isWaitAutomation(automation);
         const recheckDispatchEligibility = Effect.fnUntraced(function* (
           runEpoch: number,
           errorNowIso: string,
@@ -3119,6 +3573,16 @@ export const layerWithOptions = (
               );
               if (eligibility.eligible && eligibility.activeEpoch === runEpoch) {
                 return { ok: true as const, epoch: eligibility.activeEpoch };
+              }
+              if (reassignedWait && !eligibility.eligible && eligibility.reason === "bot_paused") {
+                const deferred = yield* markRunDeferredPending(
+                  sql,
+                  runId,
+                  "source_bot_paused",
+                  "Source bot is paused; the reassigned wait will fire when it resumes.",
+                  errorNowIso,
+                );
+                return { ok: false as const, run: deferred };
               }
               const code = eligibility.eligible ? "stale_epoch" : eligibility.reason;
               const message = eligibility.eligible
@@ -3139,6 +3603,15 @@ export const layerWithOptions = (
                 message,
                 errorNowIso,
               );
+              if (
+                reassignedWait &&
+                !eligibility.eligible &&
+                (eligibility.reason === "bot_archived" ||
+                  eligibility.reason === "bot_missing" ||
+                  eligibility.reason === "bot_not_active")
+              ) {
+                yield* archiveWaitAutomation(sql, automation.automationId, errorNowIso);
+              }
               return { ok: false as const, run: updated };
             }),
           );
@@ -3147,23 +3620,99 @@ export const layerWithOptions = (
         if (!initialEligibility.ok) {
           return initialEligibility.run ?? run;
         }
-        const config = readConfig(automation.config);
-        const recipientItemId = config.itemId ?? config.once?.itemId ?? null;
+        const eventRouting = readEventRouting(run.context);
+        const config = applyEventRouting(readConfig(automation.config), eventRouting);
+        const routedAutomation =
+          eventRouting === undefined
+            ? automation
+            : {
+                ...automation,
+                config: applyEventRouting(readConfig(automation.config), eventRouting),
+              };
+        const recheckRecipient = Effect.fnUntraced(function* (errorNowIso: string) {
+          return yield* withSql(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const fresh = yield* resolveEffectiveRecipient(sql, automation);
+              if (fresh.kind !== recipient.kind) {
+                const reverted = yield* markRunDeferredPending(
+                  sql,
+                  runId,
+                  "stale_reassignment_recipient",
+                  "The item's recipient changed before dispatch.",
+                  errorNowIso,
+                );
+                return { ok: false as const, run: reverted };
+              }
+              let freshTargetEpoch: number | undefined;
+              if (fresh.kind === "bot" && fresh.reassigned) {
+                const check = yield* checkRecipientEligibility(
+                  sql,
+                  fresh,
+                  getEligibility,
+                  localMachineId,
+                );
+                if (check.state === "defer" || check.state === "skip_terminal") {
+                  const updated = yield* applyRecipientFailure(sql, {
+                    automation,
+                    runId,
+                    check,
+                    nowIso: errorNowIso,
+                  });
+                  return { ok: false as const, run: updated };
+                }
+                freshTargetEpoch = check.targetEpoch;
+              }
+              if (fresh.effectiveBotId !== recipient.effectiveBotId) {
+                const reverted = yield* markRunDeferredPending(
+                  sql,
+                  runId,
+                  "stale_reassignment_recipient",
+                  "The item's recipient changed before dispatch.",
+                  errorNowIso,
+                );
+                return { ok: false as const, run: reverted };
+              }
+              if (fresh.assignmentVersion !== recipient.assignmentVersion) {
+                const reverted = yield* markRunDeferredPending(
+                  sql,
+                  runId,
+                  "stale_reassignment_version",
+                  "The item's assignment changed before dispatch.",
+                  errorNowIso,
+                );
+                return { ok: false as const, run: reverted };
+              }
+              if (
+                capturedTargetEpoch !== undefined &&
+                freshTargetEpoch !== undefined &&
+                freshTargetEpoch !== capturedTargetEpoch
+              ) {
+                const reverted = yield* markRunDeferredPending(
+                  sql,
+                  runId,
+                  "stale_target_epoch",
+                  "The target bot's execution epoch changed before dispatch.",
+                  errorNowIso,
+                );
+                return { ok: false as const, run: reverted };
+              }
+              return {
+                ok: true as const,
+                recipient: fresh,
+                targetEpoch: freshTargetEpoch ?? capturedTargetEpoch,
+              };
+            }),
+          );
+        });
         let effectiveBotId = automation.botId;
         let recipientItemChatId: string | null = null;
         let itemOwnerAssigned = false;
-        if (recipientItemId !== null && recipientItemId.length > 0) {
-          const recipient = yield* withSql(
-            Effect.flatMap(SqlClient.SqlClient, (sql) =>
-              resolveItemRecipientWithSql(sql, recipientItemId),
-            ),
-          );
-          if (recipient.kind === "owner") {
-            itemOwnerAssigned = true;
-          } else if (recipient.kind === "bot" && recipient.botId !== automation.botId) {
-            effectiveBotId = recipient.botId;
-            recipientItemChatId = recipient.chatId;
-          }
+        if (recipient.kind === "owner") {
+          itemOwnerAssigned = true;
+        } else if (recipient.kind === "bot" && recipient.effectiveBotId !== automation.botId) {
+          effectiveBotId = recipient.effectiveBotId;
+          recipientItemChatId = recipient.chatId;
         }
         const automationEventSource = normalizeEventSource(automation.eventSource);
         if (
@@ -3207,12 +3756,20 @@ export const layerWithOptions = (
         const chats = yield* repository.listChats(effectiveBotId);
         const targets = chats.map(mapChatTarget);
         const home = mapChatTarget(homeChat);
-        const plannedExecutionChatId =
-          effectiveBotId !== automation.botId
-            ? (recipientItemChatId ?? home.id)
-            : (config.executionChatId ?? automation.chatId ?? null);
+        const reassignedToOtherBot = effectiveBotId !== automation.botId;
+        const pinnedWebhookChatId =
+          reassignedToOtherBot &&
+          automationEventSource === "webhook" &&
+          config.allowHomeFallback === false &&
+          typeof config.executionChatId === "string" &&
+          config.executionChatId.trim().length > 0
+            ? config.executionChatId
+            : null;
+        const plannedExecutionChatId = reassignedToOtherBot
+          ? (pinnedWebhookChatId ?? recipientItemChatId ?? home.id)
+          : (config.executionChatId ?? automation.chatId ?? null);
         let executionKind: AutomationTargetKind;
-        if (effectiveBotId !== automation.botId) {
+        if (reassignedToOtherBot) {
           const planned = targets.find((target) => target.id === plannedExecutionChatId);
           executionKind = planned?.kind === "home" ? "home" : "user-named";
         } else if (config.targetKind !== undefined) {
@@ -3313,10 +3870,8 @@ export const layerWithOptions = (
           );
           if (isWaitAutomation(automation)) {
             yield* withSql(
-              Effect.flatMap(
-                SqlClient.SqlClient,
-                (sql) =>
-                  sql`UPDATE automations SET enabled = 0, status = 'archived', updated_at = ${nowIso} WHERE automation_id = ${automation.automationId}`,
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                archiveWaitAutomation(sql, automation.automationId, nowIso),
               ),
             );
             yield* rememberItemEnded(
@@ -3332,12 +3887,16 @@ export const layerWithOptions = (
           if (!beforeDispatch.ok) {
             return beforeDispatch.run ?? run;
           }
+          const recipientRecheck = yield* recheckRecipient(nowIso);
+          if (!recipientRecheck.ok) {
+            return recipientRecheck.run ?? run;
+          }
           const timeoutMs =
             config.dispatchTimeoutMs ?? options.dispatchTimeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS;
           const dispatchAutomation =
             effectiveBotId === automation.botId
-              ? automation
-              : { ...automation, botId: effectiveBotId, chatId: routed.chatId };
+              ? routedAutomation
+              : { ...routedAutomation, botId: effectiveBotId, chatId: routed.chatId };
           const hookAttempt = yield* dispatch({
             automation: dispatchAutomation,
             run,
@@ -3345,6 +3904,9 @@ export const layerWithOptions = (
             deliveryChatId,
             wakeBot,
             targetDestination: routed.destination,
+            targetAssignmentVersion: recipientRecheck.recipient.assignmentVersion,
+            targetBotEpoch: recipientRecheck.targetEpoch,
+            targetItemId: recipientRecheck.recipient.itemId,
           }).pipe(Effect.exit, Effect.timeoutOption(timeoutMs));
           const hookOutcome: "ok" | "failed" | "timeout" = Option.isNone(hookAttempt)
             ? "timeout"
@@ -3356,12 +3918,22 @@ export const layerWithOptions = (
               Option.isNone(hookAttempt) || Exit.isSuccess(hookAttempt.value)
                 ? undefined
                 : Option.getOrUndefined(Cause.findErrorOption(hookAttempt.value.cause));
-            const failureReason =
-              failure !== undefined &&
-              typeof failure.message === "string" &&
-              failure.message.length > 0
-                ? failure.message
-                : undefined;
+            const failureInfo = botAutomationDispatchFailure(failure);
+            if (hookOutcome === "failed" && isDeferrableDispatchCode(failureInfo.code)) {
+              const deferred = yield* withSql(
+                Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                  markRunDeferredPending(
+                    sql,
+                    runId,
+                    failureInfo.code ?? "dispatch_deferred",
+                    failureInfo.message ?? "The automation was deferred until its target is ready.",
+                    nowIso,
+                  ),
+                ),
+              );
+              return deferred ?? run;
+            }
+            const failureReason = failureInfo.message;
             const failed = yield* withSql(
               Effect.flatMap(SqlClient.SqlClient, (sql) =>
                 markRunDispatchFailed(
@@ -3377,10 +3949,8 @@ export const layerWithOptions = (
             );
             if (isWaitAutomation(automation)) {
               yield* withSql(
-                Effect.flatMap(
-                  SqlClient.SqlClient,
-                  (sql) =>
-                    sql`UPDATE automations SET enabled = 0, status = 'archived', updated_at = ${nowIso} WHERE automation_id = ${automation.automationId}`,
+                Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                  archiveWaitAutomation(sql, automation.automationId, nowIso),
                 ),
               );
             }
@@ -3415,10 +3985,8 @@ export const layerWithOptions = (
           );
           if (isWaitAutomation(automation)) {
             yield* withSql(
-              Effect.flatMap(
-                SqlClient.SqlClient,
-                (sql) =>
-                  sql`UPDATE automations SET enabled = 0, status = 'archived', updated_at = ${nowIso} WHERE automation_id = ${automation.automationId}`,
+              Effect.flatMap(SqlClient.SqlClient, (sql) =>
+                archiveWaitAutomation(sql, automation.automationId, nowIso),
               ),
             );
             yield* rememberItemEnded(run.itemId, "Wait fired and started its run.");
@@ -3428,6 +3996,10 @@ export const layerWithOptions = (
         const beforeNote = yield* recheckDispatchEligibility(run.epoch, nowIso);
         if (!beforeNote.ok) {
           return beforeNote.run ?? run;
+        }
+        const noteRecipientRecheck = yield* recheckRecipient(nowIso);
+        if (!noteRecipientRecheck.ok) {
+          return noteRecipientRecheck.run ?? run;
         }
         const note =
           typeof config.prompt === "string" && config.prompt.trim().length > 0
@@ -3450,10 +4022,8 @@ export const layerWithOptions = (
         );
         if (isWaitAutomation(automation)) {
           yield* withSql(
-            Effect.flatMap(
-              SqlClient.SqlClient,
-              (sql) =>
-                sql`UPDATE automations SET enabled = 0, status = 'archived', updated_at = ${nowIso} WHERE automation_id = ${automation.automationId}`,
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              archiveWaitAutomation(sql, automation.automationId, nowIso),
             ),
           );
           yield* rememberItemEnded(run.itemId, "Wait fired and recorded its note.");
@@ -5314,6 +5884,13 @@ export const layerWithOptions = (
                 touched.add(run.runId);
                 continue;
               }
+              const config = readConfig(automation.config);
+              const recipient = yield* resolveEffectiveRecipient(sql, automation);
+              const reassignedWait =
+                recipient.kind === "bot" &&
+                recipient.reassigned &&
+                run.trigger === "wait" &&
+                isWaitAutomation(automation);
               const eligibility = yield* getEligibilityFor(automation.botId);
               if (eligibility.reason === "bot_missing" || !eligibility.eligible) {
                 if (eligibility.reason === "coordinator_authority_unconfirmed") {
@@ -5323,6 +5900,17 @@ export const layerWithOptions = (
                     "skipped_closed",
                     "coordinator_authority_unconfirmed",
                     "The bot's Home authority could not be confirmed, so this pending run was skipped.",
+                    nowIso,
+                  );
+                  touched.add(run.runId);
+                  continue;
+                }
+                if (reassignedWait && eligibility.reason === "bot_paused") {
+                  yield* markRunDeferredPending(
+                    sql,
+                    run.runId,
+                    "source_bot_paused",
+                    "Source bot is paused; the reassigned wait will fire when it resumes.",
                     nowIso,
                   );
                   touched.add(run.runId);
@@ -5342,6 +5930,9 @@ export const layerWithOptions = (
                     "The bot is not active, so this pending run was skipped.",
                     nowIso,
                   );
+                  if (reassignedWait) {
+                    yield* archiveWaitAutomation(sql, automation.automationId, nowIso);
+                  }
                   touched.add(run.runId);
                 }
                 continue;
@@ -5364,40 +5955,60 @@ export const layerWithOptions = (
                 touched.add(run.runId);
                 continue;
               }
-              const config = readConfig(automation.config);
-              const floorMs = automationResumeFloorMs(config);
-              const boundary = yield* getBotBoundaryFor(automation.botId);
-              const catchUpWindowMs =
-                config.catchUpWindowMs ?? options.catchUpWindowMs ?? DEFAULT_CATCH_UP_WINDOW_MS;
-              const scheduledMs =
-                millisFromIso(run.scheduledFor) ?? millisFromIso(run.createdAt) ?? nowMillis;
-              if (
-                run.trigger !== "manual" &&
-                ((floorMs !== undefined && scheduledMs < floorMs) ||
-                  isBeforeResumeBoundary(scheduledMs, boundary))
-              ) {
-                yield* markRunTerminal(
+              const deferredWait = isDeferredWaitRun(run, automation);
+              if (recipient.kind === "bot" && recipient.reassigned) {
+                const check = yield* checkRecipientEligibility(
                   sql,
-                  run.runId,
-                  "skipped_missed",
-                  "before_resume_floor",
-                  "The run was scheduled before the pause/resume boundary.",
-                  nowIso,
+                  recipient,
+                  getEligibilityFor,
+                  localMachineId,
                 );
-                touched.add(run.runId);
-                continue;
+                if (check.state === "defer" || check.state === "skip_terminal") {
+                  yield* applyRecipientFailure(sql, {
+                    automation,
+                    runId: run.runId,
+                    check,
+                    nowIso,
+                  });
+                  touched.add(run.runId);
+                  continue;
+                }
               }
-              if (nowMillis - scheduledMs > catchUpWindowMs) {
-                yield* markRunTerminal(
-                  sql,
-                  run.runId,
-                  "skipped_missed",
-                  "catch_up_expired",
-                  "The run missed its catch-up window.",
-                  nowIso,
-                );
-                touched.add(run.runId);
-                continue;
+              if (!deferredWait) {
+                const floorMs = automationResumeFloorMs(config);
+                const boundary = yield* getBotBoundaryFor(automation.botId);
+                const catchUpWindowMs =
+                  config.catchUpWindowMs ?? options.catchUpWindowMs ?? DEFAULT_CATCH_UP_WINDOW_MS;
+                const scheduledMs =
+                  millisFromIso(run.scheduledFor) ?? millisFromIso(run.createdAt) ?? nowMillis;
+                if (
+                  run.trigger !== "manual" &&
+                  ((floorMs !== undefined && scheduledMs < floorMs) ||
+                    (!reassignedWait && isBeforeResumeBoundary(scheduledMs, boundary)))
+                ) {
+                  yield* markRunTerminal(
+                    sql,
+                    run.runId,
+                    "skipped_missed",
+                    "before_resume_floor",
+                    "The run was scheduled before the pause/resume boundary.",
+                    nowIso,
+                  );
+                  touched.add(run.runId);
+                  continue;
+                }
+                if (nowMillis - scheduledMs > catchUpWindowMs) {
+                  yield* markRunTerminal(
+                    sql,
+                    run.runId,
+                    "skipped_missed",
+                    "catch_up_expired",
+                    "The run missed its catch-up window.",
+                    nowIso,
+                  );
+                  touched.add(run.runId);
+                  continue;
+                }
               }
               toDispatch.push({ automationId: automation.automationId, runId: run.runId });
             }
@@ -5440,8 +6051,59 @@ export const layerWithOptions = (
                 if (!isAutomationActive(automation)) {
                   return;
                 }
+                const config = readConfig(automation.config);
                 const eligibility = yield* getEligibilityFor(automation.botId);
                 if (!eligibility.eligible) {
+                  const waitBy = config.once?.by;
+                  if (
+                    isWaitAutomation(automation) &&
+                    typeof waitBy === "number" &&
+                    waitBy <= nowMillis &&
+                    (eligibility.reason === "bot_paused" ||
+                      eligibility.reason === "bot_archived" ||
+                      eligibility.reason === "bot_missing")
+                  ) {
+                    const recipient = yield* resolveEffectiveRecipient(sql, automation);
+                    if (
+                      recipient.kind === "bot" &&
+                      recipient.reassigned &&
+                      !(yield* waitAutomationAlreadyEnded(sql, automation.automationId))
+                    ) {
+                      const itemId = config.itemId ?? config.once?.itemId ?? null;
+                      if (eligibility.reason === "bot_paused") {
+                        const inserted = yield* insertWaitRun(sql, {
+                          automation,
+                          by: waitBy,
+                          itemId,
+                          status: "pending",
+                          deliveryStatus: "pending",
+                          errorCode: "source_bot_paused",
+                          errorMessage: "Source bot is paused; waiting to resume.",
+                          epoch: eligibility.activeEpoch,
+                          nowIso,
+                        });
+                        touched.add(inserted.run.runId);
+                      } else {
+                        const inserted = yield* insertWaitRun(sql, {
+                          automation,
+                          by: waitBy,
+                          itemId,
+                          status: "skipped_closed",
+                          endReason: eligibility.reason,
+                          errorCode: eligibility.reason,
+                          errorMessage:
+                            eligibility.reason === "bot_archived"
+                              ? "The source bot is archived, so the reassigned wait was skipped."
+                              : "The source bot no longer exists, so the reassigned wait was skipped.",
+                          epoch: eligibility.activeEpoch,
+                          nowIso,
+                          finished: true,
+                        });
+                        touched.add(inserted.run.runId);
+                        yield* archiveWaitAutomation(sql, automation.automationId, nowIso);
+                      }
+                    }
+                  }
                   return;
                 }
                 if (
@@ -5450,7 +6112,6 @@ export const layerWithOptions = (
                 ) {
                   return;
                 }
-                const config = readConfig(automation.config);
                 const floorMs = automationResumeFloorMs(config);
                 const boundary = yield* getBotBoundaryFor(automation.botId);
                 if (isWaitAutomation(automation)) {
@@ -5458,75 +6119,79 @@ export const layerWithOptions = (
                   if (typeof by !== "number" || by > nowMillis) {
                     return;
                   }
-                  const existingRuns = yield* sql<RunRow>`
-                    SELECT * FROM bot_automation_runs
-                    WHERE automation_id = ${automation.automationId}
-                    ORDER BY created_at ASC, run_id ASC
-                  `;
-                  const alreadyEnded = existingRuns.some((row) => {
-                    const run = rowToRun(row);
-                    return (
-                      run.trigger === "wait" ||
-                      run.trigger === "event" ||
-                      run.trigger === "manual" ||
-                      run.status === "skipped_expired" ||
-                      run.status === "skipped_closed" ||
-                      run.status === "skipped_declined"
-                    );
-                  });
-                  if (alreadyEnded) {
-                    return;
-                  }
-                  if (
-                    (floorMs !== undefined && by < floorMs) ||
-                    isBeforeResumeBoundary(by, boundary)
-                  ) {
-                    const skipped = yield* insertRun(sql, {
-                      automationId: automation.automationId,
-                      botId: automation.botId,
-                      trigger: "wait",
-                      dedupeKey: `wait:${by}`,
-                      status: "skipped_missed",
-                      scheduledFor: isoFromMillis(by),
-                      wakeBot: config.wakeBot ?? true,
-                      itemId: config.itemId ?? config.once?.itemId ?? null,
-                      context: {
-                        ...automation.config,
-                        itemId: config.itemId ?? config.once?.itemId ?? null,
-                        waitId: config.waitId ?? config.once?.waitId ?? null,
-                        endReason: "before_resume_floor",
-                      },
-                      errorCode: "before_resume_floor",
-                      errorMessage: "The wait ended inside a paused window before resume.",
-                      epoch: eligibility.activeEpoch,
-                      createdAt: nowIso,
-                      finishedAt: nowIso,
-                    });
-                    touched.add(skipped.run.runId);
-                    yield* sql`
-                      UPDATE automations
-                      SET enabled = 0, status = 'archived', updated_at = ${nowIso}
-                      WHERE automation_id = ${automation.automationId}
-                    `;
+                  if (yield* waitAutomationAlreadyEnded(sql, automation.automationId)) {
                     return;
                   }
                   const itemId = config.itemId ?? config.once?.itemId ?? null;
-                  const inserted = yield* insertRun(sql, {
-                    automationId: automation.automationId,
-                    botId: automation.botId,
-                    trigger: "wait",
-                    dedupeKey: `wait:${by}`,
-                    status: "pending",
-                    scheduledFor: isoFromMillis(by),
-                    wakeBot: config.wakeBot ?? true,
-                    itemId,
-                    context: {
-                      ...automation.config,
+                  const recipient = yield* resolveEffectiveRecipient(sql, automation);
+                  const reassignedWait = recipient.kind === "bot" && recipient.reassigned;
+                  if (
+                    (floorMs !== undefined && by < floorMs) ||
+                    (!reassignedWait && isBeforeResumeBoundary(by, boundary))
+                  ) {
+                    const skipped = yield* insertWaitRun(sql, {
+                      automation,
+                      by,
                       itemId,
-                      waitId: config.waitId ?? config.once?.waitId ?? null,
-                    },
+                      status: "skipped_missed",
+                      endReason: "before_resume_floor",
+                      errorCode: "before_resume_floor",
+                      errorMessage: "The wait ended inside a paused window before resume.",
+                      epoch: eligibility.activeEpoch,
+                      nowIso,
+                      finished: true,
+                    });
+                    touched.add(skipped.run.runId);
+                    yield* archiveWaitAutomation(sql, automation.automationId, nowIso);
+                    return;
+                  }
+                  if (recipient.kind === "bot" && recipient.reassigned) {
+                    const check = yield* checkRecipientEligibility(
+                      sql,
+                      recipient,
+                      getEligibilityFor,
+                      localMachineId,
+                    );
+                    if (check.state === "defer") {
+                      const inserted = yield* insertWaitRun(sql, {
+                        automation,
+                        by,
+                        itemId,
+                        status: "pending",
+                        deliveryStatus: "pending",
+                        errorCode: check.code,
+                        errorMessage: check.message,
+                        epoch: eligibility.activeEpoch,
+                        nowIso,
+                      });
+                      touched.add(inserted.run.runId);
+                      return;
+                    }
+                    if (check.state === "skip_terminal") {
+                      const inserted = yield* insertWaitRun(sql, {
+                        automation,
+                        by,
+                        itemId,
+                        status: "skipped_closed",
+                        endReason: check.code,
+                        errorCode: check.code,
+                        errorMessage: check.message,
+                        epoch: eligibility.activeEpoch,
+                        nowIso,
+                        finished: true,
+                      });
+                      touched.add(inserted.run.runId);
+                      yield* archiveWaitAutomation(sql, automation.automationId, nowIso);
+                      return;
+                    }
+                  }
+                  const inserted = yield* insertWaitRun(sql, {
+                    automation,
+                    by,
+                    itemId,
+                    status: "pending",
                     epoch: eligibility.activeEpoch,
-                    createdAt: nowIso,
+                    nowIso,
                   });
                   touched.add(inserted.run.runId);
                   if (inserted.inserted) {
@@ -5563,6 +6228,33 @@ export const layerWithOptions = (
                 const existing = yield* findRunByDedupe(sql, automation.automationId, dedupeKey);
                 if (existing !== null) {
                   return;
+                }
+                const recipient = yield* resolveEffectiveRecipient(sql, automation);
+                if (recipient.kind === "bot" && recipient.reassigned) {
+                  const check = yield* checkRecipientEligibility(
+                    sql,
+                    recipient,
+                    getEligibilityFor,
+                    localMachineId,
+                  );
+                  if (check.state === "defer" || check.state === "skip_terminal") {
+                    // Do not queue a recurring run for a target that cannot start it; otherwise
+                    // every stalled tick would accumulate a backlog that bursts on resume.
+                    const next = safeNextOccurrence(
+                      automation.schedule,
+                      dtstart,
+                      nowMillis,
+                      automation.timeZone,
+                    );
+                    if (next !== null) {
+                      yield* sql`
+                        UPDATE automations
+                        SET next_run_at = ${isoFromMillis(next)}
+                        WHERE automation_id = ${automation.automationId}
+                      `;
+                    }
+                    return;
+                  }
                 }
                 const itemId = config.itemId ?? null;
                 const inserted = yield* insertRun(sql, {
@@ -6951,6 +7643,20 @@ export const layerWithOptions = (
                 }
               }
               const itemId = config.itemId ?? config.once?.itemId ?? null;
+              const eventRouting =
+                input.executionChatId !== undefined ||
+                input.targetKind !== undefined ||
+                input.allowHomeFallback !== undefined
+                  ? {
+                      ...(input.executionChatId === undefined
+                        ? {}
+                        : { executionChatId: input.executionChatId }),
+                      ...(input.targetKind === undefined ? {} : { targetKind: input.targetKind }),
+                      ...(input.allowHomeFallback === undefined
+                        ? {}
+                        : { allowHomeFallback: input.allowHomeFallback }),
+                    }
+                  : undefined;
               const inserted = yield* insertRun(sql, {
                 automationId: automation.automationId,
                 botId: automation.botId,
@@ -6964,6 +7670,7 @@ export const layerWithOptions = (
                   ...payload,
                   eventKind,
                   ...(discussionKey === undefined ? {} : { discussionKey }),
+                  ...(eventRouting === undefined ? {} : { eventRouting }),
                 },
                 eventSource: source,
                 eventId,
@@ -6990,26 +7697,7 @@ export const layerWithOptions = (
             return outcome.result;
           }
           const automation = yield* getAutomationOrThrow(automationId);
-          const hasRoutingOverride =
-            input.executionChatId !== undefined ||
-            input.allowHomeFallback !== undefined ||
-            input.targetKind !== undefined;
-          const routedAutomation = hasRoutingOverride
-            ? {
-                ...automation,
-                config: {
-                  ...automation.config,
-                  ...(input.executionChatId === undefined || input.executionChatId === null
-                    ? {}
-                    : { executionChatId: input.executionChatId }),
-                  ...(input.targetKind === undefined ? {} : { targetKind: input.targetKind }),
-                  ...(input.allowHomeFallback === undefined
-                    ? {}
-                    : { allowHomeFallback: input.allowHomeFallback }),
-                },
-              }
-            : automation;
-          const run = yield* dispatchIsolated(routedAutomation, outcome.dispatchRunId, nowMillis);
+          const run = yield* dispatchIsolated(automation, outcome.dispatchRunId, nowMillis);
           const config = readConfig(automation.config);
           if (isWaitAutomation(automation)) {
             const waitId = config.waitId ?? config.once?.waitId;

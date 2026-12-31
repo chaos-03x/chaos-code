@@ -114,6 +114,27 @@ const createAutomation = (
   input: BotAutomationService.SaveAutomationInput,
 ) => service.saveAutomation(input);
 
+const moveItem = (
+  repository: BotRepository.BotRepository["Service"],
+  input: {
+    readonly itemId: string;
+    readonly expectedVersion: number;
+    readonly target: Parameters<
+      BotRepository.BotRepository["Service"]["reassignItem"]
+    >[0]["target"];
+    readonly clientRequestId: string;
+  },
+) =>
+  repository.reassignItem({
+    itemId: input.itemId,
+    expectedVersion: input.expectedVersion,
+    target: input.target,
+    callerNamespace: "ws:owner",
+    actor: { kind: "owner", id: "ws:owner" },
+    clientRequestId: input.clientRequestId,
+    localMachineId: "local-machine",
+  });
+
 const upsertCoordinatorState = (
   botId: string,
   activeMachineId: string,
@@ -2161,6 +2182,786 @@ describe("BotAutomationService", () => {
           yield* service.tick(BASE);
           assert.lengthOf(yield* service.listRuns("pending-pause"), 1);
           assert.deepStrictEqual(dispatches, ["remote-auto"]);
+        }),
+      );
+    }),
+  );
+
+  it.effect(
+    "R-H2-1: reassigned wait defers while target bot is paused and fires once after resume",
+    () =>
+      withTempDir((stateDir) => {
+        const calls: Array<string> = [];
+        return withServices(
+          stateDir,
+          {
+            localMachineId: "local-machine",
+            dispatch: (input) =>
+              Effect.sync(() => {
+                calls.push(input.automation.botId);
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const a = yield* repository.createBot({ name: "Alpha" });
+            const b = yield* repository.createBot({ name: "Beta" });
+            const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+            yield* createAutomation(service, {
+              automationId: "wait-pause",
+              botId: a.botId,
+              kind: "wait",
+              name: "Wait",
+              timeZone: "UTC",
+              config: {
+                once: { by: BASE + 1000, itemId: item.itemId },
+                itemId: item.itemId,
+                wakeBot: true,
+                prompt: "Review release",
+              },
+            });
+            yield* moveItem(repository, {
+              itemId: item.itemId,
+              expectedVersion: item.version,
+              target: { kind: "bot", botId: b.botId },
+              clientRequestId: "move-to-b",
+            });
+            yield* repository.updateBot({ botId: b.botId, status: "paused" });
+
+            yield* service.tick(BASE + 1000);
+            assert.lengthOf(calls, 0);
+            let runs = yield* service.listRuns("wait-pause");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "pending");
+            assert.equal(runs[0]?.errorCode, "target_bot_paused");
+            assert.equal(runs[0]?.deliveryStatus, "pending");
+            const waitPaused = (yield* service.listAutomations(a.botId)).find(
+              (automation) => automation.automationId === "wait-pause",
+            );
+            assert.equal(waitPaused?.status, "active");
+            assert.isTrue(waitPaused?.enabled);
+
+            yield* repository.updateBot({ botId: b.botId, status: "active" });
+            yield* service.tick(BASE + 2000);
+            assert.deepStrictEqual(calls, [b.botId]);
+            runs = yield* service.listRuns("wait-pause");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "dispatched");
+            assert.isNull(runs[0]?.errorCode);
+            assert.isNull(runs[0]?.errorMessage);
+            const waitDone = (yield* service.listAutomations(a.botId)).find(
+              (automation) => automation.automationId === "wait-pause",
+            );
+            assert.equal(waitDone?.status, "archived");
+            assert.isFalse(waitDone?.enabled);
+
+            yield* service.tick(BASE + 3000);
+            assert.deepStrictEqual(calls, [b.botId]);
+            assert.lengthOf(yield* service.listRuns("wait-pause"), 1);
+          }),
+        );
+      }),
+  );
+
+  it.effect("R-H2-2: reassigned wait skips terminally when target bot is archived", () =>
+    withTempDir((stateDir) => {
+      const calls: Array<string> = [];
+      return withServices(
+        stateDir,
+        {
+          localMachineId: "local-machine",
+          dispatch: (input) =>
+            Effect.sync(() => {
+              calls.push(input.automation.botId);
+            }),
+        },
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const a = yield* repository.createBot({ name: "Alpha" });
+          const b = yield* repository.createBot({ name: "Beta" });
+          const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+          yield* createAutomation(service, {
+            automationId: "wait-archive",
+            botId: a.botId,
+            kind: "wait",
+            name: "Wait",
+            timeZone: "UTC",
+            config: {
+              once: { by: BASE + 1000, itemId: item.itemId },
+              itemId: item.itemId,
+              wakeBot: true,
+              prompt: "Review release",
+            },
+          });
+          yield* moveItem(repository, {
+            itemId: item.itemId,
+            expectedVersion: item.version,
+            target: { kind: "bot", botId: b.botId },
+            clientRequestId: "move-to-b",
+          });
+          yield* repository.updateBot({ botId: b.botId, status: "archived" });
+
+          yield* service.tick(BASE + 1000);
+          assert.lengthOf(calls, 0);
+          const runs = yield* service.listRuns("wait-archive");
+          assert.lengthOf(runs, 1);
+          assert.equal(runs[0]?.status, "skipped_closed");
+          assert.equal(runs[0]?.errorCode, "target_bot_archived");
+          const wait = (yield* service.listAutomations(a.botId)).find(
+            (automation) => automation.automationId === "wait-archive",
+          );
+          assert.equal(wait?.status, "archived");
+          assert.isFalse(wait?.enabled);
+        }),
+      );
+    }),
+  );
+
+  it.effect(
+    "R-H2-3: reassigned wait defers when target bot moved to another machine and fires once when it returns",
+    () =>
+      withTempDir((stateDir) => {
+        const calls: Array<string> = [];
+        return withServices(
+          stateDir,
+          {
+            localMachineId: "local-machine",
+            dispatch: (input) =>
+              Effect.sync(() => {
+                calls.push(input.automation.botId);
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const a = yield* repository.createBot({ name: "Alpha" });
+            const b = yield* repository.createBot({ name: "Beta" });
+            const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+            yield* createAutomation(service, {
+              automationId: "wait-remote",
+              botId: a.botId,
+              kind: "wait",
+              name: "Wait",
+              timeZone: "UTC",
+              config: {
+                once: { by: BASE + 1000, itemId: item.itemId },
+                itemId: item.itemId,
+                wakeBot: true,
+                prompt: "Review release",
+              },
+            });
+            yield* moveItem(repository, {
+              itemId: item.itemId,
+              expectedVersion: item.version,
+              target: { kind: "bot", botId: b.botId },
+              clientRequestId: "move-to-b",
+            });
+            yield* upsertCoordinatorState(b.botId, "remote-machine", 1, "active");
+
+            yield* service.tick(BASE + 1000);
+            assert.lengthOf(calls, 0);
+            let runs = yield* service.listRuns("wait-remote");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "pending");
+            assert.equal(runs[0]?.errorCode, "target_not_coordinator");
+            const wait = (yield* service.listAutomations(a.botId)).find(
+              (automation) => automation.automationId === "wait-remote",
+            );
+            assert.equal(wait?.status, "active");
+            assert.isTrue(wait?.enabled);
+
+            yield* upsertCoordinatorState(b.botId, "local-machine", 1, "active");
+            yield* service.tick(BASE + 2000);
+            assert.deepStrictEqual(calls, [b.botId]);
+            runs = yield* service.listRuns("wait-remote");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "dispatched");
+            const done = (yield* service.listAutomations(a.botId)).find(
+              (automation) => automation.automationId === "wait-remote",
+            );
+            assert.equal(done?.status, "archived");
+            assert.isFalse(done?.enabled);
+
+            yield* service.tick(BASE + 3000);
+            assert.deepStrictEqual(calls, [b.botId]);
+            assert.lengthOf(yield* service.listRuns("wait-remote"), 1);
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "R-H2-4: reassigned wait dispatches to target even when source and target epochs differ",
+    () =>
+      withTempDir((stateDir) => {
+        const calls: Array<{
+          readonly botId: string;
+          readonly targetBotEpoch: number | undefined;
+          readonly targetAssignmentVersion: number | undefined;
+          readonly targetItemId: string | undefined;
+        }> = [];
+        return withServices(
+          stateDir,
+          {
+            localMachineId: "local-machine",
+            dispatch: (input) =>
+              Effect.sync(() => {
+                calls.push({
+                  botId: input.automation.botId,
+                  targetBotEpoch: input.targetBotEpoch,
+                  targetAssignmentVersion: input.targetAssignmentVersion,
+                  targetItemId: input.targetItemId ?? undefined,
+                });
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const a = yield* repository.createBot({ name: "Alpha" });
+            const b = yield* repository.createBot({ name: "Beta" });
+            yield* repository.updateBot({ botId: b.botId, activeEpoch: 5 });
+            const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+            yield* createAutomation(service, {
+              automationId: "wait-epoch",
+              botId: a.botId,
+              kind: "wait",
+              name: "Wait",
+              timeZone: "UTC",
+              config: {
+                once: { by: BASE + 1000, itemId: item.itemId },
+                itemId: item.itemId,
+                wakeBot: true,
+                prompt: "Review release",
+              },
+            });
+            yield* moveItem(repository, {
+              itemId: item.itemId,
+              expectedVersion: item.version,
+              target: { kind: "bot", botId: b.botId },
+              clientRequestId: "move-to-b",
+            });
+
+            yield* service.tick(BASE + 1000);
+            assert.lengthOf(calls, 1);
+            assert.equal(calls[0]?.botId, b.botId);
+            assert.equal(calls[0]?.targetBotEpoch, 5);
+            assert.equal(calls[0]?.targetItemId, item.itemId);
+            assert.isNumber(calls[0]?.targetAssignmentVersion);
+            const runs = yield* service.listRuns("wait-epoch");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "dispatched");
+            assert.equal(runs[0]?.epoch, 1);
+          }),
+        );
+      }),
+  );
+
+  it.effect("R-H2-5: reassigned wait dispatches to the latest active recipient C, never B", () =>
+    withTempDir((stateDir) => {
+      const calls: Array<string> = [];
+      return withServices(
+        stateDir,
+        {
+          localMachineId: "local-machine",
+          dispatch: (input) =>
+            Effect.sync(() => {
+              calls.push(input.automation.botId);
+            }),
+        },
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const a = yield* repository.createBot({ name: "Alpha" });
+          const b = yield* repository.createBot({ name: "Beta" });
+          const c = yield* repository.createBot({ name: "Gamma" });
+          const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+          yield* createAutomation(service, {
+            automationId: "wait-chain",
+            botId: a.botId,
+            kind: "wait",
+            name: "Wait",
+            timeZone: "UTC",
+            config: {
+              once: { by: BASE + 1000, itemId: item.itemId },
+              itemId: item.itemId,
+              wakeBot: true,
+              prompt: "Review release",
+            },
+          });
+          const toB = yield* moveItem(repository, {
+            itemId: item.itemId,
+            expectedVersion: item.version,
+            target: { kind: "bot", botId: b.botId },
+            clientRequestId: "move-to-b",
+          });
+          yield* moveItem(repository, {
+            itemId: item.itemId,
+            expectedVersion: toB.item.version,
+            target: { kind: "bot", botId: c.botId },
+            clientRequestId: "move-to-c",
+          });
+          yield* repository.updateBot({ botId: b.botId, status: "paused" });
+
+          yield* service.tick(BASE + 1000);
+          assert.deepStrictEqual(calls, [c.botId]);
+          const runs = yield* service.listRuns("wait-chain");
+          assert.lengthOf(runs, 1);
+          assert.equal(runs[0]?.status, "dispatched");
+          const wait = (yield* service.listAutomations(a.botId)).find(
+            (automation) => automation.automationId === "wait-chain",
+          );
+          assert.equal(wait?.status, "archived");
+        }),
+      );
+    }),
+  );
+
+  it.effect("R-H2-6: item reassigned to owner is noted without waking any bot", () =>
+    withTempDir((stateDir) => {
+      const calls: Array<string> = [];
+      return withServices(
+        stateDir,
+        {
+          localMachineId: "local-machine",
+          dispatch: (input) =>
+            Effect.sync(() => {
+              calls.push(input.automation.botId);
+            }),
+        },
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const a = yield* repository.createBot({ name: "Alpha" });
+          const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+          yield* createAutomation(service, {
+            automationId: "wait-owner",
+            botId: a.botId,
+            kind: "wait",
+            name: "Wait",
+            timeZone: "UTC",
+            config: {
+              once: { by: BASE + 1000, itemId: item.itemId },
+              itemId: item.itemId,
+              wakeBot: true,
+              prompt: "Review release",
+            },
+          });
+          yield* moveItem(repository, {
+            itemId: item.itemId,
+            expectedVersion: item.version,
+            target: { kind: "owner" },
+            clientRequestId: "move-to-owner",
+          });
+
+          yield* service.tick(BASE + 1000);
+          assert.lengthOf(calls, 0);
+          const runs = yield* service.listRuns("wait-owner");
+          assert.lengthOf(runs, 1);
+          assert.equal(runs[0]?.status, "completed");
+          assert.equal(runs[0]?.deliveryStatus, "noted");
+          assert.isFalse(runs[0]?.modelWoken);
+          assert.isFalse(runs[0]?.wakeBot);
+          assert.equal(runs[0]?.resultNote, "Review release");
+          const wait = (yield* service.listAutomations(a.botId)).find(
+            (automation) => automation.automationId === "wait-owner",
+          );
+          assert.equal(wait?.status, "archived");
+        }),
+      );
+    }),
+  );
+
+  it.effect("R-H2-7: paused source bot defers reassigned wait and fires it once on resume", () =>
+    withTempDir((stateDir) => {
+      const calls: Array<string> = [];
+      return withServices(
+        stateDir,
+        {
+          localMachineId: "local-machine",
+          dispatch: (input) =>
+            Effect.sync(() => {
+              calls.push(input.automation.botId);
+            }),
+        },
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const a = yield* repository.createBot({ name: "Alpha" });
+          const b = yield* repository.createBot({ name: "Beta" });
+          const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+          yield* createAutomation(service, {
+            automationId: "wait-source-paused",
+            botId: a.botId,
+            kind: "wait",
+            name: "Wait",
+            timeZone: "UTC",
+            config: {
+              once: { by: BASE + 1000, itemId: item.itemId },
+              itemId: item.itemId,
+              wakeBot: true,
+              prompt: "Review release",
+            },
+          });
+          yield* moveItem(repository, {
+            itemId: item.itemId,
+            expectedVersion: item.version,
+            target: { kind: "bot", botId: b.botId },
+            clientRequestId: "move-to-b",
+          });
+          yield* service.tick(BASE + 1000, { dispatch: false });
+          const pending = yield* service.listRuns("wait-source-paused");
+          assert.lengthOf(pending, 1);
+          assert.equal(pending[0]?.status, "pending");
+
+          yield* repository.updateBot({ botId: a.botId, status: "paused" });
+          yield* service.tick(BASE + 1000);
+          assert.lengthOf(calls, 0);
+          let runs = yield* service.listRuns("wait-source-paused");
+          assert.lengthOf(runs, 1);
+          assert.equal(runs[0]?.status, "pending");
+          assert.equal(runs[0]?.errorCode, "source_bot_paused");
+          const waitPaused = (yield* service.listAutomations(a.botId)).find(
+            (automation) => automation.automationId === "wait-source-paused",
+          );
+          assert.equal(waitPaused?.status, "active");
+          assert.isTrue(waitPaused?.enabled);
+
+          yield* repository.updateBot({ botId: a.botId, status: "active" });
+          yield* service.tick(BASE + 2000);
+          assert.deepStrictEqual(calls, [b.botId]);
+          runs = yield* service.listRuns("wait-source-paused");
+          assert.lengthOf(runs, 1);
+          assert.equal(runs[0]?.status, "dispatched");
+          assert.isNull(runs[0]?.errorCode);
+          const waitDone = (yield* service.listAutomations(a.botId)).find(
+            (automation) => automation.automationId === "wait-source-paused",
+          );
+          assert.equal(waitDone?.status, "archived");
+          assert.isFalse(waitDone?.enabled);
+
+          yield* service.tick(BASE + 3000);
+          assert.deepStrictEqual(calls, [b.botId]);
+          assert.lengthOf(yield* service.listRuns("wait-source-paused"), 1);
+        }),
+      );
+    }),
+  );
+
+  it.effect("R-H2-8: archived source bot closes reassigned wait and archives the automation", () =>
+    withTempDir((stateDir) => {
+      const calls: Array<string> = [];
+      return withServices(
+        stateDir,
+        {
+          localMachineId: "local-machine",
+          dispatch: (input) =>
+            Effect.sync(() => {
+              calls.push(input.automation.botId);
+            }),
+        },
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const a = yield* repository.createBot({ name: "Alpha" });
+          const b = yield* repository.createBot({ name: "Beta" });
+          const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+          yield* createAutomation(service, {
+            automationId: "wait-source-archived",
+            botId: a.botId,
+            kind: "wait",
+            name: "Wait",
+            timeZone: "UTC",
+            config: {
+              once: { by: BASE + 1000, itemId: item.itemId },
+              itemId: item.itemId,
+              wakeBot: true,
+              prompt: "Review release",
+            },
+          });
+          yield* moveItem(repository, {
+            itemId: item.itemId,
+            expectedVersion: item.version,
+            target: { kind: "bot", botId: b.botId },
+            clientRequestId: "move-to-b",
+          });
+          yield* service.tick(BASE + 1000, { dispatch: false });
+          assert.lengthOf(yield* service.listRuns("wait-source-archived"), 1);
+
+          yield* repository.updateBot({ botId: a.botId, status: "archived" });
+          yield* service.tick(BASE + 2000);
+          assert.lengthOf(calls, 0);
+          const runs = yield* service.listRuns("wait-source-archived");
+          assert.lengthOf(runs, 1);
+          assert.equal(runs[0]?.status, "skipped_closed");
+          assert.equal(runs[0]?.errorCode, "bot_not_active");
+          const wait = (yield* service.listAutomations(a.botId)).find(
+            (automation) => automation.automationId === "wait-source-archived",
+          );
+          assert.equal(wait?.status, "archived");
+          assert.isFalse(wait?.enabled);
+        }),
+      );
+    }),
+  );
+
+  it.effect(
+    "R-H2-9: reassigned recurring schedule queues no backlog while target is paused and does not burst on resume",
+    () =>
+      withTempDir((stateDir) => {
+        const calls: Array<string> = [];
+        return withServices(
+          stateDir,
+          {
+            localMachineId: "local-machine",
+            dispatch: (input) =>
+              Effect.sync(() => {
+                calls.push(input.automation.botId);
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const a = yield* repository.createBot({ name: "Alpha" });
+            const b = yield* repository.createBot({ name: "Beta" });
+            const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+            yield* createAutomation(service, {
+              automationId: "sched-backlog",
+              botId: a.botId,
+              name: "Recurring release",
+              schedule: "* * * * *",
+              timeZone: "UTC",
+              config: {
+                dtstart: BASE - DAY,
+                itemId: item.itemId,
+                wakeBot: true,
+                prompt: "Check release",
+              },
+            });
+            yield* moveItem(repository, {
+              itemId: item.itemId,
+              expectedVersion: item.version,
+              target: { kind: "bot", botId: b.botId },
+              clientRequestId: "move-to-b",
+            });
+            yield* repository.updateBot({ botId: b.botId, status: "paused" });
+
+            yield* service.tick(BASE);
+            yield* service.tick(BASE + 60_000);
+            yield* service.tick(BASE + 120_000);
+            assert.lengthOf(calls, 0);
+            assert.lengthOf(yield* service.listRuns("sched-backlog"), 0);
+
+            yield* repository.updateBot({ botId: b.botId, status: "active" });
+            yield* service.tick(BASE + 180_000);
+            assert.deepStrictEqual(calls, [b.botId]);
+            let runs = yield* service.listRuns("sched-backlog");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "dispatched");
+            assert.equal(runs[0]?.scheduledFor, "2027-01-01T10:03:00.000Z");
+
+            yield* service.tick(BASE + 180_000);
+            assert.deepStrictEqual(calls, [b.botId]);
+            assert.lengthOf(yield* service.listRuns("sched-backlog"), 1);
+            runs = yield* service.listRuns("sched-backlog");
+            assert.equal(runs[0]?.scheduledFor, "2027-01-01T10:03:00.000Z");
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "R-H2-10: deferrable dispatch failures keep a reassigned wait pending and it archives once on success",
+    () =>
+      withTempDir((stateDir) => {
+        const calls: Array<string> = [];
+        let failureCode: string | undefined = "target_coordinator_switching";
+        return withServices(
+          stateDir,
+          {
+            localMachineId: "local-machine",
+            dispatch: (input) => {
+              calls.push(input.automation.botId);
+              if (failureCode !== undefined) {
+                return Effect.fail(
+                  new BotAutomationService.BotAutomationDispatchError({
+                    reason: `deferred:${failureCode}`,
+                    code: failureCode,
+                  }),
+                );
+              }
+              return Effect.void;
+            },
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const a = yield* repository.createBot({ name: "Alpha" });
+            const b = yield* repository.createBot({ name: "Beta" });
+            const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+            yield* createAutomation(service, {
+              automationId: "wait-deferred",
+              botId: a.botId,
+              kind: "wait",
+              name: "Wait",
+              timeZone: "UTC",
+              config: {
+                once: { by: BASE + 1000, itemId: item.itemId },
+                itemId: item.itemId,
+                wakeBot: true,
+                prompt: "Review release",
+              },
+            });
+            yield* moveItem(repository, {
+              itemId: item.itemId,
+              expectedVersion: item.version,
+              target: { kind: "bot", botId: b.botId },
+              clientRequestId: "move-to-b",
+            });
+
+            yield* service.tick(BASE + 1000);
+            assert.deepStrictEqual(calls, [b.botId]);
+            let runs = yield* service.listRuns("wait-deferred");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "pending");
+            assert.equal(runs[0]?.errorCode, "target_coordinator_switching");
+            let wait = (yield* service.listAutomations(a.botId)).find(
+              (automation) => automation.automationId === "wait-deferred",
+            );
+            assert.equal(wait?.status, "active");
+            assert.isTrue(wait?.enabled);
+
+            failureCode = "coordinator_unavailable";
+            yield* service.tick(BASE + 2000);
+            assert.deepStrictEqual(calls, [b.botId, b.botId]);
+            runs = yield* service.listRuns("wait-deferred");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "pending");
+            assert.equal(runs[0]?.errorCode, "coordinator_unavailable");
+            wait = (yield* service.listAutomations(a.botId)).find(
+              (automation) => automation.automationId === "wait-deferred",
+            );
+            assert.equal(wait?.status, "active");
+            assert.isTrue(wait?.enabled);
+
+            failureCode = undefined;
+            yield* service.tick(BASE + 3000);
+            assert.deepStrictEqual(calls, [b.botId, b.botId, b.botId]);
+            runs = yield* service.listRuns("wait-deferred");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "dispatched");
+            assert.isNull(runs[0]?.errorCode);
+            wait = (yield* service.listAutomations(a.botId)).find(
+              (automation) => automation.automationId === "wait-deferred",
+            );
+            assert.equal(wait?.status, "archived");
+            assert.isFalse(wait?.enabled);
+
+            yield* service.tick(BASE + 4000);
+            assert.deepStrictEqual(calls, [b.botId, b.botId, b.botId]);
+            assert.lengthOf(yield* service.listRuns("wait-deferred"), 1);
+          }),
+        );
+      }),
+  );
+
+  it.effect("R-H2-11: reassigned note-only wait rechecks recipient before noting", () =>
+    withTempDir((stateDir) => {
+      const calls: Array<string> = [];
+      let repositoryRef: BotRepository.BotRepository["Service"] | undefined;
+      let itemIdRef: string | undefined;
+      let itemVersion = 0;
+      let confirmations = 0;
+      let mutateAt = -1;
+      return withServices(
+        stateDir,
+        {
+          localMachineId: "local-machine",
+          confirmHomeAuthority: () =>
+            Effect.gen(function* () {
+              confirmations += 1;
+              if (
+                confirmations === mutateAt &&
+                repositoryRef !== undefined &&
+                itemIdRef !== undefined
+              ) {
+                yield* repositoryRef
+                  .reassignItem({
+                    itemId: itemIdRef,
+                    expectedVersion: itemVersion,
+                    target: { kind: "owner" },
+                    callerNamespace: "ws:owner",
+                    actor: { kind: "owner", id: "ws:owner" },
+                    clientRequestId: "move-to-owner-mid-note",
+                    localMachineId: "local-machine",
+                  })
+                  .pipe(Effect.orDie);
+              }
+              return { confirmed: true as const, leaseExpiresAt: BASE + 60_000 };
+            }),
+          dispatch: (input) =>
+            Effect.sync(() => {
+              calls.push(input.automation.botId);
+            }),
+        },
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          repositoryRef = repository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const a = yield* repository.createBot({ name: "Alpha" });
+          const b = yield* repository.createBot({ name: "Beta" });
+          const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+          itemIdRef = item.itemId;
+          yield* upsertCoordinatorState(a.botId, "local-machine", 2, "active");
+          yield* createAutomation(service, {
+            automationId: "wait-note",
+            botId: a.botId,
+            kind: "wait",
+            name: "Wait note",
+            timeZone: "UTC",
+            config: {
+              once: { by: BASE + 1000, itemId: item.itemId },
+              itemId: item.itemId,
+              wakeBot: false,
+              prompt: "Note release",
+            },
+          });
+          const moved = yield* moveItem(repository, {
+            itemId: item.itemId,
+            expectedVersion: item.version,
+            target: { kind: "bot", botId: b.botId },
+            clientRequestId: "move-note-to-b",
+          });
+          itemVersion = moved.item.version;
+          yield* withSql(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                UPDATE bot_coordinator_state
+                SET home_machine_id = 'machine-H',
+                  active_switch_id = 'switch-note'
+                WHERE bot_id = ${a.botId}
+              `,
+            ),
+          );
+
+          yield* service.tick(BASE + 1000, { dispatch: false });
+          const pendingRun = (yield* service.listRuns("wait-note"))[0];
+          assert.equal(pendingRun?.status, "pending");
+          assert.equal(pendingRun?.epoch, 2);
+          mutateAt = confirmations + 3;
+          yield* service.tick(BASE + 2000);
+          assert.lengthOf(calls, 0);
+          const runs = yield* service.listRuns("wait-note");
+          assert.lengthOf(runs, 1);
+          assert.equal(runs[0]?.status, "pending");
+          assert.equal(runs[0]?.errorCode, "stale_reassignment_recipient");
+          assert.isNull(runs[0]?.resultNote);
+          const wait = (yield* service.listAutomations(a.botId)).find(
+            (automation) => automation.automationId === "wait-note",
+          );
+          assert.equal(wait?.status, "active");
+          assert.isTrue(wait?.enabled);
         }),
       );
     }),
@@ -4955,6 +5756,444 @@ describe("BotAutomationService", () => {
             assert.equal(runs[0]?.errorCode, "cancelled");
             assert.isNull(runs[0]?.nativeRunId);
           }),
+        );
+      }),
+  );
+
+  it.effect(
+    "W5-F2a: pinned reassigned webhook keeps its per-event routing on deferred retry instead of waking B",
+    () =>
+      withTempDir((stateDir) => {
+        const calls: Array<{
+          readonly botId: string;
+          readonly executionChatId: string;
+        }> = [];
+        return withServices(
+          stateDir,
+          {
+            localMachineId: "local-machine",
+            dispatch: (input) =>
+              Effect.sync(() => {
+                calls.push({
+                  botId: input.automation.botId,
+                  executionChatId: input.executionChatId,
+                });
+              }),
+          },
+          Effect.gen(function* () {
+            yield* TestClock.adjust(Duration.millis(BASE));
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const a = yield* repository.createBot({ name: "Alpha" });
+            const b = yield* repository.createBot({ name: "Beta" });
+            const sideA = yield* repository.createChat({ botId: a.botId, kind: "side" });
+            const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+            yield* createAutomation(service, {
+              automationId: "webhook-pinned",
+              botId: a.botId,
+              kind: "event",
+              name: "Webhook pinned",
+              eventSource: "webhook",
+              timeZone: "UTC",
+              config: { wakeBot: true, prompt: "Handle it", itemId: item.itemId },
+            });
+            yield* moveItem(repository, {
+              itemId: item.itemId,
+              expectedVersion: item.version,
+              target: { kind: "bot", botId: b.botId },
+              clientRequestId: "move-to-b",
+            });
+            yield* repository.updateBot({ botId: b.botId, status: "paused" });
+
+            const first = yield* service.recordExternalEvent("webhook-pinned", {
+              source: "webhook",
+              eventId: "evt-pinned",
+              payload: { body: "hello" },
+              executionChatId: sideA.chatId,
+              targetKind: "user-named",
+              allowHomeFallback: false,
+            });
+            assert.isTrue(first.accepted);
+            assert.lengthOf(calls, 0);
+            assert.equal(first.run?.status, "pending");
+            assert.equal(first.run?.errorCode, "target_bot_paused");
+            assert.deepStrictEqual(first.run?.context.eventRouting, {
+              executionChatId: sideA.chatId,
+              targetKind: "user-named",
+              allowHomeFallback: false,
+            });
+
+            yield* repository.updateBot({ botId: b.botId, status: "active" });
+            yield* service.tick(BASE + 1000);
+            assert.lengthOf(calls, 0);
+            const runs = yield* service.listRuns("webhook-pinned");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "dispatch_failed");
+            assert.equal(runs[0]?.errorCode, "target_chat_missing");
+          }),
+          silentSchedulerLayer,
+        );
+      }),
+  );
+
+  it.effect(
+    "W5-F2b: pinned side-chat webhook keeps its per-event chat on deferred retry instead of drifting Home",
+    () =>
+      withTempDir((stateDir) => {
+        const calls: Array<{
+          readonly botId: string;
+          readonly executionChatId: string;
+        }> = [];
+        let failureCode: string | undefined = "coordinator_unavailable";
+        return withServices(
+          stateDir,
+          {
+            localMachineId: "local-machine",
+            dispatch: (input) => {
+              calls.push({
+                botId: input.automation.botId,
+                executionChatId: input.executionChatId,
+              });
+              if (failureCode !== undefined) {
+                return Effect.fail(
+                  new BotAutomationService.BotAutomationDispatchError({
+                    reason: `deferred:${failureCode}`,
+                    code: failureCode,
+                  }),
+                );
+              }
+              return Effect.void;
+            },
+          },
+          Effect.gen(function* () {
+            yield* TestClock.adjust(Duration.millis(BASE));
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Webhook Bot" });
+            const side = yield* repository.createChat({ botId: bot.botId, kind: "side" });
+            yield* createAutomation(service, {
+              automationId: "webhook-side",
+              botId: bot.botId,
+              kind: "event",
+              name: "Webhook side",
+              eventSource: "webhook",
+              timeZone: "UTC",
+              config: { wakeBot: true, prompt: "Handle it" },
+            });
+            const first = yield* service.recordExternalEvent("webhook-side", {
+              source: "webhook",
+              eventId: "evt-side",
+              payload: { body: "hello" },
+              executionChatId: side.chatId,
+              targetKind: "user-named",
+              allowHomeFallback: false,
+            });
+            assert.isTrue(first.accepted);
+            assert.equal(first.run?.status, "pending");
+            assert.equal(first.run?.errorCode, "coordinator_unavailable");
+            assert.deepStrictEqual(calls, [{ botId: bot.botId, executionChatId: side.chatId }]);
+
+            failureCode = undefined;
+            yield* service.tick(BASE + 1000);
+            assert.deepStrictEqual(calls, [
+              { botId: bot.botId, executionChatId: side.chatId },
+              { botId: bot.botId, executionChatId: side.chatId },
+            ]);
+            const runs = yield* service.listRuns("webhook-side");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "dispatched");
+            assert.equal(runs[0]?.executionChatId, side.chatId);
+          }),
+          silentSchedulerLayer,
+        );
+      }),
+  );
+
+  it.effect(
+    "W5-F3: coordinator_unavailable keeps a wait pending past the catch-up window and archives once on recovery",
+    () =>
+      withTempDir((stateDir) => {
+        const calls: Array<string> = [];
+        let failureCode: string | undefined = "coordinator_unavailable";
+        return withServices(
+          stateDir,
+          {
+            localMachineId: "local-machine",
+            dispatch: (input) => {
+              calls.push(input.automation.botId);
+              if (failureCode !== undefined) {
+                return Effect.fail(
+                  new BotAutomationService.BotAutomationDispatchError({
+                    reason: `deferred:${failureCode}`,
+                    code: failureCode,
+                  }),
+                );
+              }
+              return Effect.void;
+            },
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Wait Bot" });
+            const waitItem = yield* repository.createItem({ botId: bot.botId, title: "Release" });
+            yield* createAutomation(service, {
+              automationId: "wait-catchup",
+              botId: bot.botId,
+              kind: "wait",
+              name: "Wait",
+              timeZone: "UTC",
+              config: {
+                catchUpWindowMs: 1000,
+                once: { by: BASE + 1000, itemId: waitItem.itemId },
+                itemId: waitItem.itemId,
+                wakeBot: true,
+                prompt: "Review release",
+              },
+            });
+
+            yield* service.tick(BASE + 1000);
+            assert.deepStrictEqual(calls, [bot.botId]);
+            let runs = yield* service.listRuns("wait-catchup");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "pending");
+            assert.equal(runs[0]?.errorCode, "coordinator_unavailable");
+
+            yield* service.tick(BASE + 60_000);
+            assert.deepStrictEqual(calls, [bot.botId, bot.botId]);
+            runs = yield* service.listRuns("wait-catchup");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "pending");
+            assert.equal(runs[0]?.errorCode, "coordinator_unavailable");
+            const waitPending = (yield* service.listAutomations(bot.botId)).find(
+              (automation) => automation.automationId === "wait-catchup",
+            );
+            assert.equal(waitPending?.status, "active");
+            assert.isTrue(waitPending?.enabled);
+
+            failureCode = undefined;
+            yield* service.tick(BASE + 120_000);
+            assert.deepStrictEqual(calls, [bot.botId, bot.botId, bot.botId]);
+            runs = yield* service.listRuns("wait-catchup");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "dispatched");
+            assert.isNull(runs[0]?.errorCode);
+            const waitDone = (yield* service.listAutomations(bot.botId)).find(
+              (automation) => automation.automationId === "wait-catchup",
+            );
+            assert.equal(waitDone?.status, "archived");
+            assert.isFalse(waitDone?.enabled);
+
+            yield* service.tick(BASE + 180_000);
+            assert.deepStrictEqual(calls, [bot.botId, bot.botId, bot.botId]);
+            assert.lengthOf(yield* service.listRuns("wait-catchup"), 1);
+          }),
+          silentSchedulerLayer,
+        );
+      }),
+  );
+
+  it.effect(
+    "W5-F4a: reassigned wait due while source is paused defers and fires once on resume",
+    () =>
+      withTempDir((stateDir) => {
+        const calls: Array<string> = [];
+        return withServices(
+          stateDir,
+          {
+            localMachineId: "local-machine",
+            dispatch: (input) =>
+              Effect.sync(() => {
+                calls.push(input.automation.botId);
+              }),
+          },
+          Effect.gen(function* () {
+            yield* TestClock.adjust(Duration.millis(BASE));
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const a = yield* repository.createBot({ name: "Alpha" });
+            const b = yield* repository.createBot({ name: "Beta" });
+            const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+            yield* createAutomation(service, {
+              automationId: "wait-source-paused-before-by",
+              botId: a.botId,
+              kind: "wait",
+              name: "Wait",
+              timeZone: "UTC",
+              config: {
+                once: { by: BASE + 1000, itemId: item.itemId },
+                itemId: item.itemId,
+                wakeBot: true,
+                prompt: "Review release",
+              },
+            });
+            yield* moveItem(repository, {
+              itemId: item.itemId,
+              expectedVersion: item.version,
+              target: { kind: "bot", botId: b.botId },
+              clientRequestId: "move-to-b",
+            });
+            yield* repository.updateBot({ botId: a.botId, status: "paused" });
+
+            yield* service.tick(BASE + 1000);
+            assert.lengthOf(calls, 0);
+            let runs = yield* service.listRuns("wait-source-paused-before-by");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "pending");
+            assert.equal(runs[0]?.errorCode, "source_bot_paused");
+            assert.equal(runs[0]?.errorMessage, "Source bot is paused; waiting to resume.");
+            assert.equal(runs[0]?.deliveryStatus, "pending");
+            let wait = (yield* service.listAutomations(a.botId)).find(
+              (automation) => automation.automationId === "wait-source-paused-before-by",
+            );
+            assert.equal(wait?.status, "active");
+            assert.isTrue(wait?.enabled);
+
+            // A second tick while still paused must not duplicate the deferred run.
+            yield* service.tick(BASE + 1500);
+            assert.lengthOf(yield* service.listRuns("wait-source-paused-before-by"), 1);
+
+            yield* TestClock.adjust(Duration.millis(3000));
+            yield* repository.updateBot({ botId: a.botId, status: "active" });
+            yield* service.tick(BASE + 3000);
+            assert.deepStrictEqual(calls, [b.botId]);
+            runs = yield* service.listRuns("wait-source-paused-before-by");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "dispatched");
+            assert.isNull(runs[0]?.errorCode);
+            wait = (yield* service.listAutomations(a.botId)).find(
+              (automation) => automation.automationId === "wait-source-paused-before-by",
+            );
+            assert.equal(wait?.status, "archived");
+            assert.isFalse(wait?.enabled);
+
+            yield* service.tick(BASE + 4000);
+            assert.deepStrictEqual(calls, [b.botId]);
+            assert.lengthOf(yield* service.listRuns("wait-source-paused-before-by"), 1);
+          }),
+          silentSchedulerLayer,
+        );
+      }),
+  );
+
+  it.effect(
+    "W5-F4b: archived source bot closes a reassigned wait that came due and archives the automation",
+    () =>
+      withTempDir((stateDir) => {
+        const calls: Array<string> = [];
+        return withServices(
+          stateDir,
+          {
+            localMachineId: "local-machine",
+            dispatch: (input) =>
+              Effect.sync(() => {
+                calls.push(input.automation.botId);
+              }),
+          },
+          Effect.gen(function* () {
+            yield* TestClock.adjust(Duration.millis(BASE));
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const a = yield* repository.createBot({ name: "Alpha" });
+            const b = yield* repository.createBot({ name: "Beta" });
+            const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+            yield* createAutomation(service, {
+              automationId: "wait-source-archived-before-by",
+              botId: a.botId,
+              kind: "wait",
+              name: "Wait",
+              timeZone: "UTC",
+              config: {
+                once: { by: BASE + 1000, itemId: item.itemId },
+                itemId: item.itemId,
+                wakeBot: true,
+                prompt: "Review release",
+              },
+            });
+            yield* moveItem(repository, {
+              itemId: item.itemId,
+              expectedVersion: item.version,
+              target: { kind: "bot", botId: b.botId },
+              clientRequestId: "move-to-b",
+            });
+            yield* repository.updateBot({ botId: a.botId, status: "archived" });
+
+            yield* service.tick(BASE + 1000);
+            assert.lengthOf(calls, 0);
+            const runs = yield* service.listRuns("wait-source-archived-before-by");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "skipped_closed");
+            assert.equal(runs[0]?.errorCode, "bot_archived");
+            const wait = (yield* service.listAutomations(a.botId)).find(
+              (automation) => automation.automationId === "wait-source-archived-before-by",
+            );
+            assert.equal(wait?.status, "archived");
+            assert.isFalse(wait?.enabled);
+
+            yield* service.tick(BASE + 2000);
+            assert.lengthOf(yield* service.listRuns("wait-source-archived-before-by"), 1);
+          }),
+          silentSchedulerLayer,
+        );
+      }),
+  );
+
+  it.effect(
+    "W5-F4c: reassigned wait due during a source pause still fires to target after resume with no intervening tick",
+    () =>
+      withTempDir((stateDir) => {
+        const calls: Array<string> = [];
+        return withServices(
+          stateDir,
+          {
+            localMachineId: "local-machine",
+            dispatch: (input) =>
+              Effect.sync(() => {
+                calls.push(input.automation.botId);
+              }),
+          },
+          Effect.gen(function* () {
+            yield* TestClock.adjust(Duration.millis(BASE));
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const a = yield* repository.createBot({ name: "Alpha" });
+            const b = yield* repository.createBot({ name: "Beta" });
+            const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+            yield* createAutomation(service, {
+              automationId: "wait-source-paused-no-tick",
+              botId: a.botId,
+              kind: "wait",
+              name: "Wait",
+              timeZone: "UTC",
+              config: {
+                once: { by: BASE + 1000, itemId: item.itemId },
+                itemId: item.itemId,
+                wakeBot: true,
+                prompt: "Review release",
+              },
+            });
+            yield* moveItem(repository, {
+              itemId: item.itemId,
+              expectedVersion: item.version,
+              target: { kind: "bot", botId: b.botId },
+              clientRequestId: "move-to-b",
+            });
+            yield* repository.updateBot({ botId: a.botId, status: "paused" });
+            yield* TestClock.adjust(Duration.millis(2000));
+            yield* repository.updateBot({ botId: a.botId, status: "active" });
+
+            yield* service.tick(BASE + 3000);
+            assert.deepStrictEqual(calls, [b.botId]);
+            const runs = yield* service.listRuns("wait-source-paused-no-tick");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "dispatched");
+            const wait = (yield* service.listAutomations(a.botId)).find(
+              (automation) => automation.automationId === "wait-source-paused-no-tick",
+            );
+            assert.equal(wait?.status, "archived");
+            assert.isFalse(wait?.enabled);
+          }),
+          silentSchedulerLayer,
         );
       }),
   );

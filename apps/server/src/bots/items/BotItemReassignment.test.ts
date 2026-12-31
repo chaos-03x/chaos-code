@@ -67,6 +67,19 @@ const withRepository = <A, E>(
     );
   }).pipe(Effect.provide(NodeServices.layer));
 
+type DeleteBlocker = BotRepository.BotDeleteBlocker;
+
+const deleteBlockers = (error: BotRepository.BotDeleteBlockedError): ReadonlyArray<DeleteBlocker> =>
+  error.blockers as ReadonlyArray<DeleteBlocker>;
+
+const blockersOfKind = <K extends DeleteBlocker["kind"]>(
+  error: BotRepository.BotDeleteBlockedError,
+  kind: K,
+): ReadonlyArray<Extract<DeleteBlocker, { readonly kind: K }>> =>
+  deleteBlockers(error).filter(
+    (blocker): blocker is Extract<DeleteBlocker, { readonly kind: K }> => blocker.kind === kind,
+  );
+
 const reassign = (input: {
   readonly itemId: string;
   readonly expectedVersion: number;
@@ -1519,8 +1532,7 @@ it.effect(
         const blockedOwner = yield* Effect.flip(repository.deleteBot(botA.botId));
         assert.equal(blockedOwner._tag, "BotDeleteBlockedError");
         if (blockedOwner._tag === "BotDeleteBlockedError") {
-          const blockers = blockedOwner.blockers as ReadonlyArray<{ readonly kind: string }>;
-          assert.isTrue(blockers.some((blocker) => blocker.kind === "owner_item"));
+          assert.lengthOf(blockersOfKind(blockedOwner, "owner_item"), 1);
         }
 
         // Active worker on a reassigned-away/open item also blocks.
@@ -1548,8 +1560,7 @@ it.effect(
         const blockedWorker = yield* Effect.flip(repository.deleteBot(botA.botId));
         assert.equal(blockedWorker._tag, "BotDeleteBlockedError");
         if (blockedWorker._tag === "BotDeleteBlockedError") {
-          const blockers = blockedWorker.blockers as ReadonlyArray<{ readonly kind: string }>;
-          assert.isTrue(blockers.some((blocker) => blocker.kind === "active_worker"));
+          assert.lengthOf(blockersOfKind(blockedWorker, "active_worker"), 1);
         }
         // Paired connector account referenced by an active item-bound wait blocks deletion.
         yield* database.transaction(
@@ -1578,8 +1589,7 @@ it.effect(
         const blockedConnector = yield* Effect.flip(repository.deleteBot(botA.botId));
         assert.equal(blockedConnector._tag, "BotDeleteBlockedError");
         if (blockedConnector._tag === "BotDeleteBlockedError") {
-          const blockers = blockedConnector.blockers as ReadonlyArray<{ readonly kind: string }>;
-          assert.isTrue(blockers.some((blocker) => blocker.kind === "connector_account"));
+          assert.lengthOf(blockersOfKind(blockedConnector, "connector_account"), 1);
         }
         yield* database.transaction(
           Effect.flatMap(SqlClient.SqlClient, (sql) =>
@@ -1679,8 +1689,7 @@ it.effect(
         const blockedActive = yield* Effect.flip(repository.deleteBot(active.botId));
         assert.equal(blockedActive._tag, "BotDeleteBlockedError");
         if (blockedActive._tag === "BotDeleteBlockedError") {
-          const blockers = blockedActive.blockers as ReadonlyArray<{ readonly kind: string }>;
-          assert.isTrue(blockers.some((blocker) => blocker.kind === "active_worker"));
+          assert.lengthOf(blockersOfKind(blockedActive, "active_worker"), 1);
         }
 
         const released = yield* seed(
@@ -1778,12 +1787,7 @@ it.effect(
         const blocked = yield* Effect.flip(repository.deleteBot(botSlack.botId));
         assert.equal(blocked._tag, "BotDeleteBlockedError");
         if (blocked._tag === "BotDeleteBlockedError") {
-          const blockers = blocked.blockers as ReadonlyArray<{
-            readonly kind: string;
-            readonly platform?: string;
-            readonly accountId?: string;
-          }>;
-          const connector = blockers.find((blocker) => blocker.kind === "connector_account");
+          const connector = blockersOfKind(blocked, "connector_account")[0];
           assert.equal(connector?.platform, "slack");
           assert.equal(connector?.accountId, "account-slack");
         }
@@ -2606,4 +2610,587 @@ it.effect("reopening the database preserves a pending reassignment outbox and de
     }).pipe(Effect.provide(repositoryLayer(stateDir)));
     yield* fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore);
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "deleteBot rebinds an independent decision wait to the receiving Bot and answers deliver once",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-delete-rebind-wait-" });
+      const database = BotPersistence.layerBotDatabase(
+        stateDir,
+        BotSchema.BOT_FULL_MIGRATIONS,
+      ).pipe(Layer.provide(NodeServices.layer));
+      const repository = BotRepository.layer.pipe(
+        Layer.provideMerge(database),
+        Layer.provideMerge(envLayer),
+      );
+      const answerLayer = BotAnswerService.layer.pipe(Layer.provideMerge(repository));
+      yield* Effect.gen(function* () {
+        const repo = yield* BotRepository.BotRepository;
+        const answer = yield* BotAnswerService.BotAnswerService;
+        const db = yield* BotPersistence.BotDatabase;
+        const botA = yield* repo.createBot({ name: "Alpha" });
+        const botB = yield* repo.createBot({ name: "Beta" });
+        const homeB = yield* repo.getHomeChat(botB.botId);
+        const threadB = ThreadId.make("thread-delete-rebind-b");
+        yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`
+              INSERT INTO chat_bindings (
+                chat_id, generation, bot_id, environment_id, thread_id, status,
+                operation_id, is_current, failure_json, created_at, updated_at
+              ) VALUES (
+                ${homeB.chatId}, 1, ${botB.botId}, ${HOME_ENV}, ${String(threadB)}, 'ready',
+                NULL, 1, NULL, ${createdAt}, ${createdAt}
+              )
+            `,
+          ),
+        );
+        const item = yield* repo.createItem({
+          botId: botA.botId,
+          title: "Independent wait",
+          status: "needs_you",
+        });
+        const wait = yield* repo.upsertWait({
+          waitId: "wait-independent-delete",
+          botId: botA.botId,
+          itemId: item.itemId,
+          kind: "decision",
+          reason: "Which option?",
+        });
+        assert.isNull(wait.chatId);
+        const toOwner = yield* reassign({
+          itemId: item.itemId,
+          expectedVersion: 1,
+          target: { kind: "owner" },
+        });
+        const toB = yield* reassign({
+          itemId: item.itemId,
+          expectedVersion: toOwner.item.version,
+          target: { kind: "bot", botId: botB.botId },
+        });
+        assert.equal(toB.item.botId, botB.botId);
+        assert.isTrue(yield* repo.deleteBot(botA.botId));
+
+        const remainingWaits = yield* repo.listActiveWaits({ itemId: item.itemId });
+        assert.lengthOf(remainingWaits, 1);
+        assert.equal(remainingWaits[0]?.waitId, wait.waitId);
+        assert.equal(remainingWaits[0]?.botId, botB.botId);
+        assert.equal(remainingWaits[0]?.chatId, homeB.chatId);
+
+        yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`DELETE FROM bot_outbox_actions WHERE command_type = 'item.reassign.notify'`,
+          ),
+        );
+        const first = yield* answer.answerPending({
+          callerNamespace: "desktop",
+          botId: botB.botId,
+          waitId: wait.waitId,
+          clientRequestId: "answer-rebound-once",
+          decision: { kind: "approve" },
+        });
+        assert.isTrue(first.applied);
+        assert.equal(first.botId, botB.botId);
+        assert.isNull(first.deliveryDeferredReason);
+        const deliveries = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly action_id: string;
+                readonly bot_id: string;
+                readonly target_thread_id: string;
+              }>`
+                SELECT action_id, bot_id, target_thread_id
+                FROM bot_outbox_actions
+                WHERE item_id = ${item.itemId}
+                ORDER BY action_id ASC
+              `,
+          ),
+        );
+        assert.lengthOf(deliveries, 1);
+        assert.equal(deliveries[0]?.action_id, BotAnswerService.botAnswerActionId(wait.waitId));
+        assert.equal(deliveries[0]?.bot_id, botB.botId);
+        assert.equal(deliveries[0]?.target_thread_id, String(threadB));
+
+        const staleVersion = yield* answer.answerPending({
+          callerNamespace: "desktop",
+          botId: botB.botId,
+          waitId: wait.waitId,
+          expectedVersion: 1,
+          clientRequestId: "answer-stale-version",
+          decision: { kind: "approve" },
+        });
+        assert.isFalse(staleVersion.applied);
+        assert.isTrue(staleVersion.alreadyResolved);
+        assert.isNull(staleVersion.deliveryActionId);
+        const newRequestId = yield* answer.answerPending({
+          callerNamespace: "mobile",
+          botId: botB.botId,
+          waitId: wait.waitId,
+          clientRequestId: "answer-stale-retry",
+          decision: { kind: "approve" },
+        });
+        assert.isFalse(newRequestId.applied);
+        assert.isTrue(newRequestId.alreadyResolved);
+        assert.isNull(newRequestId.deliveryActionId);
+        const deletedBotRetry = yield* Effect.flip(
+          answer.answerPending({
+            callerNamespace: "desktop",
+            botId: botA.botId,
+            waitId: wait.waitId,
+            clientRequestId: "answer-from-deleted-bot",
+            decision: { kind: "approve" },
+          }),
+        );
+        assert.equal(deletedBotRetry._tag, "BotAnswerValidationError");
+        const deliveriesAfterRetries = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly count: number }>`
+                SELECT COUNT(*) AS count
+                FROM bot_outbox_actions
+                WHERE item_id = ${item.itemId}
+              `,
+          ),
+        );
+        assert.equal(Number(deliveriesAfterRetries[0]?.count), 1);
+      }).pipe(Effect.provide(answerLayer));
+      yield* fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "deleteBot rebinds chat-bound owner-action and decision waits to B's open home or side chat",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-delete-rebind-chat-waits-" });
+      const database = BotPersistence.layerBotDatabase(
+        stateDir,
+        BotSchema.BOT_FULL_MIGRATIONS,
+      ).pipe(Layer.provide(NodeServices.layer));
+      const repository = BotRepository.layer.pipe(
+        Layer.provideMerge(database),
+        Layer.provideMerge(envLayer),
+      );
+      const answerLayer = BotAnswerService.layer.pipe(Layer.provideMerge(repository));
+      yield* Effect.gen(function* () {
+        const repo = yield* BotRepository.BotRepository;
+        const answer = yield* BotAnswerService.BotAnswerService;
+        const db = yield* BotPersistence.BotDatabase;
+        const botA = yield* repo.createBot({ name: "Alpha" });
+        const botB = yield* repo.createBot({ name: "Beta" });
+        const homeA = yield* repo.getHomeChat(botA.botId);
+        const homeB = yield* repo.getHomeChat(botB.botId);
+        const sideB = yield* repo.createChat({ botId: botB.botId, kind: "side" });
+        const threadHomeB = ThreadId.make("thread-rebind-home-b");
+        const threadSideB = ThreadId.make("thread-rebind-side-b");
+        yield* db.transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            Effect.gen(function* () {
+              for (const [chatId, threadId] of [
+                [homeB.chatId, threadHomeB],
+                [sideB.chatId, threadSideB],
+              ] as const) {
+                yield* sql`
+                  INSERT INTO chat_bindings (
+                    chat_id, generation, bot_id, environment_id, thread_id, status,
+                    operation_id, is_current, failure_json, created_at, updated_at
+                  ) VALUES (
+                    ${chatId}, 1, ${botB.botId}, ${HOME_ENV}, ${String(threadId)}, 'ready',
+                    NULL, 1, NULL, ${createdAt}, ${createdAt}
+                  )
+                `;
+              }
+            }),
+          ),
+        );
+        const itemHome = yield* repo.createItem({
+          botId: botA.botId,
+          chatId: homeA.chatId,
+          title: "Chat bound home waits",
+          status: "needs_you",
+        });
+        const ownerActionWait = yield* repo.upsertWait({
+          waitId: "wait-chat-owner-action",
+          botId: botA.botId,
+          chatId: homeA.chatId,
+          itemId: itemHome.itemId,
+          kind: "owner-action",
+          reason: "Rotate the key?",
+        });
+        const decisionWait = yield* repo.upsertWait({
+          waitId: "wait-chat-decision",
+          botId: botA.botId,
+          chatId: homeA.chatId,
+          itemId: itemHome.itemId,
+          kind: "decision",
+          reason: "Which region?",
+        });
+        assert.equal(ownerActionWait.chatId, homeA.chatId);
+        assert.equal(decisionWait.chatId, homeA.chatId);
+
+        const itemSide = yield* repo.createItem({
+          botId: botA.botId,
+          chatId: homeA.chatId,
+          title: "Chat bound side wait",
+          status: "needs_you",
+        });
+        const sideWait = yield* repo.upsertWait({
+          waitId: "wait-chat-side-decision",
+          botId: botA.botId,
+          chatId: homeA.chatId,
+          itemId: itemSide.itemId,
+          kind: "decision",
+          reason: "Pick the side question?",
+        });
+        assert.equal(sideWait.chatId, homeA.chatId);
+
+        const movedHome = yield* reassign({
+          itemId: itemHome.itemId,
+          expectedVersion: 1,
+          target: { kind: "bot", botId: botB.botId },
+        });
+        assert.equal(movedHome.item.chatId, homeB.chatId);
+        const movedSide = yield* reassign({
+          itemId: itemSide.itemId,
+          expectedVersion: 1,
+          target: { kind: "bot", botId: botB.botId, chatId: sideB.chatId },
+        });
+        assert.equal(movedSide.item.chatId, sideB.chatId);
+
+        assert.isTrue(yield* repo.deleteBot(botA.botId));
+
+        const homeWaits = yield* repo.listActiveWaits({
+          botId: botB.botId,
+          itemId: itemHome.itemId,
+        });
+        assert.lengthOf(homeWaits, 2);
+        for (const wait of homeWaits) {
+          assert.equal(wait.botId, botB.botId);
+          assert.equal(wait.chatId, homeB.chatId);
+        }
+        const sideWaits = yield* repo.listActiveWaits({
+          botId: botB.botId,
+          itemId: itemSide.itemId,
+        });
+        assert.lengthOf(sideWaits, 1);
+        assert.equal(sideWaits[0]?.botId, botB.botId);
+        assert.equal(sideWaits[0]?.chatId, sideB.chatId);
+
+        yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`DELETE FROM bot_outbox_actions WHERE command_type = 'item.reassign.notify'`,
+          ),
+        );
+        const answered = [
+          yield* answer.answerPending({
+            callerNamespace: "desktop",
+            botId: botB.botId,
+            waitId: ownerActionWait.waitId,
+            clientRequestId: "answer-rebound-owner-action",
+            decision: { kind: "approve" },
+          }),
+          yield* answer.answerPending({
+            callerNamespace: "desktop",
+            botId: botB.botId,
+            waitId: decisionWait.waitId,
+            clientRequestId: "answer-rebound-decision",
+            decision: { kind: "answer", text: "us-east" },
+          }),
+          yield* answer.answerPending({
+            callerNamespace: "mobile",
+            botId: botB.botId,
+            waitId: sideWait.waitId,
+            clientRequestId: "answer-rebound-side",
+            decision: { kind: "approve" },
+          }),
+        ];
+        for (const result of answered) {
+          assert.isTrue(result.applied);
+          assert.isNull(result.deliveryDeferredReason);
+        }
+        const duplicate = yield* answer.answerPending({
+          callerNamespace: "mobile",
+          botId: botB.botId,
+          waitId: ownerActionWait.waitId,
+          clientRequestId: "answer-rebound-owner-action-duplicate",
+          decision: { kind: "approve" },
+        });
+        assert.isFalse(duplicate.applied);
+        assert.isTrue(duplicate.alreadyResolved);
+        assert.isNull(duplicate.deliveryActionId);
+        const deliveries = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly action_id: string;
+                readonly bot_id: string;
+                readonly target_thread_id: string;
+              }>`
+                SELECT action_id, bot_id, target_thread_id
+                FROM bot_outbox_actions
+                ORDER BY action_id ASC
+              `,
+          ),
+        );
+        assert.lengthOf(deliveries, 3);
+        const byAction = new Map(deliveries.map((row) => [row.action_id, row]));
+        for (const [waitId, threadId] of [
+          [ownerActionWait.waitId, threadHomeB],
+          [decisionWait.waitId, threadHomeB],
+          [sideWait.waitId, threadSideB],
+        ] as const) {
+          const delivery = byAction.get(BotAnswerService.botAnswerActionId(waitId));
+          assert.equal(delivery?.bot_id, botB.botId);
+          assert.equal(delivery?.target_thread_id, String(threadId));
+        }
+      }).pipe(Effect.provide(answerLayer));
+      yield* fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "deleteBot blocks run-bound and native-origin waits on reassigned items until resolved",
+  () =>
+    withRepository(() =>
+      Effect.gen(function* () {
+        const repository = yield* BotRepository.BotRepository;
+        const database = yield* BotPersistence.BotDatabase;
+        const botA = yield* repository.createBot({ name: "Alpha" });
+        const botB = yield* repository.createBot({ name: "Beta" });
+        const homeA = yield* repository.getHomeChat(botA.botId);
+        const item = yield* repository.createItem({
+          botId: botA.botId,
+          chatId: homeA.chatId,
+          title: "Run-bound wait",
+          status: "needs_you",
+        });
+        yield* repository.upsertWait({
+          waitId: "wait-run-bound",
+          botId: botA.botId,
+          chatId: homeA.chatId,
+          itemId: item.itemId,
+          kind: "decision",
+          reason: "Which option?",
+        });
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              INSERT INTO chat_runs (
+                run_id, bot_id, chat_id, epoch, status, created_at, updated_at
+              ) VALUES (
+                'run-wait-bound', ${botA.botId}, ${homeA.chatId}, 1, 'running',
+                ${createdAt}, ${createdAt}
+              )
+            `,
+          ),
+        );
+        yield* repository.upsertWait({
+          waitId: "wait-native-origin",
+          botId: botA.botId,
+          itemId: item.itemId,
+          kind: "approval",
+          reason: "Approve tool?",
+          metadata: {
+            origin: {
+              environmentId: HOME_ENV,
+              threadId: "thread-native-origin",
+              runId: "run-native-origin",
+              requestId: "req-native-origin",
+              version: 1,
+            },
+          },
+        });
+        yield* reassign({
+          itemId: item.itemId,
+          expectedVersion: 1,
+          target: { kind: "bot", botId: botB.botId },
+        });
+
+        const blocked = yield* Effect.flip(repository.deleteBot(botA.botId));
+        assert.equal(blocked._tag, "BotDeleteBlockedError");
+        if (blocked._tag === "BotDeleteBlockedError") {
+          const waitBlockers = blockersOfKind(blocked, "active_wait");
+          assert.lengthOf(waitBlockers, 2);
+          const runBound = waitBlockers.find((blocker) => blocker.waitId === "wait-run-bound");
+          assert.equal(runBound?.itemId, item.itemId);
+          assert.equal(runBound?.itemBotId, botB.botId);
+          assert.equal(runBound?.waitKind, "decision");
+          assert.equal(
+            runBound?.resolution,
+            "Resolve or cancel this wait before deleting the original bot.",
+          );
+          const nativeOrigin = waitBlockers.find(
+            (blocker) => blocker.waitId === "wait-native-origin",
+          );
+          assert.equal(nativeOrigin?.itemId, item.itemId);
+          assert.equal(nativeOrigin?.itemBotId, botB.botId);
+          assert.include(blocked.message, item.itemId);
+          assert.include(blocked.message, "wait-run-bound");
+          assert.include(blocked.message, "wait-native-origin");
+          assert.include(
+            blocked.message,
+            "Resolve or cancel this wait before deleting the original bot.",
+          );
+        }
+        assert.equal((yield* repository.getWait("wait-run-bound")).status, "active");
+        assert.equal((yield* repository.getWait("wait-native-origin")).status, "active");
+
+        yield* repository.resolveWait({ waitId: "wait-run-bound" });
+        yield* repository.resolveWait({ waitId: "wait-native-origin", status: "cancelled" });
+        assert.isTrue(yield* repository.deleteBot(botA.botId));
+      }),
+    ),
+);
+
+it.effect(
+  "deleteBot blocks active cross-bot PR watches on reassigned items until the watch ends",
+  () =>
+    withRepository(() =>
+      Effect.gen(function* () {
+        const repository = yield* BotRepository.BotRepository;
+        const database = yield* BotPersistence.BotDatabase;
+        const botA = yield* repository.createBot({ name: "Alpha" });
+        const botB = yield* repository.createBot({ name: "Beta" });
+        const item = yield* repository.createItem({ botId: botA.botId, title: "Watched PR" });
+        yield* reassign({
+          itemId: item.itemId,
+          expectedVersion: 1,
+          target: { kind: "bot", botId: botB.botId },
+        });
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`
+                INSERT INTO bot_pr_watches (
+                  watch_id, bot_id, item_id, pr_key, head_sha, source, status, wait_id,
+                  created_at, updated_at
+                ) VALUES (
+                  'watch-delete', ${botA.botId}, ${item.itemId}, 'owner/repo#9', 'sha-1',
+                  't3_watch', 'active', 'wait-pr-watch-delete', ${createdAt}, ${createdAt}
+                )
+              `,
+          ),
+        );
+        const blocked = yield* Effect.flip(repository.deleteBot(botA.botId));
+        assert.equal(blocked._tag, "BotDeleteBlockedError");
+        if (blocked._tag === "BotDeleteBlockedError") {
+          const watch = blockersOfKind(blocked, "active_pr_watch")[0];
+          assert.equal(watch?.watchId, "watch-delete");
+          assert.equal(watch?.itemId, item.itemId);
+          assert.equal(watch?.itemBotId, botB.botId);
+          assert.equal(watch?.prKey, "owner/repo#9");
+          assert.equal(
+            watch?.resolution,
+            "End or cancel this PR watch before deleting the original bot.",
+          );
+          assert.include(blocked.message, "watch-delete");
+          assert.include(blocked.message, item.itemId);
+        }
+        yield* database.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`
+              UPDATE bot_pr_watches
+              SET status = 'merged', ended_at = ${createdAt}, updated_at = ${createdAt}
+              WHERE watch_id = 'watch-delete'
+            `,
+          ),
+        );
+        assert.isTrue(yield* repository.deleteBot(botA.botId));
+      }),
+    ),
+);
+
+it.effect(
+  "deleteBot blocks active cross-bot item-linked automations until paused or archived",
+  () =>
+    withRepository(() =>
+      Effect.gen(function* () {
+        const repository = yield* BotRepository.BotRepository;
+        const botA = yield* repository.createBot({ name: "Alpha" });
+        const botB = yield* repository.createBot({ name: "Beta" });
+        const item = yield* repository.createItem({ botId: botA.botId, title: "Automated item" });
+        const automationBase = {
+          botId: botA.botId,
+          kind: "schedule",
+          timeZone: "UTC",
+        } as const;
+        yield* repository.upsertAutomation({
+          ...automationBase,
+          automationId: "auto-item-wait",
+          name: "Wait on item",
+          config: { itemId: item.itemId },
+        });
+        yield* repository.upsertAutomation({
+          ...automationBase,
+          automationId: "auto-once-wait",
+          name: "Once on item",
+          config: { once: { itemId: item.itemId } },
+        });
+        yield* reassign({
+          itemId: item.itemId,
+          expectedVersion: 1,
+          target: { kind: "bot", botId: botB.botId },
+        });
+        const blocked = yield* Effect.flip(repository.deleteBot(botA.botId));
+        assert.equal(blocked._tag, "BotDeleteBlockedError");
+        if (blocked._tag === "BotDeleteBlockedError") {
+          const automations = blockersOfKind(blocked, "active_item_automation");
+          assert.lengthOf(automations, 2);
+          const itemAutomation = automations.find(
+            (blocker) => blocker.automationId === "auto-item-wait",
+          );
+          assert.equal(itemAutomation?.itemId, item.itemId);
+          assert.equal(itemAutomation?.itemBotId, botB.botId);
+          assert.equal(itemAutomation?.automationKind, "schedule");
+          assert.equal(itemAutomation?.name, "Wait on item");
+          assert.equal(
+            itemAutomation?.resolution,
+            "Pause, archive, or delete this automation before deleting the original bot.",
+          );
+          const onceAutomation = automations.find(
+            (blocker) => blocker.automationId === "auto-once-wait",
+          );
+          assert.equal(onceAutomation?.itemId, item.itemId);
+          assert.equal(onceAutomation?.name, "Once on item");
+          assert.include(blocked.message, "auto-item-wait");
+          assert.include(blocked.message, item.itemId);
+          assert.include(
+            blocked.message,
+            "Pause, archive, or delete this automation before deleting the original bot.",
+          );
+        }
+        yield* repository.upsertAutomation({
+          ...automationBase,
+          automationId: "auto-item-wait",
+          name: "Wait on item",
+          status: "paused",
+          config: { itemId: item.itemId },
+        });
+        yield* repository.upsertAutomation({
+          ...automationBase,
+          automationId: "auto-once-wait",
+          name: "Once on item",
+          status: "archived",
+          config: { once: { itemId: item.itemId } },
+        });
+        assert.isTrue(yield* repository.deleteBot(botA.botId));
+      }),
+    ),
 );

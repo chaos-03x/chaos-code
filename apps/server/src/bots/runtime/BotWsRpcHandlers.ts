@@ -35,6 +35,7 @@ import {
   BotValidationError,
 } from "@t3tools/contracts/bots";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import { BotRuntimeError, type BotWorkspaceGetInput, WS_METHODS } from "@t3tools/contracts/rpc";
 import * as ServerConfig from "../../config.ts";
 import * as BotConversationService from "./BotConversationService.ts";
@@ -108,6 +109,23 @@ const botErrorMessage = (cause: unknown): string => {
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * Turns the peer link list into the source machine's reachability for switch preflight and move.
+ * An expired auth token or a missing link stays `unknown`, never proof that the source is offline.
+ */
+const resolvePeerSourceReachability = (
+  localMachineId: string,
+  sourceMachineId: string,
+  links: ReadonlyArray<PeerLinkSummary>,
+): BotCoordinatorSwitch.SwitchSourceReachability => {
+  if (sourceMachineId.length === 0) return "unknown";
+  if (sourceMachineId === localMachineId) return "reachable";
+  const status = links.find((link) => String(link.environmentId) === sourceMachineId)?.status;
+  if (status === "reachable") return "reachable";
+  if (status === "unreachable") return "unreachable";
+  return "unknown";
+};
 
 /**
  * Validates the untyped `template: Schema.Unknown` payload against `BotCustomTemplateDefinition`
@@ -3375,18 +3393,11 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               if (!homeReachable) {
                 homeReachable = linkStatusFor(homeMachineId) === "reachable";
               }
-              let sourceReachability: BotCoordinatorSwitch.SwitchSourceReachability = "unknown";
-              if (sourceMachineId.length > 0) {
-                if (sourceMachineId === localMachineId) {
-                  sourceReachability = "reachable";
-                } else {
-                  const status = linkStatusFor(sourceMachineId);
-                  if (status === "reachable") sourceReachability = "reachable";
-                  else if (status === "unreachable" || status === "expired") {
-                    sourceReachability = "unreachable";
-                  }
-                }
-              }
+              const sourceReachability = resolvePeerSourceReachability(
+                localMachineId,
+                sourceMachineId,
+                links,
+              );
               const lastConfirmedAt = coordinatorState?.updatedAt ?? null;
               const sourceBoundWorkers: Array<BotCoordinatorSwitch.SourceBoundWorkerSummary> = [];
               if (coordinatorState !== undefined && sourceMachineId.length > 0) {
@@ -3623,12 +3634,22 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   Effect.orElseSucceed(() => Option.none<BotCoordinatorSwitch.CoordinatorState>()),
                 );
               const state = Option.getOrUndefined(stateOption);
+              let verifiedSourceReachability:
+                | BotCoordinatorSwitch.SwitchSourceReachability
+                | undefined;
               if (state !== undefined) {
                 const localMachineId = String(currentEnvironmentId);
                 const recordedHome = state.recordedHomeMachineId?.trim() ?? "";
                 const homeMachineId = recordedHome.length > 0 ? recordedHome : localMachineId;
+                const sourceMachineId = state.activeMachineId.trim();
+                const needsHomeLinkCheck = homeMachineId !== localMachineId;
+                const needsSourceLinkCheck =
+                  sourceMachineId.length > 0 && sourceMachineId !== localMachineId;
+                const links =
+                  needsHomeLinkCheck || needsSourceLinkCheck
+                    ? yield* peerLinks.list.pipe(Effect.orElseSucceed(() => []))
+                    : [];
                 if (homeMachineId !== localMachineId) {
-                  const links = yield* peerLinks.list.pipe(Effect.orElseSucceed(() => []));
                   const homeReachable = links.some(
                     (link) =>
                       String(link.environmentId) === homeMachineId && link.status === "reachable",
@@ -3693,6 +3714,11 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 } else {
                   verifiedHomeReachable = true;
                 }
+                verifiedSourceReachability = resolvePeerSourceReachability(
+                  localMachineId,
+                  sourceMachineId,
+                  links,
+                );
               }
               // A move back to this machine still needs the peer transport for its remote source's
               // schedule demotion and revocation; a local target is activated in-process.
@@ -3709,6 +3735,9 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 ...(verifiedHomeReachable === undefined
                   ? {}
                   : { homeReachable: verifiedHomeReachable }),
+                ...(verifiedSourceReachability === undefined
+                  ? {}
+                  : { sourceReachability: verifiedSourceReachability }),
                 ...(input.clientRequestId === undefined
                   ? {}
                   : { clientRequestId: input.clientRequestId }),

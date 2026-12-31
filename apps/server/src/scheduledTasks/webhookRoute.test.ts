@@ -186,6 +186,42 @@ const post = (
   headers: Record<string, string> = {},
 ) => new Request(`http://env.local${path}`, { method: "POST", body, headers });
 
+const makeBotWebhookServiceWithDeliver = (
+  deliverWebhook: BotWebhookService.BotWebhookService["Service"]["deliverWebhook"],
+  prefix: string,
+) =>
+  Effect.gen(function* () {
+    const configContext = yield* Layer.build(
+      ServerConfig.layerTest("/repo", { prefix }).pipe(Layer.provide(NodeServices.layer)),
+    );
+    const config = Context.get(configContext, ServerConfig.ServerConfig);
+    const realWebhookContext = yield* Layer.build(
+      BotWebhookService.layer.pipe(
+        Layer.provide(
+          BotPersistence.layerBotDatabase(config.stateDir, BotSchema.BOT_FULL_MIGRATIONS).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+        Layer.provide(
+          ServerSecretStore.layer.pipe(
+            Layer.provide(
+              ServerConfig.layerTest("/repo", { prefix: `${prefix}secret-` }).pipe(
+                Layer.provide(NodeServices.layer),
+              ),
+            ),
+            Layer.provide(NodeServices.layer),
+            Layer.provide(PlatformNodeCrypto.layer),
+          ),
+        ),
+      ),
+    );
+    const realBotWebhook = Context.get(realWebhookContext, BotWebhookService.BotWebhookService);
+    return BotWebhookService.BotWebhookService.of({
+      ...realBotWebhook,
+      deliverWebhook,
+    });
+  }).pipe(Effect.orDie);
+
 describe("webhook route", () => {
   it.effect("a workflow's hook starts a run and never reaches the scheduled tasks", () =>
     Effect.scoped(
@@ -328,45 +364,14 @@ describe("webhook route", () => {
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const configContext = yield* Layer.build(
-            ServerConfig.layerTest("/repo", { prefix: "t3-webhook-pending-" }).pipe(
-              Layer.provide(NodeServices.layer),
-            ),
-          ).pipe(Effect.orDie);
-          const config = Context.get(configContext, ServerConfig.ServerConfig);
-          const realWebhookContext = yield* Layer.build(
-            BotWebhookService.layer.pipe(
-              Layer.provide(
-                BotPersistence.layerBotDatabase(
-                  config.stateDir,
-                  BotSchema.BOT_FULL_MIGRATIONS,
-                ).pipe(Layer.provide(NodeServices.layer)),
-              ),
-              Layer.provide(
-                ServerSecretStore.layer.pipe(
-                  Layer.provide(
-                    ServerConfig.layerTest("/repo", { prefix: "t3-webhook-pending-secret-" }).pipe(
-                      Layer.provide(NodeServices.layer),
-                    ),
-                  ),
-                  Layer.provide(NodeServices.layer),
-                  Layer.provide(PlatformNodeCrypto.layer),
-                ),
-              ),
-            ),
-          ).pipe(Effect.orDie);
-          const realBotWebhook = Context.get(
-            realWebhookContext,
-            BotWebhookService.BotWebhookService,
-          );
-          const botWebhook = BotWebhookService.BotWebhookService.of({
-            ...realBotWebhook,
-            deliverWebhook: () =>
+          const botWebhook = yield* makeBotWebhookServiceWithDeliver(
+            () =>
               Effect.succeed({
                 _tag: "pending" as const,
                 retryAfterSeconds: 7,
               }),
-          });
+            "t3-webhook-pending-",
+          );
           const { handler } = yield* makeWebhookRouteHarness(
             () => Effect.succeed({ _tag: "not_found" }),
             { botWebhook },
@@ -382,6 +387,35 @@ describe("webhook route", () => {
           });
         }),
       ),
+  );
+
+  it.effect("answers a closed pinned webhook target chat with 409 target_chat_closed", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const botWebhook = yield* makeBotWebhookServiceWithDeliver(
+          () =>
+            Effect.succeed({
+              _tag: "target_chat_closed" as const,
+              chatId: "chat-side",
+              runId: "run-failed-1",
+            }),
+          "t3-webhook-closed-",
+        );
+        const { handler } = yield* makeWebhookRouteHarness(
+          () => Effect.succeed({ _tag: "not_found" }),
+          { botWebhook },
+        );
+        const response = yield* Effect.promise(() =>
+          handler(post("/api/hooks/bwh_closed/tok", "{}")),
+        );
+        expect(response.status).toBe(409);
+        expect(response.headers.get("x-t3-hook-outcome")).toBe("target_chat_closed");
+        expect(yield* Effect.promise(() => response.json())).toEqual({
+          error: "target_chat_closed",
+          message: "The webhook's target chat is closed; rebind the webhook to an open chat.",
+        });
+      }),
+    ),
   );
 
   it.effect("denies bwh_ hooks when managed policy disables webhook tasks", () =>

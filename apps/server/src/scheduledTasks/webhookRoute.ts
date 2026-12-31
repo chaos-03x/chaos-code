@@ -171,6 +171,15 @@ export const layer = HttpApiBuilder.group(
             return json(429, { error: "rate_limited" }, "rate_limited", { "retry-after": "60" });
           case "expired":
             return json(410, { error: "delivery_too_old" }, "expired");
+          case "target_chat_closed":
+            return json(
+              409,
+              {
+                error: "target_chat_closed",
+                message: "The webhook's target chat is closed; rebind the webhook to an open chat.",
+              },
+              "target_chat_closed",
+            );
           case "error":
             return json(500, { error: "internal_error" }, "error");
         }

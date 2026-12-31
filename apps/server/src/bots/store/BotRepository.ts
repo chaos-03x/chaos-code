@@ -3484,6 +3484,7 @@ const make = Effect.gen(function* () {
         if (existing === undefined) return false;
         const nowIso = DateTime.formatIso(yield* DateTime.now);
         const blockers: Array<BotDeleteBlocker> = [];
+        const hasItems = yield* tableExistsWithSql(sql, "items");
         const ownerItemRows = yield* sql<{
           readonly item_id: string;
           readonly number: number;
@@ -3652,8 +3653,265 @@ const make = Effect.gen(function* () {
             });
           }
         }
+        const waitsToRebind: Array<{
+          readonly waitId: string;
+          readonly targetBotId: string;
+          readonly targetChatId: string | null;
+          readonly version: number;
+        }> = [];
+        if (hasItems && (yield* tableExistsWithSql(sql, "waits"))) {
+          const hasPrWatches = yield* tableExistsWithSql(sql, "bot_pr_watches");
+          const activeWatchWaitIds = new Set<string>();
+          if (hasPrWatches) {
+            const watchRows = yield* sql<{ readonly wait_id: string }>`
+              SELECT DISTINCT wait_id FROM bot_pr_watches WHERE status = 'active'
+            `;
+            for (const row of watchRows) activeWatchWaitIds.add(row.wait_id);
+          }
+          const hasChatRuns = yield* tableExistsWithSql(sql, "chat_runs");
+          const hasRunOutcomes = yield* tableExistsWithSql(sql, "bot_run_outcomes");
+          const runOutcomesHasResultState =
+            hasRunOutcomes &&
+            (yield* tableHasColumnWithSql(sql, "bot_run_outcomes", "result_state"));
+          const runOutcomesHasChatId =
+            hasRunOutcomes && (yield* tableHasColumnWithSql(sql, "bot_run_outcomes", "chat_id"));
+          const hasChatBindings = yield* tableExistsWithSql(sql, "chat_bindings");
+          const chatHasActiveRun = Effect.fn("BotRepository.deleteBot.chatHasActiveRun")(function* (
+            chatId: string,
+          ) {
+            if (hasChatRuns) {
+              const activeChatRuns = yield* sql<{ readonly chat_id: string }>`
+                  SELECT chat_id
+                  FROM chat_runs
+                  WHERE chat_id = ${chatId}
+                    AND status IN ('queued', 'running', 'waiting')
+                  LIMIT 1
+                `;
+              if (activeChatRuns.length > 0) return true;
+            }
+            if (hasRunOutcomes && runOutcomesHasResultState) {
+              if (runOutcomesHasChatId) {
+                const activeOutcomes = yield* sql<{ readonly outcome_id: string }>`
+                    SELECT outcome_id
+                    FROM bot_run_outcomes
+                    WHERE chat_id = ${chatId}
+                      AND result_state IN ('pending', 'unknown')
+                    LIMIT 1
+                  `;
+                if (activeOutcomes.length > 0) return true;
+              } else if (hasChatBindings) {
+                const activeOutcomes = yield* sql<{ readonly outcome_id: string }>`
+                    SELECT o.outcome_id
+                    FROM bot_run_outcomes AS o
+                    JOIN chat_bindings AS cb
+                      ON cb.environment_id = o.environment_id
+                     AND cb.thread_id = o.thread_id
+                    WHERE cb.chat_id = ${chatId}
+                      AND o.result_state IN ('pending', 'unknown')
+                    LIMIT 1
+                  `;
+                if (activeOutcomes.length > 0) return true;
+              }
+            }
+            return false;
+          });
+          const waitRows = yield* sql<{
+            readonly wait_id: string;
+            readonly bot_id: string;
+            readonly chat_id: string | null;
+            readonly item_id: string;
+            readonly kind: string;
+            readonly reason: string;
+            readonly metadata_json: string;
+            readonly item_bot_id: string;
+            readonly item_chat_id: string | null;
+            readonly item_assignee_kind: string;
+          }>`
+            SELECT
+              w.wait_id,
+              w.bot_id,
+              w.chat_id,
+              w.item_id,
+              w.kind,
+              w.reason,
+              w.metadata_json,
+              i.bot_id AS item_bot_id,
+              i.chat_id AS item_chat_id,
+              i.assignee_kind AS item_assignee_kind
+            FROM waits AS w
+            JOIN items AS i ON i.item_id = w.item_id
+            WHERE w.bot_id = ${botId}
+              AND w.status = 'active'
+              AND i.bot_id <> ${botId}
+            ORDER BY w.created_at ASC, w.wait_id ASC
+          `;
+          const connectorMetadataKeys = [
+            "accountId",
+            "connectorAccountId",
+            "externalAccountId",
+            "platform",
+            "connectorPlatform",
+            "channel",
+          ] as const;
+          for (const row of waitRows) {
+            const metadata = parseJsonObject(row.metadata_json);
+            const hasOrigin = metadata.origin !== undefined && metadata.origin !== null;
+            const hasConnectorMetadata = connectorMetadataKeys.some((key) => {
+              const value = metadata[key];
+              return typeof value === "string" && value.trim().length > 0;
+            });
+            const explicitAsk = typeof metadata.ask === "string" ? metadata.ask : null;
+            const effectiveKind = explicitAsk ?? row.kind;
+            const isIndependentOwnerQuestion =
+              effectiveKind === "decision" ||
+              effectiveKind === "question" ||
+              effectiveKind === "input" ||
+              effectiveKind === "clarification" ||
+              effectiveKind === "owner-action" ||
+              effectiveKind === "owner" ||
+              effectiveKind === "needs_you" ||
+              (effectiveKind === "approval" &&
+                explicitAsk !== null &&
+                explicitAsk.trim().length > 0);
+            let hasActiveRun = false;
+            if (row.chat_id !== null) {
+              hasActiveRun = yield* chatHasActiveRun(row.chat_id);
+            }
+            const safeToRebind =
+              !hasOrigin &&
+              !activeWatchWaitIds.has(row.wait_id) &&
+              !hasConnectorMetadata &&
+              isIndependentOwnerQuestion &&
+              !hasActiveRun;
+            if (safeToRebind) {
+              let targetChatId: string | null = null;
+              if (row.item_assignee_kind === "bot" && row.item_chat_id !== null) {
+                const chatRows = yield* sql<{ readonly chat_id: string }>`
+                  SELECT chat_id
+                  FROM chats
+                  WHERE chat_id = ${row.item_chat_id}
+                    AND bot_id = ${row.item_bot_id}
+                    AND kind IN ('home', 'side')
+                    AND status = 'open'
+                  LIMIT 1
+                `;
+                targetChatId = chatRows[0]?.chat_id ?? null;
+              }
+              const metadataVersion =
+                typeof metadata.version === "number" &&
+                Number.isInteger(metadata.version) &&
+                metadata.version >= 0
+                  ? metadata.version
+                  : 1;
+              waitsToRebind.push({
+                waitId: row.wait_id,
+                targetBotId: row.item_bot_id,
+                targetChatId,
+                version: metadataVersion,
+              });
+            } else {
+              blockers.push({
+                kind: "active_wait",
+                waitId: row.wait_id,
+                itemId: row.item_id,
+                itemBotId: row.item_bot_id,
+                waitKind: row.kind,
+                reason: row.reason,
+                resolution: "Resolve or cancel this wait before deleting the original bot.",
+              });
+            }
+          }
+        }
+        if (hasItems && (yield* tableExistsWithSql(sql, "bot_pr_watches"))) {
+          const prWatchRows = yield* sql<{
+            readonly watch_id: string;
+            readonly item_id: string;
+            readonly pr_key: string;
+            readonly item_bot_id: string;
+          }>`
+            SELECT
+              pw.watch_id,
+              pw.item_id,
+              pw.pr_key,
+              i.bot_id AS item_bot_id
+            FROM bot_pr_watches AS pw
+            JOIN items AS i ON i.item_id = pw.item_id
+            WHERE pw.bot_id = ${botId}
+              AND pw.status = 'active'
+              AND i.bot_id <> ${botId}
+            ORDER BY pw.created_at ASC, pw.watch_id ASC
+          `;
+          for (const row of prWatchRows) {
+            blockers.push({
+              kind: "active_pr_watch",
+              watchId: row.watch_id,
+              itemId: row.item_id,
+              itemBotId: row.item_bot_id,
+              prKey: row.pr_key,
+              resolution: "End or cancel this PR watch before deleting the original bot.",
+            });
+          }
+        }
+        if (hasItems && (yield* tableExistsWithSql(sql, "automations"))) {
+          const automationRows = yield* sql<{
+            readonly automation_id: string;
+            readonly kind: string;
+            readonly name: string;
+            readonly item_id: string;
+            readonly item_bot_id: string;
+          }>`
+            SELECT
+              a.automation_id,
+              a.kind,
+              a.name,
+              i.item_id,
+              i.bot_id AS item_bot_id
+            FROM automations AS a
+            JOIN items AS i ON i.item_id = CASE
+              WHEN json_valid(a.config_json) = 1 THEN COALESCE(
+                NULLIF(json_extract(a.config_json, '$.itemId'), ''),
+                NULLIF(json_extract(a.config_json, '$.once.itemId'), '')
+              )
+              ELSE NULL
+            END
+            WHERE a.bot_id = ${botId}
+              AND a.enabled = 1
+              AND a.status = 'active'
+              AND json_valid(a.config_json) = 1
+              AND i.bot_id <> ${botId}
+            ORDER BY a.created_at ASC, a.automation_id ASC
+          `;
+          for (const row of automationRows) {
+            blockers.push({
+              kind: "active_item_automation",
+              automationId: row.automation_id,
+              itemId: row.item_id,
+              itemBotId: row.item_bot_id,
+              automationKind: row.kind,
+              name: row.name,
+              resolution:
+                "Pause, archive, or delete this automation before deleting the original bot.",
+            });
+          }
+        }
         if (blockers.length > 0) {
           return yield* new BotDeleteBlockedError({ botId, blockers });
+        }
+        for (const entry of waitsToRebind) {
+          yield* sql`
+            UPDATE waits
+            SET bot_id = ${entry.targetBotId}, chat_id = ${entry.targetChatId}, updated_at = ${nowIso}
+            WHERE wait_id = ${entry.waitId}
+              AND bot_id = ${botId}
+              AND status = 'active'
+          `;
+          yield* appendBotChangeWithSql(sql, {
+            resourceKind: "wait",
+            resourceId: entry.waitId,
+            botId: entry.targetBotId,
+            version: entry.version,
+            deleted: false,
+          });
         }
         // Deleting a Bot retires work that could still run, but never its audit history: only
         // rows in a non-terminal state are moved to a terminal one, so completed runs, sent

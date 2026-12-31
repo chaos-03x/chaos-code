@@ -632,6 +632,17 @@ const peerErrorMessageOf = (cause: unknown): string => {
   return String(cause);
 };
 
+const peerErrorCodeOf = (cause: unknown, depth = 0): string | undefined => {
+  if (depth > 4 || typeof cause !== "object" || cause === null) return undefined;
+  if ("code" in cause) {
+    const code = (cause as { readonly code?: unknown }).code;
+    if (typeof code === "string" && code.length > 0) return code;
+  }
+  if (!("cause" in cause)) return undefined;
+  const nested = (cause as { readonly cause?: unknown }).cause;
+  return nested === undefined || nested === cause ? undefined : peerErrorCodeOf(nested, depth + 1);
+};
+
 const truncatePeerText = (text: string, limit = 300): string =>
   text.length <= limit ? text : `${text.slice(0, limit)}…`;
 
@@ -929,12 +940,15 @@ const postPeerJson = Effect.fnUntraced(function* <A>(input: {
             ? signal
             : AbortSignal.any([signal, AbortSignal.timeout(input.timeoutMs)]),
       }),
-    catch: (cause) =>
-      new BotSwitchPeerError({
+    catch: (cause) => {
+      const code = peerErrorCodeOf(cause);
+      return new BotSwitchPeerError({
         machineId: input.machineId,
         operation: input.operation,
         reason: `Request failed: ${truncatePeerText(peerErrorMessageOf(cause))}`,
-      }),
+        ...(code === undefined ? {} : { code }),
+      });
+    },
   });
   const text = yield* readBoundedPeerResponse({
     response,
@@ -1666,6 +1680,8 @@ export interface MoveBotInput {
   readonly expectedEpoch?: number;
   /** Manual takeover while the source machine is gone; the switch records its unknown actions. */
   readonly sourceOffline?: boolean;
+  /** The caller's live view of the source machine; offline takeover re-checks it at commit time. */
+  readonly sourceReachability?: SwitchSourceReachability;
   /** Confirms Home reachability when this move is relayed by a non-Home machine. */
   readonly homeReachable?: boolean;
   /** Same key + same request replays the stored result; same key + different request conflicts. */
@@ -4214,6 +4230,47 @@ const ensureLocalTargetHomeReady = Effect.fnUntraced(function* (
   };
 });
 
+const SOURCE_REACHABILITY_AUTH_STATUS_PATTERN = /\b(?:http\s*)?(?:401|403)\b/i;
+const SOURCE_REACHABILITY_AUTH_TEXT_PATTERN =
+  /\b(?:unauthorized|forbidden|unauthenticated|invalid[_ ]token|token[_ ]expired|auth[_ ]failed)\b/i;
+// Direct-connectivity errors prove there is no listener on the source; check them before any auth
+// text so a port like :40123 or a word like "authority" never looks like an auth failure.
+const SOURCE_REACHABILITY_DIRECT_CONNECTIVITY_PATTERN =
+  /\b(?:econnrefused|enotfound|ehostunreach|enetunreach|connection refused|connection reset|peer_unreachable|unreachable)\b/i;
+const SOURCE_REACHABILITY_TRANSIENT_PATTERN =
+  /\b(?:timeout|timed out|aborted|network|fetch failed|502|503|504|no usable peer link)\b/i;
+
+type SourceProbeFailureKind = "auth" | "direct_connectivity" | "transient" | "uncertain";
+
+const classifySourceProbeFailure = (error: BotSwitchPeerError): SourceProbeFailureKind => {
+  const code = error.code?.trim().toLowerCase() ?? "";
+  if (code.length > 0) {
+    if (
+      SOURCE_REACHABILITY_AUTH_STATUS_PATTERN.test(code) ||
+      SOURCE_REACHABILITY_AUTH_TEXT_PATTERN.test(code)
+    ) {
+      return "auth";
+    }
+    if (SOURCE_REACHABILITY_DIRECT_CONNECTIVITY_PATTERN.test(code)) {
+      return "direct_connectivity";
+    }
+  }
+  const detail = `${error.reason} ${error.code ?? ""}`.toLowerCase();
+  if (SOURCE_REACHABILITY_DIRECT_CONNECTIVITY_PATTERN.test(detail)) {
+    return "direct_connectivity";
+  }
+  if (
+    SOURCE_REACHABILITY_AUTH_STATUS_PATTERN.test(detail) ||
+    SOURCE_REACHABILITY_AUTH_TEXT_PATTERN.test(detail)
+  ) {
+    return "auth";
+  }
+  if (SOURCE_REACHABILITY_TRANSIENT_PATTERN.test(detail)) {
+    return "transient";
+  }
+  return "uncertain";
+};
+
 const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
   sql: SqlClient.SqlClient,
   preflightTtlMs: number,
@@ -4597,6 +4654,88 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
       preflightTtlMs,
       localMachineId,
     );
+    // Offline takeover trusts no stale client flag: re-check the source machine's live
+    // reachability right before creating a switch at the new epoch. Anything other than a
+    // confirmed unreachable source fails closed.
+    if (sourceOffline) {
+      if (localMachineId !== undefined && state.activeMachineId === localMachineId) {
+        return yield* new BotSwitchConflictError({
+          botId: input.botId,
+          switchId: input.switchId,
+          reason:
+            "source_reachable: Source machine is local and online; refresh and run an online switch.",
+        });
+      }
+      if (input.sourceReachability === "reachable") {
+        return yield* new BotSwitchConflictError({
+          botId: input.botId,
+          switchId: input.switchId,
+          reason:
+            "source_reachable: Source machine is reachable again; refresh and run an online switch.",
+        });
+      }
+      let sourceProbeAttempted = false;
+      const uncertain = (detail: string) =>
+        new BotSwitchConflictError({
+          botId: input.botId,
+          switchId: input.switchId,
+          reason: `source_reachability_uncertain: ${detail}`,
+        });
+      if (
+        transport.supportsMachine === undefined ||
+        transport.supportsMachine(state.activeMachineId)
+      ) {
+        sourceProbeAttempted = true;
+        const sourceProbeResult = yield* Effect.result(
+          transport.probeTarget({
+            targetMachineId: state.activeMachineId,
+            botId: input.botId,
+            sourceEpoch: state.activeEpoch,
+            requiredTools: [],
+            requiredRepoPaths: [],
+          }),
+        );
+        if (sourceProbeResult._tag === "Success") {
+          if (sourceProbeResult.success.connected === true) {
+            if (sourceProbeResult.success.authValid === false) {
+              return yield* new BotSwitchConflictError({
+                botId: input.botId,
+                switchId: input.switchId,
+                reason:
+                  "source_auth_failed: Source machine responded with invalid auth; re-authenticate or refresh before switching.",
+              });
+            }
+            return yield* new BotSwitchConflictError({
+              botId: input.botId,
+              switchId: input.switchId,
+              reason:
+                "source_reachable: Source machine is reachable again; refresh and run an online switch.",
+            });
+          }
+          // `connected === false` confirms the source is unreachable; allow the takeover.
+        } else {
+          const failureKind = classifySourceProbeFailure(sourceProbeResult.failure);
+          if (failureKind === "auth") {
+            return yield* uncertain(
+              "Source machine check failed due to authentication; re-authenticate or refresh before switching.",
+            );
+          }
+          const confirmedUnreachable =
+            failureKind === "direct_connectivity" ||
+            (input.sourceReachability === "unreachable" && failureKind === "transient");
+          if (!confirmedUnreachable) {
+            return yield* uncertain(
+              "Source machine reachability could not be confirmed; refresh before attempting offline takeover.",
+            );
+          }
+        }
+      }
+      if (!sourceProbeAttempted && input.sourceReachability !== "unreachable") {
+        return yield* uncertain(
+          "Source machine reachability is unknown; refresh before attempting offline takeover.",
+        );
+      }
+    }
     const initiated = yield* runInitiateSwitch(sql, input.botId, input.targetMachineId, {
       switchId: input.switchId,
       expectedEpoch,

@@ -132,10 +132,42 @@ export interface BotDeleteBlockerConnector {
   readonly status: string;
 }
 
+export interface BotDeleteBlockerWait {
+  readonly kind: "active_wait";
+  readonly waitId: string;
+  readonly itemId: string;
+  readonly itemBotId: string;
+  readonly waitKind: string;
+  readonly reason: string;
+  readonly resolution: string;
+}
+
+export interface BotDeleteBlockerPrWatch {
+  readonly kind: "active_pr_watch";
+  readonly watchId: string;
+  readonly itemId: string;
+  readonly itemBotId: string;
+  readonly prKey: string;
+  readonly resolution: string;
+}
+
+export interface BotDeleteBlockerAutomation {
+  readonly kind: "active_item_automation";
+  readonly automationId: string;
+  readonly itemId: string;
+  readonly itemBotId: string;
+  readonly automationKind: string;
+  readonly name: string;
+  readonly resolution: string;
+}
+
 export type BotDeleteBlocker =
   | BotDeleteBlockerItem
   | BotDeleteBlockerWorker
-  | BotDeleteBlockerConnector;
+  | BotDeleteBlockerConnector
+  | BotDeleteBlockerWait
+  | BotDeleteBlockerPrWatch
+  | BotDeleteBlockerAutomation;
 
 export class BotDeleteBlockedError extends Schema.TaggedError<BotDeleteBlockedError>()(
   "BotDeleteBlockedError",
@@ -154,6 +186,12 @@ export class BotDeleteBlockedError extends Schema.TaggedError<BotDeleteBlockedEr
           return `active worker ${blocker.workerId} on item ${blocker.itemId}`;
         case "connector_account":
           return `${blocker.platform} connector ${blocker.accountId}`;
+        case "active_wait":
+          return `active ${blocker.waitKind} wait ${blocker.waitId} on item ${blocker.itemId} (now owned by bot ${blocker.itemBotId}): ${blocker.reason}. ${blocker.resolution}`;
+        case "active_pr_watch":
+          return `active PR watch ${blocker.watchId} on item ${blocker.itemId} (${blocker.prKey}, now owned by bot ${blocker.itemBotId}): ${blocker.resolution}`;
+        case "active_item_automation":
+          return `active ${blocker.automationKind} automation ${blocker.automationId} (${blocker.name}) linked to item ${blocker.itemId} (now owned by bot ${blocker.itemBotId}): ${blocker.resolution}`;
       }
     });
     return `Bot ${this.botId} cannot be deleted until these dependencies are migrated or ended: ${parts.join("; ")}.`;
