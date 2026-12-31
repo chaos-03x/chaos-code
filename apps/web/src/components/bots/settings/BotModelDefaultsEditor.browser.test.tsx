@@ -120,7 +120,7 @@ it("clears one field independently and submits only that nullable field", async 
     .element(screen.getByRole("button", { name: "Bot default model: Server default" }))
     .toBeVisible();
   await expect
-    .element(screen.getByRole("button", { name: "Worker default model: Codex · Plain model" }))
+    .element(screen.getByRole("button", { name: "Worker default model: Plain model" }))
     .toBeVisible();
   await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
   expect(onSave).toHaveBeenCalledWith({ botDefaultModelSelection: null });
@@ -152,7 +152,7 @@ it("clears both fields independently with one auto-save each", async () => {
 
   await userEvent.click(screen.getByRole("button", { name: "Clear bot default model" }));
   await expect
-    .element(screen.getByRole("button", { name: "Worker default model: Codex · Plain model" }))
+    .element(screen.getByRole("button", { name: "Worker default model: Plain model" }))
     .toBeVisible();
   await userEvent.click(screen.getByRole("button", { name: "Clear worker default model" }));
 
@@ -177,7 +177,7 @@ it("picks a worker model from environment context and submits only the worker fi
   );
   await page.getByRole("option", { name: /Plain model/ }).click();
   await expect
-    .element(screen.getByRole("button", { name: "Worker default model: Codex · Plain model" }))
+    .element(screen.getByRole("button", { name: "Worker default model: Plain model" }))
     .toBeVisible();
 
   await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
@@ -250,7 +250,7 @@ it("preserves and indicates an unknown saved option until the user changes it", 
   );
   await page.getByRole("option", { name: /GPT-5.4/ }).click();
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeVisible();
 
   await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
@@ -279,7 +279,7 @@ it("does not save on initial render and shows read-only while saving", async () 
     ),
   ).toBe(false);
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeDisabled();
   await expect
     .element(screen.getByRole("button", { name: "Clear bot default model" }))
@@ -298,7 +298,7 @@ it("does not save on initial render and shows read-only while saving", async () 
     .element(screen.getByTestId("bot-model-defaults-read-only"))
     .toHaveTextContent("Read only");
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeDisabled();
   await expect
     .element(screen.getByRole("button", { name: "Clear bot default model" }))
@@ -347,7 +347,7 @@ it("adopts changed saved props without saving and disables controls while saving
     .element(screen.getByRole("button", { name: "Bot default model: Server default" }))
     .toBeVisible();
   await expect
-    .element(screen.getByRole("button", { name: "Worker default model: Codex · Plain model" }))
+    .element(screen.getByRole("button", { name: "Worker default model: Plain model" }))
     .toBeVisible();
   expect(onSave).toHaveBeenCalledTimes(1);
 });
@@ -395,17 +395,15 @@ it("serializes rapid A -> B -> A edits while B is in flight and settles on A", a
   );
   const botRow = screen.container.querySelector('[data-testid="bot-model-defaults-bot-row"]');
 
-  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }));
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }));
   await page.getByRole("option", { name: /Plain model/ }).click();
   await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
   expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: plainSelection });
 
-  await userEvent.click(
-    screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }),
-  );
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Plain model" }));
   await page.getByRole("option", { name: /GPT-5\.4/ }).click();
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeVisible();
   expect(onSave).toHaveBeenCalledTimes(1);
   expect(botRow?.querySelector('[role="status"]')?.textContent ?? "").not.toContain("Saved");
@@ -420,7 +418,7 @@ it("serializes rapid A -> B -> A edits while B is in flight and settles on A", a
     expect(botRow?.querySelector('[role="status"]')?.textContent).toContain("Saved"),
   );
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeVisible();
 });
 
@@ -441,17 +439,15 @@ it("does not loop when saved props advance while an earlier edit is still in fli
   );
   const botRow = screen.container.querySelector('[data-testid="bot-model-defaults-bot-row"]');
 
-  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }));
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }));
   await page.getByRole("option", { name: /Plain model/ }).click();
   await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
   expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: plainSelection });
 
-  await userEvent.click(
-    screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }),
-  );
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Plain model" }));
   await page.getByRole("option", { name: /GPT-5\.4/ }).click();
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeVisible();
   expect(onSave).toHaveBeenCalledTimes(1);
 
@@ -467,7 +463,7 @@ it("does not loop when saved props advance while an earlier edit is still in fli
   await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
   expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: gptSelection });
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeVisible();
   expect(botRow?.querySelector('[role="status"]')?.textContent ?? "").not.toContain("Saved");
 
@@ -503,10 +499,10 @@ it("does not let an intermediate B prop overwrite A after A commits locally", as
     />,
   );
 
-  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }));
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }));
   await page.getByRole("option", { name: /Plain model/ }).click();
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }))
+    .element(screen.getByRole("button", { name: "Bot default model: Plain model" }))
     .toBeVisible();
   await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
 
@@ -520,12 +516,10 @@ it("does not let an intermediate B prop overwrite A after A commits locally", as
     />,
   );
 
-  await userEvent.click(
-    screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }),
-  );
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Plain model" }));
   await page.getByRole("option", { name: /GPT-5\.4/ }).click();
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeVisible();
   expect(onSave).toHaveBeenCalledTimes(1);
 
@@ -543,7 +537,7 @@ it("does not let an intermediate B prop overwrite A after A commits locally", as
   );
   pendingSaves[1]?.resolve(true);
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeVisible();
   await vi.waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(true));
 
@@ -557,7 +551,7 @@ it("does not let an intermediate B prop overwrite A after A commits locally", as
     />,
   );
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeVisible();
   expect(onSave).toHaveBeenCalledTimes(2);
   await vi.waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(true));
@@ -572,7 +566,7 @@ it("does not let an intermediate B prop overwrite A after A commits locally", as
     />,
   );
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeVisible();
   await vi.waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(false));
 });
@@ -596,12 +590,10 @@ it("keeps a failed A visible and retryable after B commits while A is queued", a
   );
   const botRow = screen.container.querySelector('[data-testid="bot-model-defaults-bot-row"]');
 
-  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }));
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }));
   await page.getByRole("option", { name: /Plain model/ }).click();
   await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
-  await userEvent.click(
-    screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }),
-  );
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Plain model" }));
   await page.getByRole("option", { name: /GPT-5\.4/ }).click();
 
   pendingSaves[0]?.resolve(true);
@@ -623,7 +615,7 @@ it("keeps a failed A visible and retryable after B commits while A is queued", a
   );
   expect(botRow?.querySelector('[role="status"]')?.textContent).not.toContain("Saved");
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeVisible();
   await vi.waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(true));
 
@@ -671,12 +663,10 @@ it("saves back to the old value after the saved prop changes externally", async 
     />,
   );
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }))
+    .element(screen.getByRole("button", { name: "Bot default model: Plain model" }))
     .toBeVisible();
 
-  await userEvent.click(
-    screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }),
-  );
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Plain model" }));
   await page.getByRole("option", { name: /GPT-5\.4/ }).click();
   await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
   expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: gptSelection });
@@ -721,7 +711,7 @@ it("sends a new save for B after A -> B -> A commits while the parent still publ
   );
   const botRow = screen.container.querySelector('[data-testid="bot-model-defaults-bot-row"]');
 
-  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }));
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }));
   await page.getByRole("option", { name: /Plain model/ }).click();
   await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
   expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: plainSelection });
@@ -734,9 +724,7 @@ it("sends a new save for B after A -> B -> A commits while the parent still publ
       })}
     />,
   );
-  await userEvent.click(
-    screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }),
-  );
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Plain model" }));
   await page.getByRole("option", { name: /GPT-5\.4/ }).click();
   expect(onSave).toHaveBeenCalledTimes(1);
 
@@ -756,10 +744,10 @@ it("sends a new save for B after A -> B -> A commits while the parent still publ
     expect(botRow?.querySelector('[role="status"]')?.textContent).toContain("Saved"),
   );
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeVisible();
 
-  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }));
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }));
   await page.getByRole("option", { name: /Plain model/ }).click();
   await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(3));
   expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: plainSelection });
@@ -785,16 +773,14 @@ it("keeps a failed A retryable and dirty when B fails and intermediate B props a
   );
   const botRow = screen.container.querySelector('[data-testid="bot-model-defaults-bot-row"]');
 
-  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }));
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }));
   await page.getByRole("option", { name: /Plain model/ }).click();
   await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
   expect(onSave).toHaveBeenLastCalledWith({ botDefaultModelSelection: plainSelection });
-  await userEvent.click(
-    screen.getByRole("button", { name: "Bot default model: Codex · Plain model" }),
-  );
+  await userEvent.click(screen.getByRole("button", { name: "Bot default model: Plain model" }));
   await page.getByRole("option", { name: /GPT-5\.4/ }).click();
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeVisible();
   expect(onSave).toHaveBeenCalledTimes(1);
 
@@ -816,7 +802,7 @@ it("keeps a failed A retryable and dirty when B fails and intermediate B props a
   );
   await vi.waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(true));
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeVisible();
 
   await screen.rerender(
@@ -844,7 +830,7 @@ it("keeps a failed A retryable and dirty when B fails and intermediate B props a
   );
   await vi.waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(true));
   await expect
-    .element(screen.getByRole("button", { name: "Bot default model: Codex · GPT-5.4" }))
+    .element(screen.getByRole("button", { name: "Bot default model: GPT-5.4" }))
     .toBeVisible();
 
   const retryButton = [...(botRow?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(

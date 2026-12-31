@@ -2285,10 +2285,11 @@ describe("ImportFromT3Incremental", () => {
       createSchema(NodePath.join(sourceDir, "statev2.sqlite"));
       const targetDbPath = NodePath.join(targetDir, "statev2.sqlite");
       createSchema(targetDbPath);
+      const unsupportedMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
       const sourceDb = new NodeSqlite.DatabaseSync(NodePath.join(sourceDir, "statev2.sqlite"));
       try {
         insert(sourceDb, "effect_sql_migrations", {
-          migration_id: 189,
+          migration_id: unsupportedMigrationId,
           name: "FutureMigration",
         });
       } finally {
@@ -2299,7 +2300,7 @@ describe("ImportFromT3Incremental", () => {
         stageT3UserDataIncremental({ sourceDir, targetDir }),
         T3ImportUnsupportedMigrationError,
       );
-      assert.include(error.message, "189_FutureMigration");
+      assert.include(error.message, `${unsupportedMigrationId}_FutureMigration`);
       assert.equal(await fingerprint(targetDbPath), targetBefore);
       assert.isFalse(await exists(NodePath.join(targetDir, ".pending-t3-import")));
     } finally {

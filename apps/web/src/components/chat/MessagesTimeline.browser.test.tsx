@@ -3576,7 +3576,7 @@ describe("MessagesTimeline Bot offer card", () => {
       />,
     );
     await expect.element(screen.getByText("Inbox Helper")).toBeVisible();
-    expect(screen.container.textContent).toContain("View only.");
+    expect(screen.container.textContent).toContain("Read-only connection.");
     expect([...screen.container.querySelectorAll("button")]).toHaveLength(0);
 
     offerScopes.allowed.clear();
@@ -3626,6 +3626,6 @@ describe("MessagesTimeline Bot offer card", () => {
       <MessagesTimeline {...baseProps()} timelineEntries={entries as Entry[]} />,
     );
     await expect.element(screen.getByText(/Triage Bot suggests a new Bot/)).toBeVisible();
-    expect(screen.text()).not.toContain("View only.");
+    expect(screen.text()).not.toContain("Read-only connection.");
   });
 });

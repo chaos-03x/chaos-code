@@ -296,6 +296,13 @@ vi.mock("react-native-safe-area-context", () => ({
 }));
 
 vi.mock("expo-clipboard", () => ({ setStringAsync: async () => true }));
+vi.mock("expo-haptics", () => ({
+  impactAsync: async () => {},
+  selectionAsync: async () => {},
+  notificationAsync: async () => {},
+  ImpactFeedbackStyle: { Light: "light", Medium: "medium", Heavy: "heavy" },
+  NotificationFeedbackType: { Success: "success", Warning: "warning", Error: "error" },
+}));
 vi.mock("../../connection/runtime", () => ({ connectionAtomRuntime: {} }));
 vi.mock("../threads/useThreadServersMenu", () => ({ useThreadServersMenu: () => null }));
 vi.mock("expo-secure-store", () => {
