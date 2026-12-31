@@ -4593,6 +4593,7 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
       input.targetMachineId,
       probe,
       preflightTtlMs,
+      localMachineId,
     );
     const initiated = yield* runInitiateSwitch(sql, input.botId, input.targetMachineId, {
       switchId: input.switchId,

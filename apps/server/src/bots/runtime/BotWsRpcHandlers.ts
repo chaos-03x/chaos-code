@@ -3617,32 +3617,32 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 requestedSwitchId !== undefined && requestedSwitchId.length > 0
                   ? requestedSwitchId
                   : yield* random.uuidV4().pipe(Effect.orDie);
-              if (input.sourceOffline === true) {
-                const stateOption = yield* botCoordinatorSwitch
-                  .getCoordinatorState(input.botId)
-                  .pipe(
-                    Effect.orElseSucceed(() =>
-                      Option.none<BotCoordinatorSwitch.CoordinatorState>(),
-                    ),
+              const stateOption = yield* botCoordinatorSwitch
+                .getCoordinatorState(input.botId)
+                .pipe(
+                  Effect.orElseSucceed(() => Option.none<BotCoordinatorSwitch.CoordinatorState>()),
+                );
+              const state = Option.getOrUndefined(stateOption);
+              if (state !== undefined) {
+                const localMachineId = String(currentEnvironmentId);
+                const recordedHome = state.recordedHomeMachineId?.trim() ?? "";
+                const homeMachineId = recordedHome.length > 0 ? recordedHome : localMachineId;
+                if (homeMachineId !== localMachineId) {
+                  const links = yield* peerLinks.list.pipe(Effect.orElseSucceed(() => []));
+                  const homeReachable = links.some(
+                    (link) =>
+                      String(link.environmentId) === homeMachineId && link.status === "reachable",
                   );
-                const state = Option.getOrUndefined(stateOption);
-                if (state !== undefined) {
-                  const localMachineId = String(currentEnvironmentId);
-                  const recordedHome = state.recordedHomeMachineId?.trim() ?? "";
-                  const homeMachineId = recordedHome.length > 0 ? recordedHome : localMachineId;
-                  if (homeMachineId !== localMachineId) {
-                    const links = yield* peerLinks.list.pipe(Effect.orElseSucceed(() => []));
-                    const homeReachable = links.some(
-                      (link) =>
-                        String(link.environmentId) === homeMachineId && link.status === "reachable",
-                    );
-                    if (!homeReachable) {
-                      return yield* new BotCoordinatorSwitch.BotSwitchConflictError({
-                        botId: input.botId,
-                        switchId,
-                        reason: "Home machine is offline; cannot switch right now",
-                      });
-                    }
+                  if (!homeReachable) {
+                    return yield* new BotCoordinatorSwitch.BotSwitchConflictError({
+                      botId: input.botId,
+                      switchId,
+                      reason: "Home machine is offline; cannot switch right now",
+                    });
+                  }
+                  // An offline source cannot demote or revoke itself, so only those moves need
+                  // Home to confirm this machine still holds the coordinator lease.
+                  if (input.sourceOffline === true) {
                     const activeSwitchRows = yield* botDatabase
                       .transaction(
                         Effect.flatMap(
