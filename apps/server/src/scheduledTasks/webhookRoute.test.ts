@@ -31,6 +31,9 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Workflows from "../workflows/Workflows.ts";
+import * as BotPersistence from "../bots/persistence/BotDatabase.ts";
+import * as BotSchema from "../bots/store/BotSchema.ts";
+import * as BotWebhookService from "../bots/webhooks/BotWebhookService.ts";
 import { makeScheduledTaskServiceLayer } from "../../testkit/ScheduledTaskHarness.ts";
 import * as RelayDeliveryProof from "./RelayDeliveryProof.ts";
 import {
@@ -87,6 +90,10 @@ const makeWebhookRouteHarness = (
   trigger: (
     request: WebhookTriggerRequest,
   ) => Effect.Effect<WebhookTriggerResult, ScheduledTaskError>,
+  options?: {
+    readonly policy?: Parameters<typeof ManagedPolicy.layerTest>[0];
+    readonly botWebhook?: BotWebhookService.BotWebhookService["Service"] | undefined;
+  },
 ) =>
   Effect.gen(function* () {
     const clock = yield* Clock.Clock;
@@ -145,11 +152,18 @@ const makeWebhookRouteHarness = (
       yield* secretStore.set(name, new TextEncoder().encode(value)).pipe(Effect.orDie);
     }
 
+    const layerBotWebhook =
+      options?.botWebhook === undefined
+        ? Layer.empty
+        : Layer.succeed(BotWebhookService.BotWebhookService, options.botWebhook);
+
     const routes = HttpApiBuilder.layer(WebhookTestApi).pipe(
       Layer.provide(WebhookRoute.layer),
       Layer.provide(RelayDeliveryProof.layer.pipe(Layer.provide(FetchHttpClient.layer))),
       Layer.provide(layerObservedScheduledTasks),
-      Layer.provide(Layer.mergeAll(layerWorkflows, ManagedPolicy.layerTest())),
+      Layer.provide(
+        Layer.mergeAll(layerWorkflows, ManagedPolicy.layerTest(options?.policy), layerBotWebhook),
+      ),
       Layer.provide(Layer.succeed(ServerSecretStore.ServerSecretStore, secretStore)),
       Layer.provide(Layer.succeed(ServerEnvironment.ServerEnvironment, env)),
       Layer.provide(
@@ -305,6 +319,126 @@ describe("webhook route", () => {
         expect(response.status).toBe(202);
         expect(received[0]?.headers).not.toHaveProperty("cookie");
         expect(received[0]?.headers["x-github-event"]).toBe("push");
+      }),
+    ),
+  );
+
+  it.effect(
+    "answers a concurrent pending bot webhook claim with retryable 503 and retry-after",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const configContext = yield* Layer.build(
+            ServerConfig.layerTest("/repo", { prefix: "t3-webhook-pending-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+          ).pipe(Effect.orDie);
+          const config = Context.get(configContext, ServerConfig.ServerConfig);
+          const realWebhookContext = yield* Layer.build(
+            BotWebhookService.layer.pipe(
+              Layer.provide(
+                BotPersistence.layerBotDatabase(
+                  config.stateDir,
+                  BotSchema.BOT_FULL_MIGRATIONS,
+                ).pipe(Layer.provide(NodeServices.layer)),
+              ),
+              Layer.provide(
+                ServerSecretStore.layer.pipe(
+                  Layer.provide(
+                    ServerConfig.layerTest("/repo", { prefix: "t3-webhook-pending-secret-" }).pipe(
+                      Layer.provide(NodeServices.layer),
+                    ),
+                  ),
+                  Layer.provide(NodeServices.layer),
+                  Layer.provide(PlatformNodeCrypto.layer),
+                ),
+              ),
+            ),
+          ).pipe(Effect.orDie);
+          const realBotWebhook = Context.get(
+            realWebhookContext,
+            BotWebhookService.BotWebhookService,
+          );
+          const botWebhook = BotWebhookService.BotWebhookService.of({
+            ...realBotWebhook,
+            deliverWebhook: () =>
+              Effect.succeed({
+                _tag: "pending" as const,
+                retryAfterSeconds: 7,
+              }),
+          });
+          const { handler } = yield* makeWebhookRouteHarness(
+            () => Effect.succeed({ _tag: "not_found" }),
+            { botWebhook },
+          );
+          const response = yield* Effect.promise(() =>
+            handler(post("/api/hooks/bwh_pending/tok", "{}")),
+          );
+          expect(response.status).toBe(503);
+          expect(response.headers.get("retry-after")).toBe("7");
+          expect(response.headers.get("x-t3-hook-outcome")).toBe("pending");
+          expect(yield* Effect.promise(() => response.json())).toEqual({
+            error: "delivery_pending",
+          });
+        }),
+      ),
+  );
+
+  it.effect("denies bwh_ hooks when managed policy disables webhook tasks", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let tasks = 0;
+        const { handler } = yield* makeWebhookRouteHarness(
+          () => {
+            tasks += 1;
+            return Effect.succeed({ _tag: "not_found" });
+          },
+          {
+            policy: {
+              schemaVersion: 1,
+              organization: "Example Corp",
+              limits: { webhookTasks: false },
+            },
+          },
+        );
+        const response = yield* Effect.promise(() =>
+          handler(post("/api/hooks/bwh_test/tok", "{}")),
+        );
+        expect(response.status).toBe(403);
+        expect(response.headers.get("x-t3-hook-outcome")).toBe("blocked_by_policy");
+        expect(tasks).toBe(0);
+      }),
+    ),
+  );
+
+  it.effect("answers bwh_ hooks with 404 when no bot webhook service is mounted", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let tasks = 0;
+        const { handler } = yield* makeWebhookRouteHarness(() => {
+          tasks += 1;
+          return Effect.succeed({ _tag: "not_found" });
+        });
+        const response = yield* Effect.promise(() =>
+          handler(post("/api/hooks/bwh_missing/tok", "{}")),
+        );
+        expect(response.status).toBe(404);
+        expect(response.headers.get("x-t3-hook-outcome")).toBe("not_found");
+        expect(tasks).toBe(0);
+        const head = yield* Effect.promise(() =>
+          handler(new Request("http://env.local/api/hooks/bwh_missing/tok", { method: "HEAD" })),
+        );
+        expect(head.status).toBe(405);
+        const oversized = yield* Effect.promise(() =>
+          handler(post("/api/hooks/bwh_missing/tok", new Uint8Array(WEBHOOK_MAX_BODY_BYTES + 1))),
+        );
+        expect(oversized.status).toBe(413);
+        // Existing workflow hooks still route.
+        const workflow = yield* Effect.promise(() =>
+          handler(post("/api/hooks/wf-inbound.push/tok", "{}")),
+        );
+        expect(workflow.status).toBe(202);
+        expect(tasks).toBe(0);
       }),
     ),
   );

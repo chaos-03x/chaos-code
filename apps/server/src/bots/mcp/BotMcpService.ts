@@ -39,6 +39,8 @@ import {
   BotRoomReadInput,
   BotWaitResolveInput,
   BotWaitUpsertInput,
+  BotWebhookManageInput,
+  BotWebhookManageResult,
   BotWorkerDispatchInput,
   BotWorkerListInput,
   BotWorkerReportInput,
@@ -101,6 +103,8 @@ import * as SqlError from "effect/sql/SqlError";
 
 import { LOOK_AROUND_REFUSAL } from "../automations/botLookAroundPrompt.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
+import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
+import * as BotWebhookService from "../webhooks/BotWebhookService.ts";
 import { BotMaintenanceGate } from "../core/BotMaintenanceGate.ts";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as OrchestrationMcp from "../../mcp/OrchestratorMcpService.ts";
@@ -1114,6 +1118,7 @@ const HOME_MCP_OPERATION_MODES: Readonly<
   "automation.list": "read",
   "automation.upsert": "write",
   "automation.pause": "write",
+  "webhook.manage": "write",
   "owner.ask": "write",
   "worker.dispatch": "write",
   "worker.list": "read",
@@ -1366,7 +1371,10 @@ const mapStorageFailure = (
       });
 
 const mapAutomationFailure = (
-  error: BotAutomationService.BotAutomationServiceError | OrchestratorMcpFailure,
+  error:
+    | BotAutomationService.BotAutomationServiceError
+    | BotWebhookService.BotWebhookServiceError
+    | OrchestratorMcpFailure,
 ): OrchestratorMcpFailure => {
   if (isOrchestratorMcpFailure(error)) return error;
   switch (error._tag) {
@@ -2672,6 +2680,10 @@ export class BotMcpService extends Context.Service<
       scope: McpInvocationContext.McpInvocationScope,
       input: BotAutomationPauseInput,
     ) => Effect.Effect<BotAutomationPauseResult, OrchestratorMcpFailure>;
+    readonly manageWebhook: (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: BotWebhookManageInput,
+    ) => Effect.Effect<BotWebhookManageResult, OrchestratorMcpFailure>;
     readonly askOwner: (
       scope: McpInvocationContext.McpInvocationScope,
       input: BotAskOwnerInput,
@@ -2726,6 +2738,17 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
   const authorityLockAtMake = yield* Effect.serviceOption(
     BotCoordinatorSwitch.BotSwitchAuthorityLock,
   );
+  const withSwitchAuthorityLock = Effect.fn("BotMcpService.withSwitchAuthorityLock")(function* <
+    A,
+    E,
+    R,
+  >(effect: Effect.Effect<A, E, R>) {
+    const lock = Option.isSome(authorityLockAtMake)
+      ? authorityLockAtMake
+      : yield* Effect.serviceOption(BotCoordinatorSwitch.BotSwitchAuthorityLock);
+    if (Option.isNone(lock)) return yield* effect;
+    return yield* lock.value.withLock(effect);
+  });
   const pullRequestWatchAtMake = yield* Effect.serviceOption(
     PullRequestWatchService.PullRequestWatchService,
   );
@@ -3101,6 +3124,32 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     );
     const service = Context.get(context, BotAutomationService.BotAutomationService);
     fallbackAutomationService = service;
+    return service;
+  });
+
+  // Webhook management shares the server's BotWebhookService so the URL and token lifecycle match
+  // HTTP delivery. Standalone harnesses with only the database need a ServerSecretStore to build one.
+  let fallbackWebhookService: BotWebhookService.BotWebhookService["Service"] | undefined;
+  const resolveWebhookService = Effect.fnUntraced(function* () {
+    const provided = yield* Effect.serviceOption(BotWebhookService.BotWebhookService);
+    if (Option.isSome(provided)) return provided.value;
+    if (fallbackWebhookService !== undefined) return fallbackWebhookService;
+    const secretStore = yield* Effect.serviceOption(ServerSecretStore.ServerSecretStore);
+    if (Option.isNone(secretStore)) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_unavailable",
+        message: "Bot webhooks are unavailable on this server.",
+      });
+    }
+    const dependencies = Layer.merge(
+      Layer.succeed(BotDatabase.BotDatabase, database),
+      Layer.succeed(ServerSecretStore.ServerSecretStore, secretStore.value),
+    );
+    const context = yield* Effect.scoped(
+      Layer.build(BotWebhookService.layer.pipe(Layer.provideMerge(dependencies))),
+    );
+    const service = Context.get(context, BotWebhookService.BotWebhookService);
+    fallbackWebhookService = service;
     return service;
   });
 
@@ -6316,6 +6365,119 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     return yield* pauseAutomationWithBinding(route.binding, input);
   });
 
+  const manageWebhookWithBinding = Effect.fnUntraced(function* (
+    binding: ResolvedBotBinding,
+    input: BotWebhookManageInput,
+  ) {
+    const automationId = input.automationId.trim();
+    if (automationId.length === 0) {
+      return yield* invalidRequest("automationId must not be empty.");
+    }
+    const service = yield* resolveWebhookService();
+    const target = { botId: binding.botId, automationId };
+    switch (input.action) {
+      case "get": {
+        const webhook = yield* service
+          .getWebhook(target)
+          .pipe(Effect.mapError(mapAutomationFailure));
+        return { botId: binding.botId, epoch: binding.epoch, webhook };
+      }
+      case "create": {
+        const result = yield* service
+          .createWebhook({
+            ...target,
+            ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
+            ...(input.hmacSecret === undefined ? {} : { hmacSecret: input.hmacSecret }),
+          })
+          .pipe(Effect.mapError(mapAutomationFailure));
+        return {
+          botId: binding.botId,
+          epoch: binding.epoch,
+          webhook: result.webhook,
+          ...(result.hmacSecret === undefined ? {} : { hmacSecret: result.hmacSecret }),
+        };
+      }
+      case "rotate": {
+        const result = yield* service
+          .rotateWebhook(target)
+          .pipe(Effect.mapError(mapAutomationFailure));
+        return { botId: binding.botId, epoch: binding.epoch, webhook: result.webhook };
+      }
+      case "set_hmac": {
+        const result = yield* service
+          .updateWebhookSignature({
+            ...target,
+            hmacEnabled: true,
+            ...(input.hmacSecret === undefined ? {} : { hmacSecret: input.hmacSecret }),
+            ...(input.rotateSecret === undefined ? {} : { rotateSecret: input.rotateSecret }),
+          })
+          .pipe(Effect.mapError(mapAutomationFailure));
+        return {
+          botId: binding.botId,
+          epoch: binding.epoch,
+          webhook: result.webhook,
+          ...(result.hmacSecret === undefined ? {} : { hmacSecret: result.hmacSecret }),
+        };
+      }
+      case "disable_hmac": {
+        const result = yield* service
+          .updateWebhookSignature({ ...target, hmacEnabled: false })
+          .pipe(Effect.mapError(mapAutomationFailure));
+        return { botId: binding.botId, epoch: binding.epoch, webhook: result.webhook };
+      }
+      case "delete": {
+        const deleted = yield* service
+          .deleteWebhook(target)
+          .pipe(Effect.mapError(mapAutomationFailure));
+        return { botId: binding.botId, epoch: binding.epoch, webhook: null, deleted };
+      }
+    }
+  });
+
+  const manageWebhook = Effect.fn("BotMcpService.manageWebhook")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotWebhookManageInput,
+  ) {
+    const route = yield* authorizeHomeRouted("webhook.manage", "write", scope, input);
+    if (route.kind === "remote") {
+      return yield* forwardHomeMcp<BotWebhookManageResult>({
+        operation: "webhook.manage",
+        mode: "write",
+        scope,
+        binding: route.binding,
+        authority: route.authority,
+        payload: input,
+      });
+    }
+    return yield* withSwitchAuthorityLock(
+      database
+        .transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const binding = yield* resolveBindingWithSql(sql, scope, "write");
+            const currentRoute = yield* BotHomeAuthorityClient.resolveRemoteHomePeerContext(sql, {
+              botId: binding.botId,
+              localMachineId: String(binding.environmentId),
+            });
+            if (currentRoute.kind === "unmigrated") {
+              return yield* unmigratedHomeFailure("webhook.manage", "write", binding);
+            }
+            if (currentRoute.kind === "remote") {
+              return yield* new OrchestratorMcpFailure({
+                code: "capability_denied",
+                message: `Bot ${binding.botId} Home authority moved to ${currentRoute.homeMachineId} before webhook.manage could commit; refusing the stale local write.`,
+              });
+            }
+            return binding;
+          }),
+        )
+        .pipe(
+          Effect.mapError(mapStorageFailure),
+          Effect.flatMap((binding) => manageWebhookWithBinding(binding, input)),
+        ),
+    );
+  });
+
   const askOwnerWithSql = Effect.fnUntraced(function* (
     sql: SqlClient.SqlClient,
     binding: ResolvedBotBinding,
@@ -7176,17 +7338,13 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         E extends OrchestratorMcpFailure | SqlError.SqlError,
         R,
       >(effect: Effect.Effect<A, E, R>) {
-        const lock = Option.isSome(authorityLockAtMake)
-          ? authorityLockAtMake
-          : yield* Effect.serviceOption(BotCoordinatorSwitch.BotSwitchAuthorityLock);
         const runWithFence = Effect.gen(function* () {
           yield* database
             .transaction(Effect.flatMap(SqlClient.SqlClient, verifyAuthorityFence))
             .pipe(Effect.mapError(mapStorageFailure));
           return yield* effect;
         });
-        if (Option.isNone(lock)) return yield* runWithFence;
-        return yield* lock.value.withLock(runWithFence);
+        return yield* withSwitchAuthorityLock(runWithFence);
       });
       switch (input.operation) {
         case "memory.read": {
@@ -7367,6 +7525,14 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           );
           return yield* runFenced(pauseAutomationWithBinding(binding, payload));
         }
+        case "webhook.manage": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotWebhookManageInput),
+          );
+          return yield* runLockedFence(manageWebhookWithBinding(binding, payload));
+        }
         case "owner.ask": {
           const payload = yield* decodeTrustedPayload(
             input.operation,
@@ -7504,6 +7670,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     ),
     pauseAutomation: Effect.fn("BotMcpService.pauseAutomation")((scope, input) =>
       withMaintenanceWrite(pauseAutomation(scope, input)),
+    ),
+    manageWebhook: Effect.fn("BotMcpService.manageWebhookWrite")((scope, input) =>
+      withMaintenanceWrite(manageWebhook(scope, input)),
     ),
     askOwner: Effect.fn("BotMcpService.askOwner")((scope, input) =>
       withMaintenanceWrite(askOwner(scope, input)),

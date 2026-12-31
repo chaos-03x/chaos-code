@@ -42,18 +42,18 @@ const decodeOffersPreviewResult = Schema.decodeSync(BotOffersPreviewResult);
 const decodeOffersConfirmResult = Schema.decodeSync(BotOffersConfirmResult);
 
 describe("Bot WebSocket RPC contracts", () => {
-  it("registers every BOT_WS_METHODS key in WS_METHODS and exposes all 101 methods on the group", () => {
+  it("registers every BOT_WS_METHODS key in WS_METHODS and exposes all 106 methods on the group", () => {
     const keys = Object.keys(BOT_WS_METHODS) as Array<keyof typeof BOT_WS_METHODS>;
     const wsMethods: Readonly<Record<string, string>> = WS_METHODS;
 
-    expect(keys).toHaveLength(101);
+    expect(keys).toHaveLength(106);
     for (const key of keys) {
       expect(wsMethods[key]).toBe(BOT_WS_METHODS[key]);
     }
 
     const requestTags = [...BotWsRpcGroup.requests.keys()];
-    expect(requestTags).toHaveLength(101);
-    expect(new Set(requestTags).size).toBe(101);
+    expect(requestTags).toHaveLength(106);
+    expect(new Set(requestTags).size).toBe(106);
     expect(requestTags.toSorted()).toEqual(Object.values(BOT_WS_METHODS).toSorted());
   });
 
@@ -460,6 +460,57 @@ describe("Bot WebSocket RPC contracts", () => {
         handoffError: null,
       }).handoffStatus,
     ).toBe("waiting_to_notify");
+  });
+
+  it("decodes Bot webhook wire views and RPC mutation payloads", () => {
+    expect(BOT_WS_METHODS.botWebhooksGet).toBe("bots.webhooks.get");
+    expect(BOT_WS_METHODS.botWebhooksCreate).toBe("bots.webhooks.create");
+    expect(BOT_WS_METHODS.botWebhooksRotate).toBe("bots.webhooks.rotate");
+    expect(BOT_WS_METHODS.botWebhooksSignatureUpdate).toBe("bots.webhooks.signature.update");
+    expect(BOT_WS_METHODS.botWebhooksDelete).toBe("bots.webhooks.delete");
+
+    const decodeMutation = Schema.decodeUnknownSync(botRpc.BotWebhookMutationResult);
+    const webhook = decodeMutation({
+      webhook: {
+        hookId: "bwh_1",
+        botId: "bot-1",
+        automationId: "auto-1",
+        chatId: null,
+        enabled: true,
+        url: null,
+        localPath: "/api/hooks/bwh_1/token",
+        reachability: "local_only",
+        reachabilityNote: "No relay hook address is configured.",
+        hmacEnabled: false,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        rotatedAt: null,
+      },
+      hmacSecret: "secret-once",
+    });
+    expect(webhook.webhook.reachability).toBe("local_only");
+    expect(webhook.hmacSecret).toBe("secret-once");
+
+    const decodeCreate = Schema.decodeUnknownSync(botRpc.BotWebhookCreateInput);
+    expect(
+      decodeCreate({
+        botId: "bot-1",
+        automationId: "auto-1",
+        chatId: "chat-1",
+        hmacSecret: "secret",
+        enabled: true,
+      }),
+    ).toMatchObject({ botId: "bot-1", automationId: "auto-1", chatId: "chat-1" });
+
+    const decodeSignature = Schema.decodeUnknownSync(botRpc.BotWebhookSignatureUpdateInput);
+    expect(
+      decodeSignature({
+        botId: "bot-1",
+        automationId: "auto-1",
+        hmacEnabled: true,
+        rotateSecret: true,
+      }).rotateSecret,
+    ).toBe(true);
   });
 
   it("decodes the bots capability and stays compatible with official servers that omit it", () => {

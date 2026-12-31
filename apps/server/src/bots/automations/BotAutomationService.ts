@@ -492,6 +492,10 @@ export interface ExternalEventInput {
   readonly prKey?: string | undefined;
   readonly headSha?: string | undefined;
   readonly payload?: Readonly<Record<string, unknown>> | undefined;
+  /** Optional per-event execution chat routing; the stored automation config is not changed. */
+  readonly executionChatId?: string | null | undefined;
+  readonly targetKind?: AutomationTargetKind | undefined;
+  readonly allowHomeFallback?: boolean | undefined;
 }
 
 export interface RecordExternalEventResult {
@@ -1135,6 +1139,16 @@ const safeLatestOccurrence = (
 const connectorPlatformFor = (source: string): string =>
   (source.split(".")[0] ?? source).trim().toLowerCase();
 
+/** Automation event sources are matched case-insensitively and stored in canonical lower-case. */
+const normalizeEventSource = (source: string | null | undefined): string | null => {
+  const trimmed = source?.trim();
+  return trimmed === undefined || trimmed.length === 0 ? null : trimmed.toLowerCase();
+};
+
+/** Generic Bot webhooks need no external connector pairing. */
+const isGenericWebhookSource = (source: string | null | undefined): boolean =>
+  normalizeEventSource(source) === "webhook";
+
 /**
  * The one rule that decides whether an event automation receives PR watch deliveries. The
  * deliverer and anyone arming a watch read it here so the two can never disagree:
@@ -1149,8 +1163,8 @@ export const automationReceivesPrWatchEvent = (
   eventKind?: string | undefined,
 ): boolean => {
   if (automation.kind !== "event" || !isAutomationActive(automation)) return false;
-  const source = automation.eventSource?.trim();
-  if (source !== undefined && source.length > 0 && source !== "github") {
+  const source = normalizeEventSource(automation.eventSource);
+  if (source !== null && source !== "github") {
     return false;
   }
   const name = automation.eventName?.trim();
@@ -1657,18 +1671,21 @@ const automationConnectorPlatform = (input: {
   readonly eventSource: string | null;
   readonly config: Readonly<Record<string, unknown>>;
 }): string | undefined => {
-  const eventSource = input.eventSource?.trim();
+  const eventSource = normalizeEventSource(input.eventSource) ?? undefined;
   if (
     input.automationId !== undefined &&
     input.botId !== undefined &&
     isInternalBotAutomation({ automationId: input.automationId, botId: input.botId }) &&
-    (eventSource === undefined || eventSource.length === 0 || eventSource === "github")
+    (eventSource === undefined || eventSource === "github")
   ) {
     // The internal PR watch wake channel receives native T3 source-control events, never
     // connector webhooks, so it needs no external connector pairing to arm or fire.
     return undefined;
   }
-  if (eventSource !== undefined && eventSource.length > 0) {
+  if (isGenericWebhookSource(eventSource)) {
+    return undefined;
+  }
+  if (eventSource !== undefined) {
     return connectorPlatformFor(eventSource);
   }
   return readConfig(input.config).prWatch !== undefined ? "github" : undefined;
@@ -3148,13 +3165,14 @@ export const layerWithOptions = (
             recipientItemChatId = recipient.chatId;
           }
         }
+        const automationEventSource = normalizeEventSource(automation.eventSource);
         if (
           effectiveBotId !== automation.botId &&
-          automation.eventSource !== null &&
-          automation.eventSource.length > 0 &&
-          !(isInternalBotAutomation(automation) && automation.eventSource === "github")
+          automationEventSource !== null &&
+          !isGenericWebhookSource(automationEventSource) &&
+          !(isInternalBotAutomation(automation) && automationEventSource === "github")
         ) {
-          const platform = connectorPlatformFor(automation.eventSource);
+          const platform = connectorPlatformFor(automationEventSource);
           const paired = yield* withSql(
             Effect.flatMap(SqlClient.SqlClient, (sql) =>
               isConnectorPairedSql(sql, effectiveBotId, platform),
@@ -5757,7 +5775,7 @@ export const layerWithOptions = (
           const wantsEvent =
             input.triggerKind === "event" ||
             lowerSchedule.startsWith("event:") ||
-            ((input.eventSource?.trim() ?? "").length > 0 && rawSchedule.length === 0);
+            (normalizeEventSource(input.eventSource) !== null && rawSchedule.length === 0);
           const wantsOnce =
             !wantsEvent &&
             (input.triggerKind === "once" ||
@@ -5766,9 +5784,9 @@ export const layerWithOptions = (
               (input.onceAt?.trim() ?? "").length > 0);
           const eventSource = wantsOnce
             ? null
-            : ((input.eventSource?.trim() || null) ??
+            : (normalizeEventSource(input.eventSource) ??
               (lowerSchedule.startsWith("event:")
-                ? rawSchedule.slice("event:".length).trim() || null
+                ? normalizeEventSource(rawSchedule.slice("event:".length))
                 : null));
           if (wantsEvent && (eventSource === null || eventSource.length === 0)) {
             return yield* new BotRepository.BotValidationError({
@@ -6368,7 +6386,7 @@ export const layerWithOptions = (
               }),
             );
           }
-          return yield* withSql(
+          const result = yield* withSql(
             Effect.gen(function* () {
               const sql = yield* SqlClient.SqlClient;
               yield* sql`
@@ -6382,13 +6400,43 @@ export const layerWithOptions = (
                 WHERE automation_id = ${automation.automationId}
                   AND status IN ('pending', 'dispatching', 'dispatched')
               `;
+              const webhookTable = yield* sql<{ readonly name: string }>`
+                SELECT name FROM sqlite_schema
+                WHERE type = 'table' AND name = 'bot_webhooks'
+                LIMIT 1
+              `;
+              const webhookRows =
+                webhookTable.length === 0
+                  ? []
+                  : yield* sql<{
+                      readonly token_ref: string;
+                      readonly hmac_secret_ref: string | null;
+                    }>`
+                      SELECT token_ref, hmac_secret_ref
+                      FROM bot_webhooks
+                      WHERE automation_id = ${automation.automationId}
+                    `;
               const rows = yield* sql<{ readonly automation_id: string }>`
                 DELETE FROM automations WHERE automation_id = ${automation.automationId}
                 RETURNING automation_id
               `;
-              return rows.length > 0;
+              return {
+                deleted: rows.length > 0,
+                secretRefs: webhookRows.flatMap((row) =>
+                  row.hmac_secret_ref === null
+                    ? [row.token_ref]
+                    : [row.token_ref, row.hmac_secret_ref],
+                ),
+              };
             }),
           );
+          if (!result.deleted) return false;
+          yield* BotRepository.removeBotWebhookSecrets(result.secretRefs, {
+            operation: "deleteAutomation",
+            botId: automation.botId,
+            automationId: automation.automationId,
+          });
+          return true;
         });
 
       const runNow: BotAutomationService["Service"]["runNow"] = Effect.fnUntraced(function* (
@@ -6588,7 +6636,7 @@ export const layerWithOptions = (
         ) {
           const nowMillis = yield* nowMillisEffect;
           const nowIso = isoFromMillis(nowMillis);
-          const source = input.source.trim();
+          const source = input.source.trim().toLowerCase();
           const eventId = input.eventId.trim();
           if (source.length === 0 || eventId.length === 0) {
             return yield* new BotRepository.BotValidationError({
@@ -6644,7 +6692,10 @@ export const layerWithOptions = (
                   activeEpoch,
                 });
               }
-              if (!(isInternalBotAutomation(automation) && source === "github")) {
+              if (
+                !(isInternalBotAutomation(automation) && source === "github") &&
+                !isGenericWebhookSource(source)
+              ) {
                 const platform = connectorPlatformFor(source);
                 const paired = yield* isConnectorPairedSql(sql, automation.botId, platform);
                 if (!paired) {
@@ -6660,12 +6711,8 @@ export const layerWithOptions = (
                 config.eventKind ||
                 automation.eventName ||
                 source;
-              const automationEventSource = automation.eventSource?.trim();
-              if (
-                automationEventSource !== undefined &&
-                automationEventSource.length > 0 &&
-                automationEventSource !== source
-              ) {
+              const automationEventSource = normalizeEventSource(automation.eventSource);
+              if (automationEventSource !== null && automationEventSource !== source) {
                 return yield* new BotRepository.BotValidationError({
                   field: "source",
                   reason: "event source does not match the automation",
@@ -6943,7 +6990,26 @@ export const layerWithOptions = (
             return outcome.result;
           }
           const automation = yield* getAutomationOrThrow(automationId);
-          const run = yield* dispatchIsolated(automation, outcome.dispatchRunId, nowMillis);
+          const hasRoutingOverride =
+            input.executionChatId !== undefined ||
+            input.allowHomeFallback !== undefined ||
+            input.targetKind !== undefined;
+          const routedAutomation = hasRoutingOverride
+            ? {
+                ...automation,
+                config: {
+                  ...automation.config,
+                  ...(input.executionChatId === undefined || input.executionChatId === null
+                    ? {}
+                    : { executionChatId: input.executionChatId }),
+                  ...(input.targetKind === undefined ? {} : { targetKind: input.targetKind }),
+                  ...(input.allowHomeFallback === undefined
+                    ? {}
+                    : { allowHomeFallback: input.allowHomeFallback }),
+                },
+              }
+            : automation;
+          const run = yield* dispatchIsolated(routedAutomation, outcome.dispatchRunId, nowMillis);
           const config = readConfig(automation.config);
           if (isWaitAutomation(automation)) {
             const waitId = config.waitId ?? config.once?.waitId;

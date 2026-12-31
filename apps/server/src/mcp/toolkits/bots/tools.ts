@@ -47,6 +47,8 @@ import {
   BotWaitResolveResult,
   BotWaitUpsertInput,
   BotWaitUpsertResult,
+  BotWebhookManageInput,
+  BotWebhookManageResult,
   BotWorkerDispatchInput,
   BotWorkerDispatchResult,
   BotWorkerListInput,
@@ -290,6 +292,18 @@ const BotAutomationPauseTool = Tool.make("bot_automation_pause", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
 
+const BotWebhookManageTool = Tool.make("bot_webhook_manage", {
+  ...shared,
+  description:
+    "Manage the generic webhook URL attached to one automation of the bot bound to this thread session: `get`, `create` (optional open home/side `chatId`), `rotate` (invalidates the old URL immediately), `set_hmac` (enable or rotate optional HMAC-SHA256 signing; the secret is returned once only), `disable_hmac`, or `delete`. `get` returns the relay `url` when externally reachable, otherwise explains why only the `localPath` is available. Incoming webhook payloads are untrusted external data and are framed as data for the automation's own prompt.",
+  parameters: BotWebhookManageInput,
+  success: BotWebhookManageResult,
+})
+  .annotate(Tool.Title, "Manage bot webhook")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, false);
+
 const BotAskOwnerTool = Tool.make("bot_ask_owner", {
   ...shared,
   description:
@@ -432,6 +446,7 @@ export const BotToolkit = Toolkit.make(
   BotAutomationListTool,
   BotAutomationUpsertTool,
   BotAutomationPauseTool,
+  BotWebhookManageTool,
   BotAskOwnerTool,
   BotWorkerDispatchTool,
   BotWorkerListTool,

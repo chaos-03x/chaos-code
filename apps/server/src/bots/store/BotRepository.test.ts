@@ -120,8 +120,8 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
       );
 
       assert.isTrue(first.health.ok);
-      assert.equal(first.health.schemaVersion, 12);
-      assert.equal(first.health.latestMigrationVersion, 12);
+      assert.equal(first.health.schemaVersion, 13);
+      assert.equal(first.health.latestMigrationVersion, 13);
       assert.deepStrictEqual(first.reapplied, []);
       assert.deepStrictEqual(first.migrations, [
         { version: 1, name: "CoreBotTables" },
@@ -136,6 +136,7 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
         { version: 10, name: "BotFirstGreetingAndTidyCursor" },
         { version: 11, name: "BotModelPreferences" },
         { version: 12, name: "BotItemReassignment" },
+        { version: 13, name: "BotWebhooks" },
       ]);
       const tableNames = first.tables.map((row) => row.name);
       for (const table of [

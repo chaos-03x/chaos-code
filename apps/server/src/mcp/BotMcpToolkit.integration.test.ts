@@ -34,6 +34,7 @@ import * as McpSchema from "effect/ai/McpSchema";
 import * as McpServer from "effect/ai/McpServer";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -54,6 +55,7 @@ import * as BotAutomationService from "../bots/automations/BotAutomationService.
 import * as BotMemoryState from "../bots/memory/memoryState.ts";
 import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
 import * as BotMcpService from "../bots/mcp/BotMcpService.ts";
+import * as BotWebhookService from "../bots/webhooks/BotWebhookService.ts";
 import * as WorkerModelSelection from "../bots/workers/workerModelSelection.ts";
 import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
 import * as BotPrWatchBridge from "../bots/github/BotPrWatchBridge.ts";
@@ -434,6 +436,37 @@ const layerConversationTestSupport = (
     ProviderRegistryMock.layer(options?.providers ?? mcpTestProviders),
   );
 
+const memorySecretStore = (): ServerSecretStore.ServerSecretStore["Service"] => {
+  const values = new Map<string, Uint8Array>();
+  return ServerSecretStore.ServerSecretStore.of({
+    get: (name) =>
+      Effect.sync(() => {
+        const value = values.get(name);
+        return value === undefined ? Option.none() : Option.some(Uint8Array.from(value));
+      }),
+    set: (name, value) =>
+      Effect.sync(() => {
+        values.set(name, Uint8Array.from(value));
+      }),
+    create: (name, value) =>
+      Effect.sync(() => {
+        values.set(name, Uint8Array.from(value));
+      }),
+    getOrCreateRandom: (name, bytes) =>
+      Effect.sync(() => {
+        const existing = values.get(name);
+        if (existing !== undefined && existing.byteLength > 0) return Uint8Array.from(existing);
+        const generated = Uint8Array.from(NodeCrypto.randomBytes(bytes));
+        values.set(name, generated);
+        return Uint8Array.from(generated);
+      }),
+    remove: (name) =>
+      Effect.sync(() => {
+        values.delete(name);
+      }),
+  });
+};
+
 const layerHarness = (
   stateDir: string,
   migrations: ReadonlyArray<BotDatabase.BotMigration> = BotSchema.BOT_FULL_MIGRATIONS,
@@ -533,10 +566,15 @@ const layerHarness = (
           Layer.succeed(ProjectionStore.ProjectionStoreV2, options.offerProjectionStore),
         )
       : Layer.empty;
+  const layerWebhook = BotWebhookService.layer.pipe(
+    Layer.provideMerge(layerDatabase),
+    Layer.provide(Layer.succeed(ServerSecretStore.ServerSecretStore, memorySecretStore())),
+  );
   const baseWithoutConversation = McpHttpServer.layerBotToolkit.pipe(
     // The PR watch bridge is production wiring: upstream PR transitions reach it through
     // makeBotPrWatchEventHookLayer, exactly as server.ts mounts them.
     Layer.provideMerge(BotPrWatchBridge.layer),
+    Layer.provideMerge(layerWebhook),
     Layer.provideMerge(nativePrWatchLayer),
     Layer.provideMerge(layerHandoff),
     Layer.provideMerge(layerScheduler),
@@ -3092,6 +3130,13 @@ it.effect(
             },
           ],
           [
+            "bot_webhook_manage",
+            {
+              action: "get",
+              automationId: "work-auto",
+            },
+          ],
+          [
             "bot_worker_dispatch",
             {
               clientRequestId: "work-dispatch",
@@ -5093,6 +5138,133 @@ it.effect("upserts and resolves waits, and lists and upserts automations", () =>
       });
     }).pipe(Effect.provide(layerHarness(stateDir))),
   ),
+);
+
+it.effect(
+  "bot_webhook_manage creates, reads, signs, rotates and deletes an automation webhook",
+  () =>
+    withTempDir((stateDir) =>
+      Effect.gen(function* () {
+        yield* seedBot("bot-1");
+        yield* bindSession({
+          botId: "bot-1",
+          threadId: boundThreadId,
+          providerSessionId: boundProviderSessionId,
+        });
+        const automation = yield* callTool(
+          "bot_automation_upsert",
+          {
+            automationId: "auto-webhook",
+            name: "Incoming webhook",
+            eventSource: "webhook",
+            timeZone: "UTC",
+            config: { prompt: "Handle the webhook payload." },
+          },
+          boundScope,
+        );
+        expect(automation.isError).toBe(false);
+
+        const beforeCreate = yield* callTool(
+          "bot_webhook_manage",
+          { action: "get", automationId: "auto-webhook" },
+          boundScope,
+        );
+        expect(beforeCreate.isError).toBe(false);
+        expect(beforeCreate.structuredContent).toMatchObject({ webhook: null });
+
+        const created = yield* callTool(
+          "bot_webhook_manage",
+          { action: "create", automationId: "auto-webhook" },
+          boundScope,
+        );
+        expect(created.isError).toBe(false);
+        const createdWebhook = (
+          created.structuredContent as {
+            webhook: { hookId: string; localPath: string; reachability: string };
+          }
+        ).webhook;
+        expect(createdWebhook.hookId.startsWith("bwh_")).toBe(true);
+        expect(createdWebhook.reachability).toBe("local_only");
+        expect(createdWebhook.localPath).toContain("/api/hooks/");
+
+        const fetched = yield* callTool(
+          "bot_webhook_manage",
+          { action: "get", automationId: "auto-webhook" },
+          boundScope,
+        );
+        expect(fetched.isError).toBe(false);
+        expect(fetched.structuredContent).toMatchObject({
+          botId: "bot-1",
+          webhook: { hookId: createdWebhook.hookId, localPath: createdWebhook.localPath },
+        });
+        expect((fetched.structuredContent as { hmacSecret?: string }).hmacSecret).toBeUndefined();
+
+        const signed = yield* callTool(
+          "bot_webhook_manage",
+          { action: "set_hmac", automationId: "auto-webhook" },
+          boundScope,
+        );
+        expect(signed.isError).toBe(false);
+        const secret = (signed.structuredContent as { hmacSecret?: string }).hmacSecret;
+        expect(typeof secret).toBe("string");
+        expect((secret ?? "").length).toBeGreaterThanOrEqual(32);
+        expect(signed.structuredContent).toMatchObject({
+          webhook: { hmacEnabled: true },
+        });
+        const fetchedSigned = yield* callTool(
+          "bot_webhook_manage",
+          { action: "get", automationId: "auto-webhook" },
+          boundScope,
+        );
+        expect(
+          (fetchedSigned.structuredContent as { hmacSecret?: string }).hmacSecret,
+        ).toBeUndefined();
+
+        const rotated = yield* callTool(
+          "bot_webhook_manage",
+          { action: "rotate", automationId: "auto-webhook" },
+          boundScope,
+        );
+        expect(rotated.isError).toBe(false);
+        expect(
+          (rotated.structuredContent as { webhook: { localPath: string } }).webhook.localPath,
+        ).not.toBe(createdWebhook.localPath);
+
+        const hmacRotated = yield* callTool(
+          "bot_webhook_manage",
+          { action: "set_hmac", automationId: "auto-webhook", rotateSecret: true },
+          boundScope,
+        );
+        expect(hmacRotated.isError).toBe(false);
+        expect((hmacRotated.structuredContent as { hmacSecret?: string }).hmacSecret).not.toBe(
+          secret,
+        );
+
+        const disabled = yield* callTool(
+          "bot_webhook_manage",
+          { action: "disable_hmac", automationId: "auto-webhook" },
+          boundScope,
+        );
+        expect(disabled.isError).toBe(false);
+        expect(disabled.structuredContent).toMatchObject({
+          webhook: { hmacEnabled: false },
+        });
+
+        const deleted = yield* callTool(
+          "bot_webhook_manage",
+          { action: "delete", automationId: "auto-webhook" },
+          boundScope,
+        );
+        expect(deleted.isError).toBe(false);
+        expect(deleted.structuredContent).toMatchObject({ webhook: null, deleted: true });
+        const afterDelete = yield* callTool(
+          "bot_webhook_manage",
+          { action: "get", automationId: "auto-webhook" },
+          boundScope,
+        );
+        expect(afterDelete.structuredContent).toMatchObject({ webhook: null });
+      }).pipe(Effect.provide(layerHarness(stateDir))),
+    ),
 );
 
 it.effect("a bot's PR watch never reaches the watch table", () =>

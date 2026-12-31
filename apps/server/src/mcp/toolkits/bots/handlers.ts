@@ -163,6 +163,15 @@ export const layer = McpToolAccess.toLayer(BotToolkit, {
       }),
     { linkedCallers },
   ),
+  bot_webhook_manage: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.manageWebhook(scope, input);
+      }),
+    { linkedCallers },
+  ),
   bot_ask_owner: McpToolAccess.writes(
     (input) =>
       Effect.gen(function* () {

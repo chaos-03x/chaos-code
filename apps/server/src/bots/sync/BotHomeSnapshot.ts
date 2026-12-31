@@ -700,6 +700,7 @@ export const BOT_HOME_MCP_OPERATIONS = [
   "automation.list",
   "automation.upsert",
   "automation.pause",
+  "webhook.manage",
   "owner.ask",
   "worker.dispatch",
   "worker.list",

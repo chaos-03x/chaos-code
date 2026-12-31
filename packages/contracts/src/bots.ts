@@ -29,6 +29,8 @@ export {
   BotItemLegacyAlias,
   BotItemAssignmentEvent,
   BotItemReassignTarget,
+  BotWebhookReachability,
+  BotWebhookView,
 } from "./botMcp.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { OrchestratorMcpClientRequestId } from "./orchestratorMcp.ts";

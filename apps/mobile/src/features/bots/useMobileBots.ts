@@ -32,6 +32,7 @@ import type {
   BotSummary,
   BotTemplateCategory,
   BotTemplateSummary,
+  BotWebhookView,
 } from "@t3tools/contracts/bots";
 import { BotId } from "@t3tools/contracts/botMcp";
 import { EnvironmentId, ThreadId, type RunId } from "@t3tools/contracts/baseSchemas";
@@ -490,6 +491,15 @@ type BotAutomationCancelRunResult = Effect.Success<
 type BotAutomationListRunsResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.automationsListRuns]>
 >;
+type BotWebhookGetResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.webhooksGet]>
+>;
+type BotWebhookMutationResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.webhooksCreate]>
+>;
+type BotWebhookDeleteResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.webhooksDelete]>
+>;
 type BotGroupMembersListResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.groupsMembersList]>
 >;
@@ -525,6 +535,8 @@ export type BotTemplateSaveResultView = BotTemplateSaveResult;
 export type BotTemplateDeleteResultView = BotTemplateDeleteResult;
 export type BotAutomationDeleteResultView = BotAutomationDeleteResult;
 export type BotAutomationCancelRunResultView = BotAutomationCancelRunResult;
+export type BotWebhookMutationResultView = BotWebhookMutationResult;
+export type BotWebhookDeleteResultView = BotWebhookDeleteResult;
 export type BotGroupMemberView = BotGroupMembersListResult["members"][number];
 export type BotGroupMembersPageResult = BotGroupMembersListResult;
 export type BotGroupMemberAddResultView = BotGroupMembersAddResult;
@@ -556,6 +568,30 @@ export type BotImportApplyResultView = BotImportApplyResult;
 export type BotCallResult<A> =
   | { readonly ok: true; readonly value: A }
   | { readonly ok: false; readonly error: BotRpcFailure };
+
+export type MobileBotWebhookTarget = string | { readonly automationId: string };
+
+export interface MobileBotWebhookCreateInput {
+  readonly automationId: string;
+  readonly chatId?: string | null | undefined;
+  readonly hmacSecret?: string | undefined;
+  readonly enabled?: boolean | undefined;
+}
+
+export interface MobileBotWebhookSignatureUpdateInput {
+  readonly automationId: string;
+  readonly hmacEnabled: boolean;
+  readonly hmacSecret?: string | undefined;
+  readonly rotateSecret?: boolean | undefined;
+}
+
+function botWebhookAutomationId(target: MobileBotWebhookTarget): string {
+  return (typeof target === "string" ? target : target.automationId).trim();
+}
+
+function botWebhookRequestKey(botId: BotId, automationId: string): string {
+  return `bot-home:webhook:${String(botId)}:${automationId}`;
+}
 
 function withBotProtocolParams(socketUrl: string): string {
   const url = new URL(socketUrl);
@@ -2259,6 +2295,7 @@ export function useBotHome(
     ReadonlyArray<BotHomeWriteIntentView>
   >([]);
   const [automations, setAutomations] = useState<ReadonlyArray<BotAutomationView>>([]);
+  const [webhooks, setWebhooks] = useState<Readonly<Record<string, BotWebhookView | null>>>({});
   const [automationRuns, setAutomationRuns] = useState<ReadonlyArray<BotAutomationRunView>>([]);
   const [automationRunsLoading, setAutomationRunsLoading] = useState(false);
   const [automationRunsError, setAutomationRunsError] = useState<string | null>(null);
@@ -2365,6 +2402,7 @@ export function useBotHome(
     setHomeWriteIntents([]);
     setClosedHomeWriteIntents([]);
     setAutomations([]);
+    setWebhooks({});
     setAutomationRuns([]);
     setAutomationRunsLoading(false);
     setAutomationRunsError(null);
@@ -3409,12 +3447,24 @@ export function useBotHome(
       client[BOT_WS_METHODS.automationsDelete](payload.value),
     );
     if (result.ok && acceptBotHomeResult(token)) {
+      const deletedAutomationId = result.value.automationId;
+      // Bump the webhook resource key so a late read or mutation from before deletion cannot
+      // restore a webhook for the removed automation.
+      beginBotHomeRequest(environmentId, botId, botWebhookRequestKey(botId, deletedAutomationId));
       setAutomations((current) =>
-        current.filter((automation) => automation.automationId !== result.value.automationId),
+        current.filter((automation) => automation.automationId !== deletedAutomationId),
       );
       setAutomationRuns((current) =>
-        current.filter((run) => run.automationId !== result.value.automationId),
+        current.filter((run) => run.automationId !== deletedAutomationId),
       );
+      setWebhooks((current) => {
+        if (!(deletedAutomationId in current)) return current;
+        return Object.fromEntries(
+          Object.entries(current).filter(
+            ([automationKey]) => automationKey !== deletedAutomationId,
+          ),
+        );
+      });
     }
     return result;
   };
@@ -3471,6 +3521,159 @@ export function useBotHome(
       return result;
     }
     setAutomationRuns(result.value.runs);
+    return result;
+  };
+
+  const getWebhook = async (
+    target: MobileBotWebhookTarget,
+  ): Promise<BotCallResult<BotWebhookGetResult> | null> => {
+    if (environmentId === null || botId === null) return null;
+    const automationId = botWebhookAutomationId(target);
+    if (automationId.length === 0) {
+      return validationFailure(mSource(msg("Choose an automation.")));
+    }
+    const token = beginBotHomeRequest(
+      environmentId,
+      botId,
+      botWebhookRequestKey(botId, automationId),
+    );
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.webhooksGet]({ botId, automationId }),
+    );
+    if (acceptBotHomeResult(token) && result.ok) {
+      setWebhooks((current) => ({ ...current, [automationId]: result.value.webhook }));
+    }
+    return result;
+  };
+
+  const createWebhook = async (
+    input: MobileBotWebhookCreateInput | string,
+    options?: Omit<MobileBotWebhookCreateInput, "automationId">,
+  ): Promise<BotCallResult<BotWebhookMutationResult> | null> => {
+    if (environmentId === null || botId === null) return null;
+    const resolved: MobileBotWebhookCreateInput =
+      typeof input === "string" ? { ...options, automationId: input } : input;
+    const automationId = resolved.automationId.trim();
+    if (automationId.length === 0) {
+      return validationFailure(mSource(msg("Choose an automation.")));
+    }
+    const hmacSecret = resolved.hmacSecret?.trim();
+    if (resolved.hmacSecret !== undefined && (hmacSecret?.length ?? 0) === 0) {
+      return validationFailure(mSource(msg("HMAC secret must not be empty.")));
+    }
+    const chatId =
+      resolved.chatId === undefined
+        ? undefined
+        : typeof resolved.chatId === "string"
+          ? resolved.chatId.trim() || null
+          : resolved.chatId;
+    const token = beginBotHomeRequest(
+      environmentId,
+      botId,
+      botWebhookRequestKey(botId, automationId),
+    );
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.webhooksCreate]({
+        botId,
+        automationId,
+        ...(chatId === undefined ? {} : { chatId }),
+        ...(hmacSecret === undefined ? {} : { hmacSecret }),
+        ...(resolved.enabled === undefined ? {} : { enabled: resolved.enabled }),
+      }),
+    );
+    if (acceptBotHomeResult(token) && result.ok) {
+      setWebhooks((current) => ({ ...current, [automationId]: result.value.webhook }));
+    }
+    return result;
+  };
+
+  const rotateWebhook = async (
+    target: MobileBotWebhookTarget,
+  ): Promise<BotCallResult<BotWebhookMutationResult> | null> => {
+    if (environmentId === null || botId === null) return null;
+    const automationId = botWebhookAutomationId(target);
+    if (automationId.length === 0) {
+      return validationFailure(mSource(msg("Choose an automation.")));
+    }
+    const token = beginBotHomeRequest(
+      environmentId,
+      botId,
+      botWebhookRequestKey(botId, automationId),
+    );
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.webhooksRotate]({ botId, automationId }),
+    );
+    if (acceptBotHomeResult(token) && result.ok) {
+      setWebhooks((current) => ({ ...current, [automationId]: result.value.webhook }));
+    }
+    return result;
+  };
+
+  const updateWebhookSignature = async (
+    input: MobileBotWebhookSignatureUpdateInput | string,
+    hmacEnabledArg?: boolean,
+    options?: {
+      readonly hmacSecret?: string | undefined;
+      readonly rotateSecret?: boolean | undefined;
+    },
+  ): Promise<BotCallResult<BotWebhookMutationResult> | null> => {
+    if (environmentId === null || botId === null) return null;
+    const resolved: MobileBotWebhookSignatureUpdateInput =
+      typeof input === "string"
+        ? {
+            automationId: input,
+            hmacEnabled: hmacEnabledArg === true,
+            ...(options?.hmacSecret === undefined ? {} : { hmacSecret: options.hmacSecret }),
+            ...(options?.rotateSecret === undefined ? {} : { rotateSecret: options.rotateSecret }),
+          }
+        : input;
+    const automationId = resolved.automationId.trim();
+    if (automationId.length === 0) {
+      return validationFailure(mSource(msg("Choose an automation.")));
+    }
+    const hmacSecret = resolved.hmacSecret?.trim();
+    if (resolved.hmacSecret !== undefined && (hmacSecret?.length ?? 0) === 0) {
+      return validationFailure(mSource(msg("HMAC secret must not be empty.")));
+    }
+    const token = beginBotHomeRequest(
+      environmentId,
+      botId,
+      botWebhookRequestKey(botId, automationId),
+    );
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.webhooksSignatureUpdate]({
+        botId,
+        automationId,
+        hmacEnabled: resolved.hmacEnabled,
+        ...(hmacSecret === undefined ? {} : { hmacSecret }),
+        ...(resolved.rotateSecret === undefined ? {} : { rotateSecret: resolved.rotateSecret }),
+      }),
+    );
+    if (acceptBotHomeResult(token) && result.ok) {
+      setWebhooks((current) => ({ ...current, [automationId]: result.value.webhook }));
+    }
+    return result;
+  };
+
+  const deleteWebhook = async (
+    target: MobileBotWebhookTarget,
+  ): Promise<BotCallResult<BotWebhookDeleteResult> | null> => {
+    if (environmentId === null || botId === null) return null;
+    const automationId = botWebhookAutomationId(target);
+    if (automationId.length === 0) {
+      return validationFailure(mSource(msg("Choose an automation.")));
+    }
+    const token = beginBotHomeRequest(
+      environmentId,
+      botId,
+      botWebhookRequestKey(botId, automationId),
+    );
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.webhooksDelete]({ botId, automationId }),
+    );
+    if (acceptBotHomeResult(token) && result.ok) {
+      setWebhooks((current) => ({ ...current, [automationId]: null }));
+    }
     return result;
   };
 
@@ -4550,6 +4753,7 @@ export function useBotHome(
     homeWriteIntents,
     closedHomeWriteIntents,
     automations,
+    webhooks,
     automationRuns,
     automationRunsLoading,
     automationRunsError,
@@ -4627,6 +4831,11 @@ export function useBotHome(
     cancelRun: cancelAutomationRun,
     loadAutomationRuns,
     listAutomationRuns: loadAutomationRuns,
+    getWebhook,
+    createWebhook,
+    rotateWebhook,
+    updateWebhookSignature,
+    deleteWebhook,
     createGroup,
     createGroupThread,
     sendGroupMessage,

@@ -550,6 +550,7 @@ it.effect("BotHomeMcpOperationSchema covers all proxied Home MCP operations", ()
         "automation.list",
         "automation.upsert",
         "automation.pause",
+        "webhook.manage",
         "owner.ask",
         "worker.dispatch",
         "worker.list",

@@ -1965,6 +1965,72 @@ export const BOT_V12_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   BOT_SCHEMA_MIGRATIONS_V12,
 ];
 
+export const BOT_SCHEMA_MIGRATIONS_V13: BotPersistence.BotMigration = {
+  version: 13,
+  name: "BotWebhooks",
+  sql: Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_webhooks (
+        hook_id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+        automation_id TEXT NOT NULL REFERENCES automations(automation_id) ON DELETE CASCADE,
+        chat_id TEXT REFERENCES chats(chat_id) ON DELETE SET NULL,
+        token_hash TEXT NOT NULL,
+        token_ref TEXT NOT NULL,
+        hmac_enabled INTEGER NOT NULL DEFAULT 0 CHECK (hmac_enabled IN (0, 1)),
+        hmac_secret_ref TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        rotated_at TEXT,
+        revoked_at TEXT,
+        UNIQUE (automation_id)
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_webhooks_bot_enabled_idx
+      ON bot_webhooks (bot_id, enabled)
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_webhooks_automation_idx
+      ON bot_webhooks (automation_id)
+    `;
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS bot_webhook_deliveries (
+        delivery_row_id TEXT PRIMARY KEY,
+        hook_id TEXT NOT NULL REFERENCES bot_webhooks(hook_id) ON DELETE CASCADE,
+        delivery_id TEXT NOT NULL,
+        source TEXT NOT NULL CHECK (source IN ('relay', 'direct')),
+        method TEXT NOT NULL,
+        outcome TEXT NOT NULL CHECK (
+          outcome IN (
+            'pending',
+            'accepted',
+            'duplicate',
+            'rejected_signature',
+            'disabled',
+            'bot_paused',
+            'error'
+          )
+        ),
+        run_id TEXT,
+        received_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (hook_id, delivery_id)
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS bot_webhook_deliveries_hook_idx
+      ON bot_webhook_deliveries (hook_id, received_at DESC)
+    `;
+  }),
+};
+
+export const BOT_V13_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
+  BOT_SCHEMA_MIGRATIONS_V13,
+];
+
 export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BotPersistence.CORE_BOT_MIGRATIONS,
   ...BOT_V2_MIGRATIONS,
@@ -1978,4 +2044,5 @@ export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BOT_V10_MIGRATIONS,
   ...BOT_V11_MIGRATIONS,
   ...BOT_V12_MIGRATIONS,
+  ...BOT_V13_MIGRATIONS,
 ];

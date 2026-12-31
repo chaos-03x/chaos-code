@@ -14,6 +14,7 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as Metrics from "../observability/Metrics.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as Workflows from "../workflows/Workflows.ts";
+import * as BotWebhookService from "../bots/webhooks/BotWebhookService.ts";
 import * as RelayDeliveryProof from "./RelayDeliveryProof.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 
@@ -42,6 +43,8 @@ export const layer = HttpApiBuilder.group(
     const relayDeliveryProof = yield* RelayDeliveryProof.RelayDeliveryProof;
     const workflows = yield* Workflows.Workflows;
     const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
+    // Optional so existing webhook tests without the bot service stay valid.
+    const botWebhooks = yield* Effect.serviceOption(BotWebhookService.BotWebhookService);
     /**
      * The endpoint is raw so the signature is checked over the exact body
      * bytes; the service checks the token and signature.
@@ -113,6 +116,65 @@ export const layer = HttpApiBuilder.group(
       const relayParent = Option.isSome(relay)
         ? HttpTraceContext.fromHeaders(request.headers)
         : Option.none<Tracer.ExternalSpan>();
+      if (params.hookId.startsWith(BotWebhookService.BOT_WEBHOOK_HOOK_PREFIX)) {
+        if (ManagedPolicy.deniedBy(managedPolicy, "webhookTasks") !== undefined) {
+          return json(403, { error: "blocked_by_policy" }, "blocked_by_policy");
+        }
+        if (Option.isNone(botWebhooks)) {
+          return json(404, { error: "hook_not_found" }, "not_found");
+        }
+        const result = yield* botWebhooks.value
+          .deliverWebhook({
+            hookId: params.hookId,
+            token: params.token,
+            method: request.method,
+            headers,
+            query: queryIndex === -1 ? "" : request.url.slice(queryIndex + 1),
+            body: body.value,
+            ...(relayDeliveryId ? { relayDeliveryId } : {}),
+            ...(relayReceivedAt ? { receivedAt: relayReceivedAt } : {}),
+          })
+          .pipe(
+            Option.isSome(relayParent)
+              ? (effect) =>
+                  effect.pipe(Effect.withParentSpan(relayParent.value), withRelayClientTracing)
+              : (effect) => effect,
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Bot webhook delivery failed").pipe(
+                Effect.annotateLogs({ hookId: params.hookId }),
+                Effect.andThen(Effect.logDebug("Bot webhook delivery failure cause", { cause })),
+                Effect.as({ _tag: "error" as const }),
+              ),
+            ),
+          );
+        const source = request.headers["x-t3-relay-delivery-id"] ? "relay" : "direct";
+        const outcome = result._tag === "accepted" ? result.outcome : result._tag;
+        yield* Effect.annotateCurrentSpan({
+          "bot.webhook.outcome": outcome,
+          "bot.webhook.source": source,
+        });
+        yield* Metrics.increment(Metrics.webhookDeliveriesTotal, { outcome, source });
+        switch (result._tag) {
+          case "accepted":
+            return json(202, { deliveryId: result.deliveryId }, result.outcome);
+          case "not_found":
+            return json(404, { error: "hook_not_found" }, "not_found");
+          case "pending":
+            return json(503, { error: "delivery_pending" }, "pending", {
+              "retry-after": String(result.retryAfterSeconds),
+            });
+          case "rejected_signature":
+            return json(401, { error: "invalid_signature" }, "rejected_signature");
+          case "disabled":
+            return json(409, { error: "hook_disabled" }, "disabled");
+          case "rate_limited":
+            return json(429, { error: "rate_limited" }, "rate_limited", { "retry-after": "60" });
+          case "expired":
+            return json(410, { error: "delivery_too_old" }, "expired");
+          case "error":
+            return json(500, { error: "internal_error" }, "error");
+        }
+      }
       if (params.hookId.startsWith(Workflows.HOOK_PREFIX)) {
         if (ManagedPolicy.deniedBy(managedPolicy, "webhookTasks") !== undefined) {
           return json(403, { error: "blocked_by_policy" }, "blocked_by_policy");

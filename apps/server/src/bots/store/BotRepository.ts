@@ -16,6 +16,7 @@ import { releaseAllForBotWithSql } from "../control/ThreadControlStore.ts";
 import { computeCanonicalPayloadDigest } from "../core/BotCoreTypes.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import { assertLocalHomeWriter, BotHomeWriteNotHomeError } from "./BotHomeWriterGuard.ts";
 import {
   BotConflictError,
@@ -1444,6 +1445,31 @@ const normalizeProjectBindings = Effect.fn("BotRepository.normalizeProjectBindin
 const isBotRepositoryStorageError = Schema.is(BotRepositoryStorageError);
 const isBotRepositoryError = (cause: unknown): cause is BotRepositoryError =>
   isBotRepositoryDomainError(cause) || isBotRepositoryStorageError(cause);
+
+export const removeBotWebhookSecrets = Effect.fn("BotRepository.removeBotWebhookSecrets")(
+  function* (secretRefs: ReadonlyArray<string>, context: Readonly<Record<string, unknown>>) {
+    if (secretRefs.length === 0) return;
+    const secretStore = yield* Effect.serviceOption(ServerSecretStore.ServerSecretStore);
+    if (Option.isNone(secretStore)) {
+      yield* Effect.logWarning(
+        "Bot webhook secret files were not removed because no server secret store is available",
+        { ...context, secretRefs },
+      );
+      return;
+    }
+    for (const secretRef of secretRefs) {
+      yield* secretStore.value.remove(secretRef).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to remove an orphaned bot webhook secret file", {
+            ...context,
+            secretRef,
+            cause,
+          }),
+        ),
+      );
+    }
+  },
+);
 
 const runTransaction = Effect.fn("BotRepository.transaction")(function* <A, E>(
   database: BotPersistence.BotDatabase["Service"],
@@ -3444,8 +3470,9 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  const deleteBot: BotRepository["Service"]["deleteBot"] = (botId) =>
-    runTransaction(
+  const deleteBot: BotRepository["Service"]["deleteBot"] = (botId) => {
+    const secretRefs: Array<string> = [];
+    return runTransaction(
       database,
       "deleteBot",
       Effect.gen(function* () {
@@ -3750,6 +3777,18 @@ const make = Effect.gen(function* () {
         if (yield* tableExistsWithSql(sql, "bot_home_conflicts")) {
           yield* sql`DELETE FROM bot_home_conflicts WHERE bot_id = ${botId}`;
         }
+        if (yield* tableExistsWithSql(sql, "bot_webhooks")) {
+          const webhookRows = yield* sql<{
+            readonly token_ref: string;
+            readonly hmac_secret_ref: string | null;
+          }>`
+            SELECT token_ref, hmac_secret_ref FROM bot_webhooks WHERE bot_id = ${botId}
+          `;
+          for (const webhookRow of webhookRows) {
+            secretRefs.push(webhookRow.token_ref);
+            if (webhookRow.hmac_secret_ref !== null) secretRefs.push(webhookRow.hmac_secret_ref);
+          }
+        }
         const deleted = yield* sql<{ readonly bot_id: string }>`
           DELETE FROM bots WHERE bot_id = ${botId} RETURNING bot_id
         `;
@@ -3763,7 +3802,16 @@ const make = Effect.gen(function* () {
         });
         return true;
       }),
+    ).pipe(
+      Effect.flatMap((deleted) =>
+        deleted
+          ? removeBotWebhookSecrets(secretRefs, { operation: "deleteBot", botId }).pipe(
+              Effect.as(true),
+            )
+          : Effect.succeed(false),
+      ),
     );
+  };
 
   const listFolders: BotRepository["Service"]["listFolders"] = () =>
     runTransaction(
@@ -5342,8 +5390,9 @@ const make = Effect.gen(function* () {
     );
   };
 
-  const upsertAutomation: BotRepository["Service"]["upsertAutomation"] = (input) =>
-    runTransaction(
+  const upsertAutomation: BotRepository["Service"]["upsertAutomation"] = (input) => {
+    let revokedWebhookSecretRefs: ReadonlyArray<string> = [];
+    return runTransaction(
       database,
       "upsertAutomation",
       Effect.gen(function* () {
@@ -5383,6 +5432,8 @@ const make = Effect.gen(function* () {
         }
         const enabled = input.enabled ?? status === "active";
         const kind = optionalTrimmed(input.kind) ?? "schedule";
+        const eventSource = optionalTrimmed(input.eventSource);
+        const normalizedEventSource = eventSource === null ? null : eventSource.toLowerCase();
         const configJson = serializeJson(input.config ?? {});
         if (configJson === null) {
           return yield* new BotValidationError({
@@ -5434,7 +5485,7 @@ const make = Effect.gen(function* () {
               ${timeZone},
               ${enabled ? 1 : 0},
               ${status},
-              ${optionalTrimmed(input.eventSource)},
+              ${normalizedEventSource},
               ${optionalTrimmed(input.eventName)},
               ${configJson},
               ${optionalTrimmed(input.nextRunAt)},
@@ -5455,7 +5506,7 @@ const make = Effect.gen(function* () {
               time_zone = ${timeZone},
               enabled = ${enabled ? 1 : 0},
               status = ${status},
-              event_source = ${optionalTrimmed(input.eventSource)},
+              event_source = ${normalizedEventSource},
               event_name = ${optionalTrimmed(input.eventName)},
               config_json = ${configJson},
               next_run_at = ${optionalTrimmed(input.nextRunAt)},
@@ -5463,6 +5514,28 @@ const make = Effect.gen(function* () {
               updated_at = ${nowIso}
             WHERE automation_id = ${automationId}
           `;
+          if (
+            (kind !== "event" || normalizedEventSource !== "webhook") &&
+            (yield* tableExistsWithSql(sql, "bot_webhooks"))
+          ) {
+            const webhookRows = yield* sql<{
+              readonly token_ref: string;
+              readonly hmac_secret_ref: string | null;
+            }>`
+              SELECT token_ref, hmac_secret_ref
+              FROM bot_webhooks
+              WHERE automation_id = ${automationId}
+            `;
+            revokedWebhookSecretRefs = webhookRows.flatMap((row) =>
+              row.hmac_secret_ref === null ? [row.token_ref] : [row.token_ref, row.hmac_secret_ref],
+            );
+            if (webhookRows.length > 0) {
+              yield* sql`
+                DELETE FROM bot_webhooks
+                WHERE automation_id = ${automationId}
+              `;
+            }
+          }
         }
         const rows = yield* sql<AutomationRow>`
           SELECT * FROM automations WHERE automation_id = ${automationId} LIMIT 1
@@ -5473,7 +5546,16 @@ const make = Effect.gen(function* () {
         }
         return toAutomationRecord(row);
       }),
+    ).pipe(
+      Effect.tap((saved) =>
+        removeBotWebhookSecrets(revokedWebhookSecretRefs, {
+          operation: "upsertAutomation",
+          botId: input.botId,
+          automationId: saved.automationId,
+        }),
+      ),
     );
+  };
 
   const listAutomations: BotRepository["Service"]["listAutomations"] = (botId) =>
     runTransaction(

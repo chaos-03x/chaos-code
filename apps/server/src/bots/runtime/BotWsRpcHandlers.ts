@@ -59,6 +59,7 @@ import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import * as BotHomeWriteIntent from "../store/BotHomeWriteIntent.ts";
 import * as BotService from "./BotService.ts";
+import * as BotWebhookService from "../webhooks/BotWebhookService.ts";
 import * as ThreadControlStore from "../control/ThreadControlStore.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
@@ -807,6 +808,15 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           [AuthOrchestrationOperateScope],
           withBotMaintenanceWrite(BotRuntimeLayer.asBotRpc(effect)),
         );
+      const requireBotWebhooks = Effect.gen(function* () {
+        const service = yield* Effect.serviceOption(BotWebhookService.BotWebhookService);
+        if (Option.isNone(service)) {
+          return yield* new BotRuntimeError({
+            message: "Bot webhooks are unavailable on this server.",
+          });
+        }
+        return service.value;
+      });
       const botRecordView = (bot: BotRepository.BotRecord) => {
         const describeBotModelDefaults = (
           botConversation as Partial<
@@ -2918,6 +2928,63 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
               excludeInternal: input.automationId === undefined,
             }),
           ).pipe(Effect.map((runs) => ({ runs: runs.map(toBotAutomationRunView) }))),
+        [WS_METHODS.botWebhooksGet]: (input) =>
+          botRead(
+            Effect.gen(function* () {
+              const webhooks = yield* requireBotWebhooks;
+              return { webhook: yield* webhooks.getWebhook(input) };
+            }),
+          ),
+        [WS_METHODS.botWebhooksCreate]: (input) =>
+          botWrite(
+            Effect.gen(function* () {
+              const webhooks = yield* requireBotWebhooks;
+              const result = yield* webhooks.createWebhook({
+                botId: input.botId,
+                automationId: input.automationId,
+                ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
+                ...(input.hmacSecret === undefined ? {} : { hmacSecret: input.hmacSecret }),
+                ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
+              });
+              return {
+                webhook: result.webhook,
+                ...(result.hmacSecret === undefined ? {} : { hmacSecret: result.hmacSecret }),
+              };
+            }),
+          ),
+        [WS_METHODS.botWebhooksRotate]: (input) =>
+          botWrite(
+            Effect.gen(function* () {
+              const webhooks = yield* requireBotWebhooks;
+              const result = yield* webhooks.rotateWebhook(input);
+              return { webhook: result.webhook };
+            }),
+          ),
+        [WS_METHODS.botWebhooksSignatureUpdate]: (input) =>
+          botWrite(
+            Effect.gen(function* () {
+              const webhooks = yield* requireBotWebhooks;
+              const result = yield* webhooks.updateWebhookSignature({
+                botId: input.botId,
+                automationId: input.automationId,
+                hmacEnabled: input.hmacEnabled,
+                ...(input.hmacSecret === undefined ? {} : { hmacSecret: input.hmacSecret }),
+                ...(input.rotateSecret === undefined ? {} : { rotateSecret: input.rotateSecret }),
+              });
+              return {
+                webhook: result.webhook,
+                ...(result.hmacSecret === undefined ? {} : { hmacSecret: result.hmacSecret }),
+              };
+            }),
+          ),
+        [WS_METHODS.botWebhooksDelete]: (input) =>
+          botWrite(
+            Effect.gen(function* () {
+              const webhooks = yield* requireBotWebhooks;
+              const deleted = yield* webhooks.deleteWebhook(input);
+              return { automationId: input.automationId, deleted };
+            }),
+          ),
         [WS_METHODS.botConnectorsList]: (input) =>
           botRead(
             botConnectors.listAccounts({
@@ -3779,6 +3846,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   backupDir: input.backupDir,
                   stateDir: botDatabase.stateDir,
                   blobDir: `${botDatabase.stateDir}/${BotRuntimeLayer.BOT_HOME_BLOBS_DIRNAME}`,
+                  secretsDir: config.secretsDir,
                   freezePendingOutbound: true,
                 }),
               );

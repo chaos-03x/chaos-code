@@ -25,6 +25,7 @@ export * from "./botGroups.ts";
 export * from "./botGroupDrafts.ts";
 export * from "./botGroupMentionComposer.ts";
 export * from "./botSchedulePresets.ts";
+export * from "./botWebhooks.ts";
 export * from "./larkQrSetup.ts";
 export * from "./serializedFieldSave.ts";
 export {
@@ -99,6 +100,11 @@ export const BOT_WS_METHODS = {
   automationsDelete: "bots.automations.delete",
   automationsCancelRun: "bots.automations.cancelRun",
   automationsListRuns: "bots.automations.listRuns",
+  webhooksGet: "bots.webhooks.get",
+  webhooksCreate: "bots.webhooks.create",
+  webhooksRotate: "bots.webhooks.rotate",
+  webhooksSignatureUpdate: "bots.webhooks.signature.update",
+  webhooksDelete: "bots.webhooks.delete",
   connectorsList: "bots.connectors.list",
   connectorsConnect: "bots.connectors.connect",
   connectorsDisconnect: "bots.connectors.disconnect",
@@ -179,6 +185,10 @@ export const BOT_MUTATING_WS_METHODS: ReadonlySet<BotWsMethod> = new Set([
   BOT_WS_METHODS.automationsRunNow,
   BOT_WS_METHODS.automationsDelete,
   BOT_WS_METHODS.automationsCancelRun,
+  BOT_WS_METHODS.webhooksCreate,
+  BOT_WS_METHODS.webhooksRotate,
+  BOT_WS_METHODS.webhooksSignatureUpdate,
+  BOT_WS_METHODS.webhooksDelete,
   BOT_WS_METHODS.connectorsConnect,
   BOT_WS_METHODS.connectorsDisconnect,
   BOT_WS_METHODS.connectorsLarkStartQr,
@@ -253,6 +263,8 @@ export const botQueryKeys = {
       targetEnvironmentId ?? null,
     ] as const,
   automations: (botId: string) => [...botQueryKeys.all, "automations", botId] as const,
+  webhook: (botId: string, automationId: string) =>
+    [...botQueryKeys.all, "webhook", botId, automationId] as const,
   connectors: (botId?: string, platform?: string) =>
     [...botQueryKeys.all, "connectors", botId ?? null, platform ?? null] as const,
   groups: () => [...botQueryKeys.all, "groups"] as const,

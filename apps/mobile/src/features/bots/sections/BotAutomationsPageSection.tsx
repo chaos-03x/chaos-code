@@ -51,6 +51,12 @@ export function BotAutomationsPageSection(props: {
               onDelete={home.deleteAutomation}
               onCancelRun={home.cancelAutomationRun}
               onLoadRuns={home.loadAutomationRuns}
+              webhooks={home.webhooks}
+              onGetWebhook={home.getWebhook}
+              onCreateWebhook={home.createWebhook}
+              onRotateWebhook={home.rotateWebhook}
+              onUpdateWebhookSignature={home.updateWebhookSignature}
+              onDeleteWebhook={home.deleteWebhook}
               onDraftDirtyChange={setEditorDirty}
             />
             <GitHubPrWatchSection

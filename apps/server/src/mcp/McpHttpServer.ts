@@ -119,6 +119,7 @@ import * as BotDatabase from "../bots/persistence/BotDatabase.ts";
 import * as BotConversationService from "../bots/runtime/BotConversationService.ts";
 import * as BotService from "../bots/runtime/BotService.ts";
 import * as BotHandoffService from "../bots/handoff/BotHandoffService.ts";
+import * as BotWebhookService from "../bots/webhooks/BotWebhookService.ts";
 import * as BotHomeSnapshot from "../bots/sync/BotHomeSnapshot.ts";
 import * as BotRepository from "../bots/store/BotRepository.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -1921,6 +1922,7 @@ export const layerBotToolkit = Layer.unwrap(
     // the calling fiber's context. Binding it to the toolkit's own registration keeps that context
     // complete however the transport is mounted, instead of relying on the server graph above.
     const handoffs = yield* Effect.serviceOption(BotHandoffService.BotHandoffService);
+    const webhooks = yield* Effect.serviceOption(BotWebhookService.BotWebhookService);
     // Automation tools share the server's single BotAutomationService (and scheduler), never a
     // second copy; standalone harnesses without it fall back inside BotMcpService.
     const automations = yield* Effect.serviceOption(BotAutomationService.BotAutomationService);
@@ -1957,11 +1959,16 @@ export const layerBotToolkit = Layer.unwrap(
           ),
         )
       : withConversation;
-    return Option.isSome(handoffs)
+    const withWebhooks = Option.isSome(webhooks)
       ? withGate.pipe(
-          Layer.provideMerge(Layer.succeed(BotHandoffService.BotHandoffService, handoffs.value)),
+          Layer.provideMerge(Layer.succeed(BotWebhookService.BotWebhookService, webhooks.value)),
         )
       : withGate;
+    return Option.isSome(handoffs)
+      ? withWebhooks.pipe(
+          Layer.provideMerge(Layer.succeed(BotHandoffService.BotHandoffService, handoffs.value)),
+        )
+      : withWebhooks;
   }),
 );
 

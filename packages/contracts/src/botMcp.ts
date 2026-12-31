@@ -545,6 +545,78 @@ export const BotMcpAutomationView = Schema.Struct({
 });
 export type BotMcpAutomationView = typeof BotMcpAutomationView.Type;
 
+export const BotWebhookReachability = Schema.Literals(["relay", "local_only"]);
+export type BotWebhookReachability = typeof BotWebhookReachability.Type;
+
+/**
+ * A generic Bot webhook attached to one automation. `localPath` always carries the secret token
+ * segment; `url` is populated only when this environment has a relay hook base URL.
+ */
+export const BotWebhookView = Schema.Struct({
+  hookId: TrimmedNonEmptyString,
+  botId: BotId,
+  automationId: BotAutomationId,
+  chatId: Schema.NullOr(BotChatId),
+  enabled: Schema.Boolean,
+  url: Schema.NullOr(Schema.String),
+  localPath: TrimmedNonEmptyString,
+  reachability: BotWebhookReachability,
+  reachabilityNote: Schema.String,
+  hmacEnabled: Schema.Boolean,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+  rotatedAt: Schema.NullOr(IsoDateTime),
+});
+export type BotWebhookView = typeof BotWebhookView.Type;
+
+export const BotWebhookManageAction = Schema.Literals([
+  "get",
+  "create",
+  "rotate",
+  "set_hmac",
+  "disable_hmac",
+  "delete",
+]);
+export type BotWebhookManageAction = typeof BotWebhookManageAction.Type;
+
+export const BotWebhookManageInput = Schema.Struct({
+  action: BotWebhookManageAction.annotate({
+    description:
+      "`get` reads the webhook URL and reachability; `create` attaches one to an automation; `rotate` replaces its token; `set_hmac` enables or updates body signing (returning the secret once); `disable_hmac` stops signing; `delete` removes the webhook and its URL.",
+  }),
+  automationId: BotAutomationId.annotate({
+    description: "Automation id owned by this bot that the webhook triggers.",
+  }),
+  chatId: Schema.optionalKey(
+    Schema.NullOr(BotChatId).annotate({
+      description:
+        "Optional open home or side chat that receives deliveries; omitted uses the bot's open Home chat.",
+    }),
+  ),
+  hmacSecret: Schema.optionalKey(
+    TrimmedNonEmptyString.annotate({
+      description:
+        "Optional caller-supplied HMAC secret for create or set_hmac. Omit set_hmac's to generate a random secret; the secret is returned once.",
+    }),
+  ),
+  rotateSecret: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description: "With set_hmac, replace an existing HMAC secret and return the new one once.",
+    }),
+  ),
+  ...botClaimFields,
+});
+export type BotWebhookManageInput = typeof BotWebhookManageInput.Type;
+
+export const BotWebhookManageResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  webhook: Schema.NullOr(BotWebhookView),
+  hmacSecret: Schema.optionalKey(Schema.String),
+  deleted: Schema.optionalKey(Schema.Boolean),
+});
+export type BotWebhookManageResult = typeof BotWebhookManageResult.Type;
+
 export const BotMemoryUndoInput = Schema.Struct({
   clientRequestId: Schema.optionalKey(
     OrchestratorMcpClientRequestId.annotate({

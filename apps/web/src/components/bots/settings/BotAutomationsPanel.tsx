@@ -5,18 +5,25 @@ import type {
   BotItemHandoffStatus,
   BotItemLegacyAlias,
   BotItemReassignTarget,
+  BotWebhookView,
 } from "@t3tools/contracts/bots";
 import type { BotProactiveKind, BotProactiveSettingsView } from "@t3tools/contracts/rpc";
 import {
   botItemStatusLabel,
+  botWebhookCopyValue,
+  botWebhookReachabilityNote,
   formatBotItemLegacyAlias,
+  hasReachableBotWebhookUrl,
   humanizeBotScheduleLocalized,
   localizedBotTimeZoneLabel,
+  parseScheduleToPreset,
 } from "@t3tools/client-runtime/bots";
 import { useGT, useLocale, useMessages } from "gt-react";
 import {
+  CheckIcon,
   CircleAlertIcon,
   ClockIcon,
+  CopyIcon,
   MoreVertical,
   PlusIcon,
   RefreshCwIcon,
@@ -25,10 +32,12 @@ import {
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
+import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { useBotDraftDiscard, useBotDraftRegistration } from "../botDraftGuard";
 import {
   BotPanelList,
   BotPanelSection,
+  BotSegmentedChoice,
   BotStatusDotText,
   type BotStatusTone,
 } from "../botPanelPrimitives";
@@ -45,9 +54,11 @@ import { Textarea } from "../../ui/textarea";
 import { ScheduleEditor, type ScheduleKind } from "./BotBackupImportPanel";
 import {
   botItemSummaryStatusToServer,
+  botWebhookStateKey,
   defaultAutomationTimeZone,
   effectiveBotTimeZone,
   resolveBotRpcInvoker,
+  useBotsSelector,
   useBotsStore,
   type BotsControllerState,
   type BotAutomationRunView,
@@ -700,6 +711,447 @@ function PrWatchSection({
   );
 }
 
+function AutomationWebhookSection({
+  botId,
+  automationId,
+  initialWebhook,
+}: {
+  readonly botId: BotId;
+  readonly automationId: string;
+  readonly initialWebhook: BotWebhookView | null;
+}) {
+  const gt = useGT();
+  const stateKey = botWebhookStateKey(botId, automationId);
+  const storedWebhook = useBotsSelector((state) => {
+    const webhooks = state.controller.webhooks;
+    if (webhooks === undefined || !Object.prototype.hasOwnProperty.call(webhooks, stateKey)) {
+      return undefined;
+    }
+    return webhooks[stateKey] ?? null;
+  });
+  const revealedHmacSecret = useBotsSelector(
+    (state) => state.controller.revealedHmacSecrets[stateKey] ?? null,
+  );
+  const webhook = storedWebhook === undefined ? initialWebhook : storedWebhook;
+  const [copyError, setCopyError] = useState<"url" | "secret" | null>(null);
+  const { copyToClipboard, isCopied: urlCopied } = useCopyToClipboard({
+    timeout: 2000,
+    onCopy: () => setCopyError((current) => (current === "url" ? null : current)),
+    onError: () => setCopyError("url"),
+  });
+  const { copyToClipboard: copySecret, isCopied: secretCopied } = useCopyToClipboard({
+    timeout: 2000,
+    onCopy: () => setCopyError((current) => (current === "secret" ? null : current)),
+    onError: () => setCopyError("secret"),
+  });
+  const [loading, setLoading] = useState(initialWebhook === null && storedWebhook === undefined);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [confirmRotate, setConfirmRotate] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const loadRequestRef = useRef(0);
+  const mutationRequestRef = useRef(0);
+  const mutationInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const loadFallbackError = gt`Could not load this webhook.`;
+  const loadFallbackErrorRef = useRef(loadFallbackError);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks whether webhook actions may still update component state after unmount
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the localized fallback current without re-running the webhook load
+  useEffect(() => {
+    loadFallbackErrorRef.current = loadFallbackError;
+  }, [loadFallbackError]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- auto-loads the persisted webhook when this automation row mounts
+  useEffect(() => {
+    let active = true;
+    const requestId = ++loadRequestRef.current;
+    void useBotsStore
+      .getState()
+      .getWebhook({ botId, automationId })
+      .then(
+        (result) => {
+          if (!active || loadRequestRef.current !== requestId || !mountedRef.current) return;
+          setLoading(false);
+          if (!result.ok) setError(result.error.message);
+        },
+        () => {
+          if (!active || loadRequestRef.current !== requestId || !mountedRef.current) return;
+          setLoading(false);
+          setError(loadFallbackErrorRef.current);
+        },
+      );
+    return () => {
+      active = false;
+      loadRequestRef.current += 1;
+    };
+  }, [botId, automationId]);
+
+  const startAction = (key: string): number | null => {
+    if (mutationInFlightRef.current) return null;
+    mutationInFlightRef.current = true;
+    const requestId = ++mutationRequestRef.current;
+    setBusy(key);
+    setError(null);
+    return requestId;
+  };
+  const actionCurrent = (requestId: number): boolean =>
+    mutationRequestRef.current === requestId && mountedRef.current;
+  const clearBusy = (): void => {
+    mutationInFlightRef.current = false;
+    if (mountedRef.current) setBusy(null);
+  };
+  const createWebhook = () => {
+    const requestId = startAction("create");
+    if (requestId === null) return;
+    void useBotsStore
+      .getState()
+      .createWebhook({ botId, automationId })
+      .then(
+        (result) => {
+          if (!actionCurrent(requestId) || result.ok) return;
+          setError(result.error.message);
+        },
+        (failure: unknown) => {
+          if (!actionCurrent(requestId)) return;
+          setError(failure instanceof Error ? failure.message : String(failure));
+        },
+      )
+      .finally(clearBusy);
+  };
+  const rotateWebhook = () => {
+    const requestId = startAction("rotate");
+    if (requestId === null) return;
+    void useBotsStore
+      .getState()
+      .rotateWebhook({ botId, automationId })
+      .then(
+        (result) => {
+          if (!actionCurrent(requestId)) return;
+          setConfirmRotate(false);
+          if (!result.ok) setError(result.error.message);
+        },
+        (failure: unknown) => {
+          if (!actionCurrent(requestId)) return;
+          setError(failure instanceof Error ? failure.message : String(failure));
+        },
+      )
+      .finally(clearBusy);
+  };
+  const updateSignature = (hmacEnabled: boolean, rotateSecret = false) => {
+    const requestId = startAction(rotateSecret ? "rotate-secret" : "signature");
+    if (requestId === null) return;
+    void useBotsStore
+      .getState()
+      .updateWebhookSignature({
+        botId,
+        automationId,
+        hmacEnabled,
+        ...(rotateSecret ? { rotateSecret: true } : {}),
+      })
+      .then(
+        (result) => {
+          if (!actionCurrent(requestId) || result.ok) return;
+          setError(result.error.message);
+        },
+        (failure: unknown) => {
+          if (!actionCurrent(requestId)) return;
+          setError(failure instanceof Error ? failure.message : String(failure));
+        },
+      )
+      .finally(clearBusy);
+  };
+  const deleteWebhook = () => {
+    const requestId = startAction("delete");
+    if (requestId === null) return;
+    void useBotsStore
+      .getState()
+      .deleteWebhook({ botId, automationId })
+      .then(
+        (result) => {
+          if (!actionCurrent(requestId)) return;
+          setConfirmDelete(false);
+          if (!result.ok) setError(result.error.message);
+        },
+        (failure: unknown) => {
+          if (!actionCurrent(requestId)) return;
+          setError(failure instanceof Error ? failure.message : String(failure));
+        },
+      )
+      .finally(clearBusy);
+  };
+  const dismissHmacSecret = () => {
+    useBotsStore.getState().dismissWebhookSecret({ botId, automationId });
+  };
+
+  const disabled = busy !== null;
+  const copyValue = botWebhookCopyValue(webhook);
+  const reachable = hasReachableBotWebhookUrl(webhook);
+  const reachabilityNote = botWebhookReachabilityNote(webhook).trim();
+
+  return (
+    <section className="flex flex-col gap-1.5" data-testid={`bot-webhook-${automationId}`}>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <span className="font-medium text-muted-foreground text-2xs">{gt`Webhook`}</span>
+        {webhook === null ? null : (
+          <BotStatusDotText
+            tone={reachable ? "success" : "warning"}
+            dot
+            data-testid={`bot-webhook-reachability-${automationId}`}
+          >
+            {reachable ? gt`Reachable through relay` : gt`Local network only`}
+          </BotStatusDotText>
+        )}
+      </div>
+      {error === null ? null : (
+        <Alert variant="error" size="compact" data-testid={`bot-webhook-error-${automationId}`}>
+          <CircleAlertIcon />
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+      {copyError === null ? null : (
+        <Alert
+          variant="error"
+          size="compact"
+          data-testid={`bot-webhook-copy-error-${automationId}`}
+        >
+          <CircleAlertIcon />
+          <AlertDescription>
+            {copyError === "url"
+              ? gt`Failed to copy webhook URL to the clipboard.`
+              : gt`Failed to copy text to the clipboard.`}
+          </AlertDescription>
+        </Alert>
+      )}
+      {webhook === null ? (
+        loading ? (
+          <p
+            className="text-muted-foreground text-2xs"
+            data-testid={`bot-webhook-loading-${automationId}`}
+          >
+            {gt`Loading webhook...`}
+          </p>
+        ) : (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-muted-foreground text-2xs">
+              {gt`No webhook is attached to this automation.`}
+            </span>
+            <Button
+              type="button"
+              size="micro"
+              variant="secondary"
+              disabled={disabled}
+              data-testid={`bot-webhook-create-${automationId}`}
+              onClick={() => void createWebhook()}
+            >
+              {gt`Create webhook`}
+            </Button>
+          </div>
+        )
+      ) : (
+        <>
+          <div className="flex items-center gap-1.5">
+            <div className="min-w-0 flex-1">
+              <Input
+                readOnly
+                size="compact"
+                font="mono"
+                value={copyValue}
+                aria-label={gt`Webhook URL`}
+                data-testid={`bot-webhook-url-${automationId}`}
+              />
+            </div>
+            <Button
+              type="button"
+              size="micro"
+              variant="ghost-muted"
+              disabled={disabled || copyValue.length === 0}
+              data-testid={`bot-webhook-copy-url-${automationId}`}
+              onClick={() => copyToClipboard(copyValue, undefined)}
+            >
+              {urlCopied ? <CheckIcon /> : <CopyIcon />}
+              {urlCopied ? gt`Copied` : gt`Copy`}
+            </Button>
+          </div>
+          {!reachable && reachabilityNote.length > 0 ? (
+            <p
+              className="text-warning-foreground text-2xs leading-snug"
+              data-testid={`bot-webhook-local-note-${automationId}`}
+            >
+              {gt`No relay address is configured for this environment. Only callers that can reach this machine locally can deliver to this webhook. Configure Chaos Connect or expose this server through a tunnel to make it externally reachable.`}
+            </p>
+          ) : null}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Switch
+              size="sm"
+              checked={webhook.hmacEnabled}
+              disabled={disabled}
+              aria-label={gt`Require HMAC-SHA256 signature`}
+              data-testid={`bot-webhook-hmac-toggle-${automationId}`}
+              onCheckedChange={(checked) => void updateSignature(checked)}
+            />
+            <span className="text-muted-foreground text-2xs">
+              {webhook.hmacEnabled ? gt`HMAC-SHA256 signing enabled` : gt`No signature check`}
+            </span>
+            {webhook.hmacEnabled ? (
+              <Button
+                type="button"
+                size="micro"
+                variant="ghost-muted"
+                disabled={disabled}
+                data-testid={`bot-webhook-hmac-rotate-${automationId}`}
+                onClick={() => void updateSignature(true, true)}
+              >
+                {gt`Rotate secret`}
+              </Button>
+            ) : null}
+          </div>
+          {revealedHmacSecret === null ? null : (
+            <div
+              className="flex flex-col gap-1.5"
+              data-testid={`bot-webhook-secret-${automationId}`}
+            >
+              <p className="text-warning-foreground text-2xs leading-snug">
+                {gt`Copy this signing secret now. It is shown once and will not be displayed again.`}
+              </p>
+              <div className="flex items-center gap-1.5">
+                <div className="min-w-0 flex-1">
+                  <Input
+                    readOnly
+                    size="compact"
+                    font="mono"
+                    value={revealedHmacSecret}
+                    aria-label={gt`Webhook signing secret`}
+                    data-testid={`bot-webhook-secret-value-${automationId}`}
+                  />
+                </div>
+                <Button
+                  type="button"
+                  size="micro"
+                  variant="ghost-muted"
+                  data-testid={`bot-webhook-secret-copy-${automationId}`}
+                  onClick={() => copySecret(revealedHmacSecret, undefined)}
+                >
+                  {secretCopied ? <CheckIcon /> : <CopyIcon />}
+                  {secretCopied ? gt`Copied` : gt`Copy`}
+                </Button>
+                <Button
+                  type="button"
+                  size="micro"
+                  variant="ghost-muted"
+                  data-testid={`bot-webhook-secret-dismiss-${automationId}`}
+                  onClick={dismissHmacSecret}
+                >
+                  {gt`Done`}
+                </Button>
+              </div>
+            </div>
+          )}
+          {confirmRotate ? (
+            <div
+              className="flex flex-col gap-1.5"
+              data-testid={`bot-webhook-rotate-confirm-${automationId}`}
+            >
+              <p className="text-warning-foreground text-2xs leading-snug">
+                {gt`Rotate this webhook URL? The current URL stops working immediately.`}
+              </p>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="micro"
+                  variant="secondary"
+                  disabled={disabled}
+                  data-testid={`bot-webhook-rotate-confirm-button-${automationId}`}
+                  onClick={() => void rotateWebhook()}
+                >
+                  {gt`Rotate URL`}
+                </Button>
+                <Button
+                  type="button"
+                  size="micro"
+                  variant="ghost-muted"
+                  disabled={disabled}
+                  data-testid={`bot-webhook-rotate-cancel-${automationId}`}
+                  onClick={() => setConfirmRotate(false)}
+                >
+                  {gt`Cancel`}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+          {confirmDelete ? (
+            <div
+              className="flex flex-col gap-1.5"
+              data-testid={`bot-webhook-delete-confirm-${automationId}`}
+            >
+              <p className="text-warning-foreground text-2xs leading-snug">
+                {gt`Delete this webhook? Its URL stops working and any caller using it will fail.`}
+              </p>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="micro"
+                  variant="destructive"
+                  disabled={disabled}
+                  data-testid={`bot-webhook-delete-confirm-button-${automationId}`}
+                  onClick={() => void deleteWebhook()}
+                >
+                  {gt`Delete webhook`}
+                </Button>
+                <Button
+                  type="button"
+                  size="micro"
+                  variant="ghost-muted"
+                  disabled={disabled}
+                  data-testid={`bot-webhook-delete-cancel-${automationId}`}
+                  onClick={() => setConfirmDelete(false)}
+                >
+                  {gt`Cancel`}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              size="micro"
+              variant="ghost-muted"
+              disabled={disabled}
+              data-testid={`bot-webhook-rotate-${automationId}`}
+              onClick={() => {
+                setConfirmDelete(false);
+                setConfirmRotate(true);
+              }}
+            >
+              {gt`Rotate URL`}
+            </Button>
+            <Button
+              type="button"
+              size="micro"
+              variant="ghost-destructive"
+              disabled={disabled}
+              data-testid={`bot-webhook-delete-${automationId}`}
+              onClick={() => {
+                setConfirmRotate(false);
+                setConfirmDelete(true);
+              }}
+            >
+              {gt`Delete webhook`}
+            </Button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
 export function BotAutomationsPanel({
   controller,
   botId,
@@ -849,6 +1301,23 @@ export function BotAutomationsPanel({
     { value: "home", label: gt`Home chat` },
     { value: "none", label: gt`No delivery` },
   ];
+  const eventSourceItems = [
+    { value: "pr.changed", label: gt`PR changes`, dataTestId: "bot-automation-event-pr-changed" },
+    {
+      value: "pr.approved",
+      label: gt`PR approved`,
+      dataTestId: "bot-automation-event-pr-approved",
+    },
+    { value: "ci.failed", label: gt`CI fails`, dataTestId: "bot-automation-event-ci-failed" },
+    { value: "github", label: gt`GitHub PR watch`, dataTestId: "bot-automation-event-github" },
+    { value: "ci", label: gt`CI`, dataTestId: "bot-automation-event-ci" },
+    { value: "telegram", label: gt`Telegram`, dataTestId: "bot-automation-event-telegram" },
+    { value: "lark", label: gt`Lark`, dataTestId: "bot-automation-event-lark" },
+    { value: "webhook", label: gt`Webhook`, dataTestId: "bot-automation-event-webhook" },
+  ];
+  const editorSchedulePreset = editorOpen ? parseScheduleToPreset(schedule) : null;
+  const editorEventSource =
+    editorSchedulePreset?.kind === "event" ? editorSchedulePreset.eventSource : null;
   const runs = controller.automationRuns.toReversed();
 
   return (
@@ -901,98 +1370,112 @@ export function BotAutomationsPanel({
           </Empty>
         ) : (
           <BotPanelList>
-            {controller.automations.map((automation) => (
-              <li
-                key={automation.automationId}
-                data-testid={`bot-automation-${automation.automationId}`}
-                data-slot="settings-row"
-                className="flex flex-col gap-1.5 px-2.5 py-2"
-              >
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="min-w-0 flex-1 truncate font-medium text-sm">
-                    {automation.name}
-                  </span>
-                  <BotStatusDotText
-                    tone={
-                      automation.status === "active"
-                        ? "success"
-                        : automation.status === "paused"
-                          ? "warning"
-                          : "muted"
-                    }
-                    dot
-                    className="shrink-0"
-                  >
-                    {automation.status === "active"
-                      ? gt`Active`
-                      : automation.status === "paused"
-                        ? gt`Paused`
-                        : gt`Archived`}
-                  </BotStatusDotText>
-                  <Menu>
-                    <MenuTrigger
-                      render={
-                        <Button
-                          type="button"
-                          size="icon-sm"
-                          variant="ghost-muted"
-                          aria-label={gt`More actions`}
-                          data-testid={`bot-automation-more-${automation.automationId}`}
-                          className="-my-1 shrink-0"
-                        />
-                      }
-                    >
-                      <MoreVertical />
-                    </MenuTrigger>
-                    <MenuPopup align="end">
-                      <MenuItem
-                        data-testid={`bot-automation-run-${automation.automationId}`}
-                        disabled={busy !== null}
-                        onClick={() => runNow(automation.automationId)}
-                      >
-                        {gt`Run now`}
-                      </MenuItem>
-                      <MenuItem
-                        data-testid={`bot-automation-toggle-${automation.automationId}`}
-                        disabled={busy !== null}
-                        onClick={() => toggle(automation)}
-                      >
-                        {automation.enabled ? gt`Pause` : gt`Resume`}
-                      </MenuItem>
-                      <MenuItem
-                        data-testid={`bot-automation-edit-${automation.automationId}`}
-                        disabled={busy !== null}
-                        onClick={() => void startEditing(automation)}
-                      >
-                        {gt`Edit`}
-                      </MenuItem>
-                      <MenuSeparator />
-                      <MenuItem
-                        variant="destructive"
-                        data-testid={`bot-automation-delete-${automation.automationId}`}
-                        disabled={busy !== null}
-                        onClick={() => removeAutomation(automation)}
-                      >
-                        {gt`Delete`}
-                      </MenuItem>
-                    </MenuPopup>
-                  </Menu>
-                </div>
-                <span
-                  data-testid={`bot-automation-schedule-label-${automation.automationId}`}
-                  className="truncate text-2xs text-muted-foreground"
+            {controller.automations.map((automation) => {
+              const webhookKey = botWebhookStateKey(botId, automation.automationId);
+              const cachedWebhook = controller.webhooks[webhookKey] ?? null;
+              const showWebhook =
+                automation.eventSource?.trim().toLowerCase() === "webhook" ||
+                cachedWebhook !== null;
+              return (
+                <li
+                  key={automation.automationId}
+                  data-testid={`bot-automation-${automation.automationId}`}
+                  data-slot="settings-row"
+                  className="flex flex-col gap-1.5 px-2.5 py-2"
                 >
-                  {humanizeBotScheduleLocalized(
-                    automationSchedule(automation),
-                    automation.timeZone,
-                    { includeTimeZone: false, resolve, locale },
-                  )}
-                  {localizedBotTimeZoneLabel(automation.timeZone, locale)
-                    ? ` · ${localizedBotTimeZoneLabel(automation.timeZone, locale)}`
-                    : ""}
-                </span>
-              </li>
-            ))}
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="min-w-0 flex-1 truncate font-medium text-sm">
+                      {automation.name}
+                    </span>
+                    <BotStatusDotText
+                      tone={
+                        automation.status === "active"
+                          ? "success"
+                          : automation.status === "paused"
+                            ? "warning"
+                            : "muted"
+                      }
+                      dot
+                      className="shrink-0"
+                    >
+                      {automation.status === "active"
+                        ? gt`Active`
+                        : automation.status === "paused"
+                          ? gt`Paused`
+                          : gt`Archived`}
+                    </BotStatusDotText>
+                    <Menu>
+                      <MenuTrigger
+                        render={
+                          <Button
+                            type="button"
+                            size="icon-sm"
+                            variant="ghost-muted"
+                            aria-label={gt`More actions`}
+                            data-testid={`bot-automation-more-${automation.automationId}`}
+                            className="-my-1 shrink-0"
+                          />
+                        }
+                      >
+                        <MoreVertical />
+                      </MenuTrigger>
+                      <MenuPopup align="end">
+                        <MenuItem
+                          data-testid={`bot-automation-run-${automation.automationId}`}
+                          disabled={busy !== null}
+                          onClick={() => runNow(automation.automationId)}
+                        >
+                          {gt`Run now`}
+                        </MenuItem>
+                        <MenuItem
+                          data-testid={`bot-automation-toggle-${automation.automationId}`}
+                          disabled={busy !== null}
+                          onClick={() => toggle(automation)}
+                        >
+                          {automation.enabled ? gt`Pause` : gt`Resume`}
+                        </MenuItem>
+                        <MenuItem
+                          data-testid={`bot-automation-edit-${automation.automationId}`}
+                          disabled={busy !== null}
+                          onClick={() => void startEditing(automation)}
+                        >
+                          {gt`Edit`}
+                        </MenuItem>
+                        <MenuSeparator />
+                        <MenuItem
+                          variant="destructive"
+                          data-testid={`bot-automation-delete-${automation.automationId}`}
+                          disabled={busy !== null}
+                          onClick={() => removeAutomation(automation)}
+                        >
+                          {gt`Delete`}
+                        </MenuItem>
+                      </MenuPopup>
+                    </Menu>
+                  </div>
+                  <span
+                    data-testid={`bot-automation-schedule-label-${automation.automationId}`}
+                    className="truncate text-2xs text-muted-foreground"
+                  >
+                    {humanizeBotScheduleLocalized(
+                      automationSchedule(automation),
+                      automation.timeZone,
+                      { includeTimeZone: false, resolve, locale },
+                    )}
+                    {localizedBotTimeZoneLabel(automation.timeZone, locale)
+                      ? ` · ${localizedBotTimeZoneLabel(automation.timeZone, locale)}`
+                      : ""}
+                  </span>
+                  {showWebhook ? (
+                    <AutomationWebhookSection
+                      botId={botId}
+                      automationId={automation.automationId}
+                      initialWebhook={cachedWebhook}
+                    />
+                  ) : null}
+                </li>
+              );
+            })}
           </BotPanelList>
         )}
         {editorOpen ? (
@@ -1018,6 +1501,18 @@ export function BotAutomationsPanel({
               onChange={setSchedule}
               onTimeZoneChange={setTimeZone}
             />
+            {editorEventSource === null ? null : (
+              <div className="flex flex-col gap-1">
+                <Label>{gt`Event source`}</Label>
+                <BotSegmentedChoice
+                  ariaLabel={gt`Event source`}
+                  value={editorEventSource}
+                  disabled={busy !== null}
+                  options={eventSourceItems}
+                  onValueChange={(source) => setSchedule(`event:${source}`)}
+                />
+              </div>
+            )}
             {picker(deliveryItems, delivery, setDelivery)}
             <Textarea
               rows={2}

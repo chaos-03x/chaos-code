@@ -14,6 +14,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as BotPersistence from "../persistence/BotDatabase.ts";
+import * as BotRepository from "../store/BotRepository.ts";
 
 export const BOT_BACKUP_FORMAT = "t3-bot-backup" as const;
 export const BOT_BACKUP_MANIFEST_VERSION = 1;
@@ -842,6 +843,10 @@ const restoredStateFreezeSql = (schema: "" | "main.", frozenAt: string) => {
            frozen_at = COALESCE(frozen_at, ${at}),
            updated_at = ${at}
        WHERE status = 'pending'`,
+    // Restored webhooks never regain implicit execution rights, and their secret files are not
+    // part of a backup, so restored hooks and deliveries are stripped until recreated explicitly.
+    stripWebhookDeliveries: `DELETE FROM ${schema}bot_webhook_deliveries`,
+    stripWebhooks: `DELETE FROM ${schema}bot_webhooks`,
     // A restored result must never resume on its own: an open run becomes `interrupted`, and a
     // terminal result that still owed a delivery keeps its verdict (and the fact that delivery was
     // owed) but is marked permanent so the first tick after restore cannot send it again.
@@ -906,6 +911,8 @@ const freezeRestoredStateInFile = (dbPath: string, frozenAt: string): number => 
       }
       if (hasTable("bot_automation_runs")) db.exec(statements.freezeAutomationRuns);
       if (hasTable("bot_connector_outbound_intents")) db.exec(statements.freezeConnectorIntents);
+      if (hasTable("bot_webhook_deliveries")) db.exec(statements.stripWebhookDeliveries);
+      if (hasTable("bot_webhooks")) db.exec(statements.stripWebhooks);
       if (hasTable("bot_run_outcomes")) {
         // A pre-V9 backup still has `status`; the migration on open maps its freeze to interrupted.
         const outcomeColumns = db
@@ -978,6 +985,63 @@ interface RestoredStateFreezeResult {
   readonly frozenOutboxCount: number;
 }
 
+const isSafeSecretRef = (ref: string): boolean => ref.length > 0 && !/[/\\\0]/.test(ref);
+
+/**
+ * Restored webhooks are stripped by `freezeRestoredInFlightStateWithSql`; any secret file the live
+ * store still held for them is orphaned. Remove those files only after the restore has committed
+ * and survived its post-commit verification, so a rolled-back restore keeps the secrets its
+ * restored pre-restore rows still reference.
+ */
+const removeOrphanedRestoredWebhookSecrets = Effect.fn(
+  "BotBackupService.removeOrphanedRestoredWebhookSecrets",
+)(function* (
+  secretRefs: ReadonlyArray<string>,
+  options: {
+    readonly secretsDir?: string | undefined;
+    readonly context: Readonly<Record<string, unknown>>;
+  },
+) {
+  if (secretRefs.length === 0) return;
+  const secretsDir = options.secretsDir?.trim();
+  if (secretsDir !== undefined && secretsDir.length > 0) {
+    const directory = NodePath.resolve(secretsDir);
+    for (const secretRef of secretRefs) {
+      if (!isSafeSecretRef(secretRef)) {
+        yield* Effect.logWarning("Refusing unsafe webhook secret ref during restore cleanup", {
+          ...options.context,
+          secretRef,
+          secretsDir: directory,
+        });
+        continue;
+      }
+      yield* Effect.tryPromise({
+        try: () => NodeFSP.rm(NodePath.join(directory, `${secretRef}.bin`), { force: true }),
+        catch: (cause) =>
+          new BotBackupError({
+            operation: "removeOrphanedWebhookSecret",
+            detail: errorMessage(cause),
+            path: secretRef,
+          }),
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to remove an orphaned bot webhook secret after restore", {
+            ...options.context,
+            secretRef,
+            secretsDir: directory,
+            cause,
+          }),
+        ),
+      );
+    }
+    return;
+  }
+  yield* BotRepository.removeBotWebhookSecrets(secretRefs, {
+    operation: "restoreBackupIntoLiveDatabase",
+    ...options.context,
+  });
+});
+
 /**
  * After rows are restored, no mid-flight work may resume on its own: automations and connector
  * intents captured by the backup are frozen, and every restored bot waits for its owner to
@@ -996,6 +1060,12 @@ const freezeRestoredInFlightStateWithSql = Effect.fn(
   }
   if (yield* mainTableExistsWithSql(sql, "bot_connector_outbound_intents")) {
     yield* sql.unsafe(statements.freezeConnectorIntents);
+  }
+  if (yield* mainTableExistsWithSql(sql, "bot_webhook_deliveries")) {
+    yield* sql.unsafe(statements.stripWebhookDeliveries);
+  }
+  if (yield* mainTableExistsWithSql(sql, "bot_webhooks")) {
+    yield* sql.unsafe(statements.stripWebhooks);
   }
   if (yield* mainTableExistsWithSql(sql, "bot_run_outcomes")) {
     // A pre-V9 backup still has `status`; the migration on open maps its freeze to interrupted.
@@ -1354,6 +1424,11 @@ export interface RestoreBotBackupIntoLiveDatabaseOptions {
    * Throwing takes the same failure path as a failed integrity check.
    */
   readonly afterApply?: (() => void) | undefined;
+  /**
+   * Directory holding bot secret files (`<name>.bin`). When omitted the active
+   * `ServerSecretStore` removes orphaned webhook secrets instead.
+   */
+  readonly secretsDir?: string | undefined;
 }
 
 export interface BotBackupLiveRestoreResult {
@@ -1629,6 +1704,14 @@ export const restoreBackupIntoLiveDatabase = Effect.fn(
       catch: mapBackupError("restoreBackup"),
     });
 
+    const liveWebhookSecretRefs = (yield* mainTableExistsWithSql(sql, "bot_webhooks"))
+      ? (yield* sql<{ readonly token_ref: string; readonly hmac_secret_ref: string | null }>`
+          SELECT token_ref, hmac_secret_ref FROM main.bot_webhooks
+        `).flatMap((row) =>
+          row.hmac_secret_ref === null ? [row.token_ref] : [row.token_ref, row.hmac_secret_ref],
+        )
+      : [];
+
     const applied = yield* applySnapshotToLive(sql, {
       stagedDbPath,
       alias,
@@ -1663,6 +1746,27 @@ export const restoreBackupIntoLiveDatabase = Effect.fn(
         path: options.backupDir,
       });
     }
+
+    const remainingWebhookRefs = new Set<string>();
+    if (yield* mainTableExistsWithSql(sql, "bot_webhooks")) {
+      const remainingRows = yield* sql<{
+        readonly token_ref: string;
+        readonly hmac_secret_ref: string | null;
+      }>`
+        SELECT token_ref, hmac_secret_ref FROM main.bot_webhooks
+      `;
+      for (const row of remainingRows) {
+        remainingWebhookRefs.add(row.token_ref);
+        if (row.hmac_secret_ref !== null) remainingWebhookRefs.add(row.hmac_secret_ref);
+      }
+    }
+    yield* removeOrphanedRestoredWebhookSecrets(
+      liveWebhookSecretRefs.filter((secretRef) => !remainingWebhookRefs.has(secretRef)),
+      {
+        secretsDir: options.secretsDir,
+        context: { backupDir: verification.backupDir },
+      },
+    );
 
     return {
       backupDir: verification.backupDir,

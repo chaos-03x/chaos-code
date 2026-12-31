@@ -501,6 +501,10 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Pause", "Pausing", "Paused", "a bot automation"],
     "environment-update",
   ),
+  bot_webhook_manage: tool(
+    ["Manage", "Managing", "Managed", "a bot webhook"],
+    "environment-update",
+  ),
   bot_ask_owner: tool(["Ask", "Asking", "Asked", "the bot owner"], "environment-update"),
   bot_suggest: tool(["Suggest", "Suggesting", "Suggested", "a next step"], "environment-update"),
   bot_worker_dispatch: tool(

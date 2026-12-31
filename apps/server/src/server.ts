@@ -156,6 +156,7 @@ import * as BotConnectorWebhookHttp from "./bots/connectors/BotConnectorWebhookH
 import * as BotPrWatchBridge from "./bots/github/BotPrWatchBridge.ts";
 import * as BotPersistence from "./bots/persistence/BotDatabase.ts";
 import * as BotRuntimeLayer from "./bots/runtime/BotRuntimeLayer.ts";
+import * as BotWebhookService from "./bots/webhooks/BotWebhookService.ts";
 import * as BotUpstreamHooks from "./bots/runtime/BotUpstreamHooks.ts";
 import * as BotSwitchPeerHttp from "./bots/sync/BotSwitchPeerHttp.ts";
 import * as Scheduler from "./scheduling/Scheduler.ts";
@@ -720,6 +721,10 @@ const layerScheduledTaskWebhookOrigin = Layer.effect(
   }),
 );
 
+const layerBotWebhookService = BotWebhookService.layer.pipe(
+  Layer.provide(layerScheduledTaskWebhookOrigin),
+);
+
 const layerTaskFolders = TaskFolders.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -1162,8 +1167,12 @@ const layerMakeRoutes = Layer.mergeAll(
   // Shares the WebSocket's ProviderMaintenanceRunner, so its updates queue behind manual ones.
   ProviderAutoUpdate.layer,
 ).pipe(
+  // Generic Bot webhooks share the same service as HTTP delivery, WS RPCs and MCP tools.
   Layer.provide(
-    PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
+    Layer.mergeAll(
+      layerBotWebhookService,
+      PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
+    ),
   ),
   // delegate_task to a linked environment, from /mcp and the follower above, and what
   // t3_thread_launch owes its caller when the launch ends.

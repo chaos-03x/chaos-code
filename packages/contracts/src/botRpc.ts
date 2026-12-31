@@ -31,6 +31,7 @@ import {
   BotRpcError,
   BotTemplateSummary,
   BotUpdateInput,
+  BotWebhookView,
   LarkConnectionMode,
   LarkRegion,
 } from "./bots.ts";
@@ -136,6 +137,11 @@ export const BOT_WS_METHODS = {
   botAutomationsDelete: "bots.automations.delete",
   botAutomationsCancelRun: "bots.automations.cancelRun",
   botAutomationsListRuns: "bots.automations.listRuns",
+  botWebhooksGet: "bots.webhooks.get",
+  botWebhooksCreate: "bots.webhooks.create",
+  botWebhooksRotate: "bots.webhooks.rotate",
+  botWebhooksSignatureUpdate: "bots.webhooks.signature.update",
+  botWebhooksDelete: "bots.webhooks.delete",
   botGroupsMembersList: "bots.groups.members.list",
   botGroupsMembersAdd: "bots.groups.members.add",
   botGroupsMembersRemove: "bots.groups.members.remove",
@@ -1647,6 +1653,37 @@ export const BotAutomationsListRunsInput = Schema.Struct({
 });
 export type BotAutomationsListRunsInput = typeof BotAutomationsListRunsInput.Type;
 
+export const BotWebhookTargetInput = Schema.Struct({
+  botId: BotId,
+  automationId: TrimmedNonEmptyString,
+});
+export type BotWebhookTargetInput = typeof BotWebhookTargetInput.Type;
+
+export const BotWebhookCreateInput = Schema.Struct({
+  botId: BotId,
+  automationId: TrimmedNonEmptyString,
+  chatId: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  hmacSecret: Schema.optionalKey(TrimmedNonEmptyString),
+  enabled: Schema.optionalKey(Schema.Boolean),
+});
+export type BotWebhookCreateInput = typeof BotWebhookCreateInput.Type;
+
+export const BotWebhookSignatureUpdateInput = Schema.Struct({
+  botId: BotId,
+  automationId: TrimmedNonEmptyString,
+  hmacEnabled: Schema.Boolean,
+  hmacSecret: Schema.optionalKey(TrimmedNonEmptyString),
+  rotateSecret: Schema.optionalKey(Schema.Boolean),
+});
+export type BotWebhookSignatureUpdateInput = typeof BotWebhookSignatureUpdateInput.Type;
+
+export const BotWebhookMutationResult = Schema.Struct({
+  webhook: BotWebhookView,
+  /** Present only when this call explicitly set or generated the HMAC secret. */
+  hmacSecret: Schema.optionalKey(Schema.String),
+});
+export type BotWebhookMutationResult = typeof BotWebhookMutationResult.Type;
+
 export const BotAutomationsListRunsResult = Schema.Struct({
   runs: Schema.Array(BotAutomationRunView),
 });
@@ -2323,6 +2360,36 @@ const WsBotAutomationsListRunsRpc = Rpc.make(BOT_WS_METHODS.botAutomationsListRu
   error: BotRpcFailure,
 });
 
+const WsBotWebhooksGetRpc = Rpc.make(BOT_WS_METHODS.botWebhooksGet, {
+  payload: BotWebhookTargetInput,
+  success: Schema.Struct({ webhook: Schema.NullOr(BotWebhookView) }),
+  error: BotRpcFailure,
+});
+
+const WsBotWebhooksCreateRpc = Rpc.make(BOT_WS_METHODS.botWebhooksCreate, {
+  payload: BotWebhookCreateInput,
+  success: BotWebhookMutationResult,
+  error: BotRpcFailure,
+});
+
+const WsBotWebhooksRotateRpc = Rpc.make(BOT_WS_METHODS.botWebhooksRotate, {
+  payload: BotWebhookTargetInput,
+  success: BotWebhookMutationResult,
+  error: BotRpcFailure,
+});
+
+const WsBotWebhooksSignatureUpdateRpc = Rpc.make(BOT_WS_METHODS.botWebhooksSignatureUpdate, {
+  payload: BotWebhookSignatureUpdateInput,
+  success: BotWebhookMutationResult,
+  error: BotRpcFailure,
+});
+
+const WsBotWebhooksDeleteRpc = Rpc.make(BOT_WS_METHODS.botWebhooksDelete, {
+  payload: BotWebhookTargetInput,
+  success: BotAutomationDeleteResult,
+  error: BotRpcFailure,
+});
+
 const WsBotConnectorsListRpc = Rpc.make(BOT_WS_METHODS.botConnectorsList, {
   payload: BotConnectorsListInput,
   success: Schema.Struct({ accounts: Schema.Array(BotConnectorAccountView) }),
@@ -2630,6 +2697,11 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotAutomationsDeleteRpc,
   WsBotAutomationsCancelRunRpc,
   WsBotAutomationsListRunsRpc,
+  WsBotWebhooksGetRpc,
+  WsBotWebhooksCreateRpc,
+  WsBotWebhooksRotateRpc,
+  WsBotWebhooksSignatureUpdateRpc,
+  WsBotWebhooksDeleteRpc,
   WsBotConnectorsListRpc,
   WsBotConnectorsConnectRpc,
   WsBotConnectorsDisconnectRpc,

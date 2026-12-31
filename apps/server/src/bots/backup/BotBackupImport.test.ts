@@ -294,7 +294,7 @@ it.effect(
         const seeded = yield* seedBackup(root);
         const verification = yield* BotBackup.verifyBackup(seeded.backupDir);
         assert.equal(verification.manifest.manifestVersion, 1);
-        assert.equal(verification.manifest.db.schemaVersion, 12);
+        assert.equal(verification.manifest.db.schemaVersion, 13);
         assert.equal(verification.manifest.blobs.length, 1);
         assert.equal(verification.manifest.blobs[0]?.sha256, seeded.blobSha);
 
@@ -1718,7 +1718,7 @@ it.effect(
         }).pipe(Effect.provide(botLayerFor(stateDir)));
 
         assert.equal(outcome.before, 1);
-        assert.equal(outcome.restored.schemaVersion, 12);
+        assert.equal(outcome.restored.schemaVersion, 13);
         assert.deepStrictEqual(outcome.after, []);
         assert.deepStrictEqual(
           outcome.bots.map((bot) => bot.bot_id),
@@ -2227,7 +2227,7 @@ it.effect("refuses a pre-V9 backup into a live V9 store but still migrates it of
           ),
         };
       }).pipe(Effect.provide(botLayerFor(offlineStateDir)));
-      assert.equal(rows.health.schemaVersion, 12);
+      assert.equal(rows.health.schemaVersion, 13);
       assert.deepEqual(rows.outcomes, [{ outcome_id: "outcome-pre-v9", result_state: "success" }]);
     }),
   ),
@@ -2266,7 +2266,7 @@ it.effect(
             blobDir,
             backupDir,
           });
-          assert.equal(manifest.db.schemaVersion, 12);
+          assert.equal(manifest.db.schemaVersion, 13);
         }).pipe(Effect.provide(botLayerFor(stateDir)));
 
         const verification = yield* BotBackup.verifyBackup(backupDir);
@@ -2332,7 +2332,7 @@ it.effect(
 );
 
 it.effect(
-  "restores a V10 backup offline, migrates it to V12 and keeps legacy model preferences absent",
+  "restores a V10 backup offline, migrates it to V13 and keeps legacy model preferences absent",
   () =>
     withTempRoot((root) =>
       Effect.gen(function* () {
@@ -2391,7 +2391,7 @@ it.effect(
         assert.equal(stillLiveRefused._tag, "BotBackupError");
         if (stillLiveRefused._tag === "BotBackupError") {
           assert.include(stillLiveRefused.detail, "schema version");
-          assert.include(stillLiveRefused.detail, "12");
+          assert.include(stillLiveRefused.detail, "13");
         }
 
         const offlineStateDir = path.join(root, "v10-offline");
@@ -2438,13 +2438,202 @@ it.effect(
             bot: yield* repo.getBot(botId),
           };
         }).pipe(Effect.provide(botLayerFor(offlineStateDir)));
-        assert.equal(outcome.health.schemaVersion, 12);
+        assert.equal(outcome.health.schemaVersion, 13);
         assert.equal(outcome.row[0]?.name, "Old V10 Bot");
         assert.isNull(outcome.row[0]?.model_preferences_json ?? null);
         assert.deepStrictEqual(outcome.column, [
           { name: "model_preferences_json", notnull: 0, dflt_value: null },
         ]);
         assert.deepStrictEqual(outcome.bot.modelPreferences, {});
+      }),
+    ),
+);
+
+it.effect(
+  "V13 backups restore the schema and other data but strip webhook rows and deliveries",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const stateDir = path.join(root, "webhook-backup-state");
+        const blobDir = path.join(root, "webhook-backup-blobs");
+        const backupDir = path.join(root, "webhook-backup");
+        yield* attempt(() => NodeFSP.mkdir(blobDir, { recursive: true }));
+        yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const repo = yield* BotRepository.BotRepository;
+          const bot = yield* repo.createBot({
+            botId: "bot-webhook-backup",
+            name: "Webhook Backup Bot",
+          });
+          const automation = yield* repo.upsertAutomation({
+            automationId: "auto-webhook-backup",
+            botId: bot.botId,
+            kind: "event",
+            name: "Webhook rule",
+            eventSource: "webhook",
+            timeZone: "UTC",
+            enabled: false,
+            status: "paused",
+            config: { prompt: "Handle the webhook." },
+          });
+          yield* db.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                yield* sql`
+                  INSERT INTO bot_webhooks (
+                    hook_id, bot_id, automation_id, chat_id, token_hash, token_ref,
+                    hmac_enabled, hmac_secret_ref, enabled, created_at, updated_at,
+                    rotated_at, revoked_at
+                  ) VALUES (
+                    'bwh_backup', ${bot.botId}, ${automation.automationId}, NULL,
+                    'hash', 'ref', 0, NULL, 1, '2026-01-01T00:00:00.000Z',
+                    '2026-01-01T00:00:00.000Z', NULL, NULL
+                  )
+                `;
+                yield* sql`
+                  INSERT INTO bot_webhook_deliveries (
+                    delivery_row_id, hook_id, delivery_id, source, method, outcome,
+                    run_id, received_at, created_at
+                  ) VALUES (
+                    'bwd_backup', 'bwh_backup', 'd1', 'direct', 'POST', 'accepted',
+                    NULL, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+                  )
+                `;
+              }),
+            ),
+          );
+          const manifest = yield* BotBackup.createBackup({
+            sourceDbPath: db.dbPath ?? path.join(stateDir, "bots.sqlite"),
+            blobDir,
+            backupDir,
+          });
+          assert.equal(manifest.db.schemaVersion, 13);
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+        const restoredStateDir = path.join(root, "webhook-restored");
+        const restored = yield* BotBackup.restoreBackup({
+          backupDir,
+          targetDbPath: path.join(restoredStateDir, "bots.sqlite"),
+          targetBlobDir: path.join(restoredStateDir, "home-blobs"),
+        });
+        assert.equal(restored.manifest.db.schemaVersion, 13);
+        const rows = yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          return yield* db.transaction(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.gen(function* () {
+                const webhooks = yield* sql<{ readonly hook_id: string }>`
+                  SELECT hook_id FROM bot_webhooks
+                `;
+                const deliveries = yield* sql<{ readonly delivery_row_id: string }>`
+                  SELECT delivery_row_id FROM bot_webhook_deliveries
+                `;
+                const automations = yield* sql<{
+                  readonly automation_id: string;
+                  readonly event_source: string | null;
+                }>`
+                  SELECT automation_id, event_source FROM automations
+                  WHERE automation_id = 'auto-webhook-backup'
+                `;
+                const bots = yield* sql<{ readonly bot_id: string }>`
+                  SELECT bot_id FROM bots WHERE bot_id = 'bot-webhook-backup'
+                `;
+                return {
+                  health: yield* db.health,
+                  webhooks,
+                  deliveries,
+                  automations,
+                  bots,
+                };
+              }),
+            ),
+          );
+        }).pipe(Effect.provide(botLayerFor(restoredStateDir)));
+        assert.equal(rows.health.schemaVersion, 13);
+        assert.deepEqual(rows.webhooks, []);
+        assert.deepEqual(rows.deliveries, []);
+        assert.deepEqual(rows.automations, [
+          { automation_id: "auto-webhook-backup", event_source: "webhook" },
+        ]);
+        assert.deepEqual(rows.bots, [{ bot_id: "bot-webhook-backup" }]);
+      }),
+    ),
+);
+
+it.effect(
+  "live backup restore removes orphaned webhook secret files from the target secrets directory",
+  () =>
+    withTempRoot((root) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const stateDir = path.join(root, "webhook-live-state");
+        const blobDir = path.join(root, "webhook-live-blobs");
+        const backupDir = path.join(root, "webhook-live-backup");
+        const secretsDir = path.join(root, "webhook-live-secrets");
+        const tokenRef = "bot-webhook-token-hook-live-token";
+        const hmacRef = "bot-webhook-hmac-hook-live-hmac";
+        yield* attempt(() => NodeFSP.mkdir(blobDir, { recursive: true }));
+        yield* writeFile(path.join(secretsDir, `${tokenRef}.bin`), "token-secret");
+        yield* writeFile(path.join(secretsDir, `${hmacRef}.bin`), "hmac-secret");
+
+        yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const repo = yield* BotRepository.BotRepository;
+          const bot = yield* repo.createBot({
+            botId: "bot-webhook-live",
+            name: "Webhook Live Bot",
+          });
+          const automation = yield* repo.upsertAutomation({
+            automationId: "auto-webhook-live",
+            botId: bot.botId,
+            kind: "event",
+            name: "Webhook rule",
+            eventSource: "webhook",
+            timeZone: "UTC",
+            enabled: false,
+            status: "paused",
+            config: { prompt: "Handle the webhook." },
+          });
+          yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                INSERT INTO bot_webhooks (
+                  hook_id, bot_id, automation_id, chat_id, token_hash, token_ref,
+                  hmac_enabled, hmac_secret_ref, enabled, created_at, updated_at,
+                  rotated_at, revoked_at
+                ) VALUES (
+                  'bwh_live', ${bot.botId}, ${automation.automationId}, NULL, 'hash',
+                  ${tokenRef}, 1, ${hmacRef}, 1, '2026-01-01T00:00:00.000Z',
+                  '2026-01-01T00:00:00.000Z', NULL, NULL
+                )
+              `,
+            ),
+          );
+          yield* BotBackup.createBackup({
+            sourceDbPath: db.dbPath ?? path.join(stateDir, "bots.sqlite"),
+            blobDir,
+            backupDir,
+          });
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+
+        const restored = yield* Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          return yield* BotBackup.restoreBackupIntoLiveDatabase(db, {
+            backupDir,
+            stateDir,
+            blobDir,
+            secretsDir,
+            freezePendingOutbound: true,
+          });
+        }).pipe(Effect.provide(botLayerFor(stateDir)));
+        assert.equal(restored.schemaVersion, 13);
+
+        const files = yield* attempt(() => NodeFSP.readdir(secretsDir));
+        assert.notInclude(files, `${tokenRef}.bin`);
+        assert.notInclude(files, `${hmacRef}.bin`);
       }),
     ),
 );

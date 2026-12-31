@@ -9945,7 +9945,7 @@ export const layerServerIntegrations: Layer.Layer<
             );
           }
           const chat = target.chat;
-          const text = formatAutomationTurnPrompt(input.automation);
+          const text = formatAutomationTurnPrompt(input.automation, input.run);
           const commandId = `bot-automation:${input.run.runId}`;
           const userMessageId = `bot-automation-message:${input.run.runId}`;
           const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId).pipe(

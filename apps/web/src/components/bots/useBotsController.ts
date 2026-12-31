@@ -49,6 +49,7 @@ import {
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
 import {
+  type BotAutomationDeleteResult,
   type BotChangesListInput,
   type BotConnectorCredentials,
   type BotConnectorsLarkCancelQrInput,
@@ -82,6 +83,10 @@ import {
   type BotWorkerStopResult,
   type BotWorkspaceSnapshotView,
   type BotWorkspaceGetInput,
+  type BotWebhookCreateInput,
+  type BotWebhookMutationResult,
+  type BotWebhookSignatureUpdateInput,
+  type BotWebhookTargetInput,
   BotWsRpcGroup,
 } from "@t3tools/contracts/rpc";
 import type {
@@ -103,6 +108,7 @@ import type {
   BotSummary,
   BotTemplateCategory,
   BotTemplateSummary,
+  BotWebhookView,
   BotWorkerStatus,
   BotWorkerSummary,
 } from "@t3tools/contracts/bots";
@@ -939,6 +945,21 @@ export interface BotRpcInvoker {
   readonly automationsListRuns: (
     input?: BotAutomationRunsInput,
   ) => Promise<BotRpcResult<{ readonly runs: ReadonlyArray<BotAutomationRunView> }>>;
+  readonly getWebhook: (
+    input: BotWebhookTargetInput,
+  ) => Promise<BotRpcResult<{ readonly webhook: BotWebhookView | null }>>;
+  readonly createWebhook: (
+    input: BotWebhookCreateInput,
+  ) => Promise<BotRpcResult<BotWebhookMutationResult>>;
+  readonly rotateWebhook: (
+    input: BotWebhookTargetInput,
+  ) => Promise<BotRpcResult<BotWebhookMutationResult>>;
+  readonly updateWebhookSignature: (
+    input: BotWebhookSignatureUpdateInput,
+  ) => Promise<BotRpcResult<BotWebhookMutationResult>>;
+  readonly deleteWebhook: (
+    input: BotWebhookTargetInput,
+  ) => Promise<BotRpcResult<BotAutomationDeleteResult>>;
   readonly connectorsList: (input?: {
     readonly botId?: BotId;
     readonly platform?: BotConnectorPlatform;
@@ -1565,6 +1586,24 @@ export function defaultAutomationTimeZone(): string {
   }
 }
 
+/** Key for one automation's loaded webhook in controller state. */
+export function botWebhookStateKey(botId: BotId | string, automationId: string): string {
+  return `${String(botId)}:${automationId}`;
+}
+
+function botWebhookResourceKey(botId: BotId | string, automationId: string): string {
+  return `bots.webhook:${String(botId)}:${automationId}`;
+}
+
+function withoutRecordKey<T>(
+  record: Readonly<Record<string, T>>,
+  key: string,
+): Readonly<Record<string, T>> {
+  if (!Object.prototype.hasOwnProperty.call(record, key)) return record;
+  const { [key]: _removed, ...rest } = record;
+  return rest;
+}
+
 /** The Bot's own IANA zone when known, otherwise this device's local zone. */
 export function effectiveBotTimeZone(bot: Pick<BotRecord, "timeZone"> | null | undefined): string {
   const zone = bot?.timeZone?.trim();
@@ -1610,6 +1649,10 @@ export interface BotsControllerState {
   readonly workerIds: Readonly<Record<string, string>>;
   readonly automations: ReadonlyArray<BotAutomationView>;
   readonly automationRuns: ReadonlyArray<BotAutomationRunView>;
+  /** Loaded webhook views keyed by `botWebhookStateKey(botId, automationId)`; `null` means none. */
+  readonly webhooks: Readonly<Record<string, BotWebhookView | null>>;
+  /** One-time webhook signing secrets kept in memory only until dismissed or superseded. */
+  readonly revealedHmacSecrets: Readonly<Record<string, string>>;
   readonly connectors: ReadonlyArray<BotConnectorAccountView>;
   /** Persisted Bot folders, ordered by the server. */
   readonly folders: ReadonlyArray<BotFolderView>;
@@ -1690,6 +1733,8 @@ export function createInitialBotsControllerState(): BotsControllerState {
     workerIds: {},
     automations: [],
     automationRuns: [],
+    webhooks: {},
+    revealedHmacSecrets: {},
     connectors: [],
     folders: [],
     proactive: null,
@@ -1952,6 +1997,26 @@ export type BotsControllerAction =
   | { readonly type: "custom-template-deleted"; readonly templateId: string }
   | { readonly type: "automation-deleted"; readonly automationId: string; readonly botId?: BotId }
   | {
+      readonly type: "webhook-loaded";
+      readonly botId: BotId;
+      readonly automationId: string;
+      readonly webhook: BotWebhookView | null;
+    }
+  | {
+      readonly type: "webhook-upserted";
+      readonly botId: BotId;
+      readonly automationId: string;
+      readonly webhook: BotWebhookView;
+      readonly hmacSecret?: string;
+      readonly clearHmacSecret?: boolean;
+    }
+  | { readonly type: "webhook-deleted"; readonly botId: BotId; readonly automationId: string }
+  | {
+      readonly type: "webhook-secret-dismissed";
+      readonly botId: BotId;
+      readonly automationId: string;
+    }
+  | {
       readonly type: "automation-runs-loaded";
       readonly botId?: BotId;
       readonly runs: ReadonlyArray<BotAutomationRunView>;
@@ -2078,6 +2143,8 @@ export function reduceBotsControllerState(
           : {
               automations: [],
               automationRuns: [],
+              webhooks: {},
+              revealedHmacSecrets: {},
               connectors: [],
               proactive: null,
               suggestions: [],
@@ -2156,6 +2223,8 @@ export function reduceBotsControllerState(
         closedHomeWriteIntents: [],
         automations: [],
         automationRuns: [],
+        webhooks: {},
+        revealedHmacSecrets: {},
         connectors: [],
         proactive: null,
         suggestions: [],
@@ -2213,6 +2282,8 @@ export function reduceBotsControllerState(
           ? {
               automations: [],
               automationRuns: [],
+              webhooks: {},
+              revealedHmacSecrets: {},
               connectors: [],
               proactive: null,
               suggestions: [],
@@ -2251,6 +2322,8 @@ export function reduceBotsControllerState(
         closedHomeWriteIntents: [],
         automations: [],
         automationRuns: [],
+        webhooks: {},
+        revealedHmacSecrets: {},
         connectors: [],
         proactive: null,
         suggestions: [],
@@ -2968,14 +3041,74 @@ export function reduceBotsControllerState(
           (template) => template.templateId !== action.templateId,
         ),
       };
-    case "automation-deleted":
+    case "automation-deleted": {
       if (action.botId !== undefined && state.selectedBotId !== action.botId) return state;
+      const targetBotId = action.botId ?? state.selectedBotId;
+      const matchesWebhookKey = (key: string): boolean =>
+        targetBotId !== null
+          ? key === botWebhookStateKey(targetBotId, action.automationId)
+          : key.endsWith(`:${action.automationId}`);
       return {
         ...state,
         automations: state.automations.filter(
           (automation) => automation.automationId !== action.automationId,
         ),
+        webhooks: Object.fromEntries(
+          Object.entries(state.webhooks).filter(([key]) => !matchesWebhookKey(key)),
+        ),
+        revealedHmacSecrets: Object.fromEntries(
+          Object.entries(state.revealedHmacSecrets).filter(([key]) => !matchesWebhookKey(key)),
+        ),
       };
+    }
+    case "webhook-loaded": {
+      if (state.selectedBotId !== action.botId) return state;
+      return {
+        ...state,
+        webhooks: {
+          ...state.webhooks,
+          [botWebhookStateKey(action.botId, action.automationId)]: action.webhook,
+        },
+      };
+    }
+    case "webhook-upserted": {
+      if (state.selectedBotId !== action.botId) return state;
+      const key = botWebhookStateKey(action.botId, action.automationId);
+      const revealedHmacSecrets =
+        action.hmacSecret !== undefined
+          ? { ...state.revealedHmacSecrets, [key]: action.hmacSecret }
+          : action.clearHmacSecret === true
+            ? withoutRecordKey(state.revealedHmacSecrets, key)
+            : state.revealedHmacSecrets;
+      return {
+        ...state,
+        webhooks: {
+          ...state.webhooks,
+          [key]: action.webhook,
+        },
+        revealedHmacSecrets,
+      };
+    }
+    case "webhook-deleted": {
+      if (state.selectedBotId !== action.botId) return state;
+      const key = botWebhookStateKey(action.botId, action.automationId);
+      return {
+        ...state,
+        webhooks: {
+          ...state.webhooks,
+          [key]: null,
+        },
+        revealedHmacSecrets: withoutRecordKey(state.revealedHmacSecrets, key),
+      };
+    }
+    case "webhook-secret-dismissed": {
+      const key = botWebhookStateKey(action.botId, action.automationId);
+      if (!Object.prototype.hasOwnProperty.call(state.revealedHmacSecrets, key)) return state;
+      return {
+        ...state,
+        revealedHmacSecrets: withoutRecordKey(state.revealedHmacSecrets, key),
+      };
+    }
     case "automation-runs-loaded":
       if (action.botId !== undefined && state.selectedBotId !== action.botId) return state;
       return { ...state, automationRuns: [...action.runs] };
@@ -3829,6 +3962,47 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           ...(input?.limit === undefined ? {} : { limit: input.limit }),
         }),
       ),
+    getWebhook: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.webhooksGet]({
+          botId: input.botId,
+          automationId: input.automationId,
+        }),
+      ),
+    createWebhook: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.webhooksCreate]({
+          botId: input.botId,
+          automationId: input.automationId,
+          ...(input.chatId === undefined ? {} : { chatId: input.chatId }),
+          ...(input.hmacSecret === undefined ? {} : { hmacSecret: input.hmacSecret }),
+          ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
+        }),
+      ),
+    rotateWebhook: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.webhooksRotate]({
+          botId: input.botId,
+          automationId: input.automationId,
+        }),
+      ),
+    updateWebhookSignature: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.webhooksSignatureUpdate]({
+          botId: input.botId,
+          automationId: input.automationId,
+          hmacEnabled: input.hmacEnabled,
+          ...(input.hmacSecret === undefined ? {} : { hmacSecret: input.hmacSecret }),
+          ...(input.rotateSecret === undefined ? {} : { rotateSecret: input.rotateSecret }),
+        }),
+      ),
+    deleteWebhook: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.webhooksDelete]({
+          botId: input.botId,
+          automationId: input.automationId,
+        }),
+      ),
     connectorsList: (input) =>
       wrapBotRpc(environmentId, (client) =>
         client[BOT_WS_METHODS.connectorsList]({
@@ -4425,6 +4599,22 @@ export interface BotsStore {
     expectedEpoch?: number,
   ) => Promise<BotRpcResult<BotAutomationRunView>>;
   readonly loadAutomationRuns: (input?: BotAutomationRunsInput) => Promise<void>;
+  readonly getWebhook: (
+    input: BotWebhookTargetInput,
+  ) => Promise<BotRpcResult<{ readonly webhook: BotWebhookView | null }>>;
+  readonly createWebhook: (
+    input: BotWebhookCreateInput,
+  ) => Promise<BotRpcResult<BotWebhookMutationResult>>;
+  readonly rotateWebhook: (
+    input: BotWebhookTargetInput,
+  ) => Promise<BotRpcResult<BotWebhookMutationResult>>;
+  readonly updateWebhookSignature: (
+    input: BotWebhookSignatureUpdateInput,
+  ) => Promise<BotRpcResult<BotWebhookMutationResult>>;
+  readonly deleteWebhook: (
+    input: BotWebhookTargetInput,
+  ) => Promise<BotRpcResult<BotAutomationDeleteResult>>;
+  readonly dismissWebhookSecret: (input: BotWebhookTargetInput) => void;
   readonly loadConnectors: (botId?: BotId) => Promise<void>;
   readonly connectConnector: (
     botId: BotId,
@@ -4706,6 +4896,7 @@ const pendingBotThreadResolutions = new Map<string, Promise<boolean>>();
 
 export const useBotsStore = create<BotsStore>()((set, get, store) => {
   const environmentGuard = createBotEnvironmentController();
+  const webhookMutationVersions = new Map<string, number>();
   store.subscribe((next, prev) => {
     const envChanged = next.controller.environmentId !== prev.controller.environmentId;
     if (envChanged && environmentGuard.state().environmentId !== next.controller.environmentId) {
@@ -4912,6 +5103,73 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
 
   /** Whether this answer still describes what the user is looking at. */
   const canApply = (token: BotRequestToken): boolean => environmentGuard.canApplyResult(token);
+
+  const webhookRequestCurrent = (
+    environmentId: EnvironmentId,
+    selectedBotId: BotId | null,
+    generation: number,
+    environmentGeneration: number,
+    token: BotRequestToken,
+  ): boolean =>
+    generation === connectionGeneration &&
+    environmentGeneration === getEnvironmentConnectionGeneration(environmentId) &&
+    canApply(token) &&
+    get().controller.environmentId === environmentId &&
+    get().controller.selectedBotId === selectedBotId;
+
+  const webhookMutationCurrent = (
+    environmentId: EnvironmentId,
+    selectedBotId: BotId | null,
+    generation: number,
+    environmentGeneration: number,
+    scopeToken: BotRequestToken,
+    mutation: { readonly key: string; readonly version: number },
+  ): boolean =>
+    generation === connectionGeneration &&
+    environmentGeneration === getEnvironmentConnectionGeneration(environmentId) &&
+    canApply(scopeToken) &&
+    webhookMutationVersions.get(mutation.key) === mutation.version &&
+    get().controller.environmentId === environmentId &&
+    get().controller.selectedBotId === selectedBotId;
+
+  const bumpWebhookMutationVersion = (
+    environmentId: EnvironmentId,
+    botId: BotId | string,
+    automationId: string,
+  ): { readonly key: string; readonly version: number } => {
+    const key = JSON.stringify([String(environmentId), String(botId), automationId]);
+    const version = (webhookMutationVersions.get(key) ?? 0) + 1;
+    webhookMutationVersions.set(key, version);
+    return { key, version };
+  };
+
+  const beginWebhookMutation = (
+    environmentId: EnvironmentId,
+    selectedBotId: BotId | null,
+    botId: BotId,
+    automationId: string,
+  ): { readonly current: () => boolean } => {
+    const generation = connectionGeneration;
+    const environmentGeneration = getEnvironmentConnectionGeneration(environmentId);
+    const scopeToken = beginRequest(environmentId, undefined, selectedBotId ?? undefined);
+    beginRequest(
+      environmentId,
+      botWebhookResourceKey(botId, automationId),
+      selectedBotId ?? undefined,
+    );
+    const mutation = bumpWebhookMutationVersion(environmentId, botId, automationId);
+    return {
+      current: () =>
+        webhookMutationCurrent(
+          environmentId,
+          selectedBotId,
+          generation,
+          environmentGeneration,
+          scopeToken,
+          mutation,
+        ),
+    };
+  };
 
   const markFailure = (failure: BotFailureInfo, environmentId?: EnvironmentId): void => {
     const target = environmentId ?? get().controller.environmentId;
@@ -6751,6 +7009,14 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
         return result;
       }
       if (current && result.value.deleted) {
+        if (selectedBotId !== null) {
+          bumpWebhookMutationVersion(environmentId, selectedBotId, result.value.automationId);
+          beginRequest(
+            environmentId,
+            botWebhookResourceKey(selectedBotId, result.value.automationId),
+            selectedBotId,
+          );
+        }
         set((state) => ({
           controller: reduceBotsControllerState(state.controller, {
             type: "automation-deleted",
@@ -6826,6 +7092,191 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
           type: "automation-runs-loaded",
           ...(targetBotId === undefined ? {} : { botId: targetBotId }),
           runs: result.value.runs,
+        }),
+      }));
+    },
+    getWebhook: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
+      const selectedBotId = get().controller.selectedBotId;
+      const generation = connectionGeneration;
+      const environmentGeneration = getEnvironmentConnectionGeneration(environmentId);
+      const token = beginRequest(
+        environmentId,
+        botWebhookResourceKey(input.botId, input.automationId),
+        selectedBotId ?? undefined,
+      );
+      const result = await defaultInvokerFor(environmentId).getWebhook(input);
+      const current = webhookRequestCurrent(
+        environmentId,
+        selectedBotId,
+        generation,
+        environmentGeneration,
+        token,
+      );
+      if (!result.ok) {
+        if (current) reportActionFailure(result.error);
+        return result;
+      }
+      if (!current) return result;
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "webhook-loaded",
+          botId: input.botId,
+          automationId: input.automationId,
+          webhook: result.value.webhook,
+        }),
+      }));
+      return result;
+    },
+    createWebhook: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
+      const selectedBotId = get().controller.selectedBotId;
+      const mutation = beginWebhookMutation(
+        environmentId,
+        selectedBotId,
+        input.botId,
+        input.automationId,
+      );
+      const result = await defaultInvokerFor(environmentId).createWebhook(input);
+      const current = mutation.current();
+      if (!result.ok) {
+        if (current) reportActionFailure(result.error);
+        return result;
+      }
+      if (!current) return result;
+      beginRequest(
+        environmentId,
+        botWebhookResourceKey(input.botId, input.automationId),
+        selectedBotId ?? undefined,
+      );
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "webhook-upserted",
+          botId: input.botId,
+          automationId: input.automationId,
+          webhook: result.value.webhook,
+          ...(result.value.hmacSecret === undefined
+            ? { clearHmacSecret: true }
+            : { hmacSecret: result.value.hmacSecret }),
+        }),
+      }));
+      return result;
+    },
+    rotateWebhook: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
+      const selectedBotId = get().controller.selectedBotId;
+      const mutation = beginWebhookMutation(
+        environmentId,
+        selectedBotId,
+        input.botId,
+        input.automationId,
+      );
+      const result = await defaultInvokerFor(environmentId).rotateWebhook(input);
+      const current = mutation.current();
+      if (!result.ok) {
+        if (current) reportActionFailure(result.error);
+        return result;
+      }
+      if (!current) return result;
+      beginRequest(
+        environmentId,
+        botWebhookResourceKey(input.botId, input.automationId),
+        selectedBotId ?? undefined,
+      );
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "webhook-upserted",
+          botId: input.botId,
+          automationId: input.automationId,
+          webhook: result.value.webhook,
+          clearHmacSecret: true,
+        }),
+      }));
+      return result;
+    },
+    updateWebhookSignature: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
+      const selectedBotId = get().controller.selectedBotId;
+      const mutation = beginWebhookMutation(
+        environmentId,
+        selectedBotId,
+        input.botId,
+        input.automationId,
+      );
+      const result = await defaultInvokerFor(environmentId).updateWebhookSignature(input);
+      const current = mutation.current();
+      if (!result.ok) {
+        if (current) reportActionFailure(result.error);
+        return result;
+      }
+      if (!current) return result;
+      beginRequest(
+        environmentId,
+        botWebhookResourceKey(input.botId, input.automationId),
+        selectedBotId ?? undefined,
+      );
+      const hmacSecret = result.value.hmacSecret;
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "webhook-upserted",
+          botId: input.botId,
+          automationId: input.automationId,
+          webhook: result.value.webhook,
+          ...(hmacSecret !== undefined
+            ? { hmacSecret }
+            : !result.value.webhook.hmacEnabled
+              ? { clearHmacSecret: true }
+              : {}),
+        }),
+      }));
+      return result;
+    },
+    deleteWebhook: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      if (!supportsBotsEnvironment(environmentId)) return unsupportedBotsFailure();
+      const selectedBotId = get().controller.selectedBotId;
+      const mutation = beginWebhookMutation(
+        environmentId,
+        selectedBotId,
+        input.botId,
+        input.automationId,
+      );
+      const result = await defaultInvokerFor(environmentId).deleteWebhook(input);
+      const current = mutation.current();
+      if (!result.ok) {
+        if (current) reportActionFailure(result.error);
+        return result;
+      }
+      if (!current) return result;
+      beginRequest(
+        environmentId,
+        botWebhookResourceKey(input.botId, input.automationId),
+        selectedBotId ?? undefined,
+      );
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "webhook-deleted",
+          botId: input.botId,
+          automationId: input.automationId,
+        }),
+      }));
+      return result;
+    },
+    dismissWebhookSecret: (input) => {
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "webhook-secret-dismissed",
+          botId: input.botId,
+          automationId: input.automationId,
         }),
       }));
     },

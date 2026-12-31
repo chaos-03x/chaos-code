@@ -48,6 +48,13 @@ const BOT_FULL_MIGRATIONS_BEFORE_V11 = [
   ...BotSchema.BOT_V10_MIGRATIONS,
 ];
 
+/** Everything up to V12: the store immediately before generic Bot webhooks are added. */
+const BOT_FULL_MIGRATIONS_BEFORE_V13 = [
+  ...BOT_FULL_MIGRATIONS_BEFORE_V11,
+  ...BotSchema.BOT_V11_MIGRATIONS,
+  ...BotSchema.BOT_V12_MIGRATIONS,
+];
+
 const withTempDir = <A, E>(
   use: (stateDir: string) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
 ): Effect.Effect<A, E | PlatformError.PlatformError> =>
@@ -151,8 +158,8 @@ it.effect("upgrades a fresh database to v6 and reopens idempotently", () =>
       );
 
       assert.isTrue(first.health.ok);
-      assert.equal(first.health.schemaVersion, 12);
-      assert.equal(first.health.latestMigrationVersion, 12);
+      assert.equal(first.health.schemaVersion, 13);
+      assert.equal(first.health.latestMigrationVersion, 13);
       assert.deepStrictEqual(first.reapplied, []);
       assert.deepStrictEqual(first.migrations, [
         { version: 1, name: "CoreBotTables" },
@@ -167,6 +174,7 @@ it.effect("upgrades a fresh database to v6 and reopens idempotently", () =>
         { version: 10, name: "BotFirstGreetingAndTidyCursor" },
         { version: 11, name: "BotModelPreferences" },
         { version: 12, name: "BotItemReassignment" },
+        { version: 13, name: "BotWebhooks" },
       ]);
       assert.deepStrictEqual(first.prWatchEventPk, ["bot_id", "pr_key", "head_sha", "event_kind"]);
       for (const column of [
@@ -219,6 +227,8 @@ it.effect("upgrades a fresh database to v6 and reopens idempotently", () =>
         "bot_run_outcomes",
         "bot_group_member_chats",
         "bot_folders",
+        "bot_webhooks",
+        "bot_webhook_deliveries",
       ]) {
         assert.include(first.tables, table);
       }
@@ -330,7 +340,7 @@ it.effect("upgrades a v2 database and folds legacy automation_runs into bot_auto
       );
 
       assert.isTrue(upgraded.health.ok);
-      assert.equal(upgraded.health.schemaVersion, 12);
+      assert.equal(upgraded.health.schemaVersion, 13);
       assert.notInclude(upgraded.tables, "automation_runs");
       assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
       assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
@@ -971,7 +981,7 @@ it.effect(
         );
 
         assert.isTrue(upgraded.health.ok);
-        assert.equal(upgraded.health.schemaVersion, 12);
+        assert.equal(upgraded.health.schemaVersion, 13);
         assert.deepStrictEqual(upgraded.reapplied, []);
         assert.include(upgraded.tables, "bot_proactive_settings");
         assert.include(upgraded.tables, "bot_automation_bot_pause_watermarks");
@@ -1079,7 +1089,7 @@ it.effect(
           }),
         );
         assert.isTrue(upgraded.health.ok);
-        assert.equal(upgraded.health.schemaVersion, 12);
+        assert.equal(upgraded.health.schemaVersion, 13);
         assert.deepStrictEqual(upgraded.reapplied, []);
         assert.include(upgraded.tables, "bot_run_outcomes");
         assert.include(upgraded.tables, "bot_group_member_chats");
@@ -1190,7 +1200,7 @@ it.effect(
           }),
         );
         assert.isTrue(upgraded.health.ok);
-        assert.equal(upgraded.health.schemaVersion, 12);
+        assert.equal(upgraded.health.schemaVersion, 13);
         assert.deepStrictEqual(upgraded.columns, [
           "bot_id",
           "chat_id",
@@ -1275,7 +1285,7 @@ it.effect("upgrades a v5 database to v6 with bot_folders and bot placement colum
       );
 
       assert.isTrue(upgraded.health.ok);
-      assert.equal(upgraded.health.schemaVersion, 12);
+      assert.equal(upgraded.health.schemaVersion, 13);
       assert.deepStrictEqual(upgraded.reapplied, []);
       assert.include(upgraded.tables, "bot_folders");
       for (const column of ["folder_id", "position", "pinned"]) {
@@ -1399,7 +1409,7 @@ it.effect("rebuilds a v8 bot_run_outcomes table into the six-state model without
       );
 
       assert.isTrue(upgraded.health.ok);
-      assert.equal(upgraded.health.schemaVersion, 12);
+      assert.equal(upgraded.health.schemaVersion, 13);
       // The old result columns are gone: the six-state column is now the only verdict.
       assert.notInclude(upgraded.columns, "status");
       assert.notInclude(upgraded.columns, "quiet");
@@ -1521,7 +1531,7 @@ it.effect("adds a nullable bots.model_preferences_json at v11 without backfillin
         }),
       );
 
-      assert.equal(upgraded.health.schemaVersion, 12);
+      assert.equal(upgraded.health.schemaVersion, 13);
       assert.deepStrictEqual(upgraded.columns, [
         { name: "model_preferences_json", notnull: 0, dflt_value: null },
       ]);
@@ -1531,6 +1541,118 @@ it.effect("adds a nullable bots.model_preferences_json at v11 without backfillin
       assert.isNull(upgraded.bots[0]?.model_preferences_json);
       assert.include(upgraded.bots[0]?.create_request_json ?? "", "gpt-5-codex");
       assert.include(upgraded.chats[0]?.metadata_json ?? "", "gpt-5-codex");
+      assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
+      assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
+    }),
+  ),
+);
+
+it.effect("upgrades a v12 database to v13 with bot_webhooks and bot_webhook_deliveries", () =>
+  withTempDir((stateDir) =>
+    Effect.gen(function* () {
+      yield* openWith(
+        stateDir,
+        BOT_FULL_MIGRATIONS_BEFORE_V13,
+        Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const health = yield* db.health;
+          assert.equal(health.schemaVersion, 12);
+          yield* db.transaction(seedLegacyBot("bot-v12"));
+          yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                INSERT INTO automations (
+                  automation_id, bot_id, chat_id, kind, name, time_zone, event_source,
+                  created_at, updated_at
+                ) VALUES (
+                  'automation-v12', 'bot-v12', 'bot-v12-home', 'event', 'Webhook rule', 'UTC',
+                  'webhook', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+                )
+              `,
+            ),
+          );
+          const tables = yield* db.transaction(tableNames);
+          assert.notInclude(tables, "bot_webhooks");
+          assert.notInclude(tables, "bot_webhook_deliveries");
+        }),
+      );
+
+      const upgraded = yield* openWith(
+        stateDir,
+        BotSchema.BOT_FULL_MIGRATIONS,
+        Effect.gen(function* () {
+          const db = yield* BotPersistence.BotDatabase;
+          const health = yield* db.health;
+          const migrations = yield* db.transaction(
+            sqlRows<{ readonly version: number; readonly name: string }>`
+              SELECT version, name FROM bot_schema_migrations WHERE version >= 12 ORDER BY version
+            `,
+          );
+          const tables = yield* db.transaction(tableNames);
+          const webhookColumns = yield* db.transaction(columnNames("bot_webhooks"));
+          const deliveryColumns = yield* db.transaction(columnNames("bot_webhook_deliveries"));
+          const automation = yield* db.transaction(
+            sqlRows<{ readonly name: string; readonly event_source: string | null }>`
+              SELECT name, event_source FROM automations WHERE automation_id = 'automation-v12'
+            `,
+          );
+          const checks = yield* db.transaction(integrityCheck);
+          return {
+            health,
+            migrations,
+            tables,
+            webhookColumns,
+            deliveryColumns,
+            automation,
+            checks,
+          };
+        }),
+      );
+
+      assert.isTrue(upgraded.health.ok);
+      assert.equal(upgraded.health.schemaVersion, 13);
+      assert.equal(upgraded.health.latestMigrationVersion, 13);
+      assert.deepStrictEqual(upgraded.migrations, [
+        { version: 12, name: "BotItemReassignment" },
+        { version: 13, name: "BotWebhooks" },
+      ]);
+      assert.include(upgraded.tables, "bot_webhooks");
+      assert.include(upgraded.tables, "bot_webhook_deliveries");
+      for (const column of [
+        "hook_id",
+        "bot_id",
+        "automation_id",
+        "chat_id",
+        "token_hash",
+        "token_ref",
+        "hmac_enabled",
+        "hmac_secret_ref",
+        "enabled",
+        "created_at",
+        "updated_at",
+        "rotated_at",
+        "revoked_at",
+      ]) {
+        assert.include(upgraded.webhookColumns, column);
+      }
+      for (const column of [
+        "delivery_row_id",
+        "hook_id",
+        "delivery_id",
+        "source",
+        "method",
+        "outcome",
+        "run_id",
+        "received_at",
+        "created_at",
+      ]) {
+        assert.include(upgraded.deliveryColumns, column);
+      }
+      assert.deepStrictEqual(upgraded.automation, [
+        { name: "Webhook rule", event_source: "webhook" },
+      ]);
       assert.deepStrictEqual(upgraded.checks.integrity, ["ok"]);
       assert.deepStrictEqual(upgraded.checks.foreignKeys, []);
     }),

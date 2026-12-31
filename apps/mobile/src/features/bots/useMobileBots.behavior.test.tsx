@@ -106,6 +106,7 @@ const mocks = vi.hoisted(() => {
       readonly onConfirm: (value: string) => void;
     }>,
     clipboardWrites: [] as string[],
+    clipboardFails: false,
     catalogOptions: null as unknown,
     catalogPrefills: [] as Array<unknown>,
     customUrlOpens: 0,
@@ -679,9 +680,16 @@ vi.mock("../files/FileMarkdownPreview", () => ({
 
 vi.mock("expo-clipboard", () => ({
   setStringAsync: async (value: string) => {
+    if (mocks.clipboardFails) throw new Error("clipboard unavailable");
     mocks.clipboardWrites.push(value);
     return true;
   },
+}));
+
+vi.mock("expo-haptics", () => ({
+  impactAsync: async () => {},
+  selectionAsync: async () => {},
+  ImpactFeedbackStyle: { Light: "light" },
 }));
 
 vi.mock("expo-secure-store", () => {
@@ -1135,6 +1143,7 @@ vi.mock("../../components/ui/Sheet", async () => {
     Sheet: (props: {
       readonly title: string;
       readonly open?: boolean;
+      readonly dismissDisabled?: boolean;
       readonly onClose?: () => void;
       readonly onCloseRequest?: () => void;
       readonly children?: ReactNode;
@@ -1161,13 +1170,18 @@ vi.mock("../../components/ui/Sheet", async () => {
       if (!open) return null;
       return React.createElement(
         "div",
-        { "aria-label": props.title },
+        {
+          "aria-label": props.title,
+          "data-dismiss-disabled": props.dismissDisabled ? "true" : "false",
+        },
         React.createElement(
           "button",
           {
             type: "button",
             "aria-label": `Close ${props.title}`,
+            disabled: props.dismissDisabled === true,
             onClick: () => {
+              if (props.dismissDisabled) return;
               if (props.onCloseRequest !== undefined) props.onCloseRequest();
               else props.onClose?.();
             },
@@ -2172,6 +2186,7 @@ afterEach(async () => {
   mocks.preventRemove = null;
   mocks.promptRequests = [];
   mocks.clipboardWrites = [];
+  mocks.clipboardFails = false;
   mocks.catalogOptions = null;
   mocks.catalogPrefills = [];
   mocks.customUrlOpens = 0;
@@ -5004,6 +5019,12 @@ function botHomeFixture(overrides: Record<string, unknown> = {}) {
     runAutomationNow: asyncNoop,
     runProactiveNow: asyncNoop,
     saveProactive: asyncNoop,
+    getWebhook: asyncNoop,
+    createWebhook: asyncNoop,
+    rotateWebhook: asyncNoop,
+    updateWebhookSignature: asyncNoop,
+    deleteWebhook: asyncNoop,
+    webhooks: {},
     selectGroup: noop,
     selectGroupThread: noop,
     selectedGroupId: null,
@@ -11632,6 +11653,542 @@ describe("batch 3 mobile connector status rendering", () => {
     expect(mounted.host.textContent).not.toContain("Lark · Connected");
     await click(byLabel(mounted.host, "Retry Slack"));
     expect(mounted.host.textContent).toContain("Slack app setup");
+  });
+});
+
+describe("F4 generic Bot webhook mobile UI and hook wiring", () => {
+  const automationId = "automation-webhook";
+  const webhookView = (overrides: Record<string, unknown> = {}) => ({
+    hookId: "bwh_1",
+    botId: String(BOT_ID),
+    automationId,
+    chatId: null,
+    enabled: true,
+    url: null,
+    localPath: "/api/hooks/bwh_1/token-1",
+    reachability: "local_only",
+    reachabilityNote:
+      "No relay hook address is configured for this environment, so only callers that can reach this machine locally can use this path.",
+    hmacEnabled: false,
+    createdAt: SNAPSHOT_TIMESTAMP,
+    updatedAt: SNAPSHOT_TIMESTAMP,
+    rotatedAt: null,
+    ...overrides,
+  });
+  const webhookAutomation = (overrides: Record<string, unknown> = {}) => ({
+    automationId,
+    botId: String(BOT_ID),
+    name: "Incoming hook",
+    description: null,
+    schedule: "event:webhook",
+    eventSource: "webhook",
+    timeZone: "UTC",
+    enabled: true,
+    status: "active",
+    config: { prompt: "Handle incoming hook" },
+    nextRunAt: null,
+    lastRunAt: null,
+    ...overrides,
+  });
+
+  it("wires all five webhook RPCs, guards responses and keeps the one-time secret out of home state", async () => {
+    const environmentId = nextEnvironmentId();
+    installDefaultHomeHandlers(environmentId);
+    const created = webhookView();
+    const rotated = webhookView({
+      localPath: "/api/hooks/bwh_1/token-2",
+      rotatedAt: SNAPSHOT_TIMESTAMP,
+    });
+    const enabled = webhookView({ localPath: rotated.localPath, hmacEnabled: true });
+    const disabled = webhookView({ localPath: rotated.localPath, hmacEnabled: false });
+    let hmacCalls = 0;
+    setHandler("bots.webhooks.get", () => ({ webhook: null }));
+    setHandler("bots.webhooks.create", () => ({ webhook: created }));
+    setHandler("bots.webhooks.rotate", () => ({ webhook: rotated }));
+    setHandler("bots.webhooks.signature.update", (payload) => {
+      hmacCalls += 1;
+      const input = payload as { readonly hmacEnabled: boolean; readonly rotateSecret?: boolean };
+      if (!input.hmacEnabled) return { webhook: disabled };
+      return {
+        webhook: enabled,
+        hmacSecret: input.rotateSecret === true ? "rotated-secret-once" : "first-secret-once",
+      };
+    });
+    setHandler("bots.webhooks.delete", () => ({ automationId, deleted: true }));
+
+    await mountHome(environmentId);
+    await flushMicrotasks();
+
+    await latestHome!.getWebhook(automationId);
+    expect(callsFor("bots.webhooks.get")[0]?.payload).toEqual({ botId: BOT_ID, automationId });
+    expect(latestHome?.webhooks[automationId]).toBeNull();
+
+    const createdResult = await latestHome!.createWebhook({ automationId });
+    expect(callsFor("bots.webhooks.create")[0]?.payload).toEqual({
+      botId: BOT_ID,
+      automationId,
+    });
+    expect(createdResult).toMatchObject({ ok: true });
+    expect(latestHome?.webhooks[automationId]).toMatchObject({
+      hookId: "bwh_1",
+      localPath: created.localPath,
+      reachability: "local_only",
+    });
+
+    await latestHome!.rotateWebhook({ automationId });
+    expect(callsFor("bots.webhooks.rotate")[0]?.payload).toEqual({
+      botId: BOT_ID,
+      automationId,
+    });
+    expect(latestHome?.webhooks[automationId]?.localPath).toBe(rotated.localPath);
+
+    const enabledResult = await latestHome!.updateWebhookSignature({
+      automationId,
+      hmacEnabled: true,
+    });
+    expect(callsFor("bots.webhooks.signature.update")[0]?.payload).toEqual({
+      botId: BOT_ID,
+      automationId,
+      hmacEnabled: true,
+    });
+    expect(enabledResult).toMatchObject({
+      ok: true,
+      value: { hmacSecret: "first-secret-once" },
+    });
+    expect(JSON.stringify(latestHome?.webhooks)).not.toContain("first-secret-once");
+    expect(latestHome?.webhooks[automationId]).toMatchObject({ hmacEnabled: true });
+
+    await latestHome!.updateWebhookSignature({
+      automationId,
+      hmacEnabled: true,
+      rotateSecret: true,
+    });
+    expect(callsFor("bots.webhooks.signature.update")[1]?.payload).toEqual({
+      botId: BOT_ID,
+      automationId,
+      hmacEnabled: true,
+      rotateSecret: true,
+    });
+    await latestHome!.updateWebhookSignature({ automationId, hmacEnabled: false });
+    expect(callsFor("bots.webhooks.signature.update")[2]?.payload).toEqual({
+      botId: BOT_ID,
+      automationId,
+      hmacEnabled: false,
+    });
+    expect(hmacCalls).toBe(3);
+
+    await latestHome!.deleteWebhook({ automationId });
+    expect(callsFor("bots.webhooks.delete")[0]?.payload).toEqual({
+      botId: BOT_ID,
+      automationId,
+    });
+    expect(latestHome?.webhooks[automationId]).toBeNull();
+  });
+
+  it("drops a delayed webhook response after another Bot is selected", async () => {
+    const environmentId = nextEnvironmentId();
+    const betaId = BotId.make("bot-2");
+    installDefaultHomeHandlers(environmentId);
+    setHandler("bots.workspace.get", (payload) => {
+      const target = (payload as { readonly botId: BotId }).botId;
+      return workspaceSnapshot(environmentId, {
+        bot: {
+          ...workspaceSnapshot(environmentId).bot,
+          botId: String(target),
+          name: target === BOT_ID ? "Alpha" : "Beta",
+        },
+      });
+    });
+    const gate = deferred<{ readonly webhook: ReturnType<typeof webhookView> }>();
+    setHandler("bots.webhooks.get", () => gate.promise);
+
+    const mounted = await mountHome(environmentId, BOT_ID);
+    await flushMicrotasks();
+    let pendingGet!: Promise<unknown>;
+    await act(async () => {
+      pendingGet = latestHomeRaw!.getWebhook(automationId);
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expect(callsFor("bots.webhooks.get")[0]?.payload).toEqual({
+      botId: BOT_ID,
+      automationId,
+    });
+
+    await mounted.rerender(createElement(HomeProbe, { environmentId, botId: betaId }));
+    await flushMicrotasks();
+    expect(latestHome?.bot?.name).toBe("Beta");
+
+    await act(async () => {
+      gate.resolve({ webhook: webhookView({ botId: String(BOT_ID) }) });
+      await pendingGet;
+    });
+    await flushMicrotasks();
+    expect(latestHome?.webhooks[automationId]).toBeUndefined();
+  });
+
+  it("drops webhook state and discards a late getWebhook response after deleting the automation", async () => {
+    const environmentId = nextEnvironmentId();
+    installDefaultHomeHandlers(environmentId);
+    const gate = deferred<{ readonly webhook: ReturnType<typeof webhookView> }>();
+    let getCalls = 0;
+    setHandler("bots.webhooks.get", () => {
+      getCalls += 1;
+      if (getCalls === 1) return { webhook: webhookView() };
+      return gate.promise;
+    });
+    setHandler("bots.automations.delete", () => ({ automationId, deleted: true }));
+
+    await mountHome(environmentId);
+    await flushMicrotasks();
+    await latestHome!.getWebhook(automationId);
+    expect(latestHome?.webhooks[automationId]).toMatchObject({ hookId: "bwh_1" });
+
+    let pendingGet!: Promise<unknown>;
+    await act(async () => {
+      pendingGet = latestHomeRaw!.getWebhook(automationId);
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expect(callsFor("bots.webhooks.get")).toHaveLength(2);
+
+    await latestHome!.deleteAutomation(automationId);
+    expect(callsFor("bots.automations.delete")[0]?.payload).toEqual({ automationId });
+    expect(Object.prototype.hasOwnProperty.call(latestHome?.webhooks ?? {}, automationId)).toBe(
+      false,
+    );
+
+    await act(async () => {
+      gate.resolve({ webhook: webhookView({ localPath: "/api/hooks/bwh_1/token-late" }) });
+      await pendingGet;
+    });
+    await flushMicrotasks();
+    expect(Object.prototype.hasOwnProperty.call(latestHome?.webhooks ?? {}, automationId)).toBe(
+      false,
+    );
+    expect(latestHome?.webhooks[automationId]).toBeUndefined();
+  });
+
+  it("creates and loads a webhook URL, explains local-only reachability and copies it", async () => {
+    const getWebhook = vi.fn(async () => ({
+      ok: true as const,
+      value: { webhook: null },
+    }));
+    const createWebhook = vi.fn(async () => ({
+      ok: true as const,
+      value: { webhook: webhookView() },
+    }));
+    configureComponentMocks({
+      home: {
+        automations: [webhookAutomation()],
+        getWebhook,
+        createWebhook,
+      },
+    });
+    const mounted = await mountBotSection("automations");
+    expect(mounted.host.textContent).toContain("Webhook");
+
+    await click(byLabelPrefix(mounted.host, "Webhook"));
+    await mounted.flush();
+    expect(getWebhook).toHaveBeenCalledWith({ automationId });
+    expect(mounted.host.textContent).toContain("Create webhook URL");
+    expect(mounted.host.textContent).not.toContain("/api/hooks/bwh_1/token-1");
+
+    await click(byLabelPrefix(mounted.host, "Create webhook URL"));
+    await mounted.flush();
+    expect(createWebhook).toHaveBeenCalledWith({ automationId });
+    expect(mounted.host.textContent).toContain("/api/hooks/bwh_1/token-1");
+    expect(mounted.host.textContent).toContain("Local network only");
+    expect(mounted.host.textContent).toContain(
+      "No relay hook address is configured for this environment",
+    );
+
+    await click(byLabelPrefix(mounted.host, "Copy webhook URL"));
+    expect(mocks.clipboardWrites).toContain("/api/hooks/bwh_1/token-1");
+    expect(byLabelPrefix(mounted.host, "Copied")).toBeDefined();
+  });
+
+  it("enables, rotates and disables HMAC signing with a one-time secret that clears after dismissal", async () => {
+    let current = webhookView();
+    const getWebhook = vi.fn(async () => ({
+      ok: true as const,
+      value: { webhook: current },
+    }));
+    const updateWebhookSignature = vi.fn(
+      async (input: { readonly hmacEnabled: boolean; readonly rotateSecret?: boolean }) => {
+        if (!input.hmacEnabled) {
+          current = webhookView({ hmacEnabled: false });
+          return { ok: true as const, value: { webhook: current } };
+        }
+        current = webhookView({ hmacEnabled: true });
+        return {
+          ok: true as const,
+          value: {
+            webhook: current,
+            hmacSecret: input.rotateSecret === true ? "second-once-secret" : "first-once-secret",
+          },
+        };
+      },
+    );
+    configureComponentMocks({
+      home: {
+        automations: [webhookAutomation()],
+        getWebhook,
+        updateWebhookSignature,
+      },
+    });
+    const mounted = await mountBotSection("automations");
+    await click(byLabelPrefix(mounted.host, "Webhook"));
+    await mounted.flush();
+
+    const signingSwitch = () => byLabel(mounted.host, "HMAC-SHA256 signing");
+    expect(signingSwitch().getAttribute("aria-checked")).toBe("false");
+    await click(signingSwitch());
+    expect(updateWebhookSignature).toHaveBeenLastCalledWith({
+      automationId,
+      hmacEnabled: true,
+    });
+    expect(signingSwitch().getAttribute("aria-checked")).toBe("true");
+    expect(mounted.host.textContent).toContain("Signing secret shown once");
+    expect(mounted.host.textContent).toContain("first-once-secret");
+
+    await click(byLabelPrefix(mounted.host, "Copy signing secret"));
+    expect(mocks.clipboardWrites).toContain("first-once-secret");
+    expect(byLabelPrefix(mounted.host, "Copied")).toBeDefined();
+
+    await click(byText(mounted.host, "Dismiss"));
+    expect(mounted.host.textContent).not.toContain("first-once-secret");
+    expect(mounted.host.textContent).not.toContain("Signing secret shown once");
+
+    await click(byLabelPrefix(mounted.host, "Rotate signing secret"));
+    expect(updateWebhookSignature).toHaveBeenLastCalledWith({
+      automationId,
+      hmacEnabled: true,
+      rotateSecret: true,
+    });
+    expect(mounted.host.textContent).toContain("second-once-secret");
+    await click(byLabel(mounted.host, "Close Webhook"));
+    await mounted.flush();
+
+    await click(byLabelPrefix(mounted.host, "Webhook"));
+    await mounted.flush();
+    expect(getWebhook).toHaveBeenCalledTimes(2);
+    expect(mounted.host.textContent).not.toContain("second-once-secret");
+    expect(signingSwitch().getAttribute("aria-checked")).toBe("true");
+
+    await click(signingSwitch());
+    expect(updateWebhookSignature).toHaveBeenLastCalledWith({
+      automationId,
+      hmacEnabled: false,
+    });
+    expect(signingSwitch().getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("rotates the webhook URL and deletes the webhook after confirmation", async () => {
+    const initial = webhookView();
+    const rotated = webhookView({
+      localPath: "/api/hooks/bwh_1/token-rotated",
+      rotatedAt: SNAPSHOT_TIMESTAMP,
+    });
+    const getWebhook = vi.fn(async () => ({
+      ok: true as const,
+      value: { webhook: initial },
+    }));
+    const rotateWebhook = vi.fn(async () => ({
+      ok: true as const,
+      value: { webhook: rotated },
+    }));
+    const deleteWebhook = vi.fn(async () => ({
+      ok: true as const,
+      value: { automationId, deleted: true },
+    }));
+    configureComponentMocks({
+      home: {
+        automations: [webhookAutomation()],
+        getWebhook,
+        rotateWebhook,
+        deleteWebhook,
+      },
+    });
+    const mounted = await mountBotSection("automations");
+    await click(byLabelPrefix(mounted.host, "Webhook"));
+    await mounted.flush();
+    expect(mounted.host.textContent).toContain("/api/hooks/bwh_1/token-1");
+
+    await click(byLabelPrefix(mounted.host, "Rotate URL"));
+    expect(mocks.confirmRequests.at(-1)?.title).toBe("Rotate webhook URL?");
+    expect(mocks.confirmRequests.at(-1)?.message).toBe(
+      "The current URL stops working immediately.",
+    );
+    expect(rotateWebhook).not.toHaveBeenCalled();
+    expect(mounted.host.textContent).toContain("/api/hooks/bwh_1/token-1");
+
+    await click(byLabelPrefix(mounted.host, "Rotate URL"));
+    await act(async () => {
+      mocks.confirmRequests.at(-1)?.onConfirm();
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expect(rotateWebhook).toHaveBeenCalledWith({ automationId });
+    expect(mounted.host.textContent).toContain("/api/hooks/bwh_1/token-rotated");
+    expect(mounted.host.textContent).not.toContain("/api/hooks/bwh_1/token-1");
+
+    await click(byLabelPrefix(mounted.host, "Delete webhook"));
+    expect(mocks.confirmRequests.at(-1)?.title).toBe("Delete webhook?");
+    expect(mocks.confirmRequests.at(-1)?.destructive).toBe(true);
+    await act(async () => {
+      mocks.confirmRequests.at(-1)?.onConfirm();
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expect(deleteWebhook).toHaveBeenCalledWith({ automationId });
+    expect(mounted.host.textContent).toContain("Deleted the webhook.");
+    expect(mounted.host.textContent).toContain("Create webhook URL");
+  });
+
+  it("wires webhook callbacks and cached webhook state explicitly from the automations page", async () => {
+    const hookModule = await import("./useMobileBots");
+    expect("publishMobileBotHomeWebhookActions" in hookModule).toBe(false);
+    expect("mobileBotHomeWebhookActionsForBot" in hookModule).toBe(false);
+
+    const pendingGet = deferred<{
+      readonly ok: true;
+      readonly value: { readonly webhook: null };
+    }>();
+    const getWebhook = vi.fn(async () => pendingGet.promise);
+    const createWebhook = vi.fn(async () => ({
+      ok: true as const,
+      value: { webhook: webhookView() },
+    }));
+    configureComponentMocks({
+      home: {
+        automations: [webhookAutomation()],
+        webhooks: { [automationId]: webhookView() },
+        getWebhook,
+        createWebhook,
+      },
+    });
+    const mounted = await mountBotSection("automations");
+    await click(byLabelPrefix(mounted.host, "Webhook"));
+    expect(getWebhook).toHaveBeenCalledWith({ automationId });
+    expect(mounted.host.textContent).toContain("/api/hooks/bwh_1/token-1");
+
+    await act(async () => {
+      pendingGet.resolve({ ok: true, value: { webhook: null } });
+      await Promise.resolve();
+    });
+    await mounted.flush();
+    expect(mounted.host.textContent).toContain("Create webhook URL");
+
+    await click(byLabelPrefix(mounted.host, "Create webhook URL"));
+    expect(createWebhook).toHaveBeenCalledWith({ automationId });
+    expect(mounted.host.textContent).toContain("/api/hooks/bwh_1/token-1");
+  });
+
+  it("blocks dismissing the webhook sheet while a webhook request is in flight", async () => {
+    const rotateGate = deferred<{
+      readonly ok: true;
+      readonly value: { readonly webhook: ReturnType<typeof webhookView> };
+    }>();
+    const getWebhook = vi.fn(async () => ({
+      ok: true as const,
+      value: { webhook: webhookView() },
+    }));
+    const rotateWebhook = vi.fn(async () => rotateGate.promise);
+    configureComponentMocks({
+      home: {
+        automations: [webhookAutomation()],
+        getWebhook,
+        rotateWebhook,
+      },
+    });
+    const mounted = await mountBotSection("automations");
+    await click(byLabelPrefix(mounted.host, "Webhook"));
+    await mounted.flush();
+    const sheet = () => mounted.host.querySelector<HTMLElement>("[data-dismiss-disabled]");
+    expect(sheet()?.getAttribute("data-dismiss-disabled")).toBe("false");
+
+    await click(byLabelPrefix(mounted.host, "Rotate URL"));
+    await act(async () => {
+      mocks.confirmRequests.at(-1)?.onConfirm();
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expect(rotateWebhook).toHaveBeenCalledWith({ automationId });
+    expect(sheet()?.getAttribute("data-dismiss-disabled")).toBe("true");
+
+    await click(byLabel(mounted.host, "Close Webhook"));
+    expect(sheet()).not.toBeNull();
+
+    await act(async () => {
+      rotateGate.resolve({
+        ok: true,
+        value: {
+          webhook: webhookView({
+            localPath: "/api/hooks/bwh_1/token-rotated",
+            rotatedAt: SNAPSHOT_TIMESTAMP,
+          }),
+        },
+      });
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expect(sheet()?.getAttribute("data-dismiss-disabled")).toBe("false");
+    expect(mounted.host.textContent).toContain("/api/hooks/bwh_1/token-rotated");
+
+    await click(byLabel(mounted.host, "Close Webhook"));
+    await mounted.flush();
+    expect(sheet()).toBeNull();
+  });
+
+  it("shows a visible error when copying the webhook URL or one-time secret fails", async () => {
+    const getWebhook = vi.fn(async () => ({
+      ok: true as const,
+      value: { webhook: webhookView() },
+    }));
+    const updateWebhookSignature = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        webhook: webhookView({ hmacEnabled: true }),
+        hmacSecret: "secret-once",
+      },
+    }));
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      mocks.clipboardFails = true;
+      configureComponentMocks({
+        home: {
+          automations: [webhookAutomation()],
+          getWebhook,
+          updateWebhookSignature,
+        },
+      });
+      const mounted = await mountBotSection("automations");
+      await click(byLabelPrefix(mounted.host, "Webhook"));
+      await mounted.flush();
+      await click(byLabelPrefix(mounted.host, "Copy webhook URL"));
+      expect(mounted.host.textContent).toContain(
+        "Could not copy to clipboard. Copy the value manually.",
+      );
+      expect(mounted.host.textContent).not.toContain("Copied");
+
+      await mounted.unmount();
+      mocks.clipboardWrites = [];
+      const secretMounted = await mountBotSection("automations");
+      await click(byLabelPrefix(secretMounted.host, "Webhook"));
+      await secretMounted.flush();
+      await click(byLabel(secretMounted.host, "HMAC-SHA256 signing"));
+      expect(secretMounted.host.textContent).toContain("secret-once");
+      expect(secretMounted.host.textContent).not.toContain("Could not copy");
+      await click(byLabelPrefix(secretMounted.host, "Copy signing secret"));
+      expect(secretMounted.host.textContent).toContain(
+        "Could not copy to clipboard. Copy the value manually.",
+      );
+      expect(mocks.clipboardWrites).toEqual([]);
+    } finally {
+      errorSpy.mockRestore();
+      mocks.clipboardFails = false;
+    }
   });
 });
 

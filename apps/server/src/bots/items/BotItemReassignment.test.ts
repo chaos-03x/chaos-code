@@ -1825,7 +1825,7 @@ it.effect(
         targetDbPath: NodePath.join(restoredDir, "bots.sqlite"),
         targetBlobDir: NodePath.join(restoredDir, "home-blobs"),
       });
-      assert.equal(restored.manifest.db.schemaVersion, 12);
+      assert.equal(restored.manifest.db.schemaVersion, 13);
       assert.isAbove(restored.frozenOutboxCount, 0);
       const db = new NodeSqlite.DatabaseSync(NodePath.join(restoredDir, "bots.sqlite"), {
         readOnly: true,

@@ -1,10 +1,14 @@
 import type { MenuAction } from "@react-native-menu/menu";
+import type { BotWebhookView } from "@t3tools/contracts/bots";
 import {
+  botWebhookCopyValue,
+  botWebhookReachabilityNote,
+  hasReachableBotWebhookUrl,
   humanizeBotScheduleLocalized,
   localizedBotTimeZoneLabel,
 } from "@t3tools/client-runtime/bots";
 import { useGT, useLocale, useMessages } from "gt-react-native";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, View } from "react-native";
 
 import { AppText as Text } from "../../../components/ui/AppText";
@@ -20,7 +24,9 @@ import { ListSection } from "../../../components/ui/ListSection";
 import { Menu } from "../../../components/ui/Menu";
 import { Sheet } from "../../../components/ui/Sheet";
 import { SheetScrollView } from "../../../components/ui/SheetScrollView";
+import { ThemedSwitch } from "../../../components/ui/ThemedSwitch";
 import { cn } from "../../../lib/cn";
+import { tryCopyTextWithHaptic } from "../../../lib/copyTextWithHaptic";
 import {
   botAutomationPromptFromView,
   botAutomationRunCanCancel,
@@ -258,6 +264,7 @@ function AutomationListRow(props: {
   readonly onToggle: (automation: BotAutomationView, active: boolean) => void;
   readonly onRun: (automation: BotAutomationView) => void;
   readonly onEdit: (automation: BotAutomationView) => void;
+  readonly onWebhook?: ((automation: BotAutomationView) => void) | undefined;
   readonly onDelete: ((automation: BotAutomationView) => void) | undefined;
 }) {
   const gt = useGT();
@@ -305,6 +312,15 @@ function AutomationListRow(props: {
       title: gt`Edit`,
       attributes: { disabled: busy },
     },
+    ...(automationUsesWebhook(automation) && props.onWebhook !== undefined
+      ? [
+          {
+            id: "webhook",
+            title: gt`Webhook`,
+            attributes: { disabled: busy },
+          } satisfies MenuAction,
+        ]
+      : []),
     ...(props.onDelete === undefined
       ? []
       : [
@@ -341,6 +357,9 @@ function AutomationListRow(props: {
               break;
             case "edit":
               props.onEdit(automation);
+              break;
+            case "webhook":
+              props.onWebhook?.(automation);
               break;
             case "delete":
               props.onDelete?.(automation);
@@ -418,6 +437,393 @@ interface AutomationEditorBaseline {
   readonly timeZone: string;
 }
 
+function automationUsesWebhook(
+  automation: Pick<BotAutomationView, "eventSource" | "schedule">,
+): boolean {
+  const source = automation.eventSource?.trim().toLowerCase() ?? "";
+  if (source.length > 0) return source === "webhook";
+  return automation.schedule?.trim().toLowerCase() === "event:webhook";
+}
+
+function webhookReachabilityCopy(
+  webhook: BotWebhookView,
+  gt: ReturnType<typeof useGT>,
+): { readonly reachable: boolean; readonly label: string; readonly note: string } {
+  const reachable = hasReachableBotWebhookUrl(webhook);
+  const sharedNote = botWebhookReachabilityNote(webhook);
+  const defaultNote =
+    sharedNote === botWebhookReachabilityNote({ reachability: "relay", reachabilityNote: "" }) ||
+    sharedNote ===
+      botWebhookReachabilityNote({ reachability: "local_only", reachabilityNote: "" }) ||
+    sharedNote.startsWith("No relay hook address is configured");
+  return {
+    reachable,
+    label: reachable ? gt`Reachable through relay` : gt`Local network only`,
+    note: defaultNote
+      ? reachable
+        ? gt`External services can deliver to the relay URL; the relay forwards verified deliveries to this environment.`
+        : gt`No relay hook address is configured for this environment, so only callers that can reach this machine locally can deliver to this webhook.`
+      : sharedNote,
+  };
+}
+
+export function AutomationWebhookSheet(props: {
+  readonly automationId: string;
+  readonly automationName: string;
+  readonly initialWebhook?: BotWebhookView | null | undefined;
+  readonly onClose: () => void;
+  readonly onGetWebhook?: MobileBotHomeReturn["getWebhook"] | undefined;
+  readonly onCreateWebhook?: MobileBotHomeReturn["createWebhook"] | undefined;
+  readonly onRotateWebhook?: MobileBotHomeReturn["rotateWebhook"] | undefined;
+  readonly onUpdateWebhookSignature?: MobileBotHomeReturn["updateWebhookSignature"] | undefined;
+  readonly onDeleteWebhook?: MobileBotHomeReturn["deleteWebhook"] | undefined;
+}) {
+  const gt = useGT();
+  const [loading, setLoading] = useState(
+    props.onGetWebhook !== undefined && props.initialWebhook === undefined,
+  );
+  const [webhook, setWebhook] = useState<BotWebhookView | null | undefined>(props.initialWebhook);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [hmacSecret, setHmacSecret] = useState<string | null>(null);
+  const [copied, setCopied] = useState<"url" | "secret" | null>(null);
+
+  /* oxlint-disable react/exhaustive-effect-dependencies -- loads once per opened automation; new callback identities must not refetch */
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the selected automation's webhook when the sheet opens
+  useEffect(() => {
+    const getWebhook = props.onGetWebhook;
+    if (getWebhook === undefined) return;
+    let cancelled = false;
+    void getWebhook({ automationId: props.automationId }).then(
+      (result) => {
+        if (cancelled) return;
+        setLoading(false);
+        if (result === null) return;
+        if (!result.ok) {
+          setError(errorMessage(result));
+          return;
+        }
+        setWebhook(result.value.webhook);
+      },
+      () => {
+        if (!cancelled) setLoading(false);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [props.automationId]);
+  /* oxlint-enable react/exhaustive-effect-dependencies */
+
+  const createWebhook = async () => {
+    const create = props.onCreateWebhook;
+    if (create === undefined) return;
+    setBusy("create");
+    setError(null);
+    setNotice(null);
+    const result = await create({ automationId: props.automationId });
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setWebhook(result.value.webhook);
+    setCopied(null);
+    const secret = result.value.hmacSecret;
+    if (secret !== undefined && secret.length > 0) {
+      setHmacSecret(secret);
+    } else {
+      setNotice(gt`Created the webhook URL.`);
+    }
+  };
+
+  const rotateWebhook = async () => {
+    const rotate = props.onRotateWebhook;
+    if (rotate === undefined) return;
+    setBusy("rotate");
+    setError(null);
+    setNotice(null);
+    const result = await rotate({ automationId: props.automationId });
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setWebhook(result.value.webhook);
+    setCopied(null);
+    setNotice(gt`Rotated the webhook URL.`);
+  };
+
+  const updateSignature = async (
+    busyKey: string,
+    update: { readonly hmacEnabled: boolean; readonly rotateSecret?: boolean },
+  ) => {
+    const save = props.onUpdateWebhookSignature;
+    if (save === undefined) return;
+    setBusy(busyKey);
+    setError(null);
+    setNotice(null);
+    const result = await save({
+      automationId: props.automationId,
+      hmacEnabled: update.hmacEnabled,
+      ...(update.rotateSecret === undefined ? {} : { rotateSecret: update.rotateSecret }),
+    });
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setWebhook(result.value.webhook);
+    if (!update.hmacEnabled) {
+      setHmacSecret(null);
+      if (copied === "secret") setCopied(null);
+      setNotice(gt`Disabled HMAC-SHA256 signing.`);
+      return;
+    }
+    const secret = result.value.hmacSecret;
+    if (secret !== undefined && secret.length > 0) {
+      setHmacSecret(secret);
+      setCopied(null);
+      return;
+    }
+    setNotice(
+      update.rotateSecret === true
+        ? gt`Rotated the signing secret.`
+        : gt`Enabled HMAC-SHA256 signing.`,
+    );
+  };
+
+  const deleteWebhook = async () => {
+    const remove = props.onDeleteWebhook;
+    if (remove === undefined) return;
+    setBusy("delete");
+    setError(null);
+    setNotice(null);
+    const result = await remove({ automationId: props.automationId });
+    setBusy(null);
+    if (result === null) return;
+    if (!result.ok) {
+      setError(errorMessage(result));
+      return;
+    }
+    setWebhook(null);
+    setHmacSecret(null);
+    setCopied(null);
+    setNotice(gt`Deleted the webhook.`);
+  };
+
+  const confirmRotateWebhook = () => {
+    Dialog.confirm({
+      title: gt`Rotate webhook URL?`,
+      message: gt`The current URL stops working immediately.`,
+      confirmText: gt`Rotate`,
+      destructive: true,
+      onConfirm: () => {
+        void rotateWebhook();
+      },
+    });
+  };
+
+  const confirmDeleteWebhook = () => {
+    Dialog.confirm({
+      title: gt`Delete webhook?`,
+      message: gt`External services using this URL will no longer trigger ${{ name: props.automationName }}.`,
+      confirmText: gt`Delete`,
+      destructive: true,
+      onConfirm: () => {
+        void deleteWebhook();
+      },
+    });
+  };
+
+  const copyWebhookUrl = async (value: string) => {
+    const copiedNow = await tryCopyTextWithHaptic(value, { target: "webhook URL" });
+    if (!copiedNow) {
+      setCopied(null);
+      setError(gt`Could not copy to clipboard. Copy the value manually.`);
+      return;
+    }
+    setError(null);
+    setCopied("url");
+  };
+
+  const copySigningSecret = async (value: string) => {
+    const copiedNow = await tryCopyTextWithHaptic(value, { target: "signing secret" });
+    if (!copiedNow) {
+      setCopied(null);
+      setError(gt`Could not copy to clipboard. Copy the value manually.`);
+      return;
+    }
+    setError(null);
+    setCopied("secret");
+  };
+
+  const dismissSecret = () => {
+    setHmacSecret(null);
+    if (copied === "secret") setCopied(null);
+  };
+
+  const copyValue = webhook === null || webhook === undefined ? "" : botWebhookCopyValue(webhook);
+  const reachability =
+    webhook === null || webhook === undefined ? null : webhookReachabilityCopy(webhook, gt);
+  const busyNow = busy !== null;
+
+  return (
+    <Sheet title={gt`Webhook`} onClose={props.onClose} dismissDisabled={busyNow}>
+      <SheetScrollView
+        accessibilityViewIsModal
+        contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 16 }}
+      >
+        {error !== null ? <BotNotice tone="danger" message={error} /> : null}
+        {notice !== null ? <BotNotice message={notice} onDismiss={() => setNotice(null)} /> : null}
+        {loading ? (
+          <ListSection separated>
+            <Text className="px-4 py-3 text-sm text-foreground-muted">{gt`Loading webhook…`}</Text>
+          </ListSection>
+        ) : webhook === undefined ? (
+          error === null ? (
+            <BotNotice
+              tone="warning"
+              message={gt`Webhooks are unavailable right now. Close and try again.`}
+            />
+          ) : null
+        ) : webhook === null ? (
+          <ListSection
+            title={gt`Webhook URL`}
+            separated
+            footer={gt`Create a URL that external services can call to trigger this automation.`}
+          >
+            <ListActionRow
+              icon="plus"
+              label={gt`Create webhook URL`}
+              loading={busy === "create"}
+              disabled={busyNow || props.onCreateWebhook === undefined}
+              onPress={() => void createWebhook()}
+            />
+          </ListSection>
+        ) : (
+          <>
+            <ListSection
+              title={gt`Webhook URL`}
+              separated
+              footer={gt`Send requests to this URL to trigger the automation.`}
+            >
+              <Text selectable className="px-4 py-3 text-xs text-foreground">
+                {copyValue}
+              </Text>
+              {reachability === null ? null : (
+                <ListRowLayout
+                  icon={reachability.reachable ? "globe" : "exclamationmark.triangle"}
+                  label={reachability.label}
+                  description={reachability.note}
+                  descriptionTone={reachability.reachable ? "muted" : "warning"}
+                />
+              )}
+              <ListActionRow
+                icon={copied === "url" ? "checkmark" : "doc.on.doc"}
+                label={copied === "url" ? gt`Copied` : gt`Copy webhook URL`}
+                disabled={busyNow || copyValue.length === 0}
+                onPress={() => void copyWebhookUrl(copyValue)}
+              />
+            </ListSection>
+            <ListSection title={gt`Webhook actions`} separated>
+              <ListActionRow
+                icon="arrow.clockwise"
+                label={gt`Rotate URL`}
+                loading={busy === "rotate"}
+                disabled={busyNow || props.onRotateWebhook === undefined}
+                onPress={confirmRotateWebhook}
+              />
+              <ListActionRow
+                tone="danger"
+                icon="trash"
+                label={gt`Delete webhook`}
+                loading={busy === "delete"}
+                disabled={busyNow || props.onDeleteWebhook === undefined}
+                onPress={confirmDeleteWebhook}
+              />
+            </ListSection>
+            <ListSection
+              title={gt`Signing`}
+              separated
+              footer={
+                webhook.hmacEnabled
+                  ? gt`Requests must include a valid HMAC-SHA256 signature.`
+                  : gt`Turn on HMAC-SHA256 signing to verify request bodies.`
+              }
+            >
+              <ListRowLayout
+                icon="lock"
+                label={gt`HMAC-SHA256 signing`}
+                description={webhook.hmacEnabled ? gt`Signing enabled` : gt`No signature check`}
+                accessory={
+                  <ThemedSwitch
+                    accessibilityLabel={gt`HMAC-SHA256 signing`}
+                    disabled={busyNow || props.onUpdateWebhookSignature === undefined}
+                    value={webhook.hmacEnabled}
+                    onValueChange={(next) => {
+                      void updateSignature(next ? "enable-signing" : "disable-signing", {
+                        hmacEnabled: next,
+                      });
+                    }}
+                  />
+                }
+              />
+              {webhook.hmacEnabled ? (
+                <ListActionRow
+                  icon="arrow.clockwise"
+                  label={gt`Rotate signing secret`}
+                  loading={busy === "rotate-secret"}
+                  disabled={busyNow || props.onUpdateWebhookSignature === undefined}
+                  onPress={() => {
+                    void updateSignature("rotate-secret", {
+                      hmacEnabled: true,
+                      rotateSecret: true,
+                    });
+                  }}
+                />
+              ) : null}
+            </ListSection>
+            {hmacSecret === null ? null : (
+              <>
+                <BotNotice
+                  tone="warning"
+                  title={gt`Signing secret shown once`}
+                  message={gt`Copy this secret now. It cannot be retrieved again after you dismiss it.`}
+                  onDismiss={dismissSecret}
+                />
+                <ListSection
+                  title={gt`Signing secret`}
+                  separated
+                  footer={gt`Compute the SHA-256 HMAC of each request body with this secret.`}
+                >
+                  <Text selectable className="px-4 py-3 text-xs text-foreground">
+                    {hmacSecret}
+                  </Text>
+                  <ListActionRow
+                    icon={copied === "secret" ? "checkmark" : "doc.on.doc"}
+                    label={copied === "secret" ? gt`Copied` : gt`Copy signing secret`}
+                    onPress={() => void copySigningSecret(hmacSecret)}
+                  />
+                  <ListActionRow
+                    icon="xmark"
+                    label={gt`Hide signing secret`}
+                    onPress={dismissSecret}
+                  />
+                </ListSection>
+              </>
+            )}
+          </>
+        )}
+      </SheetScrollView>
+    </Sheet>
+  );
+}
+
 export function AutomationsCard(props: {
   readonly botId: string | null;
   readonly expectedEpoch?: number | null | undefined;
@@ -431,11 +837,18 @@ export function AutomationsCard(props: {
   readonly onDelete?: MobileBotHomeReturn["deleteAutomation"] | undefined;
   readonly onCancelRun?: MobileBotHomeReturn["cancelAutomationRun"] | undefined;
   readonly onLoadRuns?: MobileBotHomeReturn["loadAutomationRuns"] | undefined;
+  readonly webhooks?: MobileBotHomeReturn["webhooks"] | undefined;
+  readonly onGetWebhook?: MobileBotHomeReturn["getWebhook"] | undefined;
+  readonly onCreateWebhook?: MobileBotHomeReturn["createWebhook"] | undefined;
+  readonly onRotateWebhook?: MobileBotHomeReturn["rotateWebhook"] | undefined;
+  readonly onUpdateWebhookSignature?: MobileBotHomeReturn["updateWebhookSignature"] | undefined;
+  readonly onDeleteWebhook?: MobileBotHomeReturn["deleteWebhook"] | undefined;
   readonly onDraftDirtyChange?: ((dirty: boolean) => void) | undefined;
 }) {
   const gt = useGT();
   const locale = useLocale();
   const [editorOpen, setEditorOpen] = useState(false);
+  const [webhookAutomationId, setWebhookAutomationId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingStatus, setEditingStatus] = useState<BotAutomationView["status"]>("active");
@@ -666,7 +1079,16 @@ export function AutomationsCard(props: {
 
   const runs = props.runs ?? [];
   const automations = props.automations.filter((automation) => !isBotPrWatchAutomation(automation));
+  const webhookAutomations = automations.filter(automationUsesWebhook);
+  const webhookAutomation =
+    webhookAutomationId === null
+      ? null
+      : (webhookAutomations.find((automation) => automation.automationId === webhookAutomationId) ??
+        null);
   const previewTimeZone = isValidIanaTimeZone(timeZone) ? timeZone : undefined;
+  const openWebhook = (automation: BotAutomationView) => {
+    setWebhookAutomationId(automation.automationId);
+  };
 
   return (
     <>
@@ -697,6 +1119,7 @@ export function AutomationsCard(props: {
                 void runNow(target);
               }}
               onEdit={edit}
+              onWebhook={automationUsesWebhook(automation) ? openWebhook : undefined}
               onDelete={props.onDelete === undefined ? undefined : confirmDeleteAutomation}
             />
           ))
@@ -761,6 +1184,26 @@ export function AutomationsCard(props: {
           </>
         ) : null}
       </ListSection>
+
+      {webhookAutomations.length > 0 ? (
+        <ListSection
+          title={gt`Webhooks`}
+          separated
+          footer={gt`Webhook URLs and signing secrets for webhook automations.`}
+        >
+          {webhookAutomations.map((automation) => (
+            <ListRow
+              key={automation.automationId}
+              icon="link"
+              label={gt`Webhook`}
+              description={automation.name}
+              detail={gt`Manage`}
+              disabled={busy !== null}
+              onPress={() => openWebhook(automation)}
+            />
+          ))}
+        </ListSection>
+      ) : null}
 
       {editorOpen ? (
         <Sheet
@@ -862,6 +1305,21 @@ export function AutomationsCard(props: {
           </SheetScrollView>
         </Sheet>
       ) : null}
+
+      {webhookAutomation === null ? null : (
+        <AutomationWebhookSheet
+          key={`${props.botId ?? ""}:${webhookAutomation.automationId}`}
+          automationId={webhookAutomation.automationId}
+          automationName={webhookAutomation.name}
+          initialWebhook={props.webhooks?.[webhookAutomation.automationId]}
+          onClose={() => setWebhookAutomationId(null)}
+          onGetWebhook={props.onGetWebhook}
+          onCreateWebhook={props.onCreateWebhook}
+          onRotateWebhook={props.onRotateWebhook}
+          onUpdateWebhookSignature={props.onUpdateWebhookSignature}
+          onDeleteWebhook={props.onDeleteWebhook}
+        />
+      )}
     </>
   );
 }
