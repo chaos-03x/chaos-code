@@ -6419,7 +6419,8 @@ const itemReassignNotifyText = (input: {
     );
   }
   lines.push(
-    "Check existing progress, comments, and workers first; do not duplicate in-flight work.",
+    "This work item is now assigned to you. Check existing progress, comments, and workers first with `bot_item_list` and read its current state, links, and activity before acting; do not duplicate in-flight work. Pick the item up from there.",
+    "Items may have changed since this notice was queued and notices can repeat after a crash; check the item before acting. If nothing needs doing, end with only `NO_REPLY`.",
   );
   return lines.join("\n");
 };

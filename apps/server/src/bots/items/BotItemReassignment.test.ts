@@ -2084,6 +2084,10 @@ it.effect(
         assert.include(text, "/notes/release.md");
         assert.include(text.toLowerCase(), "check existing progress");
         assert.include(text.toLowerCase(), "do not duplicate in-flight work");
+        assert.include(text, "now assigned to you");
+        assert.include(text, "bot_item_list");
+        assert.include(text, "repeat after a crash");
+        assert.include(text, "NO_REPLY");
         const after = yield* repository.getItem(itemId);
         assert.equal(after.handoffStatus, "notified");
         // Answering the moved wait still goes once to A's original run and then notifies B.

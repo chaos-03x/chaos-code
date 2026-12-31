@@ -3412,7 +3412,10 @@ async function runHandoffFlow({
     checks,
     label: `${prefix}user turn while taken over`,
   });
-  await page.getByTestId("bot-sidebar-nav-workers").click();
+  const workersNav = page.getByTestId("bot-sidebar-nav-workers");
+  if ((await workersNav.getAttribute("data-active")) !== "true") {
+    await workersNav.click();
+  }
   await workerRow.waitFor({ state: "visible", timeout: 60_000 });
   await workerRow.hover();
   await workerRow.getByRole("button", { name: "Hand back", exact: true }).click();

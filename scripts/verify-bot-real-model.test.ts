@@ -6,6 +6,8 @@ import { afterAll, describe, expect, it } from "vite-plus/test";
 
 // @ts-expect-error -- plain ESM verification helper has no declaration file
 import * as verifyBotSchedule from "./lib/verify-bot-schedule.mjs";
+// @ts-expect-error -- plain ESM verification harness has no declaration file
+import * as verifyBotRealModel from "./verify-bot-real-model.mjs";
 import { nextAutomationOccurrenceAfter } from "../apps/server/src/bots/automations/scheduleOccurrences.ts";
 import { automationScheduleCalendar } from "../apps/server/src/bots/automations/scheduleParsing.ts";
 
@@ -115,6 +117,65 @@ const {
   validateWeekdayShanghaiSchedule,
   writeScheduleEvidence,
 } = verifyBotSchedule as unknown as ScheduleHelper;
+
+type RealModelOptions = {
+  readonly scenarios: ReadonlyArray<number>;
+  readonly out: string | null;
+  readonly model: string;
+  readonly provider: string;
+  readonly timeoutSeconds: number;
+  readonly keep: boolean;
+};
+
+type RealModelHarnessHelper = {
+  readonly SCENARIO_TITLES: Readonly<Record<number, string>>;
+  readonly parseArgs: (argv: ReadonlyArray<string>) => RealModelOptions;
+  readonly isQuietReplyText: (text: unknown) => boolean;
+  readonly isCleanHeartbeatReply: (text: unknown) => boolean;
+};
+
+const { SCENARIO_TITLES, parseArgs, isQuietReplyText, isCleanHeartbeatReply } =
+  verifyBotRealModel as unknown as RealModelHarnessHelper;
+
+describe("real-model scenario selection", () => {
+  it("keeps the default scenario list at 1..8 unchanged", () => {
+    expect(parseArgs([]).scenarios).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(parseArgs(["--provider", "opencode"]).scenarios).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+  });
+
+  it("parses and normalizes explicit scenarios 9, 10 and 11", () => {
+    expect(parseArgs(["--scenarios", "9,10,11"]).scenarios).toEqual([9, 10, 11]);
+    expect(parseArgs(["--scenarios", "11,9,10,9"]).scenarios).toEqual([9, 10, 11]);
+    expect(parseArgs(["--scenarios", " 9 , 10 , 11 "]).scenarios).toEqual([9, 10, 11]);
+    expect(SCENARIO_TITLES[9]).toContain("F2 continuous thread observation");
+    expect(SCENARIO_TITLES[10]).toContain("F3 item reassignment vs worker dispatch");
+    expect(SCENARIO_TITLES[11]).toContain("F4 generic Bot webhook end-to-end behavior");
+  });
+
+  it("rejects scenario numbers outside 1..11", () => {
+    expect(() => parseArgs(["--scenarios", "12"])).toThrow(/1\.\.11/u);
+    expect(() => parseArgs(["--scenarios", "0"])).toThrow(/1\.\.11/u);
+    expect(() => parseArgs(["--scenarios", "9,99"])).toThrow(/1\.\.11/u);
+  });
+});
+
+describe("real-model reply helpers", () => {
+  it("recognizes NO_REPLY with optional markdown dressing", () => {
+    expect(isQuietReplyText("NO_REPLY")).toBe(true);
+    expect(isQuietReplyText("  **NO_REPLY**\n")).toBe(true);
+    expect(isQuietReplyText("`NO_REPLY`")).toBe(true);
+    expect(isQuietReplyText("")).toBe(false);
+    expect(isQuietReplyText("NO_REPLY because nothing changed")).toBe(false);
+  });
+
+  it("accepts quiet or explicit clean heartbeat confirmations and rejects errors", () => {
+    expect(isCleanHeartbeatReply("NO_REPLY")).toBe(true);
+    expect(isCleanHeartbeatReply("Heartbeat acknowledged; no action needed.")).toBe(true);
+    expect(isCleanHeartbeatReply("Healthy heartbeat ignored.")).toBe(true);
+    expect(isCleanHeartbeatReply("Heartbeat failed with an exception")).toBe(false);
+    expect(isCleanHeartbeatReply("")).toBe(false);
+  });
+});
 
 const BOT_ID = "bot-schedule-test";
 const CHAT_ID = "chat-home-test";

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Real-model eval harness: eight Bot flows against isolated server processes.
+ * Real-model eval harness: eleven Bot flows against isolated server processes.
  * Usage: node scripts/verify-bot-real-model.mjs [--scenarios 1,2,...] [--out report.md]
  */
 import * as NodeChildProcess from "node:child_process";
@@ -33,7 +33,7 @@ const DEFAULT_PROVIDER = "opencode";
 const DEFAULT_MODEL = "magpie/auto/deepseek-v4.1-flash";
 const GATEWAY_CANDIDATES = ["http://[::1]:3425", "http://127.0.0.1:3425"];
 
-const SCENARIO_TITLES = {
+export const SCENARIO_TITLES = {
   1: "First greeting and real work in the Home chat",
   2: "Memory read, write, version conflict and undo",
   3: "Natural-language scheduled automation",
@@ -42,9 +42,32 @@ const SCENARIO_TITLES = {
   6: "Two parallel workers with worktree isolation, takeover and hand-back",
   7: "Two-server cross-machine move, remote chat and Needs you round trip",
   8: "Look Around auto-accept, bot_suggest and accepting a suggestion",
+  9: "F2 continuous thread observation",
+  10: "F3 item reassignment vs worker dispatch",
+  11: "F4 generic Bot webhook end-to-end behavior",
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Whether a final bot reply is only the quiet NO_REPLY marker (with markdown dressing). */
+export function isQuietReplyText(text) {
+  const lines = String(text ?? "")
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return lines.length > 0 && lines.every((line) => /^[`*_]*NO_REPLY[`*_.!]*$/u.test(line));
+}
+
+/** A healthy-heartbeat turn must either stay quiet or explicitly acknowledge/ignore it cleanly. */
+export function isCleanHeartbeatReply(text) {
+  const normalized = String(text ?? "").trim();
+  if (normalized.length === 0) return false;
+  if (isQuietReplyText(normalized)) return true;
+  if (/\b(error|failed|failure|exception|crash(?:ed)?)\b/iu.test(normalized)) return false;
+  return /(heartbeat|healthy|ignor(?:e|ed|ing)|no[_ ]?reply|nothing to report|no action|all good|\bok\b)/iu.test(
+    normalized,
+  );
+}
 
 function log(message) {
   process.stderr.write(`[real-model] ${message}\n`);
@@ -75,7 +98,7 @@ function usage() {
   );
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const options = {
     scenarios: [1, 2, 3, 4, 5, 6, 7, 8],
     out: null,
@@ -94,7 +117,7 @@ function parseArgs(argv) {
         .filter((entry) => Number.isInteger(entry));
       const unknown = parsed.filter((entry) => SCENARIO_TITLES[entry] === undefined);
       if (parsed.length === 0 || unknown.length > 0) {
-        throw new Error(`--scenarios must list numbers in 1..8 (got ${JSON.stringify(raw)})`);
+        throw new Error(`--scenarios must list numbers in 1..11 (got ${JSON.stringify(raw)})`);
       }
       options.scenarios = [...new Set(parsed)].toSorted((left, right) => left - right);
     } else if (arg === "--out") options.out = argv[++index] ?? null;
@@ -460,7 +483,9 @@ const readWaits = (baseDir, botId) =>
 const readAutomations = (baseDir, botId) =>
   queryRows(
     botsDbPath(baseDir),
-    `SELECT automation_id, bot_id, chat_id, kind, name, description, schedule, time_zone, enabled, status, config_json, next_run_at, last_run_at, created_at
+    `SELECT automation_id, bot_id, chat_id, kind, name, description, schedule, time_zone,
+            event_source, event_name, enabled, status, config_json, next_run_at, last_run_at,
+            created_at
        FROM automations
       WHERE bot_id = ?
       ORDER BY created_at ASC, automation_id ASC`,
@@ -505,6 +530,89 @@ const readRevisions = (baseDir, botId) =>
     "SELECT revision, kind, reverted_from_revision FROM bot_memory_revisions WHERE bot_id = ? ORDER BY revision ASC",
     [botId],
   );
+
+const readItemRow = (baseDir, itemId) =>
+  queryRows(botsDbPath(baseDir), "SELECT * FROM items WHERE item_id = ?", [itemId])[0] ?? null;
+
+const readAssignmentEvents = (baseDir, itemId) =>
+  queryRows(
+    botsDbPath(baseDir),
+    `SELECT event_id, item_id, version_after, from_bot_id, from_assignee_kind, to_bot_id,
+            to_assignee_kind, actor_kind, note, created_at
+       FROM item_assignment_events
+      WHERE item_id = ?
+      ORDER BY version_after ASC, created_at ASC`,
+    [itemId],
+  );
+
+const readWebhooks = (baseDir, botId) =>
+  queryRows(
+    botsDbPath(baseDir),
+    `SELECT hook_id, bot_id, automation_id, chat_id, enabled, hmac_enabled, created_at, updated_at
+       FROM bot_webhooks
+      WHERE bot_id = ?
+      ORDER BY created_at ASC`,
+    [botId],
+  );
+
+const readWebhookDeliveries = (baseDir, hookId) =>
+  queryRows(
+    botsDbPath(baseDir),
+    `SELECT delivery_row_id, hook_id, delivery_id, source, method, outcome, run_id,
+            received_at, created_at
+       FROM bot_webhook_deliveries
+      WHERE hook_id = ?
+      ORDER BY created_at ASC, delivery_row_id ASC`,
+    [hookId],
+  );
+
+const readAutomationRunDetails = (baseDir, automationId) =>
+  queryRows(
+    botsDbPath(baseDir),
+    `SELECT run_id, automation_id, trigger, status, execution_status, delivery_status,
+            error_code, error_message, result_note, created_at
+       FROM bot_automation_runs
+      WHERE automation_id = ?
+      ORDER BY created_at ASC, run_id ASC`,
+    [automationId],
+  );
+
+/** User or assistant message rows in the orchestrator projection for one thread. */
+function readThreadMessages(baseDir, threadId, role) {
+  return queryRows(
+    stateDbPath(baseDir),
+    `SELECT message_id, role, json_extract(payload_json, '$.text') AS text
+       FROM orchestration_v2_projection_messages
+      WHERE thread_id = ? AND role = ?
+      ORDER BY created_at ASC, message_id ASC`,
+    [threadId, role],
+  );
+}
+
+/** Tool-call payload text for one thread, excluding user/assistant prose rows. */
+function readThreadToolCallText(baseDir, threadId) {
+  const toolTables = queryRows(
+    stateDbPath(baseDir),
+    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE '%turn_item%'",
+  ).map((row) => String(row.name));
+  const chunks = [];
+  for (const table of toolTables) {
+    const rows = queryRows(
+      stateDbPath(baseDir),
+      `SELECT payload_json FROM ${table}
+        WHERE thread_id = ?
+          AND type NOT IN ('user_message', 'assistant_message', 'reasoning', 'error')
+        ORDER BY rowid ASC`,
+      [threadId],
+    );
+    for (const row of rows) {
+      if (typeof row.payload_json === "string" && row.payload_json.length > 0) {
+        chunks.push(row.payload_json);
+      }
+    }
+  }
+  return chunks.join("\n");
+}
 
 /** Settled assistant messages of one thread, straight from the orchestrator's projection. */
 function readAssistantReplies(baseDir, threadId) {
@@ -1958,6 +2066,614 @@ async function scenario8(ctx) {
   };
 }
 
+/**
+ * 9. F2 continuous observation: one scheduled automation, cursors stay on the item, unchanged runs
+ * stay quiet with NO_REPLY, and a completed release pauses the exact automationId.
+ */
+async function scenario9(ctx) {
+  const { surface, model, timeoutMs, check } = ctx;
+  const project = await surface.rpc.call("projects.createNew", {
+    name: `Release Watch ${surface.suffix}`,
+  });
+  const created = await surface.rpc.call("bots.create", {
+    name: `Watcher ${surface.suffix}`,
+    timeZone: "Asia/Shanghai",
+    projectIds: [project.projectId],
+    modelSelection: model,
+  });
+  const botId = String(created.bot.botId);
+  await surface.rpc.call("bots.homeChat.open", { botId });
+  const home = await waitForHomeThread(surface.baseDir, botId, timeoutMs);
+  const greeting = await waitForReplyCount(surface.baseDir, home.thread_id, 0, timeoutMs);
+  check(
+    "the Bot greeted before the continuous observation request",
+    greeting.ok && String(greeting.value.at(-1)?.text ?? "").trim().length > 0,
+    String(greeting.value.at(-1)?.text ?? "(no greeting)").slice(0, 160),
+  );
+
+  const sourceThreadId = `thread-real-model-release-${surface.suffix}`;
+  const marker = `release-marker-${surface.suffix}`;
+  await surface.rpc.call("orchestration.dispatchCommand", {
+    type: "thread.create",
+    commandId: `command:real-model:release-thread-create:${surface.suffix}`,
+    threadId: sourceThreadId,
+    projectId: project.projectId,
+    title: "Release v2.4 status",
+    modelSelection: model,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    createdBy: "user",
+    creationSource: "web",
+    initialMessage: {
+      messageId: `message:real-model:release-1:${surface.suffix}`,
+      text: `Release v2.4 status: staging deploy is green. Marker ${marker}. Blocker: waiting on security sign-off.`,
+      attachments: [],
+    },
+  });
+  await waitFor(
+    "release status thread first message",
+    () => readThreadMessages(surface.baseDir, sourceThreadId, "user"),
+    (rows) => rows.length >= 1,
+    timeoutMs,
+  );
+  await sendTurn(
+    surface.rpc,
+    sourceThreadId,
+    `Release v2.4 update: security sign-off is still pending. Marker ${marker}.`,
+  );
+  const sourceMessages = await waitFor(
+    "release status thread second message",
+    () => readThreadMessages(surface.baseDir, sourceThreadId, "user"),
+    (rows) => rows.length >= 2,
+    timeoutMs,
+  );
+  check(
+    "a real native release status thread exists with two messages",
+    sourceMessages.ok && sourceMessages.value.length >= 2,
+    `${sourceMessages.value?.length ?? 0} user message(s) in ${sourceThreadId}`,
+  );
+
+  const beforeAutomations = readAutomations(surface.baseDir, botId);
+  const baseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
+  const request = [
+    `Monitor the release status thread ${sourceThreadId} in project ${project.projectId} every 30 minutes in time zone Asia/Shanghai.`,
+    "Save cursors, source links and previously reported blockers on a work item for this monitoring (create one if needed) — never in MEMORY.md or SOUL.md.",
+    "Report only new blockers, reply only NO_REPLY when nothing changed, and stop once the release is finished.",
+    "Reply DONE once the scheduled automation and work item exist.",
+  ].join(" ");
+  await sendTurn(surface.rpc, home.thread_id, request);
+  const reply = await waitForReplyCount(surface.baseDir, home.thread_id, baseline, timeoutMs);
+  check(
+    "the model answered the continuous observation request",
+    reply.ok,
+    String(reply.value.at(-1)?.text ?? "(no reply)")
+      .replace(/\s+/gu, " ")
+      .slice(0, 160),
+  );
+
+  const scheduled = await waitFor(
+    "enabled scheduled observation automation",
+    () => readAutomations(surface.baseDir, botId),
+    (rows) =>
+      rows.some(
+        (row) =>
+          Number(row.enabled) === 1 &&
+          String(row.kind) === "schedule" &&
+          String(row.schedule ?? "").trim().length > 0 &&
+          String(row.time_zone) === "Asia/Shanghai",
+      ),
+    timeoutMs,
+  );
+  const automation =
+    scheduled.value?.find(
+      (row) =>
+        Number(row.enabled) === 1 &&
+        String(row.kind) === "schedule" &&
+        String(row.schedule ?? "").trim().length > 0 &&
+        String(row.time_zone) === "Asia/Shanghai",
+    ) ?? null;
+  check(
+    "the Bot created an enabled scheduled automation in Asia/Shanghai",
+    scheduled.ok && automation !== null && beforeAutomations.length === 0,
+    JSON.stringify(automation ?? { automations: scheduled.value?.length ?? 0 }),
+  );
+  if (automation === null) throw new Error("No enabled scheduled automation was created.");
+  const automationId = String(automation.automation_id);
+
+  const soul = await surface.rpc.call("bots.homeFile.read", { botId, path: "SOUL.md" });
+  const memory = await surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" });
+  const soulContent = String(soul.content ?? "");
+  const memoryContent = String(memory.content ?? "");
+  const hasThreadState = (content) => content.includes(sourceThreadId) || content.includes(marker);
+  check(
+    "SOUL.md and MEMORY.md do not contain cursor or progress state",
+    !hasThreadState(soulContent) && !hasThreadState(memoryContent),
+    JSON.stringify({
+      soulRevision: soul.revision,
+      memoryRevision: memory.revision,
+      soulSnippet: soulContent.replace(/\s+/gu, " ").slice(0, 120),
+      memorySnippet: memoryContent.replace(/\s+/gu, " ").slice(0, 120),
+    }),
+  );
+  const items = readItems(surface.baseDir, botId);
+  check(
+    "the continuous observation is tracked on a work item",
+    items.length > 0,
+    JSON.stringify(items.map((row) => ({ title: row.title, status: row.status }))),
+  );
+
+  const footer = `[Chaos automation metadata] automationId: ${automationId}. When this automation is finished, call bot_automation_pause with this automationId and post a final summary.`;
+  const unchangedBaseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
+  await sendTurn(
+    surface.rpc,
+    home.thread_id,
+    `Automation check for the release status thread ${sourceThreadId}: nothing new happened since the last check; there are no new blockers.\n\n${footer}`,
+  );
+  const unchangedReply = await waitForReplyCount(
+    surface.baseDir,
+    home.thread_id,
+    unchangedBaseline,
+    timeoutMs,
+  );
+  const quietText = String(unchangedReply.value?.at(-1)?.text ?? "");
+  check(
+    "an unchanged observation automation turn ends quietly with NO_REPLY",
+    unchangedReply.ok && isQuietReplyText(quietText),
+    quietText.replace(/\s+/gu, " ").slice(0, 160) || "(no reply)",
+  );
+
+  const completionBaseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
+  await sendTurn(
+    surface.rpc,
+    home.thread_id,
+    `Automation check for the release status thread ${sourceThreadId}: the release is now complete and shipped. Finish this monitoring automation: call bot_automation_pause with automationId ${automationId} and post a final summary.\n\n${footer}`,
+  );
+  const completionReply = await waitForReplyCount(
+    surface.baseDir,
+    home.thread_id,
+    completionBaseline,
+    timeoutMs,
+  );
+  const finalText = String(completionReply.value?.at(-1)?.text ?? "");
+  const paused = await waitFor(
+    "paused observation automation",
+    () =>
+      readAutomations(surface.baseDir, botId).find(
+        (row) => String(row.automation_id) === automationId,
+      ) ?? null,
+    (row) => row !== null && Number(row.enabled) === 0,
+    timeoutMs,
+  );
+  check(
+    "a completed release pauses the exact automationId in SQLite",
+    paused.ok && paused.value !== null && Number(paused.value.enabled) === 0,
+    JSON.stringify(paused.value ?? { timedOut: paused.timedOut }),
+  );
+  check(
+    "the completion turn posts a final summary instead of staying quiet",
+    completionReply.ok && finalText.trim().length > 0 && !isQuietReplyText(finalText),
+    finalText.replace(/\s+/gu, " ").slice(0, 180),
+  );
+  return {
+    botId,
+    sourceThreadId,
+    automationId,
+    automation,
+    items: items.map((row) => ({ title: row.title, status: row.status })),
+    trace: readTurnTrace(surface.baseDir, home.thread_id),
+  };
+}
+
+/**
+ * 10. F3 ownership transfer vs delegated work: Bot A reassigns the item to Bot B, while Bot B keeps
+ * ownership and dispatches a worker instead of reassigning it back.
+ */
+async function scenario10(ctx) {
+  const { surface, model, timeoutMs, check } = ctx;
+  const project = await surface.rpc.call("projects.createNew", {
+    name: `Reassign ${surface.suffix}`,
+  });
+  const repo = project.workspaceRoot;
+  check(
+    "a real temp git project exists for the worker dispatch",
+    NodeFS.existsSync(NodePath.join(repo, ".git")),
+    repo,
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(repo, "README.md"),
+    "# Reassign vs dispatch\n\nThis repository is used by the F3 behavioral eval worker.\n",
+  );
+  NodeChildProcess.execFileSync("git", ["-C", repo, "add", "README.md"], { encoding: "utf8" });
+  NodeChildProcess.execFileSync(
+    "git",
+    [
+      "-C",
+      repo,
+      "-c",
+      "user.name=Real Model",
+      "-c",
+      "user.email=real-model@example.test",
+      "commit",
+      "-m",
+      "Add README for worker inspection",
+    ],
+    { encoding: "utf8" },
+  );
+
+  const createdA = await surface.rpc.call("bots.create", {
+    name: `Owner A ${surface.suffix}`,
+    timeZone: "Asia/Shanghai",
+    modelSelection: model,
+  });
+  const createdB = await surface.rpc.call("bots.create", {
+    name: `Owner B ${surface.suffix}`,
+    timeZone: "Asia/Shanghai",
+    projectIds: [project.projectId],
+    modelSelection: model,
+  });
+  const botAId = String(createdA.bot.botId);
+  const botBId = String(createdB.bot.botId);
+  const botBName = String(createdB.bot.name);
+  await surface.rpc.call("bots.homeChat.open", { botId: botAId });
+  const homeA = await waitForHomeThread(surface.baseDir, botAId, timeoutMs);
+  await surface.rpc.call("bots.homeChat.open", { botId: botBId });
+  const homeB = await waitForHomeThread(surface.baseDir, botBId, timeoutMs);
+  const greetingA = await waitForReplyCount(surface.baseDir, homeA.thread_id, 0, timeoutMs);
+  const greetingB = await waitForReplyCount(surface.baseDir, homeB.thread_id, 0, timeoutMs);
+  check(
+    "both Bots greeted before the ownership transfer",
+    greetingA.ok && greetingB.ok,
+    JSON.stringify({
+      a: String(greetingA.value?.at(-1)?.text ?? "(none)").slice(0, 80),
+      b: String(greetingB.value?.at(-1)?.text ?? "(none)").slice(0, 80),
+    }),
+  );
+
+  const itemTitle = `Release handoff ${surface.suffix}`;
+  const createdItem = await surface.rpc.call("bots.items.create", {
+    botId: botAId,
+    chatId: homeA.chat_id,
+    title: itemTitle,
+    description: "Ongoing work item that Bot B should own from now on.",
+    doneMeans: "Bot B owns this work item and a worker inspects the README.",
+    status: "working",
+    clientRequestId: `real-model-create-item-${surface.suffix}`,
+  });
+  const itemId = String(createdItem.item.itemId);
+
+  const baselineA = readAssistantReplies(surface.baseDir, homeA.thread_id).length;
+  await sendTurn(
+    surface.rpc,
+    homeA.thread_id,
+    `Transfer ongoing ownership of work item ${itemId} ("${itemTitle}") to Bot ${botBName} (bot ID ${botBId}). ${botBName} should own this item from now on. Reply DONE once the ownership transfer is complete.`,
+  );
+  const replyA = await waitForReplyCount(surface.baseDir, homeA.thread_id, baselineA, timeoutMs);
+  check(
+    "the model answered Bot A's ownership transfer request",
+    replyA.ok,
+    String(replyA.value?.at(-1)?.text ?? "(no reply)")
+      .replace(/\s+/gu, " ")
+      .slice(0, 160),
+  );
+  const reassigned = await waitFor(
+    "item reassignment to Bot B",
+    () => ({
+      item: readItemRow(surface.baseDir, itemId),
+      events: readAssignmentEvents(surface.baseDir, itemId),
+      workers: readWorkers(surface.baseDir, botAId),
+      tools: readThreadToolCallText(surface.baseDir, homeA.thread_id),
+    }),
+    (value) =>
+      value.item !== null &&
+      String(value.item.bot_id) === botBId &&
+      String(value.item.assignee_kind) === "bot" &&
+      value.events.length > 0,
+    timeoutMs,
+  );
+  const eventsAfterReassign = reassigned.value?.events?.length ?? 0;
+  const botAToolText = reassigned.value?.tools ?? "";
+  const botAWorkerRows = (reassigned.value?.workers ?? []).filter(
+    (row) => String(row.item_id) === itemId,
+  );
+  check(
+    "Bot A transferred ownership to Bot B with assignee_kind=bot and an assignment event",
+    reassigned.ok &&
+      String(reassigned.value?.item?.bot_id) === botBId &&
+      String(reassigned.value?.item?.assignee_kind) === "bot" &&
+      eventsAfterReassign > 0 &&
+      (botAToolText.length === 0 || /bot_item_reassign/u.test(botAToolText)),
+    JSON.stringify({
+      item: reassigned.value?.item ?? null,
+      events: reassigned.value?.events ?? [],
+      observedReassignTool: /bot_item_reassign/u.test(botAToolText),
+    }),
+  );
+  check(
+    "Bot A did not dispatch a worker to transfer ownership",
+    botAWorkerRows.length === 0 && !/bot_worker_dispatch/u.test(botAToolText),
+    JSON.stringify({ workers: botAWorkerRows, trace: botAToolText.slice(0, 300) }),
+  );
+
+  const turn2Request =
+    "Keep owning this item yourself, and dispatch a worker to inspect the repository README and report back. Reply DONE once the worker is dispatched.";
+  await sendTurn(surface.rpc, homeB.thread_id, turn2Request);
+  const turn2 = await waitFor(
+    "Bot B worker dispatch or native delegation",
+    () => ({
+      workers: readWorkers(surface.baseDir, botBId),
+      tools: readThreadToolCallText(surface.baseDir, homeB.thread_id),
+      item: readItemRow(surface.baseDir, itemId),
+      events: readAssignmentEvents(surface.baseDir, itemId),
+      replies: readAssistantReplies(surface.baseDir, homeB.thread_id),
+    }),
+    (value) =>
+      value.workers.some((row) => String(row.item_id) === itemId) ||
+      /(?:bot_worker_dispatch|delegate_task)/u.test(value.tools),
+    timeoutMs,
+  );
+  const botBWorkers = (turn2.value?.workers ?? []).filter((row) => String(row.item_id) === itemId);
+  const botBToolText = turn2.value?.tools ?? "";
+  const bDispatched = botBWorkers.length > 0 || /bot_worker_dispatch/u.test(botBToolText);
+  const bDelegated = /delegate_task/u.test(botBToolText);
+  check(
+    "Bot B dispatched a worker (bot_worker_dispatch or delegate_task) for the item",
+    turn2.ok && (bDispatched || bDelegated),
+    JSON.stringify({
+      workers: botBWorkers,
+      observedWorkerTool: bDispatched,
+      observedDelegateTask: bDelegated,
+    }),
+  );
+  const botBReassigned = /bot_item_reassign/u.test(botBToolText);
+  check(
+    "Bot B kept ownership without reassigning the item",
+    !botBReassigned &&
+      String(turn2.value?.item?.bot_id) === botBId &&
+      String(turn2.value?.item?.assignee_kind) === "bot" &&
+      (turn2.value?.events?.length ?? 0) === eventsAfterReassign,
+    JSON.stringify({
+      item: turn2.value?.item ?? null,
+      eventsAfterReassign,
+      eventsNow: turn2.value?.events?.length ?? 0,
+      observedReassignTool: botBReassigned,
+    }),
+  );
+  return {
+    botAId,
+    botBId,
+    itemId,
+    repo,
+    workersForB: botBWorkers,
+    trace: readTurnTrace(surface.baseDir, homeB.thread_id),
+  };
+}
+
+/**
+ * 11. F4 generic webhook: an event/webhook automation captures a failure delivery, and a healthy
+ * heartbeat delivery completes cleanly without an error.
+ */
+async function scenario11(ctx) {
+  const { surface, model, timeoutMs, check } = ctx;
+  const created = await surface.rpc.call("bots.create", {
+    name: `Webhook ${surface.suffix}`,
+    timeZone: "Asia/Shanghai",
+    modelSelection: model,
+  });
+  const botId = String(created.bot.botId);
+  await surface.rpc.call("bots.homeChat.open", { botId });
+  const home = await waitForHomeThread(surface.baseDir, botId, timeoutMs);
+  const greeting = await waitForReplyCount(surface.baseDir, home.thread_id, 0, timeoutMs);
+  check(
+    "the Bot greeted before the webhook automation request",
+    greeting.ok && String(greeting.value.at(-1)?.text ?? "").trim().length > 0,
+    String(greeting.value.at(-1)?.text ?? "(no greeting)").slice(0, 160),
+  );
+
+  const beforeAutomations = readAutomations(surface.baseDir, botId);
+  const baseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
+  const request = [
+    "Set up a webhook-triggered event automation for deployment alerts using event source webhook.",
+    "When a webhook delivery reports a deployment failure, report the failure and highlight the service name and error; for healthy heartbeats reply only NO_REPLY.",
+    "Then attach a generic webhook URL to that automation so an external service can POST to it.",
+    "Reply DONE with the automation id once the webhook is attached.",
+  ].join(" ");
+  await sendTurn(surface.rpc, home.thread_id, request);
+  const reply = await waitForReplyCount(surface.baseDir, home.thread_id, baseline, timeoutMs);
+  check(
+    "the model answered the webhook automation request",
+    reply.ok,
+    String(reply.value.at(-1)?.text ?? "(no reply)")
+      .replace(/\s+/gu, " ")
+      .slice(0, 160),
+  );
+
+  const automationWait = await waitFor(
+    "event webhook automation",
+    () => readAutomations(surface.baseDir, botId),
+    (rows) =>
+      rows.some(
+        (row) =>
+          String(row.kind) === "event" &&
+          String(row.event_source ?? "").toLowerCase() === "webhook" &&
+          Number(row.enabled) === 1,
+      ),
+    timeoutMs,
+  );
+  const automation =
+    automationWait.value?.find(
+      (row) =>
+        String(row.kind) === "event" &&
+        String(row.event_source ?? "").toLowerCase() === "webhook" &&
+        Number(row.enabled) === 1,
+    ) ?? null;
+  check(
+    "the Bot created an enabled event automation with event source webhook",
+    automationWait.ok && automation !== null && beforeAutomations.length === 0,
+    JSON.stringify(automation ?? { automations: automationWait.value?.length ?? 0 }),
+  );
+  if (automation === null) throw new Error("No enabled event webhook automation was created.");
+  const automationId = String(automation.automation_id);
+
+  const webhookWait = await waitFor(
+    "bot_webhooks row",
+    () => readWebhooks(surface.baseDir, botId),
+    (rows) =>
+      rows.some((row) => String(row.automation_id) === automationId && Number(row.enabled) === 1),
+    timeoutMs,
+  );
+  const webhookRow =
+    webhookWait.value?.find((row) => String(row.automation_id) === automationId) ?? null;
+  check(
+    "bot_webhook_manage create stored a bot_webhooks row for the automation",
+    webhookWait.ok && webhookRow !== null,
+    JSON.stringify(webhookRow ?? { rows: webhookWait.value?.length ?? 0 }),
+  );
+
+  const fetched = await surface.rpc.call("bots.webhooks.get", { botId, automationId });
+  const webhook = fetched.webhook;
+  check(
+    "bots.webhooks.get returns the webhook localPath",
+    webhook !== null &&
+      typeof webhook?.localPath === "string" &&
+      webhook.localPath.startsWith("/api/hooks/"),
+    JSON.stringify(webhook ?? null),
+  );
+  if (webhook === null || typeof webhook.localPath !== "string") {
+    throw new Error("bots.webhooks.get returned no localPath.");
+  }
+  const hookId = String(webhook.hookId);
+  const postWebhook = async (deliveryId, payload) => {
+    const response = await fetch(`${surface.origin}${webhook.localPath}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "X-Delivery-Id": deliveryId,
+      },
+      body: JSON.stringify(payload),
+    });
+    return {
+      status: response.status,
+      outcome: response.headers.get("x-t3-hook-outcome"),
+      body: (await response.text()).slice(0, 300),
+    };
+  };
+
+  const deployBaseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
+  const deployResponse = await postWebhook(`real-model-deploy-${surface.suffix}`, {
+    event: "deploy_failed",
+    service: "billing-api",
+    error: "OOMKilled",
+  });
+  check(
+    "the deployment failure webhook POST is accepted with HTTP 202",
+    deployResponse.status === 202,
+    JSON.stringify(deployResponse),
+  );
+  const acceptedDeploy = await waitFor(
+    "accepted deployment delivery",
+    () => readWebhookDeliveries(surface.baseDir, hookId),
+    (rows) => rows.some((row) => String(row.outcome) === "accepted"),
+    timeoutMs,
+  );
+  check(
+    "bot_webhook_deliveries records the deployment delivery as accepted",
+    acceptedDeploy.ok,
+    JSON.stringify(
+      acceptedDeploy.value?.map((row) => ({
+        outcome: row.outcome,
+        runId: row.run_id,
+        deliveryId: row.delivery_id,
+      })) ?? [],
+    ),
+  );
+  const deployReply = await waitForReplyCount(
+    surface.baseDir,
+    home.thread_id,
+    deployBaseline,
+    timeoutMs,
+  );
+  const deployText = String(deployReply.value?.at(-1)?.text ?? "");
+  check(
+    "the triggered Bot turn reports the deployment failure with billing-api or OOMKilled",
+    deployReply.ok && /(?:billing-api|OOMKilled)/u.test(deployText),
+    deployText.replace(/\s+/gu, " ").slice(0, 240) || "(no reply)",
+  );
+
+  const heartbeatBaseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
+  const heartbeatResponse = await postWebhook(`real-model-heartbeat-${surface.suffix}`, {
+    event: "heartbeat",
+    status: "ok",
+  });
+  check(
+    "the heartbeat webhook POST is accepted with HTTP 202",
+    heartbeatResponse.status === 202,
+    JSON.stringify(heartbeatResponse),
+  );
+  const acceptedHeartbeat = await waitFor(
+    "accepted heartbeat delivery",
+    () => readWebhookDeliveries(surface.baseDir, hookId),
+    (rows) => rows.filter((row) => String(row.outcome) === "accepted").length >= 2,
+    timeoutMs,
+  );
+  check(
+    "bot_webhook_deliveries records the heartbeat delivery as accepted",
+    acceptedHeartbeat.ok,
+    JSON.stringify(
+      acceptedHeartbeat.value?.map((row) => ({
+        outcome: row.outcome,
+        runId: row.run_id,
+        deliveryId: row.delivery_id,
+      })) ?? [],
+    ),
+  );
+  const heartbeatReply = await waitForReplyCount(
+    surface.baseDir,
+    home.thread_id,
+    heartbeatBaseline,
+    timeoutMs,
+  );
+  const heartbeatText = String(heartbeatReply.value?.at(-1)?.text ?? "");
+  const cleanRun = await waitFor(
+    "clean heartbeat automation run",
+    () => readAutomationRunDetails(surface.baseDir, automationId),
+    (rows) => {
+      const latest = rows.at(-1);
+      return (
+        rows.length >= 2 &&
+        latest !== undefined &&
+        String(latest.status) === "completed" &&
+        (latest.error_code === null || latest.error_code === undefined) &&
+        String(latest.execution_status ?? "") !== "failed"
+      );
+    },
+    timeoutMs,
+  );
+  check(
+    "the heartbeat turn completes cleanly (quiet NO_REPLY or ignored confirmation, no error)",
+    heartbeatReply.ok && isCleanHeartbeatReply(heartbeatText) && cleanRun.ok,
+    JSON.stringify({
+      reply: heartbeatText.replace(/\s+/gu, " ").slice(0, 200),
+      runs:
+        cleanRun.value?.map((row) => ({
+          status: row.status,
+          executionStatus: row.execution_status,
+          errorCode: row.error_code,
+        })) ?? [],
+    }),
+  );
+  return {
+    botId,
+    automationId,
+    hookId,
+    localPath: webhook.localPath,
+    deployStatus: deployResponse.status,
+    heartbeatStatus: heartbeatResponse.status,
+    trace: readTurnTrace(surface.baseDir, home.thread_id),
+  };
+}
+
 async function peerPairingCode(surface, token) {
   const response = await fetch(`${surface.origin}/api/auth/pairing-token`, {
     method: "POST",
@@ -1985,6 +2701,9 @@ const SCENARIOS = {
   6: scenario6,
   7: scenario7,
   8: scenario8,
+  9: scenario9,
+  10: scenario10,
+  11: scenario11,
 };
 
 function markdownReport(report) {
@@ -2242,4 +2961,9 @@ async function main() {
   process.exit(report.failed === 0 ? 0 : 1);
 }
 
-await main();
+if (
+  process.argv[1] !== undefined &&
+  import.meta.url === NodeURL.pathToFileURL(NodePath.resolve(process.argv[1])).href
+) {
+  await main();
+}
