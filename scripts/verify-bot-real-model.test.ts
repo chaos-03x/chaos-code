@@ -2,6 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 
 // @ts-expect-error -- plain ESM verification helper has no declaration file
@@ -131,19 +132,46 @@ type RealModelHarnessHelper = {
   readonly SCENARIO_TITLES: Readonly<Record<number, string>>;
   readonly parseArgs: (argv: ReadonlyArray<string>) => RealModelOptions;
   readonly isQuietReplyText: (text: unknown) => boolean;
+  readonly repliesAreQuietOnly: (texts: unknown) => boolean;
+  readonly isQuietScheduledRun: (
+    run: Record<string, unknown> | null,
+    newReplyTexts: unknown,
+  ) => boolean;
+  readonly reportsSecurityBlocker: (text: unknown) => boolean;
+  readonly reportsReleaseComplete: (text: unknown) => boolean;
   readonly isCleanHeartbeatReply: (text: unknown) => boolean;
   readonly extractInvokedToolNamesFromPayload: (
     type: string,
     payload: Record<string, unknown> | null,
   ) => ReadonlyArray<string>;
+  readonly readAutomationRuns: (
+    baseDir: string,
+    automationId: string,
+  ) => ReadonlyArray<Record<string, unknown>>;
+  readonly isTerminalAutomationRunStatus: (status: unknown) => boolean;
+  readonly terminalScheduledRuns: (
+    runs: ReadonlyArray<Record<string, unknown>>,
+  ) => ReadonlyArray<Record<string, unknown>>;
+  readonly invokedToolIncludes: (
+    toolNames: ReadonlyArray<string> | null | undefined,
+    toolName: string,
+  ) => boolean;
 };
 
 const {
   SCENARIO_TITLES,
   parseArgs,
   isQuietReplyText,
+  repliesAreQuietOnly,
+  isQuietScheduledRun,
+  reportsSecurityBlocker,
+  reportsReleaseComplete,
   isCleanHeartbeatReply,
   extractInvokedToolNamesFromPayload,
+  readAutomationRuns,
+  isTerminalAutomationRunStatus,
+  terminalScheduledRuns,
+  invokedToolIncludes,
 } = verifyBotRealModel as unknown as RealModelHarnessHelper;
 
 describe("real-model scenario selection", () => {
@@ -152,19 +180,24 @@ describe("real-model scenario selection", () => {
     expect(parseArgs(["--provider", "opencode"]).scenarios).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
   });
 
-  it("parses and normalizes explicit scenarios 9, 10 and 11", () => {
+  it("parses and normalizes explicit scenarios 9, 10, 11 and 12", () => {
     expect(parseArgs(["--scenarios", "9,10,11"]).scenarios).toEqual([9, 10, 11]);
     expect(parseArgs(["--scenarios", "11,9,10,9"]).scenarios).toEqual([9, 10, 11]);
     expect(parseArgs(["--scenarios", " 9 , 10 , 11 "]).scenarios).toEqual([9, 10, 11]);
+    expect(parseArgs(["--scenarios", "9,10,12"]).scenarios).toEqual([9, 10, 12]);
+    expect(parseArgs(["--scenarios", "12,9,12"]).scenarios).toEqual([9, 12]);
     expect(SCENARIO_TITLES[9]).toContain("F2 continuous thread observation");
     expect(SCENARIO_TITLES[10]).toContain("F3 item reassignment vs worker dispatch");
     expect(SCENARIO_TITLES[11]).toContain("F4 generic Bot webhook end-to-end behavior");
+    expect(SCENARIO_TITLES[12]).toBe(
+      "F2 autonomous continuous observation (real scheduler, restart & self-pause)",
+    );
   });
 
-  it("rejects scenario numbers outside 1..11", () => {
-    expect(() => parseArgs(["--scenarios", "12"])).toThrow(/1\.\.11/u);
-    expect(() => parseArgs(["--scenarios", "0"])).toThrow(/1\.\.11/u);
-    expect(() => parseArgs(["--scenarios", "9,99"])).toThrow(/1\.\.11/u);
+  it("rejects scenario numbers outside 1..12", () => {
+    expect(() => parseArgs(["--scenarios", "13"])).toThrow(/1\.\.12/u);
+    expect(() => parseArgs(["--scenarios", "0"])).toThrow(/1\.\.12/u);
+    expect(() => parseArgs(["--scenarios", "9,99"])).toThrow(/1\.\.12/u);
   });
 });
 
@@ -177,12 +210,70 @@ describe("real-model reply helpers", () => {
     expect(isQuietReplyText("NO_REPLY because nothing changed")).toBe(false);
   });
 
+  it("treats an empty or NO_REPLY-only scheduled cycle as quiet", () => {
+    expect(repliesAreQuietOnly([])).toBe(true);
+    expect(repliesAreQuietOnly(["NO_REPLY"])).toBe(true);
+    expect(repliesAreQuietOnly(["**NO_REPLY**", "NO_REPLY"])).toBe(true);
+    expect(repliesAreQuietOnly(["NO_REPLY", "Blocker: security sign-off"])).toBe(false);
+    expect(repliesAreQuietOnly(null)).toBe(false);
+  });
+
   it("accepts quiet or explicit clean heartbeat confirmations and rejects errors", () => {
     expect(isCleanHeartbeatReply("NO_REPLY")).toBe(true);
     expect(isCleanHeartbeatReply("Heartbeat acknowledged; no action needed.")).toBe(true);
     expect(isCleanHeartbeatReply("Healthy heartbeat ignored.")).toBe(true);
     expect(isCleanHeartbeatReply("Heartbeat failed with an exception")).toBe(false);
     expect(isCleanHeartbeatReply("")).toBe(false);
+  });
+
+  it("requires a quiet scheduled run status or an explicit NO_REPLY reply when status is unset", () => {
+    expect(isQuietScheduledRun({ status: "completed", execution_status: "quiet" }, [])).toBe(true);
+    expect(
+      isQuietScheduledRun({ status: "completed", execution_status: "quiet" }, ["NO_REPLY"]),
+    ).toBe(true);
+    expect(
+      isQuietScheduledRun({ status: "completed", execution_status: "quiet" }, [
+        "Blocker: security",
+      ]),
+    ).toBe(false);
+    expect(isQuietScheduledRun({ status: "completed" }, ["NO_REPLY"])).toBe(true);
+    expect(isQuietScheduledRun({ status: "completed" }, [])).toBe(false);
+    expect(isQuietScheduledRun({ status: "completed", execution_status: "completed" }, [])).toBe(
+      false,
+    );
+    expect(
+      isQuietScheduledRun({ status: "completed", execution_status: "completed" }, ["NO_REPLY"]),
+    ).toBe(false);
+    expect(isQuietScheduledRun(null, ["NO_REPLY"])).toBe(false);
+  });
+
+  it("requires concrete active security blocker wording and rejects negative-only prose", () => {
+    expect(reportsSecurityBlocker("Blocker: waiting on security sign-off for release v2.4.")).toBe(
+      true,
+    );
+    expect(reportsSecurityBlocker("Security sign-off is still pending.")).toBe(true);
+    expect(reportsSecurityBlocker("Blocked on security review.")).toBe(true);
+    expect(reportsSecurityBlocker("No blockers.")).toBe(false);
+    expect(reportsSecurityBlocker("No new blockers; nothing new to report.")).toBe(false);
+    expect(reportsSecurityBlocker("Nothing new today.")).toBe(false);
+    expect(reportsSecurityBlocker("Security is a topic we mention.")).toBe(false);
+    expect(reportsSecurityBlocker("Marker autonomy-marker-123")).toBe(false);
+    expect(reportsSecurityBlocker("")).toBe(false);
+  });
+
+  it("requires concrete completion wording and rejects negated or pending prose", () => {
+    expect(reportsReleaseComplete("Release v2.4 is complete and shipped.")).toBe(true);
+    expect(reportsReleaseComplete("Security sign-off approved; release v2.4 shipped.")).toBe(true);
+    expect(reportsReleaseComplete("Release v2.4 is not complete yet.")).toBe(false);
+    expect(reportsReleaseComplete("Release v2.4 is incomplete.")).toBe(false);
+    expect(reportsReleaseComplete("Release v2.4 is still pending.")).toBe(false);
+    expect(reportsReleaseComplete("Release v2.4 was not shipped.")).toBe(false);
+    expect(reportsReleaseComplete("Release v2.4 has not yet been shipped.")).toBe(false);
+    expect(reportsReleaseComplete("Release v2.4 has not yet been completed.")).toBe(false);
+    expect(reportsReleaseComplete("Release v2.4 hasn't yet been shipped.")).toBe(false);
+    expect(reportsReleaseComplete("Security sign-off has not yet been approved.")).toBe(false);
+    expect(reportsReleaseComplete("Waiting on security sign-off for release v2.4.")).toBe(false);
+    expect(reportsReleaseComplete("")).toBe(false);
   });
 });
 
@@ -219,6 +310,168 @@ describe("extractInvokedToolNamesFromPayload", () => {
         toolName: "bot_item_reassign",
       }),
     ).toEqual([]);
+  });
+
+  it("extracts destructured and aliased tool references from input.code only", () => {
+    expect(
+      extractInvokedToolNamesFromPayload("dynamic_tool", {
+        toolName: "execute",
+        input: {
+          code: [
+            "const { t3_thread_read, bot_automation_pause: pauseAutomation } = tools;",
+            "const read = tools.t3_thread_read;",
+            'const pause = tools["bot_automation_pause"];',
+          ].join("\n"),
+        },
+        output: "tools.bot_worker_dispatch() t3_thread_read bot_automation_pause",
+      }),
+    ).toEqual(["t3_thread_read", "bot_automation_pause"]);
+    expect(
+      extractInvokedToolNamesFromPayload("dynamic_tool", {
+        toolName: "execute",
+        input: {
+          code: 'return await search({ query: "t3_thread_read bot_automation_pause" });',
+        },
+        output: "const { t3_thread_read } = tools; tools.bot_automation_pause();",
+      }),
+    ).toEqual([]);
+  });
+
+  it("extracts t3_thread_read and bot_automation_pause from executed tool calls", () => {
+    expect(
+      extractInvokedToolNamesFromPayload("dynamic_tool", {
+        toolName: "execute",
+        input: {
+          code: [
+            'const read = await tools["t3-code"].t3_thread_read({ threadId: "t1" });',
+            'await tools["t3-code"].bot_automation_pause({ automationId: "a1" });',
+          ].join("\n"),
+        },
+      }),
+    ).toEqual(["t3_thread_read", "bot_automation_pause"]);
+    expect(
+      extractInvokedToolNamesFromPayload("dynamic_tool", {
+        toolName: "t3_thread_read",
+        input: { threadId: "t1" },
+      }),
+    ).toEqual(["t3_thread_read"]);
+  });
+});
+
+describe("scenario 10 strict reassignment and scenario 12 scheduler helpers", () => {
+  it("requires bot_item_reassign in invoked tool names instead of accepting an empty set", () => {
+    expect(invokedToolIncludes([], "bot_item_reassign")).toBe(false);
+    expect(invokedToolIncludes(["bot_item_list"], "bot_item_reassign")).toBe(false);
+    expect(invokedToolIncludes(["bot_item_reassign"], "bot_item_reassign")).toBe(true);
+    expect(invokedToolIncludes(null, "bot_item_reassign")).toBe(false);
+  });
+
+  it("selects only settled trigger='scheduled' rows for cycle assertions", () => {
+    const runs = [
+      { run_id: "run-pending", trigger: "scheduled", status: "pending" },
+      { run_id: "run-dispatched", trigger: "scheduled", status: "dispatched" },
+      { run_id: "run-quiet", trigger: "scheduled", status: "completed", execution_status: "quiet" },
+      { run_id: "run-manual", trigger: "manual", status: "completed" },
+      { run_id: "run-skip", trigger: "scheduled", status: "skipped_closed" },
+    ];
+    expect(terminalScheduledRuns(runs).map((run) => run.run_id)).toEqual(["run-quiet", "run-skip"]);
+    expect(isTerminalAutomationRunStatus("completed")).toBe(true);
+    expect(isTerminalAutomationRunStatus("failed")).toBe(true);
+    expect(isTerminalAutomationRunStatus("dispatched")).toBe(false);
+    expect(isTerminalAutomationRunStatus(null)).toBe(false);
+  });
+
+  it("reads automation runs ordered by created_at and run_id for one automation", () => {
+    const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "chaos-runs-test-"));
+    try {
+      const dbDir = NodePath.join(tempDir, "bots", "userdata");
+      NodeFS.mkdirSync(dbDir, { recursive: true });
+      const db = new NodeSqlite.DatabaseSync(NodePath.join(dbDir, "bots.sqlite"));
+      try {
+        db.exec(`
+          CREATE TABLE bot_automation_runs (
+            run_id TEXT PRIMARY KEY,
+            automation_id TEXT NOT NULL,
+            bot_id TEXT NOT NULL,
+            trigger TEXT NOT NULL,
+            status TEXT NOT NULL,
+            execution_status TEXT,
+            delivery_status TEXT,
+            scheduled_for TEXT,
+            error_code TEXT,
+            error_message TEXT,
+            result_note TEXT,
+            created_at TEXT NOT NULL,
+            finished_at TEXT
+          )
+        `);
+        const insert = db.prepare(`
+          INSERT INTO bot_automation_runs (
+            run_id, automation_id, bot_id, trigger, status, execution_status, delivery_status,
+            scheduled_for, error_code, error_message, result_note, created_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        insert.run(
+          "run-b",
+          "automation-1",
+          "bot-1",
+          "scheduled",
+          "completed",
+          "quiet",
+          "noted",
+          "2026-12-31T12:01:00.000Z",
+          null,
+          null,
+          "NO_REPLY (quiet)",
+          "2026-12-31T12:01:05.000Z",
+          "2026-12-31T12:01:10.000Z",
+        );
+        insert.run(
+          "run-a",
+          "automation-1",
+          "bot-1",
+          "scheduled",
+          "completed",
+          "completed",
+          "delivered",
+          "2026-12-31T12:00:00.000Z",
+          null,
+          null,
+          "Blocker: security sign-off",
+          "2026-12-31T12:00:05.000Z",
+          "2026-12-31T12:00:09.000Z",
+        );
+        insert.run(
+          "run-other",
+          "automation-2",
+          "bot-1",
+          "scheduled",
+          "completed",
+          "quiet",
+          "noted",
+          "2026-12-31T12:00:00.000Z",
+          null,
+          null,
+          null,
+          "2026-12-31T12:00:01.000Z",
+          "2026-12-31T12:00:02.000Z",
+        );
+      } finally {
+        db.close();
+      }
+      const rows = readAutomationRuns(tempDir, "automation-1");
+      expect(rows.map((row) => row.run_id)).toEqual(["run-a", "run-b"]);
+      expect(rows[0]).toMatchObject({
+        trigger: "scheduled",
+        status: "completed",
+        execution_status: "completed",
+        finished_at: "2026-12-31T12:00:09.000Z",
+      });
+      expect(rows[1]).toMatchObject({ execution_status: "quiet" });
+      expect(readAutomationRuns(tempDir, "automation-missing")).toEqual([]);
+    } finally {
+      NodeFS.rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });
 

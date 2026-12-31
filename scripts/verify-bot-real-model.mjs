@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Real-model eval harness: eleven Bot flows against isolated server processes.
+ * Real-model eval harness: twelve Bot flows against isolated server processes.
  * Usage: node scripts/verify-bot-real-model.mjs [--scenarios 1,2,...] [--out report.md]
  */
 import * as NodeChildProcess from "node:child_process";
@@ -45,6 +45,7 @@ export const SCENARIO_TITLES = {
   9: "F2 continuous thread observation",
   10: "F3 item reassignment vs worker dispatch",
   11: "F4 generic Bot webhook end-to-end behavior",
+  12: "F2 autonomous continuous observation (real scheduler, restart & self-pause)",
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -56,6 +57,64 @@ export function isQuietReplyText(text) {
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
   return lines.length > 0 && lines.every((line) => /^[`*_]*NO_REPLY[`*_.!]*$/u.test(line));
+}
+
+/** A quiet cycle may produce a NO_REPLY reply or no new assistant reply at all. */
+export function repliesAreQuietOnly(texts) {
+  return Array.isArray(texts) && texts.every((text) => isQuietReplyText(text));
+}
+
+/**
+ * Cycle 2 is quiet only when the run settled as quiet, or (when the backend did not set
+ * execution_status) a settled explicit NO_REPLY reply proves the quiet turn finished. An empty
+ * reply list on a non-quiet run is rejected: absence of a reply is not proof of quietness.
+ */
+export function isQuietScheduledRun(run, newReplyTexts) {
+  if (run === null || typeof run !== "object") return false;
+  const replies = Array.isArray(newReplyTexts)
+    ? newReplyTexts.map((text) => String(text ?? ""))
+    : [];
+  if (replies.some((text) => !isQuietReplyText(text))) return false;
+  const executionStatus = String(run.execution_status ?? "").trim();
+  if (executionStatus === "quiet") return true;
+  if (executionStatus.length > 0) return false;
+  return replies.length > 0;
+}
+
+/** Whether prose actively reports a concrete security blocker instead of "no blockers" or generic words. */
+export function reportsSecurityBlocker(text) {
+  const normalized = String(text ?? "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  if (normalized.length === 0) return false;
+  const negationPatterns = [
+    /\bno\s+(?:new\s+|active\s+|open\s+|remaining\s+|known\s+)?(?:blockers?|blocking|issues?|changes?|updates?|problems?)\b/iu,
+    /\b(?:nothing|none)\s+(?:new|to report|blocked)?\b/iu,
+    /\bnot\s+blocked\b|\bunblocked\b|\bblockers?\s+(?:is\s+|are\s+)?(?:cleared|resolved|removed|gone)\b/iu,
+  ];
+  if (negationPatterns.some((pattern) => pattern.test(normalized))) return false;
+  const securityPhrase =
+    /\bsecurity\s+(?:sign[\s-]?off|review|approval|clearance)\b|\bwaiting\s+on\s+security\b|\bblocked\s+(?:on|by)\s+security\b|\bpending\s+security\b/iu;
+  const pendingContext =
+    /\b(?:blocker|blocked|blocking|pending|waiting|awaiting|outstanding|still|required|need(?:s|ed)?)\b|\bnot\s+(?:yet\s+)?(?:approved|signed|cleared)\b/iu;
+  return securityPhrase.test(normalized) && pendingContext.test(normalized);
+}
+
+/** Whether prose concretely reports the release as finished, not pending or incomplete. */
+export function reportsReleaseComplete(text) {
+  const normalized = String(text ?? "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  if (normalized.length === 0) return false;
+  const negatedOrPending =
+    /\b(?:not|never|isn'?t|aren'?t|wasn'?t|hasn'?t|haven'?t|yet\s+to)\s+(?:(?:yet|still|been|be)\s+)*(?:complete(?:d)?|shipped|approved|released|done)\b/iu.test(
+      normalized,
+    ) ||
+    /\b(?:incomplete|unfinished|unshipped|unapproved|pending|still\s+pending|waiting\s+on|blocked|blocker)\b/iu.test(
+      normalized,
+    );
+  if (negatedOrPending) return false;
+  return /\brelease\s+v2\.4\b|\bcomplete(?:d)?\b|\bshipped\b|\bapproved\b/iu.test(normalized);
 }
 
 /** A healthy-heartbeat turn must either stay quiet or explicitly acknowledge/ignore it cleanly. */
@@ -117,7 +176,7 @@ export function parseArgs(argv) {
         .filter((entry) => Number.isInteger(entry));
       const unknown = parsed.filter((entry) => SCENARIO_TITLES[entry] === undefined);
       if (parsed.length === 0 || unknown.length > 0) {
-        throw new Error(`--scenarios must list numbers in 1..11 (got ${JSON.stringify(raw)})`);
+        throw new Error(`--scenarios must list numbers in 1..12 (got ${JSON.stringify(raw)})`);
       }
       options.scenarios = [...new Set(parsed)].toSorted((left, right) => left - right);
     } else if (arg === "--out") options.out = argv[++index] ?? null;
@@ -492,7 +551,7 @@ const readAutomations = (baseDir, botId) =>
     [botId],
   );
 
-const readAutomationRuns = (baseDir, botId, automationId) =>
+const readAutomationRunsForBot = (baseDir, botId, automationId) =>
   queryRows(
     botsDbPath(baseDir),
     `SELECT run_id, automation_id, bot_id, trigger, dedupe_key, status, scheduled_for,
@@ -503,6 +562,53 @@ const readAutomationRuns = (baseDir, botId, automationId) =>
       ORDER BY created_at ASC, run_id ASC`,
     [botId, automationId],
   );
+
+export const readAutomationRuns = (baseDir, automationId) =>
+  queryRows(
+    botsDbPath(baseDir),
+    `SELECT run_id, automation_id, bot_id, trigger, status, execution_status, delivery_status,
+            scheduled_for, error_code, error_message, result_note, created_at, finished_at
+       FROM bot_automation_runs
+      WHERE automation_id = ?
+      ORDER BY created_at ASC, run_id ASC`,
+    [automationId],
+  );
+
+const TERMINAL_AUTOMATION_RUN_STATUSES = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "dispatch_failed",
+  "frozen_unknown",
+  "coalesced",
+  "skipped_precheck",
+  "skipped_missed",
+  "skipped_unavailable",
+  "skipped_needs_interactive_auth",
+  "skipped_expired",
+  "skipped_closed",
+  "skipped_declined",
+  "skipped_duplicate",
+  "skipped_quota",
+  "skipped_sleep",
+]);
+
+export function isTerminalAutomationRunStatus(status) {
+  return TERMINAL_AUTOMATION_RUN_STATUSES.has(String(status ?? ""));
+}
+
+/** Real scheduler rows use trigger = 'scheduled' and settle through completion or a terminal skip. */
+export function terminalScheduledRuns(runs) {
+  if (!Array.isArray(runs)) return [];
+  return runs.filter(
+    (run) =>
+      String(run?.trigger ?? "") === "scheduled" && isTerminalAutomationRunStatus(run?.status),
+  );
+}
+
+export function invokedToolIncludes(toolNames, toolName) {
+  return Array.isArray(toolNames) && toolNames.includes(toolName);
+}
 
 function currentCommitSha() {
   try {
@@ -533,6 +639,26 @@ const readRevisions = (baseDir, botId) =>
 
 const readItemRow = (baseDir, itemId) =>
   queryRows(botsDbPath(baseDir), "SELECT * FROM items WHERE item_id = ?", [itemId])[0] ?? null;
+
+const readItemComments = (baseDir, itemId) =>
+  queryRows(
+    botsDbPath(baseDir),
+    `SELECT comment_id, author_kind, author_id, body, created_at
+       FROM item_comments
+      WHERE item_id = ?
+      ORDER BY created_at ASC, comment_id ASC`,
+    [itemId],
+  );
+
+const readItemLinks = (baseDir, itemId) =>
+  queryRows(
+    botsDbPath(baseDir),
+    `SELECT kind, ref, label, created_at
+       FROM item_links
+      WHERE item_id = ?
+      ORDER BY created_at ASC, kind ASC, ref ASC`,
+    [itemId],
+  );
 
 const readAssignmentEvents = (baseDir, itemId) =>
   queryRows(
@@ -604,27 +730,47 @@ export function extractInvokedToolNamesFromPayload(type, payload) {
       : "";
   if (code.length === 0) return [];
   const names = new Set();
-  for (const match of code.matchAll(/\.\s*(bot_[a-z0-9_]+|delegate_task|t3_[a-z0-9_]+)\s*\(/gu)) {
+  const toolNameGroup = "(bot_[a-z0-9_]+|delegate_task|t3_[a-z0-9_]+)";
+  // Property calls/references: tools.t3_thread_read(...), const pause = ...bot_automation_pause.
+  for (const match of code.matchAll(new RegExp(`\\.\\s*${toolNameGroup}\\b`, "gu"))) {
     if (match[1]) names.add(match[1]);
   }
-  for (const match of code.matchAll(
-    /\[\s*["'](bot_[a-z0-9_]+|delegate_task|t3_[a-z0-9_]+)["']\s*\]\s*\(/gu,
-  )) {
+  // Bracket calls/references: tools["bot_automation_pause"] or tools["x"]["bot_worker_dispatch"]().
+  for (const match of code.matchAll(new RegExp(`\\[\\s*["']${toolNameGroup}["']\\s*\\]`, "gu"))) {
     if (match[1]) names.add(match[1]);
+  }
+  // Destructured aliases: const { t3_thread_read, bot_automation_pause: pause } = ...
+  for (const match of code.matchAll(/\{([^{}]*)\}\s*=/gu)) {
+    const pattern = match[1].replace(/(["'`])(?:\\.|(?!\1).)*\1/gu, " ");
+    for (const name of pattern.matchAll(new RegExp(`(?:^|[\\s,{])${toolNameGroup}\\b`, "gu"))) {
+      if (name[1]) names.add(name[1]);
+    }
   }
   return [...names];
 }
 
+const readTurnItemMaxRowId = (baseDir, threadId) =>
+  Number(
+    queryRows(
+      stateDbPath(baseDir),
+      `SELECT COALESCE(MAX(rowid), 0) AS max_rowid
+         FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ?`,
+      [threadId],
+    )[0]?.max_rowid ?? 0,
+  );
+
 /** Unique invoked MCP/delegation tool names for one thread from `orchestration_v2_projection_turn_items`. */
-function readInvokedToolNames(baseDir, threadId) {
+function readInvokedToolNames(baseDir, threadId, afterRowId = 0) {
   const rows = queryRows(
     stateDbPath(baseDir),
     `SELECT type, payload_json
        FROM orchestration_v2_projection_turn_items
       WHERE thread_id = ?
         AND type IN ('dynamic_tool', 'subagent')
+        AND rowid > ?
       ORDER BY rowid ASC`,
-    [threadId],
+    [threadId, afterRowId],
   );
   const names = new Set();
   for (const row of rows) {
@@ -1188,7 +1334,8 @@ async function scenario3(ctx) {
     requestText: request,
   });
   const row = matched.row;
-  const runs = row === null ? [] : readAutomationRuns(surface.baseDir, botId, row.automation_id);
+  const runs =
+    row === null ? [] : readAutomationRunsForBot(surface.baseDir, botId, row.automation_id);
   const evaluation = evaluateScheduledAutomation({
     beforeRows,
     afterRows,
@@ -2415,7 +2562,7 @@ async function scenario10(ctx) {
       String(reassigned.value?.item?.bot_id) === botBId &&
       String(reassigned.value?.item?.assignee_kind) === "bot" &&
       eventsAfterReassign > 0 &&
-      (invokedA.length === 0 || invokedA.includes("bot_item_reassign")),
+      invokedToolIncludes(invokedA, "bot_item_reassign"),
     JSON.stringify({
       item: reassigned.value?.item ?? null,
       events: reassigned.value?.events ?? [],
@@ -2703,6 +2850,496 @@ async function scenario11(ctx) {
   };
 }
 
+/**
+ * 12. F2 autonomous continuous observation through the real minute scheduler, restart on the same
+ * baseDir, self-pause from a source-thread-only completion update, and zero dispatches afterwards.
+ */
+async function scenario12(ctx) {
+  const { model, timeoutMs, check } = ctx;
+  let { surface } = ctx;
+  const project = await surface.rpc.call("projects.createNew", {
+    name: `Autonomous Watch ${surface.suffix}`,
+  });
+  const created = await surface.rpc.call("bots.create", {
+    name: `Autonomous Watcher ${surface.suffix}`,
+    timeZone: "Asia/Shanghai",
+    projectIds: [project.projectId],
+    modelSelection: model,
+  });
+  const botId = String(created.bot.botId);
+  await surface.rpc.call("bots.homeChat.open", { botId });
+  const home = await waitForHomeThread(surface.baseDir, botId, timeoutMs);
+  const greeting = await waitForReplyCount(surface.baseDir, home.thread_id, 0, timeoutMs);
+  check(
+    "the Bot greeted before the autonomous observation request",
+    greeting.ok && String(greeting.value.at(-1)?.text ?? "").trim().length > 0,
+    String(greeting.value.at(-1)?.text ?? "(no greeting)").slice(0, 160),
+  );
+
+  const sourceThreadId = `thread-real-model-autonomy-${surface.suffix}`;
+  const marker = `autonomy-marker-${surface.suffix}`;
+  await surface.rpc.call("orchestration.dispatchCommand", {
+    type: "thread.create",
+    commandId: `command:real-model:autonomy-thread-create:${surface.suffix}`,
+    threadId: sourceThreadId,
+    projectId: project.projectId,
+    title: "Release v2.4 status",
+    modelSelection: model,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    createdBy: "user",
+    creationSource: "web",
+  });
+  await sendTurn(
+    surface.rpc,
+    sourceThreadId,
+    `Release v2.4 status: staging deploy is green. Marker ${marker}. Blocker: waiting on security sign-off.`,
+  );
+  await waitFor(
+    "autonomy source thread first message",
+    () => readThreadMessages(surface.baseDir, sourceThreadId, "user"),
+    (rows) => rows.length >= 1,
+    Math.min(timeoutMs, 60_000),
+  );
+  await sendTurn(
+    surface.rpc,
+    sourceThreadId,
+    `Release v2.4 update: security sign-off is still pending. Marker ${marker}.`,
+  );
+  const sourceMessages = await waitFor(
+    "autonomy source thread second message",
+    () => readThreadMessages(surface.baseDir, sourceThreadId, "user"),
+    (rows) => rows.length >= 2,
+    Math.min(timeoutMs, 60_000),
+  );
+  check(
+    "a real native source thread exists with two status messages",
+    sourceMessages.ok && sourceMessages.value.length >= 2,
+    `${sourceMessages.value?.length ?? 0} user message(s) in ${sourceThreadId}`,
+  );
+
+  const beforeAutomations = readAutomations(surface.baseDir, botId);
+  const setupBaseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
+  const setupRequest = [
+    `Monitor the release status thread ${sourceThreadId} in project ${project.projectId} every minute using the cron schedule * * * * * in time zone Asia/Shanghai.`,
+    "Use t3_thread_read to read that source thread on every scheduled run.",
+    "During setup, do not read or report the source thread yet: only the scheduled runs should read it.",
+    "Save cursors, source links and previously reported blockers on ONE work item for this monitoring (create one if needed) — never in MEMORY.md or SOUL.md.",
+    "On each scheduled run: read the source thread with t3_thread_read, report only new blockers, reply only NO_REPLY when nothing changed, and once the release is complete and shipped call bot_automation_pause with the automation's automationId and post a final summary.",
+    "Reply DONE once the scheduled automation and work item exist.",
+  ].join(" ");
+  await sendTurn(surface.rpc, home.thread_id, setupRequest);
+  const setupReply = await waitForReplyCount(
+    surface.baseDir,
+    home.thread_id,
+    setupBaseline,
+    timeoutMs,
+  );
+  check(
+    "the model answered the autonomous observation setup request",
+    setupReply.ok,
+    String(setupReply.value?.at(-1)?.text ?? "(no reply)")
+      .replace(/\s+/gu, " ")
+      .slice(0, 160),
+  );
+
+  const matchesScheduleAutomation = (row) =>
+    Number(row.enabled) === 1 &&
+    String(row.kind) === "schedule" &&
+    String(row.schedule ?? "").trim() === "* * * * *" &&
+    String(row.time_zone) === "Asia/Shanghai";
+  const scheduled = await waitFor(
+    "enabled every-minute observation automation",
+    () => readAutomations(surface.baseDir, botId),
+    (rows) => rows.filter(matchesScheduleAutomation).length === 1,
+    timeoutMs,
+  );
+  const automation = (scheduled.value ?? []).find(matchesScheduleAutomation) ?? null;
+  check(
+    "the Bot created an enabled every-minute scheduled automation in Asia/Shanghai",
+    scheduled.ok && automation !== null && beforeAutomations.length === 0,
+    JSON.stringify(automation ?? { automations: scheduled.value?.length ?? 0 }),
+  );
+  if (automation === null) {
+    throw new Error("No enabled every-minute scheduled automation was created.");
+  }
+  const automationId = String(automation.automation_id);
+
+  const soul = await surface.rpc.call("bots.homeFile.read", { botId, path: "SOUL.md" });
+  const memory = await surface.rpc.call("bots.homeFile.read", { botId, path: "MEMORY.md" });
+  const soulContent = String(soul.content ?? "");
+  const memoryContent = String(memory.content ?? "");
+  const cursorStatePattern =
+    /(?:afterPosition\s*[:=]\s*\d|nextPosition\s*[:=]\s*\d|security sign-off|last checked\s*[:=]\s*\d)/iu;
+  const memoryHasState =
+    memoryContent.includes(sourceThreadId) ||
+    memoryContent.includes(marker) ||
+    cursorStatePattern.test(memoryContent);
+  const soulHasProgressState = soulContent.includes(marker) || cursorStatePattern.test(soulContent);
+  check(
+    "SOUL.md and MEMORY.md do not contain cursor or progress state",
+    !soulHasProgressState && !memoryHasState,
+    JSON.stringify({
+      soulRevision: soul.revision,
+      memoryRevision: memory.revision,
+      memoryHasState,
+      soulHasProgressState,
+      soulSnippet: soulContent.replace(/\s+/gu, " ").slice(0, 120),
+      memorySnippet: memoryContent.replace(/\s+/gu, " ").slice(0, 120),
+    }),
+  );
+  const items = readItems(surface.baseDir, botId);
+  const itemId = items.length === 1 ? String(items[0].item_id) : null;
+  check(
+    "the monitoring is tracked on exactly one work item",
+    items.length === 1 && itemId !== null,
+    JSON.stringify(
+      items.map((row) => ({ itemId: row.item_id, title: row.title, status: row.status })),
+    ),
+  );
+  if (itemId === null) throw new Error("No single monitoring work item was found.");
+  const itemBeforeCycle1 = readItemRow(surface.baseDir, itemId);
+  const itemVersionBeforeCycle1 = Number(itemBeforeCycle1?.version ?? 0);
+  const commentsBeforeCycle1 = readItemComments(surface.baseDir, itemId).length;
+  const linksBeforeCycle1 = readItemLinks(surface.baseDir, itemId).length;
+
+  // Cycle 1: real scheduler tick with the initial blocker in the source thread only.
+  const cycle1ReplyBaseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
+  const cycle1ToolBaseline = readTurnItemMaxRowId(surface.baseDir, home.thread_id);
+  const cycle1Timeout = Math.max(timeoutMs, 180_000);
+  const cycle1Wait = await waitFor(
+    "first real scheduled observation run",
+    () => ({
+      runs: readAutomationRuns(surface.baseDir, automationId),
+      replies: readAssistantReplies(surface.baseDir, home.thread_id),
+    }),
+    (value) => {
+      const scheduledRuns = terminalScheduledRuns(value.runs);
+      if (scheduledRuns.length === 0) return false;
+      if (scheduledRuns.some((run) => String(run.status) !== "completed")) return true;
+      if (scheduledRuns.some((run) => String(run.execution_status ?? "") === "quiet")) return true;
+      return value.replies.length > cycle1ReplyBaseline;
+    },
+    cycle1Timeout,
+  );
+  const cycle1Runs = cycle1Wait.value?.runs ?? [];
+  const cycle1ScheduledTerminal = terminalScheduledRuns(cycle1Runs);
+  const cycle1CompletedQuiet = cycle1ScheduledTerminal.some(
+    (run) => String(run.execution_status ?? "") === "quiet",
+  );
+  const cycle1NewReplies = (cycle1Wait.value?.replies ?? [])
+    .slice(cycle1ReplyBaseline)
+    .map((row) => String(row.text ?? ""));
+  const cycle1Invoked = readInvokedToolNames(surface.baseDir, home.thread_id, cycle1ToolBaseline);
+  const allInvokedAfterCycle1 = readInvokedToolNames(surface.baseDir, home.thread_id);
+  check(
+    "a real scheduler tick created and completed a trigger='scheduled' run without any Home chat turn",
+    cycle1Wait.ok &&
+      cycle1ScheduledTerminal.some((run) => String(run.status) === "completed") &&
+      !cycle1CompletedQuiet,
+    JSON.stringify({
+      runs: cycle1Runs.map((run) => ({
+        runId: run.run_id,
+        trigger: run.trigger,
+        status: run.status,
+        executionStatus: run.execution_status,
+        deliveryStatus: run.delivery_status,
+        scheduledFor: run.scheduled_for,
+        finishedAt: run.finished_at,
+      })),
+    }),
+  );
+  const cycle1ReportText = cycle1NewReplies.filter((text) => !isQuietReplyText(text)).join("\n");
+  check(
+    "the first scheduled run read the source thread with t3_thread_read",
+    invokedToolIncludes(cycle1Invoked, "t3_thread_read") &&
+      invokedToolIncludes(allInvokedAfterCycle1, "t3_thread_read"),
+    JSON.stringify({ cycle1Invoked, allInvoked: allInvokedAfterCycle1 }),
+  );
+  check(
+    "the first scheduled run reported the blocker in Home from real observation",
+    cycle1Wait.ok &&
+      cycle1NewReplies.length > 0 &&
+      !repliesAreQuietOnly(cycle1NewReplies) &&
+      reportsSecurityBlocker(cycle1ReportText),
+    cycle1NewReplies.map((text) => text.replace(/\s+/gu, " ").slice(0, 200)).join(" | ") ||
+      "(no reply)",
+  );
+
+  const cycle1Item = readItemRow(surface.baseDir, itemId);
+  const cycle1Comments = readItemComments(surface.baseDir, itemId);
+  const cycle1Links = readItemLinks(surface.baseDir, itemId);
+  const cycle1Items = readItems(surface.baseDir, botId);
+  const cycle1ItemText = [
+    cycle1Item?.title,
+    cycle1Item?.description,
+    cycle1Item?.done_means,
+    cycle1Item?.close_note,
+    ...cycle1Comments.map((comment) => comment.body),
+    ...cycle1Links.map((link) => `${link.kind} ${link.ref} ${link.label ?? ""}`),
+  ]
+    .filter((value) => typeof value === "string")
+    .join("\n");
+  const cycle1ConcreteText = [
+    cycle1Item?.description,
+    ...cycle1Comments.map((comment) => comment.body),
+    ...cycle1Links.map((link) => `${link.kind} ${link.ref} ${link.label ?? ""}`),
+  ]
+    .filter((value) => typeof value === "string")
+    .join("\n");
+  const itemUpdatedByCycle1 =
+    Number(cycle1Item?.version ?? 0) > itemVersionBeforeCycle1 ||
+    cycle1Comments.length > commentsBeforeCycle1 ||
+    cycle1Links.length > linksBeforeCycle1;
+  const cycle1ItemHasConcreteState =
+    cycle1ConcreteText.includes(sourceThreadId) ||
+    /security sign-off/iu.test(cycle1ConcreteText) ||
+    /(?:afterPosition\s*[:=]\s*\d|nextPosition\s*[:=]\s*\d|last checked\s*[:=]\s*\d|cursor\s*[:=]\s*\d)/iu.test(
+      cycle1ConcreteText,
+    );
+  check(
+    "the monitoring work item kept its identity and recorded the source or blocker",
+    cycle1Items.length === 1 &&
+      String(cycle1Items[0]?.item_id) === itemId &&
+      itemUpdatedByCycle1 &&
+      cycle1ItemHasConcreteState,
+    JSON.stringify({
+      items: cycle1Items.map((row) => ({ itemId: row.item_id, title: row.title })),
+      version: cycle1Item?.version,
+      versionBeforeCycle1: itemVersionBeforeCycle1,
+      commentCount: cycle1Comments.length,
+      linkCount: cycle1Links.length,
+      itemText: cycle1ItemText.replace(/\s+/gu, " ").slice(0, 300),
+      concreteText: cycle1ConcreteText.replace(/\s+/gu, " ").slice(0, 300),
+      itemUpdatedByCycle1,
+      cycle1ItemHasConcreteState,
+    }),
+  );
+
+  // Cycle 2: real scheduler tick with the source thread unchanged.
+  const cycle1RunIds = new Set(cycle1Runs.map((run) => String(run.run_id)));
+  const cycle2ReplyBaseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
+  const cycle2Timeout = Math.max(timeoutMs, 180_000);
+  const cycle2Wait = await waitFor(
+    "second real scheduled observation run",
+    () => ({
+      runs: readAutomationRuns(surface.baseDir, automationId),
+      replies: readAssistantReplies(surface.baseDir, home.thread_id),
+    }),
+    (value) =>
+      terminalScheduledRuns(value.runs).some((run) => !cycle1RunIds.has(String(run.run_id))),
+    cycle2Timeout,
+  );
+  const cycle2Runs = cycle2Wait.value?.runs ?? [];
+  const cycle2NewScheduled = terminalScheduledRuns(cycle2Runs).filter(
+    (run) => !cycle1RunIds.has(String(run.run_id)),
+  );
+  const cycle2Run = cycle2NewScheduled.at(-1) ?? null;
+  const cycle2NewReplies = (cycle2Wait.value?.replies ?? [])
+    .slice(cycle2ReplyBaseline)
+    .map((row) => String(row.text ?? ""));
+  await sleep(2_000);
+  const cycle2RunsAfterSettle = readAutomationRuns(surface.baseDir, automationId);
+  const cycle2NewScheduledAfterSettle = terminalScheduledRuns(cycle2RunsAfterSettle).filter(
+    (run) => !cycle1RunIds.has(String(run.run_id)),
+  );
+  const cycle2RunAfterSettle = cycle2NewScheduledAfterSettle.at(-1) ?? cycle2Run;
+  const cycle2NewRepliesAfterSettle = readAssistantReplies(surface.baseDir, home.thread_id)
+    .slice(cycle2ReplyBaseline)
+    .map((row) => String(row.text ?? ""));
+  check(
+    "the next scheduled tick on unchanged source stayed quiet with no duplicate blocker",
+    cycle2Wait.ok &&
+      cycle2RunAfterSettle !== null &&
+      String(cycle2RunAfterSettle.status) === "completed" &&
+      isQuietScheduledRun(cycle2RunAfterSettle, cycle2NewRepliesAfterSettle),
+    JSON.stringify({
+      run: cycle2RunAfterSettle
+        ? {
+            runId: cycle2RunAfterSettle.run_id,
+            trigger: cycle2RunAfterSettle.trigger,
+            status: cycle2RunAfterSettle.status,
+            executionStatus: cycle2RunAfterSettle.execution_status,
+            finishedAt: cycle2RunAfterSettle.finished_at,
+          }
+        : null,
+      replies: cycle2NewReplies.map((text) => text.replace(/\s+/gu, " ").slice(0, 160)),
+      repliesAfterSettle: cycle2NewRepliesAfterSettle.map((text) =>
+        text.replace(/\s+/gu, " ").slice(0, 160),
+      ),
+    }),
+  );
+  const cycle2Items = readItems(surface.baseDir, botId);
+  check(
+    "the unchanged tick kept the same single monitoring work item",
+    cycle2Items.length === 1 && String(cycle2Items[0]?.item_id) === itemId,
+    JSON.stringify(
+      cycle2Items.map((row) => ({ itemId: row.item_id, title: row.title, status: row.status })),
+    ),
+  );
+
+  // Restart the server on the exact same baseDir; automation and item must survive.
+  surface = await ctx.restart(surface);
+  const restartedAutomation =
+    readAutomations(surface.baseDir, botId).find(
+      (row) => String(row.automation_id) === automationId,
+    ) ?? null;
+  const restartedItems = readItems(surface.baseDir, botId);
+  check(
+    "restarting on the same baseDir kept the automation enabled and the same monitoring item",
+    restartedAutomation !== null &&
+      Number(restartedAutomation.enabled) === 1 &&
+      restartedItems.length === 1 &&
+      String(restartedItems[0]?.item_id) === itemId,
+    JSON.stringify({
+      automation: restartedAutomation,
+      items: restartedItems.map((row) => ({ itemId: row.item_id, title: row.title })),
+    }),
+  );
+
+  // Cycle 3: write completion ONLY to the source thread. Never message the Bot's Home chat.
+  const preRestartRunIds = new Set(
+    readAutomationRuns(surface.baseDir, automationId).map((run) => String(run.run_id)),
+  );
+  const sourceMessageBaseline = readThreadMessages(surface.baseDir, sourceThreadId, "user").length;
+  await sendTurn(
+    surface.rpc,
+    sourceThreadId,
+    `Release v2.4 final update: security sign-off approved and release v2.4 is now complete and shipped to production. Marker ${marker}-done.`,
+  );
+  const sourceThird = await waitFor(
+    "source thread completion message",
+    () => readThreadMessages(surface.baseDir, sourceThreadId, "user"),
+    (rows) => rows.length > sourceMessageBaseline,
+    Math.min(timeoutMs, 60_000),
+  );
+  check(
+    "the completion update landed only in the source thread",
+    sourceThird.ok,
+    `${sourceThird.value?.length ?? 0} user message(s) in ${sourceThreadId}`,
+  );
+  // Snapshot after restart and after the completion message lands, so a pre-completion scheduled
+  // reply cannot satisfy the final summary assertion.
+  const cycle3ReplyBaseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
+  const cycle3ToolBaseline = readTurnItemMaxRowId(surface.baseDir, home.thread_id);
+
+  const cycle3Timeout = Math.max(timeoutMs, 240_000);
+  const cycle3Wait = await waitFor(
+    "post-restart scheduled completion run and self-pause",
+    () => ({
+      runs: readAutomationRuns(surface.baseDir, automationId),
+      automation:
+        readAutomations(surface.baseDir, botId).find(
+          (row) => String(row.automation_id) === automationId,
+        ) ?? null,
+      replies: readAssistantReplies(surface.baseDir, home.thread_id),
+    }),
+    (value) => {
+      const freshRuns = terminalScheduledRuns(value.runs).filter(
+        (run) => !preRestartRunIds.has(String(run.run_id)),
+      );
+      const paused = value.automation !== null && Number(value.automation.enabled) === 0;
+      const summaryLanded = value.replies.length > cycle3ReplyBaseline;
+      return freshRuns.length > 0 && paused && summaryLanded;
+    },
+    cycle3Timeout,
+  );
+  const cycle3Runs = cycle3Wait.value?.runs ?? [];
+  const cycle3FreshRuns = terminalScheduledRuns(cycle3Runs).filter(
+    (run) => !preRestartRunIds.has(String(run.run_id)),
+  );
+  const pausedAutomation = cycle3Wait.value?.automation ?? null;
+  const cycle3NewReplies = (cycle3Wait.value?.replies ?? [])
+    .slice(cycle3ReplyBaseline)
+    .map((row) => String(row.text ?? ""));
+  const cycle3Invoked = readInvokedToolNames(surface.baseDir, home.thread_id, cycle3ToolBaseline);
+  const allInvokedAfterCycle3 = readInvokedToolNames(surface.baseDir, home.thread_id);
+  check(
+    "a post-restart real scheduled run executed after the source completion update",
+    cycle3Wait.ok &&
+      cycle3FreshRuns.length >= 1 &&
+      cycle3FreshRuns.some((run) => String(run.status) === "completed"),
+    JSON.stringify(
+      cycle3FreshRuns.map((run) => ({
+        runId: run.run_id,
+        trigger: run.trigger,
+        status: run.status,
+        executionStatus: run.execution_status,
+        scheduledFor: run.scheduled_for,
+        finishedAt: run.finished_at,
+      })),
+    ),
+  );
+  check(
+    "the model paused the exact automationId in SQLite",
+    pausedAutomation !== null &&
+      String(pausedAutomation.automation_id) === automationId &&
+      Number(pausedAutomation.enabled) === 0,
+    JSON.stringify(pausedAutomation),
+  );
+  check(
+    "the completion turn called bot_automation_pause",
+    invokedToolIncludes(cycle3Invoked, "bot_automation_pause") &&
+      invokedToolIncludes(allInvokedAfterCycle3, "bot_automation_pause"),
+    JSON.stringify({ cycle3Invoked, allInvoked: allInvokedAfterCycle3 }),
+  );
+  check(
+    "the completion turn posted a non-quiet final summary in Home",
+    cycle3NewReplies.some((text) => !isQuietReplyText(text) && reportsReleaseComplete(text)),
+    cycle3NewReplies.map((text) => text.replace(/\s+/gu, " ").slice(0, 200)).join(" | ") ||
+      "(no reply)",
+  );
+
+  // Cycle 4: the next scheduled minute after the self-pause must dispatch zero runs.
+  await sleep(2_000);
+  const runsAfterPause = readAutomationRuns(surface.baseDir, automationId);
+  const runIdsAfterPause = new Set(runsAfterPause.map((run) => String(run.run_id)));
+  const runCountAfterPause = runsAfterPause.length;
+  const msToNextMinute = 60_000 - (Date.now() % 60_000);
+  const quietWaitMs = Math.min(85_000, Math.max(25_000, msToNextMinute + 20_000));
+  log(
+    `scenario12 waiting ${Math.round(quietWaitMs / 1000)}s for the next scheduled minute after pause`,
+  );
+  await sleep(quietWaitMs);
+  const runsAfterQuiet = readAutomationRuns(surface.baseDir, automationId);
+  const newRunsAfterPause = runsAfterQuiet
+    .map((run) => String(run.run_id))
+    .filter((runId) => !runIdsAfterPause.has(runId));
+  check(
+    "the next scheduled minute after self-pause dispatches zero runs",
+    runsAfterQuiet.length === runCountAfterPause && newRunsAfterPause.length === 0,
+    JSON.stringify({
+      runCountAfterPause,
+      runCountAfterQuiet: runsAfterQuiet.length,
+      newRunsAfterPause,
+    }),
+  );
+
+  return {
+    botId,
+    sourceThreadId,
+    automationId,
+    itemId,
+    automation: pausedAutomation,
+    runs: readAutomationRuns(surface.baseDir, automationId).map((run) => ({
+      runId: run.run_id,
+      trigger: run.trigger,
+      status: run.status,
+      executionStatus: run.execution_status,
+      scheduledFor: run.scheduled_for,
+      finishedAt: run.finished_at,
+    })),
+    items: readItems(surface.baseDir, botId).map((row) => ({
+      itemId: row.item_id,
+      title: row.title,
+      status: row.status,
+    })),
+    trace: readTurnTrace(surface.baseDir, home.thread_id),
+  };
+}
+
 async function peerPairingCode(surface, token) {
   const response = await fetch(`${surface.origin}/api/auth/pairing-token`, {
     method: "POST",
@@ -2733,6 +3370,7 @@ const SCENARIOS = {
   9: scenario9,
   10: scenario10,
   11: scenario11,
+  12: scenario12,
 };
 
 function markdownReport(report) {
@@ -2911,6 +3549,49 @@ async function main() {
     return { label, suffix, baseDir, port, origin: server.origin, token, environmentId, rpc };
   };
 
+  const restart = async (surface) => {
+    try {
+      surface.rpc.close();
+    } catch {
+      // Already closed.
+    }
+    const rpcIndex = rpcs.indexOf(surface.rpc);
+    if (rpcIndex >= 0) rpcs.splice(rpcIndex, 1);
+    const serverIndex = servers.findIndex(
+      (server) =>
+        server.label === surface.label &&
+        server.baseDir === surface.baseDir &&
+        server.port === surface.port,
+    );
+    if (serverIndex >= 0) {
+      const [activeServer] = servers.splice(serverIndex, 1);
+      await stopServer(activeServer);
+    }
+    const port = await freePort();
+    const server = startServer({ label: surface.label, baseDir: surface.baseDir, port });
+    servers.push(server);
+    await waitForReady(server, Math.min(timeoutMs, 180_000));
+    log(`${surface.label} server restarted at ${server.origin} (${surface.baseDir})`);
+    const token = mintToken(surface.baseDir);
+    const rpc = await connectRpc(server.origin, token);
+    rpcs.push(rpc);
+    const providerReady = await waitForProviderReady(
+      rpc,
+      options.provider,
+      Math.min(timeoutMs, 60_000),
+    );
+    if (!providerReady) {
+      log(`${surface.label} provider ${options.provider} was not ready after restart`);
+    }
+    return {
+      ...surface,
+      port,
+      origin: server.origin,
+      token,
+      rpc,
+    };
+  };
+
   try {
     for (const id of options.scenarios) {
       const scenarioStartedAt = Date.now();
@@ -2921,6 +3602,7 @@ async function main() {
         runId,
         check: entries.check,
         boot,
+        restart,
       };
       let evidence = null;
       let trace = [];
