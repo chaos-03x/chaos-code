@@ -1,6 +1,6 @@
 import { T, useGT } from "gt-react";
 import { CheckIcon } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { cn } from "~/lib/utils";
 
@@ -15,11 +15,28 @@ const SAVED_MARK_MS = 2_000;
 /** Follows a field's latest save. Pass each change's result to `track`, and `status` to `SaveMark`. */
 export function useSaveFeedback() {
   const latest = useRef(0);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
   const [status, setStatus] = useState<SaveStatus>("idle");
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the pending saved-mark timer when the field unmounts
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
   const track = (result: SaveResult) => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
     const attempt = ++latest.current;
     const settle = (next: SaveStatus) => {
-      if (latest.current === attempt) setStatus(next);
+      if (mountedRef.current && latest.current === attempt) setStatus(next);
     };
     if (!(result instanceof Promise)) {
       settle("idle");
@@ -30,7 +47,12 @@ export function useSaveFeedback() {
       .catch(() => false)
       .then((saved) => {
         settle(saved ? "saved" : "failed");
-        if (saved) setTimeout(() => settle("idle"), SAVED_MARK_MS);
+        if (saved && mountedRef.current && latest.current === attempt) {
+          timerRef.current = setTimeout(() => {
+            timerRef.current = null;
+            settle("idle");
+          }, SAVED_MARK_MS);
+        }
       });
   };
   return { status, track };
