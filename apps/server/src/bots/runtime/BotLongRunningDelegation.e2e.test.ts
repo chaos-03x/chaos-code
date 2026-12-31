@@ -304,7 +304,7 @@ const waitChanges = (waitId: string) =>
   });
 
 it.effect(
-  "runs the P1-4 long-running delegation path end to end on real services and SQLite V12",
+  "runs the P1-4 long-running delegation path end to end on real services and SQLite V13",
   () =>
     withBotEnvironment((environment) =>
       Effect.gen(function* () {
@@ -324,8 +324,8 @@ it.effect(
 
         const health = yield* database.health;
         assert.isTrue(health.enabled);
-        assert.equal(health.schemaVersion, 12, "the real bot SQLite store is migrated to V12");
-        assert.equal(health.latestMigrationVersion, 12);
+        assert.equal(health.schemaVersion, 13, "the real bot SQLite store is migrated to V13");
+        assert.equal(health.latestMigrationVersion, 13);
 
         // Step 1: mobile handoff to always-on Home survives with no desktop session active.
         const created = yield* bots.createBotBlank({

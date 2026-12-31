@@ -1088,12 +1088,14 @@ it.effect(
           targetMachineId: "machine-B",
           switchId: "switch-round-trip-3",
           homeSnapshot: home,
+          homeReachable: true,
         });
         const toC = yield* coordinator.moveBot({
           botId: BOT_ID,
           targetMachineId: "machine-C",
           switchId: "switch-round-trip-4",
           homeSnapshot: home,
+          homeReachable: true,
         });
         assert.equal(toC.state.activeMachineId, "machine-C");
         assert.deepStrictEqual(modeC.homeMachineIds, [

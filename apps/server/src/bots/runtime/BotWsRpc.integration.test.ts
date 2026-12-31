@@ -1696,6 +1696,11 @@ it.effect("streams bot_changes from a cursor after create, home writes and delet
       assert.equal(firstPage.changes[0]?.seq, 1);
       assert.isAtLeast(firstPage.latestSeq, 1);
 
+      // F3: a bot_managed worker thread intentionally blocks delete even after a completed report;
+      // release its control to the user so the Bot can be deleted cleanly.
+      const control = yield* ThreadControlStore.ThreadControlStore;
+      yield* control.takeOverByUser(environmentId, ThreadId.make("thread:change-worker"));
+
       const beforeDelete = (yield* client[WS_METHODS.botChangesList]({ sinceSeq: 0 })).latestSeq;
       const deleted = yield* client[WS_METHODS.botDelete]({ botId });
       assert.isTrue(deleted.deleted);

@@ -1666,6 +1666,8 @@ export interface MoveBotInput {
   readonly expectedEpoch?: number;
   /** Manual takeover while the source machine is gone; the switch records its unknown actions. */
   readonly sourceOffline?: boolean;
+  /** Confirms Home reachability when this move is relayed by a non-Home machine. */
+  readonly homeReachable?: boolean;
   /** Same key + same request replays the stored result; same key + different request conflicts. */
   readonly clientRequestId?: string;
   readonly callerNamespace?: string;
@@ -4591,7 +4593,7 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
       sql,
       input.botId,
       input.targetMachineId,
-      probe,
+      input.homeReachable === undefined ? probe : { ...probe, homeReachable: input.homeReachable },
       preflightTtlMs,
       localMachineId,
     );

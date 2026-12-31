@@ -4049,7 +4049,7 @@ export const layerBotSessionToolPolicy: Layer.Layer<
                         WHERE provider_session_id = ${providerSessionId}
                           AND status = 'active'
                           AND revoked_at IS NULL
-                          AND (${callerThreadId.length === 0} OR thread_id = ${callerThreadId})
+                          ${callerThreadId.length === 0 ? sql`` : sql`AND thread_id = ${callerThreadId}`}
                         LIMIT 1
                       `
                     : callerThreadId.length > 0
@@ -4073,7 +4073,7 @@ export const layerBotSessionToolPolicy: Layer.Layer<
                     AND b.is_current = 1
                     AND b.status = 'ready'
                     AND c.kind = 'group'
-                    AND (${environmentId.length === 0} OR b.environment_id = ${environmentId})
+                    ${environmentId.length === 0 ? sql`` : sql`AND b.environment_id = ${environmentId}`}
                   LIMIT 1
                 `;
                 return groupRows.length > 0

@@ -3617,6 +3617,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 requestedSwitchId !== undefined && requestedSwitchId.length > 0
                   ? requestedSwitchId
                   : yield* random.uuidV4().pipe(Effect.orDie);
+              let verifiedHomeReachable: boolean | undefined;
               const stateOption = yield* botCoordinatorSwitch
                 .getCoordinatorState(input.botId)
                 .pipe(
@@ -3633,6 +3634,7 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                     (link) =>
                       String(link.environmentId) === homeMachineId && link.status === "reachable",
                   );
+                  verifiedHomeReachable = homeReachable;
                   if (!homeReachable) {
                     return yield* new BotCoordinatorSwitch.BotSwitchConflictError({
                       botId: input.botId,
@@ -3689,6 +3691,8 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                       ),
                     );
                   }
+                } else {
+                  verifiedHomeReachable = true;
                 }
               }
               // A move back to this machine still needs the peer transport for its remote source's
@@ -3703,6 +3707,9 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 switchId,
                 homeSnapshot: botHomeSnapshot,
                 peerTransport,
+                ...(verifiedHomeReachable === undefined
+                  ? {}
+                  : { homeReachable: verifiedHomeReachable }),
                 ...(input.clientRequestId === undefined
                   ? {}
                   : { clientRequestId: input.clientRequestId }),

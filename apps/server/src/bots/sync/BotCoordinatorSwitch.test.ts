@@ -19,8 +19,8 @@ interface SwitchEnv {
   readonly blobDir: string;
 }
 
-const appLayer = (env: SwitchEnv) =>
-  Layer.mergeAll(Home.layer(env.blobDir), Coordinator.layer).pipe(
+const appLayer = (env: SwitchEnv, options?: Coordinator.BotCoordinatorSwitchOptions) =>
+  Layer.mergeAll(Home.layer(env.blobDir), Coordinator.layerWithOptions(options)).pipe(
     Layer.provide(NodeSqliteClient.layer({ filename: env.dbPath })),
     Layer.provide(NodeServices.layer),
   );
@@ -33,6 +33,7 @@ const withSwitch = <A, E>(
     E,
     Home.BotHomeSnapshot | Coordinator.BotCoordinatorSwitch | FileSystem.FileSystem | Path.Path
   >,
+  options?: Coordinator.BotCoordinatorSwitchOptions,
 ): Effect.Effect<A, E | PlatformError.PlatformError | SqlError.SqlError, never> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -44,7 +45,7 @@ const withSwitch = <A, E>(
       blobDir: path.join(root, "home-blobs"),
     };
     return yield* use(env).pipe(
-      Effect.provide(appLayer(env)),
+      Effect.provide(appLayer(env, options)),
       Effect.ensuring(fs.remove(root, { recursive: true, force: true }).pipe(Effect.ignore)),
     );
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
@@ -428,4 +429,69 @@ it.effect(
         assert.equal(retried.state.activeMachineId, "machine-B");
       }),
     ),
+);
+
+it.effect("non-Home moveBot succeeds only when Home reachability is explicitly confirmed", () =>
+  withSwitch(
+    (env) =>
+      Effect.gen(function* () {
+        const home = yield* Home.BotHomeSnapshot;
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        yield* home.syncFile("bot-relayed", "SOUL.md", "# Relayed\n");
+        yield* coordinator.registerCoordinator("bot-relayed", "machine-B");
+        yield* runSql(
+          env.dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+                UPDATE bot_coordinator_state
+                SET home_machine_id = 'machine-H'
+                WHERE bot_id = 'bot-relayed'
+              `;
+          }),
+        );
+        const transport = makeTransport(env, []);
+
+        const omitted = yield* coordinator
+          .moveBot({
+            botId: "bot-relayed",
+            targetMachineId: "machine-C",
+            switchId: "switch-relayed-omitted",
+            peerTransport: transport,
+            homeSnapshot: home,
+          })
+          .pipe(Effect.flip);
+        assert.equal(omitted._tag, "BotPreflightFailedError");
+        if (omitted._tag === "BotPreflightFailedError") {
+          assert.include(omitted.failures, "home_unreachable");
+        }
+
+        const unreachable = yield* coordinator
+          .moveBot({
+            botId: "bot-relayed",
+            targetMachineId: "machine-C",
+            switchId: "switch-relayed-false",
+            homeReachable: false,
+            peerTransport: transport,
+            homeSnapshot: home,
+          })
+          .pipe(Effect.flip);
+        assert.equal(unreachable._tag, "BotPreflightFailedError");
+        if (unreachable._tag === "BotPreflightFailedError") {
+          assert.include(unreachable.failures, "home_unreachable");
+        }
+
+        const moved = yield* coordinator.moveBot({
+          botId: "bot-relayed",
+          targetMachineId: "machine-C",
+          switchId: "switch-relayed-reachable",
+          homeReachable: true,
+          peerTransport: transport,
+          homeSnapshot: home,
+        });
+        assert.equal(moved.state.activeMachineId, "machine-C");
+        assert.equal(moved.preflight.homeReachable, true);
+      }),
+    { localMachineId: "machine-B" },
+  ),
 );
