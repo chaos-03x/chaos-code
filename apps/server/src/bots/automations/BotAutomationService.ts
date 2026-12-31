@@ -45,6 +45,7 @@ import { resolveItemRecipientWithSql } from "../items/BotItemReassignment.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
+import * as BotTurnRouter from "../runtime/BotTurnRouter.ts";
 import * as BotLookAroundPrompt from "./botLookAroundPrompt.ts";
 import * as BotMemoryTidyUpOps from "./botMemoryTidyUpOps.ts";
 import {
@@ -1730,6 +1731,7 @@ const DEFERRABLE_DISPATCH_CODES = [
   ...DEFERRED_RECIPIENT_CODES,
   "target_bot_not_active",
   "coordinator_unavailable",
+  "peer_link_unavailable",
 ] as const;
 type DeferrableDispatchCode = (typeof DEFERRABLE_DISPATCH_CODES)[number];
 
@@ -1846,6 +1848,9 @@ type BotExecutionEligibility =
       readonly reason: null;
       readonly activeEpoch: number;
       readonly authority: BotExecutionAuthority | null;
+      readonly executionLocation: "local" | "remote_via_home";
+      readonly activeMachineId: string | null;
+      readonly homeMachineId: string | null;
     }
   | {
       readonly eligible: false;
@@ -2290,6 +2295,23 @@ const inspectBotExecutionEligibility = Effect.fn(
     const coordinator = coordinatorRows[0];
     if (coordinator !== undefined) {
       const activeEpoch = validEpoch(coordinator.active_epoch, fallbackEpoch);
+      const rawEpochNumber = Number(coordinator.active_epoch);
+      const rawEpochValid = Number.isInteger(rawEpochNumber) && rawEpochNumber >= 1;
+      const activeMachineId = String(coordinator.active_machine_id ?? "").trim();
+      let homeMachineId: string | null = null;
+      if (hasHomeMachine) {
+        const homeRows = yield* sql<{ readonly home_machine_id: string | null }>`
+          SELECT home_machine_id
+          FROM bot_coordinator_state
+          WHERE bot_id = ${botId}
+          LIMIT 1
+        `;
+        const recordedHome = homeRows[0]?.home_machine_id;
+        homeMachineId =
+          typeof recordedHome === "string" && recordedHome.trim().length > 0
+            ? recordedHome.trim()
+            : null;
+      }
       if (coordinator.status !== "active") {
         return {
           eligible: false,
@@ -2303,49 +2325,61 @@ const inspectBotExecutionEligibility = Effect.fn(
         } satisfies BotExecutionEligibility;
       }
       if (
-        localMachineId !== undefined &&
-        String(coordinator.active_machine_id) !== localMachineId
+        activeMachineId.length === 0 ||
+        BotTurnRouter.isBotCoordinatorSentinelMachineId(activeMachineId)
       ) {
         return {
           eligible: false,
-          reason: "coordinator_other_machine",
+          reason: "coordinator_not_active",
+          activeEpoch,
+        } satisfies BotExecutionEligibility;
+      }
+      if (localMachineId !== undefined && activeMachineId !== localMachineId) {
+        if (homeMachineId === localMachineId && rawEpochValid) {
+          return {
+            eligible: true,
+            reason: null,
+            activeEpoch,
+            authority: null,
+            executionLocation: "remote_via_home",
+            activeMachineId,
+            homeMachineId,
+          } satisfies BotExecutionEligibility;
+        }
+        return {
+          eligible: false,
+          reason: !rawEpochValid ? "coordinator_not_active" : "coordinator_other_machine",
           activeEpoch,
         } satisfies BotExecutionEligibility;
       }
       let authority: BotExecutionAuthority | null = null;
-      if (hasHomeMachine && localMachineId !== undefined) {
-        const homeRows = yield* sql<{ readonly home_machine_id: string | null }>`
-          SELECT home_machine_id
-          FROM bot_coordinator_state
-          WHERE bot_id = ${botId}
-          LIMIT 1
-        `;
-        const recordedHome = homeRows[0]?.home_machine_id;
-        const homeMachineId =
-          typeof recordedHome === "string" && recordedHome.trim().length > 0
-            ? recordedHome.trim()
-            : null;
-        if (homeMachineId !== null && homeMachineId !== localMachineId) {
-          const switchRows = hasActiveSwitch
-            ? yield* sql<{ readonly active_switch_id: string | null }>`
-                SELECT active_switch_id
-                FROM bot_coordinator_state
-                WHERE bot_id = ${botId}
-                LIMIT 1
-              `
-            : [];
-          authority = {
-            homeMachineId,
-            expectedEpoch: activeEpoch,
-            switchId: (switchRows[0]?.active_switch_id ?? "").trim(),
-          };
-        }
+      if (
+        homeMachineId !== null &&
+        localMachineId !== undefined &&
+        homeMachineId !== localMachineId
+      ) {
+        const switchRows = hasActiveSwitch
+          ? yield* sql<{ readonly active_switch_id: string | null }>`
+              SELECT active_switch_id
+              FROM bot_coordinator_state
+              WHERE bot_id = ${botId}
+              LIMIT 1
+            `
+          : [];
+        authority = {
+          homeMachineId,
+          expectedEpoch: activeEpoch,
+          switchId: (switchRows[0]?.active_switch_id ?? "").trim(),
+        };
       }
       return {
         eligible: true,
         reason: null,
         activeEpoch,
         authority,
+        executionLocation: "local",
+        activeMachineId,
+        homeMachineId,
       } satisfies BotExecutionEligibility;
     }
   }
@@ -2354,7 +2388,36 @@ const inspectBotExecutionEligibility = Effect.fn(
     reason: null,
     activeEpoch: fallbackEpoch,
     authority: null,
+    executionLocation: "local",
+    activeMachineId: localMachineId ?? null,
+    homeMachineId: null,
   } satisfies BotExecutionEligibility;
+});
+
+const readBotHomeMachineId = Effect.fn("BotAutomationService.readBotHomeMachineId")(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+) {
+  const coordinatorTable = yield* sql<{ readonly name: string }>`
+    SELECT name FROM sqlite_schema
+    WHERE type = 'table' AND name = 'bot_coordinator_state'
+    LIMIT 1
+  `;
+  if (coordinatorTable.length === 0) return null;
+  const coordinatorColumns = yield* sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info(${"bot_coordinator_state"})
+  `;
+  if (!coordinatorColumns.some((column) => column.name === "home_machine_id")) return null;
+  const homeRows = yield* sql<{ readonly home_machine_id: string | null }>`
+    SELECT home_machine_id
+    FROM bot_coordinator_state
+    WHERE bot_id = ${botId}
+    LIMIT 1
+  `;
+  const recordedHome = homeRows[0]?.home_machine_id;
+  return typeof recordedHome === "string" && recordedHome.trim().length > 0
+    ? recordedHome.trim()
+    : null;
 });
 
 const resolveBotExecutionEligibility = Effect.fn(
@@ -2446,6 +2509,7 @@ const resolveEffectiveRecipient = Effect.fn("BotAutomationService.resolveEffecti
 const checkRecipientEligibility = Effect.fn("BotAutomationService.checkRecipientEligibility")(
   function* (
     sql: SqlClient.SqlClient,
+    sourceBotId: string,
     recipient: EffectiveRecipient,
     getRecipientEligibility: (
       botId: string,
@@ -2467,6 +2531,16 @@ const checkRecipientEligibility = Effect.fn("BotAutomationService.checkRecipient
     );
     const targetEpoch = resolved.activeEpoch;
     if (resolved.eligible) {
+      if (resolved.executionLocation === "remote_via_home" && localMachineId !== undefined) {
+        const sourceHomeMachineId = yield* readBotHomeMachineId(sql, sourceBotId);
+        if (sourceHomeMachineId !== null && sourceHomeMachineId !== localMachineId) {
+          return {
+            state: "defer" as const,
+            code: "target_not_coordinator",
+            message: "Source bot does not share this Home; waiting for its coordinator.",
+          };
+        }
+      }
       return { state: "ready" as const, targetEpoch };
     }
     switch (resolved.reason) {
@@ -2974,6 +3048,8 @@ export class BotAutomationService extends Context.Service<
         readonly delivered?: boolean | undefined;
         readonly quiet?: boolean | undefined;
         readonly executionStatus?: "completed" | "quiet" | undefined;
+        readonly nativeThreadId?: string | null | undefined;
+        readonly nativeRunId?: string | null | undefined;
       },
     ) => Effect.Effect<BotAutomationRunRecord, BotAutomationServiceError>;
     readonly failDispatchedRun: (
@@ -3484,6 +3560,7 @@ export const layerWithOptions = (
             if (recipient.kind === "bot" && recipient.reassigned) {
               const check = yield* checkRecipientEligibility(
                 sql,
+                automation.botId,
                 recipient,
                 getEligibility,
                 localMachineId,
@@ -3648,6 +3725,7 @@ export const layerWithOptions = (
               if (fresh.kind === "bot" && fresh.reassigned) {
                 const check = yield* checkRecipientEligibility(
                   sql,
+                  automation.botId,
                   fresh,
                   getEligibility,
                   localMachineId,
@@ -5959,6 +6037,7 @@ export const layerWithOptions = (
               if (recipient.kind === "bot" && recipient.reassigned) {
                 const check = yield* checkRecipientEligibility(
                   sql,
+                  automation.botId,
                   recipient,
                   getEligibilityFor,
                   localMachineId,
@@ -6148,6 +6227,7 @@ export const layerWithOptions = (
                   if (recipient.kind === "bot" && recipient.reassigned) {
                     const check = yield* checkRecipientEligibility(
                       sql,
+                      automation.botId,
                       recipient,
                       getEligibilityFor,
                       localMachineId,
@@ -6233,6 +6313,7 @@ export const layerWithOptions = (
                 if (recipient.kind === "bot" && recipient.reassigned) {
                   const check = yield* checkRecipientEligibility(
                     sql,
+                    automation.botId,
                     recipient,
                     getEligibilityFor,
                     localMachineId,
@@ -7181,6 +7262,8 @@ export const layerWithOptions = (
             readonly delivered?: boolean | undefined;
             readonly quiet?: boolean | undefined;
             readonly executionStatus?: "completed" | "quiet" | undefined;
+            readonly nativeThreadId?: string | null | undefined;
+            readonly nativeRunId?: string | null | undefined;
           },
         ) {
           const nowIso = isoFromMillis(yield* nowMillisEffect);
@@ -7199,7 +7282,11 @@ export const layerWithOptions = (
               if (run.status === "completed") {
                 return run;
               }
-              if (run.status !== "dispatched" && run.status !== "dispatching") {
+              if (
+                run.status !== "dispatched" &&
+                run.status !== "dispatching" &&
+                run.status !== "frozen_unknown"
+              ) {
                 return run;
               }
               const quiet = input?.quiet === true;
@@ -7218,9 +7305,14 @@ export const layerWithOptions = (
                   delivery_status = ${deliveryStatus},
                   execution_status = ${executionStatus},
                   result_note = COALESCE(${input?.resultNote ?? null}, result_note),
+                  native_thread_id = COALESCE(${input?.nativeThreadId ?? null}, native_thread_id),
+                  native_run_id = COALESCE(${input?.nativeRunId ?? null}, native_run_id),
+                  error_code = NULL,
+                  error_message = NULL,
                   finished_at = ${nowIso},
                   updated_at = ${nowIso}
                 WHERE run_id = ${runId}
+                  AND status IN ('dispatched', 'dispatching', 'frozen_unknown')
                 RETURNING *
               `;
               return updated[0] === undefined ? run : rowToRun(updated[0]);
@@ -7251,7 +7343,11 @@ export const layerWithOptions = (
                 });
               }
               const run = rowToRun(current);
-              if (run.status !== "dispatched" && run.status !== "dispatching") {
+              if (
+                run.status !== "dispatched" &&
+                run.status !== "dispatching" &&
+                run.status !== "frozen_unknown"
+              ) {
                 return run;
               }
               const cancelled = input.executionStatus === "cancelled";
@@ -7266,7 +7362,8 @@ export const layerWithOptions = (
                   error_message = ${input.errorMessage},
                   finished_at = COALESCE(finished_at, ${nowIso}),
                   updated_at = ${nowIso}
-                WHERE run_id = ${runId} AND status IN ('dispatched', 'dispatching')
+                WHERE run_id = ${runId}
+                  AND status IN ('dispatched', 'dispatching', 'frozen_unknown')
                 RETURNING *
               `;
               return updated[0] === undefined ? run : rowToRun(updated[0]);

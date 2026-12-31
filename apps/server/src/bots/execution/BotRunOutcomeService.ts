@@ -724,6 +724,11 @@ export interface BotRunOutcomeServiceShape {
   readonly markForwardResendAttempt: (
     outcomeId: string,
   ) => Effect.Effect<BotRunOutcomeRecord | null, BotRunOutcomeServiceError>;
+  /** Deletes a pending forward intent only when it was provably never sent or matched to a run. */
+  readonly discardUnexecutedForwardIntent: (
+    commandId: string,
+    consumerKind: BotRunOutcomeConsumerKind,
+  ) => Effect.Effect<boolean, BotRunOutcomeServiceError>;
   /**
    * Records a resend's actual execution machine on the pending row it belongs to. A row that no
    * longer accepts a pending update keeps its state; the execution evidence lands in its evidence.
@@ -2043,9 +2048,34 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
   const reconcileOutcomes: BotRunOutcomeServiceShape["reconcileOutcomes"] = (input) =>
     reconcileLock.withPermits(1)(reconcileOutcomesUnlocked(input));
 
+  const discardUnexecutedForwardIntent: BotRunOutcomeServiceShape["discardUnexecutedForwardIntent"] =
+    (commandId, consumerKind) =>
+      reconcileLock.withPermits(1)(
+        runDb(
+          "discardUnexecutedForwardIntent",
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{ readonly outcome_id: string }>`
+              DELETE FROM bot_run_outcomes
+              WHERE command_id = ${commandId}
+                AND consumer_kind = ${consumerKind}
+                AND result_state = 'pending'
+                AND thread_id = ''
+                AND root_run_id IS NULL
+                AND answering_run_id IS NULL
+                AND json_extract(evidence_json, '$.forwardIntent') IS NOT NULL
+                AND COALESCE(json_extract(evidence_json, '$.forwardIntent.resendAttempts'), 0) = 0
+              RETURNING outcome_id
+            `;
+            return rows.length > 0;
+          }),
+        ),
+      );
+
   return {
     registerPending,
     markForwardResendAttempt,
+    discardUnexecutedForwardIntent,
     recordForwardResendResult,
     getOutcome,
     getByCommand,

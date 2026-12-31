@@ -505,6 +505,98 @@ describe("BotRunOutcomeService", () => {
       ),
   );
 
+  it.effect("discardUnexecutedForwardIntent deletes only pending unsent forward intent rows", () =>
+    withOutcomeEnv(() =>
+      Effect.gen(function* () {
+        const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+        const baseIntent = {
+          targetMachineId: "env-B",
+          epoch: 2,
+          switchId: "switch-1",
+          chatId: "chat-1",
+          text: "hello",
+        };
+        yield* service.registerPending({
+          botId: "bot-1",
+          environmentId: "env-B",
+          threadId: "",
+          commandId: "cmd-discard-ok",
+          consumerKind: "automation",
+          consumerRef: {},
+          evidence: { forwardIntent: baseIntent },
+        });
+        assert.isTrue(
+          yield* service.discardUnexecutedForwardIntent("cmd-discard-ok", "automation"),
+        );
+        assert.isNull(yield* service.getByCommand("cmd-discard-ok", "automation"));
+
+        // Refuses when thread_id is populated.
+        yield* service.registerPending({
+          botId: "bot-1",
+          environmentId: "env-B",
+          threadId: "thread-known",
+          commandId: "cmd-discard-thread",
+          consumerKind: "automation",
+          consumerRef: {},
+          evidence: { forwardIntent: baseIntent },
+        });
+        assert.isFalse(
+          yield* service.discardUnexecutedForwardIntent("cmd-discard-thread", "automation"),
+        );
+
+        // Refuses when root_run_id is populated.
+        yield* service.registerPending({
+          botId: "bot-1",
+          environmentId: "env-B",
+          threadId: "",
+          runId: "run-1",
+          commandId: "cmd-discard-run",
+          consumerKind: "automation",
+          consumerRef: {},
+          evidence: { forwardIntent: baseIntent },
+        });
+        assert.isFalse(
+          yield* service.discardUnexecutedForwardIntent("cmd-discard-run", "automation"),
+        );
+
+        // Refuses when resendAttempts >= 1.
+        const retried = yield* service.registerPending({
+          botId: "bot-1",
+          environmentId: "env-B",
+          threadId: "",
+          commandId: "cmd-discard-retried",
+          consumerKind: "automation",
+          consumerRef: {},
+          evidence: { forwardIntent: baseIntent },
+        });
+        assert.isNotNull(yield* service.markForwardResendAttempt(retried.outcomeId));
+        assert.isFalse(
+          yield* service.discardUnexecutedForwardIntent("cmd-discard-retried", "automation"),
+        );
+
+        // Refuses when result_state is not pending.
+        const settled = yield* service.registerPending({
+          botId: "bot-1",
+          environmentId: "env-B",
+          threadId: "",
+          commandId: "cmd-discard-settled",
+          consumerKind: "automation",
+          consumerRef: {},
+          evidence: { forwardIntent: baseIntent },
+        });
+        yield* service.settleOutcome({
+          outcomeId: settled.outcomeId,
+          resultState: "unknown",
+          errorCode: "test",
+          errorMessage: "settled",
+        });
+        assert.isFalse(
+          yield* service.discardUnexecutedForwardIntent("cmd-discard-settled", "automation"),
+        );
+      }),
+    ),
+  );
+
   it.effect("settles a forwarded run's row where the business record lives", () =>
     withOutcomeEnv(() =>
       Effect.gen(function* () {

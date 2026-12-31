@@ -1478,6 +1478,8 @@ export const makeBotRunOutcomeDeliverers = (
         quiet: outcome.quiet,
         delivered: !outcome.quiet,
         executionStatus: outcome.quiet ? "quiet" : "completed",
+        nativeThreadId: outcome.threadId.trim().length > 0 ? outcome.threadId : null,
+        nativeRunId: outcome.answeringRunId ?? outcome.rootRunId,
       });
       return { status: "delivered" as const };
     }
@@ -2165,6 +2167,46 @@ export const makeBotRunOutcomeProjectionReader = (options: {
     const chat = chats.find((candidate) => candidate.chatId === intent.chatId);
     if (chat === undefined || chat.status !== "open") {
       return { eligible: false as const, reason: `chat ${intent.chatId} is no longer open` };
+    }
+    if (
+      outcome.consumerKind === "automation" &&
+      typeof outcome.consumerRef.itemId === "string" &&
+      outcome.consumerRef.itemId.length > 0
+    ) {
+      const itemId = outcome.consumerRef.itemId;
+      const expectedVersion =
+        typeof outcome.consumerRef.assignmentVersion === "number"
+          ? outcome.consumerRef.assignmentVersion
+          : undefined;
+      const itemCheck = yield* options.database
+        .transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const recipient = yield* resolveItemRecipientWithSql(sql, itemId);
+            if (recipient.kind !== "bot" || recipient.botId !== outcome.botId) {
+              return {
+                eligible: false as const,
+                reason: "the item's assignee changed before the intent was sent",
+              };
+            }
+            if (expectedVersion !== undefined && recipient.assignmentVersion !== expectedVersion) {
+              return {
+                eligible: false as const,
+                reason: "the item's assignment version changed before the intent was sent",
+              };
+            }
+            return { eligible: true as const };
+          }),
+        )
+        .pipe(
+          Effect.orElseSucceed(() => ({
+            eligible: false as const,
+            reason: "item assignment could not be verified before resend",
+          })),
+        );
+      if (!itemCheck.eligible) {
+        return itemCheck;
+      }
     }
     if (
       typeof outcome.consumerRef.kind === "string" &&
@@ -4535,7 +4577,7 @@ const buildTurnHistoryEvents = (input: {
   ];
 };
 
-interface BotCoordinatorTurnServices {
+export interface BotCoordinatorTurnServices {
   readonly environmentId: EnvironmentId;
   readonly database: BotPersistence.BotDatabase["Service"];
   readonly repository: BotRepository.BotRepository["Service"];
@@ -9666,6 +9708,314 @@ export const makeBotTidyUpChatsReader = (options: {
   return readTidyUpChats;
 };
 
+const PRE_EXECUTION_DEFERRABLE_PEER_CODES: Readonly<Record<string, string>> = {
+  peer_link_unavailable: "peer_link_unavailable",
+  ECONNREFUSED: "peer_link_unavailable",
+  ENOTFOUND: "peer_link_unavailable",
+  EHOSTUNREACH: "peer_link_unavailable",
+  ENETUNREACH: "peer_link_unavailable",
+  EAI_AGAIN: "peer_link_unavailable",
+  coordinator_unavailable: "coordinator_unavailable",
+  coordinator_changed: "stale_target_epoch",
+  coordinator_not_active: "target_not_coordinator",
+  wrong_machine: "target_not_coordinator",
+  switch_unavailable: "target_not_coordinator",
+  home_authority_mismatch: "target_not_coordinator",
+  bot_not_active: "target_bot_not_active",
+  coordinator_unconfirmed: "target_coordinator_authority_unconfirmed",
+};
+
+const PRE_EXECUTION_TERMINAL_PEER_CODES: ReadonlySet<string> = new Set([
+  "target_chat_closed",
+  "target_chat_not_found",
+  "target_chat_invalid",
+  "invalid_request",
+  "invalid_epoch",
+  "invalid_command_id",
+  "invalid_text",
+  "invalid_chat_id",
+  "invalid_timeout",
+  "protocol_version_mismatch",
+  "execute_handler_not_configured",
+]);
+
+export const makeBotAutomationDispatcher = (options: {
+  readonly currentEnvironmentId: EnvironmentId;
+  readonly database: BotPersistence.BotDatabase["Service"];
+  readonly repository: BotRepository.BotRepository["Service"];
+  readonly botConversation: BotConversationService.BotConversationService["Service"];
+  readonly coordinatorTurnServices: BotCoordinatorTurnServices;
+  readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
+  readonly threadControl: ThreadControlStore.ThreadControlStore["Service"];
+  readonly runOutcomes: BotRunOutcomeService.BotRunOutcomeService["Service"];
+}): NonNullable<BotAutomationService.BotAutomationServiceOptions["dispatch"]> => {
+  const {
+    currentEnvironmentId,
+    database,
+    repository,
+    botConversation,
+    coordinatorTurnServices,
+    threadManagement,
+    threadControl,
+    runOutcomes,
+  } = options;
+  return Effect.fn("BotRuntimeLayer.dispatchAutomation")(
+    function* (input) {
+      const dispatchError = (reason: string, code?: string) =>
+        new BotAutomationService.BotAutomationDispatchError({
+          reason,
+          ...(code === undefined ? {} : { code }),
+        });
+      const bot = yield* repository
+        .getBot(input.automation.botId)
+        .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+      if (bot.status !== "active") {
+        return yield* dispatchError(
+          bot.status === "paused"
+            ? `Target bot ${bot.botId} is paused; the automation cannot wake it.`
+            : `Target bot ${bot.botId} is ${bot.status}; the automation cannot wake it.`,
+          bot.status === "paused" ? "target_bot_paused" : "target_bot_not_active",
+        );
+      }
+      const targetItemId = input.targetItemId ?? input.run.itemId;
+      if (targetItemId !== null && targetItemId.length > 0) {
+        const itemId = targetItemId;
+        yield* database.transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const recipient = yield* resolveItemRecipientWithSql(sql, itemId);
+            if (recipient.kind === "owner") {
+              return yield* dispatchError(
+                `Item ${itemId} is assigned to the owner; the automation will not wake bot ${bot.botId}.`,
+                "item_assigned_to_owner",
+              );
+            }
+            if (recipient.kind === "bot" && recipient.botId !== bot.botId) {
+              return yield* dispatchError(
+                `Item ${itemId} is now assigned to bot ${recipient.botId}, not ${bot.botId}.`,
+                "stale_reassignment_recipient",
+              );
+            }
+            if (
+              input.targetAssignmentVersion !== undefined &&
+              "assignmentVersion" in recipient &&
+              recipient.assignmentVersion !== input.targetAssignmentVersion
+            ) {
+              return yield* dispatchError(
+                `Item ${itemId} assignment version changed from v${input.targetAssignmentVersion} to v${recipient.assignmentVersion}.`,
+                "stale_reassignment_version",
+              );
+            }
+          }),
+        );
+      }
+      const chats = yield* repository
+        .listChats(bot.botId)
+        .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+      // The automation service already routed its execution target; this turn answers there
+      // or not at all, never in another chat standing in for it.
+      const target = resolveExplicitTurnChat(chats, input.executionChatId);
+      if (!target.ok) {
+        return yield* dispatchError(
+          `Automation ${input.automation.automationId} cannot answer in chat ${input.executionChatId}: ${target.reason}`,
+          target.code,
+        );
+      }
+      const chat = target.chat;
+      const text = formatAutomationTurnPrompt(input.automation, input.run);
+      const commandId = `bot-automation:${input.run.runId}`;
+      const userMessageId = `bot-automation-message:${input.run.runId}`;
+      const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId).pipe(
+        Effect.mapError((cause) =>
+          dispatchError(
+            `coordinator state could not be read: ${errorMessageOf(cause)} (coordinator_unavailable)`,
+            "coordinator_unavailable",
+          ),
+        ),
+      );
+      if (coordinator !== null && coordinator.status !== "active") {
+        const code =
+          coordinator.status === "paused_switching" || coordinator.status === "recovering"
+            ? "target_coordinator_switching"
+            : "target_not_coordinator";
+        return yield* dispatchError(
+          `Bot ${bot.botId} coordinator is ${coordinator.status}; the automation cannot wake it.`,
+          code,
+        );
+      }
+      if (
+        coordinator !== null &&
+        (coordinator.active_machine_id.trim().length === 0 ||
+          BotTurnRouter.isBotCoordinatorSentinelMachineId(coordinator.active_machine_id))
+      ) {
+        return yield* dispatchError(
+          `Bot ${bot.botId} coordinator is parked on ${coordinator.active_machine_id || "an empty machine id"}; the automation cannot wake it.`,
+          "target_not_coordinator",
+        );
+      }
+      const currentEpoch =
+        coordinator !== null ? Number(coordinator.active_epoch) : Number(bot.activeEpoch);
+      if (input.targetBotEpoch !== undefined && currentEpoch !== input.targetBotEpoch) {
+        return yield* dispatchError(
+          `Bot ${bot.botId} epoch is ${currentEpoch}, not ${input.targetBotEpoch}.`,
+          "stale_target_epoch",
+        );
+      }
+      if (coordinator !== null && coordinator.active_machine_id !== String(currentEnvironmentId)) {
+        if (coordinator.home_machine_id !== String(currentEnvironmentId)) {
+          return yield* dispatchError(
+            `Bot ${bot.botId} is not homed on this machine; cannot forward automation.`,
+            "target_not_coordinator",
+          );
+        }
+        const forwardConsumerRef: Readonly<Record<string, unknown>> = {
+          automationRunId: input.run.runId,
+          automationId: input.automation.automationId,
+          wakeBot: input.wakeBot,
+          ...(targetItemId !== null && targetItemId.length > 0 ? { itemId: targetItemId } : {}),
+          ...(input.targetAssignmentVersion !== undefined
+            ? { assignmentVersion: input.targetAssignmentVersion }
+            : {}),
+        };
+        const remoteMachineId = coordinator.active_machine_id;
+        return yield* executeBotTurnWithServices(
+          coordinatorTurnServices,
+          {
+            botId: bot.botId,
+            text,
+            commandId,
+            chatId: chat.chatId,
+            source: "automation",
+          },
+          {
+            runOutcomes,
+            consumerKind: "automation",
+            consumerRef: forwardConsumerRef,
+            userMessageId: `bot-switch-user-message:${commandId}`,
+          },
+        ).pipe(
+          Effect.map((forwarded): BotAutomationService.BotAutomationDispatchReceipt => ({
+            environmentId: forwarded.executedOnMachineId,
+            threadId: forwarded.threadId,
+            runId: forwarded.runId,
+            commandId,
+            userMessageId: forwarded.userMessageId,
+          })),
+          Effect.catchIf(BotCoordinatorSwitch.isBotSwitchPeerError, (cause) =>
+            Effect.gen(function* () {
+              const rawCode = cause.code;
+              const deferrableCode =
+                rawCode !== undefined ? PRE_EXECUTION_DEFERRABLE_PEER_CODES[rawCode] : undefined;
+              if (deferrableCode !== undefined) {
+                yield* runOutcomes
+                  .discardUnexecutedForwardIntent(commandId, "automation")
+                  .pipe(Effect.ignore);
+                return yield* dispatchError(errorMessageOf(cause), deferrableCode);
+              }
+              if (rawCode !== undefined && PRE_EXECUTION_TERMINAL_PEER_CODES.has(rawCode)) {
+                yield* runOutcomes
+                  .discardUnexecutedForwardIntent(commandId, "automation")
+                  .pipe(Effect.ignore);
+                return yield* dispatchError(errorMessageOf(cause), rawCode);
+              }
+              const existingOutcome = yield* runOutcomes
+                .getByCommand(commandId, "automation")
+                .pipe(Effect.orElseSucceed(() => null));
+              if (existingOutcome !== null) {
+                // Keep the durable forwardIntent row so reconciliation probes the executor once
+                // connectivity returns instead of risking duplicate work on an ambiguous send.
+                return {
+                  environmentId: remoteMachineId,
+                  threadId: null,
+                  runId: null,
+                  commandId,
+                  userMessageId: `bot-switch-user-message:${commandId}`,
+                } satisfies BotAutomationService.BotAutomationDispatchReceipt;
+              }
+              return yield* dispatchError(errorMessageOf(cause), "peer_link_unavailable");
+            }),
+          ),
+          Effect.mapError((cause) =>
+            isBotAutomationDispatchError(cause) ? cause : dispatchError(errorMessageOf(cause)),
+          ),
+        );
+      }
+      const bound = yield* resolveBoundBotThread(database, bot.botId, chat);
+      if (Option.isNone(bound)) {
+        return yield* dispatchError(
+          `Chat ${chat.chatId} has no bound Chaos thread; the automation cannot wake the bot.`,
+        );
+      }
+      if (
+        bound.value.environmentId !== undefined &&
+        bound.value.environmentId !== String(currentEnvironmentId)
+      ) {
+        return yield* dispatchError(
+          `Chat ${chat.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
+        );
+      }
+      const outcomeInput = {
+        botId: bot.botId,
+        environmentId: String(currentEnvironmentId),
+        threadId: bound.value.threadId,
+        commandId,
+        userMessageId,
+        consumerKind: "automation" as const,
+        consumerRef: {
+          automationRunId: input.run.runId,
+          automationId: input.automation.automationId,
+          wakeBot: input.wakeBot,
+        },
+      };
+      yield* runOutcomes
+        .registerPending({ ...outcomeInput, runId: null })
+        .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+      const sent = yield* sendBotThreadTurn(
+        { threadManagement, threadControl, conversation: botConversation, database },
+        {
+          environmentId: currentEnvironmentId,
+          botId: bot.botId,
+          threadId: bound.value.threadId,
+          text,
+          commandId,
+          messageId: userMessageId,
+          mode: "queue",
+          createdBy: "agent",
+          allowInitialBind: true,
+        },
+      ).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
+      const runId = sent.run?.id ? String(sent.run.id) : null;
+      if (runId !== null) {
+        yield* runOutcomes.registerPending({ ...outcomeInput, runId }).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Bot automation dispatch could not enrich its run outcome", {
+                  botId: bot.botId,
+                  automationRunId: input.run.runId,
+                  cause,
+                }),
+          ),
+        );
+      }
+      return {
+        environmentId: String(currentEnvironmentId),
+        threadId: bound.value.threadId,
+        runId,
+        commandId,
+        userMessageId,
+      } satisfies BotAutomationService.BotAutomationDispatchReceipt;
+    },
+    Effect.mapError((cause) =>
+      isBotAutomationDispatchError(cause)
+        ? cause
+        : new BotAutomationService.BotAutomationDispatchError({
+            reason: errorMessageOf(cause),
+          }),
+    ),
+  );
+};
+
 export const makeBotLookAroundDispatcher = (options: {
   readonly currentEnvironmentId: EnvironmentId;
   readonly database: BotPersistence.BotDatabase["Service"];
@@ -9922,205 +10272,16 @@ export const layerServerIntegrations: Layer.Layer<
       connectorHost,
     );
 
-    const dispatch: NonNullable<BotAutomationService.BotAutomationServiceOptions["dispatch"]> =
-      Effect.fn("BotRuntimeLayer.dispatchAutomation")(
-        function* (input) {
-          const dispatchError = (reason: string, code?: string) =>
-            new BotAutomationService.BotAutomationDispatchError({
-              reason,
-              ...(code === undefined ? {} : { code }),
-            });
-          const bot = yield* repository
-            .getBot(input.automation.botId)
-            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-          if (bot.status !== "active") {
-            return yield* dispatchError(
-              bot.status === "paused"
-                ? `Target bot ${bot.botId} is paused; the automation cannot wake it.`
-                : `Target bot ${bot.botId} is ${bot.status}; the automation cannot wake it.`,
-              bot.status === "paused" ? "target_bot_paused" : "target_bot_not_active",
-            );
-          }
-          const targetItemId = input.targetItemId ?? input.run.itemId;
-          if (targetItemId !== null && targetItemId.length > 0) {
-            const itemId = targetItemId;
-            yield* database.transaction(
-              Effect.gen(function* () {
-                const sql = yield* SqlClient.SqlClient;
-                const recipient = yield* resolveItemRecipientWithSql(sql, itemId);
-                if (recipient.kind === "owner") {
-                  return yield* dispatchError(
-                    `Item ${itemId} is assigned to the owner; the automation will not wake bot ${bot.botId}.`,
-                    "item_assigned_to_owner",
-                  );
-                }
-                if (recipient.kind === "bot" && recipient.botId !== bot.botId) {
-                  return yield* dispatchError(
-                    `Item ${itemId} is now assigned to bot ${recipient.botId}, not ${bot.botId}.`,
-                    "stale_reassignment_recipient",
-                  );
-                }
-                if (
-                  input.targetAssignmentVersion !== undefined &&
-                  "assignmentVersion" in recipient &&
-                  recipient.assignmentVersion !== input.targetAssignmentVersion
-                ) {
-                  return yield* dispatchError(
-                    `Item ${itemId} assignment version changed from v${input.targetAssignmentVersion} to v${recipient.assignmentVersion}.`,
-                    "stale_reassignment_version",
-                  );
-                }
-              }),
-            );
-          }
-          const chats = yield* repository
-            .listChats(bot.botId)
-            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-          // The automation service already routed its execution target; this turn answers there
-          // or not at all, never in another chat standing in for it.
-          const target = resolveExplicitTurnChat(chats, input.executionChatId);
-          if (!target.ok) {
-            return yield* dispatchError(
-              `Automation ${input.automation.automationId} cannot answer in chat ${input.executionChatId}: ${target.reason}`,
-              target.code,
-            );
-          }
-          const chat = target.chat;
-          const text = formatAutomationTurnPrompt(input.automation, input.run);
-          const commandId = `bot-automation:${input.run.runId}`;
-          const userMessageId = `bot-automation-message:${input.run.runId}`;
-          const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId).pipe(
-            Effect.mapError((cause) =>
-              dispatchError(
-                `coordinator state could not be read: ${errorMessageOf(cause)} (coordinator_unavailable)`,
-                "coordinator_unavailable",
-              ),
-            ),
-          );
-          if (coordinator !== null && coordinator.status !== "active") {
-            const code =
-              coordinator.status === "paused_switching" || coordinator.status === "recovering"
-                ? "target_coordinator_switching"
-                : "target_not_coordinator";
-            return yield* dispatchError(
-              `Bot ${bot.botId} coordinator is ${coordinator.status}; the automation cannot wake it.`,
-              code,
-            );
-          }
-          const currentEpoch =
-            coordinator !== null ? Number(coordinator.active_epoch) : Number(bot.activeEpoch);
-          if (input.targetBotEpoch !== undefined && currentEpoch !== input.targetBotEpoch) {
-            return yield* dispatchError(
-              `Bot ${bot.botId} epoch is ${currentEpoch}, not ${input.targetBotEpoch}.`,
-              "stale_target_epoch",
-            );
-          }
-          if (
-            coordinator !== null &&
-            coordinator.active_machine_id !== String(currentEnvironmentId)
-          ) {
-            const forwarded = yield* executeBotTurnWithServices(
-              coordinatorTurnServices,
-              {
-                botId: bot.botId,
-                text,
-                commandId,
-                chatId: chat.chatId,
-                source: "automation",
-              },
-              {
-                runOutcomes,
-                consumerKind: "automation",
-                consumerRef: {
-                  automationRunId: input.run.runId,
-                  automationId: input.automation.automationId,
-                  wakeBot: input.wakeBot,
-                },
-                userMessageId: `bot-switch-user-message:${commandId}`,
-              },
-            ).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-            return {
-              environmentId: forwarded.executedOnMachineId,
-              threadId: forwarded.threadId,
-              runId: forwarded.runId,
-              commandId,
-              userMessageId: forwarded.userMessageId,
-            } satisfies BotAutomationService.BotAutomationDispatchReceipt;
-          }
-          const bound = yield* resolveBoundBotThread(database, bot.botId, chat);
-          if (Option.isNone(bound)) {
-            return yield* dispatchError(
-              `Chat ${chat.chatId} has no bound Chaos thread; the automation cannot wake the bot.`,
-            );
-          }
-          if (
-            bound.value.environmentId !== undefined &&
-            bound.value.environmentId !== String(currentEnvironmentId)
-          ) {
-            return yield* dispatchError(
-              `Chat ${chat.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
-            );
-          }
-          const outcomeInput = {
-            botId: bot.botId,
-            environmentId: String(currentEnvironmentId),
-            threadId: bound.value.threadId,
-            commandId,
-            userMessageId,
-            consumerKind: "automation" as const,
-            consumerRef: {
-              automationRunId: input.run.runId,
-              automationId: input.automation.automationId,
-              wakeBot: input.wakeBot,
-            },
-          };
-          yield* runOutcomes
-            .registerPending({ ...outcomeInput, runId: null })
-            .pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-          const sent = yield* sendBotThreadTurn(
-            { threadManagement, threadControl, conversation: botConversation, database },
-            {
-              environmentId: currentEnvironmentId,
-              botId: bot.botId,
-              threadId: bound.value.threadId,
-              text,
-              commandId,
-              messageId: userMessageId,
-              mode: "queue",
-              createdBy: "agent",
-              allowInitialBind: true,
-            },
-          ).pipe(Effect.mapError((cause) => dispatchError(errorMessageOf(cause))));
-          const runId = sent.run?.id ? String(sent.run.id) : null;
-          if (runId !== null) {
-            yield* runOutcomes.registerPending({ ...outcomeInput, runId }).pipe(
-              Effect.catchCause((cause) =>
-                Cause.hasInterruptsOnly(cause)
-                  ? Effect.interrupt
-                  : Effect.logWarning("Bot automation dispatch could not enrich its run outcome", {
-                      botId: bot.botId,
-                      automationRunId: input.run.runId,
-                      cause,
-                    }),
-              ),
-            );
-          }
-          return {
-            environmentId: String(currentEnvironmentId),
-            threadId: bound.value.threadId,
-            runId,
-            commandId,
-            userMessageId,
-          } satisfies BotAutomationService.BotAutomationDispatchReceipt;
-        },
-        Effect.mapError((cause) =>
-          isBotAutomationDispatchError(cause)
-            ? cause
-            : new BotAutomationService.BotAutomationDispatchError({
-                reason: errorMessageOf(cause),
-              }),
-        ),
-      );
+    const dispatch = makeBotAutomationDispatcher({
+      currentEnvironmentId,
+      database,
+      repository,
+      botConversation,
+      coordinatorTurnServices,
+      threadManagement,
+      threadControl,
+      runOutcomes,
+    });
 
     const readTidyUpChats = makeBotTidyUpChatsReader({ repository, database });
 

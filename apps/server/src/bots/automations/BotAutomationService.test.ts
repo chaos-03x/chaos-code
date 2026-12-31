@@ -2392,6 +2392,274 @@ describe("BotAutomationService", () => {
   );
 
   it.effect(
+    "R-H2-3b: same-Home remote coordinator receives reassigned wait once with target epoch",
+    () =>
+      withTempDir((stateDir) => {
+        const calls: Array<{
+          readonly botId: string;
+          readonly targetBotEpoch: number | undefined;
+          readonly targetAssignmentVersion: number | undefined;
+        }> = [];
+        return withServices(
+          stateDir,
+          {
+            localMachineId: "local-machine",
+            dispatch: (input) =>
+              Effect.sync(() => {
+                calls.push({
+                  botId: input.automation.botId,
+                  targetBotEpoch: input.targetBotEpoch,
+                  targetAssignmentVersion: input.targetAssignmentVersion,
+                });
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const a = yield* repository.createBot({ name: "Alpha" });
+            const b = yield* repository.createBot({ name: "Beta" });
+            const item = yield* repository.createItem({ botId: a.botId, title: "Release" });
+            yield* createAutomation(service, {
+              automationId: "wait-same-home-remote",
+              botId: a.botId,
+              kind: "wait",
+              name: "Wait",
+              timeZone: "UTC",
+              config: {
+                once: { by: BASE + 1000, itemId: item.itemId },
+                itemId: item.itemId,
+                wakeBot: true,
+                prompt: "Review release",
+              },
+            });
+            yield* upsertCoordinatorState(a.botId, "local-machine", 1, "active");
+            yield* upsertCoordinatorState(b.botId, "remote-machine", 2, "active");
+            yield* withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`UPDATE bot_coordinator_state SET home_machine_id = 'local-machine'`,
+              ),
+            );
+            yield* moveItem(repository, {
+              itemId: item.itemId,
+              expectedVersion: item.version,
+              target: { kind: "bot", botId: b.botId },
+              clientRequestId: "move-to-remote-b",
+            });
+
+            yield* service.tick(BASE + 1000);
+            assert.lengthOf(calls, 1);
+            assert.equal(calls[0]?.botId, b.botId);
+            assert.equal(calls[0]?.targetBotEpoch, 2);
+            assert.isNumber(calls[0]?.targetAssignmentVersion);
+            const runs = yield* service.listRuns("wait-same-home-remote");
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]?.status, "dispatched");
+
+            yield* service.tick(BASE + 61_000);
+            assert.lengthOf(calls, 1);
+          }),
+        );
+      }),
+  );
+
+  it.effect("R-H2-3c: non-Home, sentinel, and switching remote coordinators stay deferred", () =>
+    withTempDir((stateDir) => {
+      const calls: Array<string> = [];
+      return withServices(
+        stateDir,
+        {
+          localMachineId: "other-machine",
+          dispatch: (input) =>
+            Effect.sync(() => {
+              calls.push(input.automation.botId);
+            }),
+        },
+        Effect.gen(function* () {
+          const repository = yield* BotRepository.BotRepository;
+          const service = yield* BotAutomationService.BotAutomationService;
+          const a = yield* repository.createBot({ name: "Alpha" });
+          const b = yield* repository.createBot({ name: "Beta" });
+          const item = yield* repository.createItem({ botId: a.botId, title: "Non-home" });
+          yield* createAutomation(service, {
+            automationId: "wait-non-home",
+            botId: a.botId,
+            kind: "wait",
+            name: "Wait",
+            timeZone: "UTC",
+            config: {
+              once: { by: BASE + 1000, itemId: item.itemId },
+              itemId: item.itemId,
+              wakeBot: true,
+              prompt: "Should not run here",
+            },
+          });
+          yield* moveItem(repository, {
+            itemId: item.itemId,
+            expectedVersion: item.version,
+            target: { kind: "bot", botId: b.botId },
+            clientRequestId: "move-non-home",
+          });
+          yield* upsertCoordinatorState(a.botId, "other-machine", 1, "active");
+          yield* upsertCoordinatorState(b.botId, "remote-machine", 2, "active");
+          yield* withSql(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                  UPDATE bot_coordinator_state
+                  SET home_machine_id = 'home-machine'
+                  WHERE bot_id = ${b.botId}
+                `,
+            ),
+          );
+          yield* service.tick(BASE + 1000);
+          assert.lengthOf(calls, 0);
+          const nonHomeRuns = yield* service.listRuns("wait-non-home");
+          assert.equal(nonHomeRuns[0]?.status, "pending");
+          assert.equal(nonHomeRuns[0]?.errorCode, "target_not_coordinator");
+
+          // Even on the real Home, sentinel and switching/recovering states stay deferred.
+          yield* withSql(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`
+                  UPDATE bot_coordinator_state
+                  SET home_machine_id = 'other-machine'
+                `,
+            ),
+          );
+          for (const sentinel of ["revoked-superseded", "restore-pending"] as const) {
+            yield* upsertCoordinatorState(b.botId, sentinel, 2, "active");
+            yield* withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`
+                    UPDATE bot_coordinator_state
+                    SET home_machine_id = 'other-machine'
+                    WHERE bot_id = ${b.botId}
+                  `,
+              ),
+            );
+            yield* service.tick(BASE + 2000);
+            assert.lengthOf(calls, 0);
+            const runs = yield* service.listRuns("wait-non-home");
+            assert.equal(runs[0]?.status, "pending");
+            assert.equal(runs[0]?.errorCode, "target_not_coordinator");
+          }
+          for (const status of ["paused_switching", "recovering"] as const) {
+            yield* upsertCoordinatorState(b.botId, "remote-machine", 2, status);
+            yield* withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`
+                    UPDATE bot_coordinator_state
+                    SET home_machine_id = 'other-machine'
+                    WHERE bot_id = ${b.botId}
+                  `,
+              ),
+            );
+            yield* service.tick(BASE + 3000);
+            assert.lengthOf(calls, 0);
+            const runs = yield* service.listRuns("wait-non-home");
+            assert.equal(runs[0]?.status, "pending");
+            assert.equal(runs[0]?.errorCode, "target_coordinator_switching");
+          }
+        }),
+      );
+    }),
+  );
+
+  it.effect(
+    "R-H2-3d: peer_link_unavailable defers wait past catch-up window and re-reads recipient on retry",
+    () =>
+      withTempDir((stateDir) => {
+        let failLink = true;
+        const calls: Array<string> = [];
+        return withServices(
+          stateDir,
+          {
+            localMachineId: "local-machine",
+            dispatch: (input) =>
+              failLink
+                ? Effect.fail(
+                    new BotAutomationService.BotAutomationDispatchError({
+                      code: "peer_link_unavailable",
+                      reason: "remote peer link offline",
+                    }),
+                  )
+                : Effect.sync(() => {
+                    calls.push(input.automation.botId);
+                  }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const a = yield* repository.createBot({ name: "Alpha" });
+            const b = yield* repository.createBot({ name: "Beta" });
+            const c = yield* repository.createBot({ name: "Gamma" });
+            const item = yield* repository.createItem({ botId: a.botId, title: "Reconnect" });
+            yield* createAutomation(service, {
+              automationId: "wait-peer-down",
+              botId: a.botId,
+              kind: "wait",
+              name: "Wait",
+              timeZone: "UTC",
+              config: {
+                once: { by: BASE + 1000, itemId: item.itemId },
+                itemId: item.itemId,
+                wakeBot: true,
+                prompt: "Run when online",
+              },
+            });
+            yield* upsertCoordinatorState(a.botId, "local-machine", 1, "active");
+            yield* upsertCoordinatorState(b.botId, "remote-machine", 2, "active");
+            yield* withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`UPDATE bot_coordinator_state SET home_machine_id = 'local-machine'`,
+              ),
+            );
+            const movedToB = yield* moveItem(repository, {
+              itemId: item.itemId,
+              expectedVersion: item.version,
+              target: { kind: "bot", botId: b.botId },
+              clientRequestId: "move-peer-down-b",
+            });
+
+            yield* service.tick(BASE + 1000);
+            let runs = yield* service.listRuns("wait-peer-down");
+            assert.equal(runs[0]?.status, "pending");
+            assert.equal(runs[0]?.errorCode, "peer_link_unavailable");
+
+            // Beyond catch-up window, wait remains pending and active.
+            yield* service.tick(BASE + 86_400_000);
+            runs = yield* service.listRuns("wait-peer-down");
+            assert.equal(runs[0]?.status, "pending");
+            assert.equal(runs[0]?.errorCode, "peer_link_unavailable");
+            const wait = (yield* service.listAutomations(a.botId)).find(
+              (automation) => automation.automationId === "wait-peer-down",
+            );
+            assert.equal(wait?.status, "active");
+            assert.isTrue(wait?.enabled);
+
+            // Reassign to C before peer link recovers; retry sends to C, never B.
+            yield* moveItem(repository, {
+              itemId: item.itemId,
+              expectedVersion: movedToB.item.version,
+              target: { kind: "bot", botId: c.botId },
+              clientRequestId: "move-peer-down-c",
+            });
+            failLink = false;
+            yield* service.tick(BASE + 86_401_000);
+            assert.deepStrictEqual(calls, [c.botId]);
+            runs = yield* service.listRuns("wait-peer-down");
+            assert.equal(runs[0]?.status, "dispatched");
+          }),
+        );
+      }),
+  );
+
+  it.effect(
     "R-H2-4: reassigned wait dispatches to target even when source and target epochs differ",
     () =>
       withTempDir((stateDir) => {

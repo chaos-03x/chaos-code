@@ -354,6 +354,8 @@ export class BotSwitchPeerError extends Schema.TaggedError<BotSwitchPeerError>()
   }
 }
 
+export const isBotSwitchPeerError = Schema.is(BotSwitchPeerError);
+
 export interface BotSwitchPeerProbeTargetInput {
   readonly targetMachineId: string;
   readonly botId: string;
