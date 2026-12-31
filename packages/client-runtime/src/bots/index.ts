@@ -25,6 +25,7 @@ export * from "./botGroupDrafts.ts";
 export * from "./botGroupMentionComposer.ts";
 export * from "./botSchedulePresets.ts";
 export * from "./larkQrSetup.ts";
+export * from "./serializedFieldSave.ts";
 export {
   friendlyTimeZoneLabel,
   safeSuggestionLink,

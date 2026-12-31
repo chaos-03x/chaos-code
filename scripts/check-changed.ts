@@ -341,6 +341,16 @@ export const docReaderTests = (files: ReadonlyArray<string>) =>
     ? ["apps/server/src/cloud/ConnectReachability.test.ts"]
     : [];
 
+// The Bot UI grammar guardrail scans the web and mobile Bot directories.
+export const botUiCheckInputs = (files: ReadonlyArray<string>) =>
+  files.some(
+    (file) =>
+      file.startsWith("apps/web/src/components/bots/") ||
+      file.startsWith("apps/mobile/src/features/bots/") ||
+      file === "scripts/check-bot-ui-grammar.mjs" ||
+      file === "scripts/check-bot-ui-grammar.test.ts",
+  );
+
 const checkChanged = Effect.fn("checkChanged")(function* (input: {
   readonly ref: Option.Option<string>;
   readonly concurrency: Option.Option<number>;
@@ -697,6 +707,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     ...(affected.includes("@t3tools/shared") || files.includes("scripts/generate-html-render.ts")
       ? [command("HTML preview assets", ["run", "html-render:generate", "--check"])]
       : []),
+    ...(botUiCheckInputs(files) ? [command("bot-ui", ["run", "check:bot-ui"])] : []),
     ...(i18nApps.length > 0 ? [command("i18n", ["run", "i18n:check", ...i18nApps])] : []),
     ...(affected.includes("@t3tools/marketing")
       ? [command("astro check", ["run", "--filter", "@t3tools/marketing", "typecheck"])]

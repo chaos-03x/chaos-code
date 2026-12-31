@@ -627,7 +627,7 @@ describe("Bot create and group UI overhaul", () => {
     expect(document.body.innerHTML).not.toContain("border-dashed");
   });
 
-  it("has zero border-dashed classes and zero raw inputs across the touched Bot components", () => {
+  it("has zero raw textareas and legacy outline badges across the touched Bot components", () => {
     const sourceDirectory = import.meta.dirname;
     const touchedFiles = [
       "BotCreateDialog.tsx",
@@ -640,14 +640,11 @@ describe("Bot create and group UI overhaul", () => {
     ];
     for (const file of touchedFiles) {
       const source = NodeFS.readFileSync(NodePath.join(sourceDirectory, file), "utf8");
-      expect(source, file).not.toContain("border-dashed");
-      expect(source, file).not.toMatch(/<input\b/);
       expect(source, file).not.toMatch(/<textarea\b/);
       expect(source, file).not.toMatch(/<Badge[^>]*variant=["']outline["']/);
     }
     for (const dialogFile of ["BotCreateDialog.tsx", "HandToBotDialog.tsx"]) {
       const source = NodeFS.readFileSync(NodePath.join(sourceDirectory, dialogFile), "utf8");
-      expect(source, dialogFile).not.toContain("<ToggleGroup");
       expect(source, dialogFile).not.toContain('data-slot="toggle-group"');
     }
   });

@@ -1411,7 +1411,7 @@ describe("Bot settings overhaul", () => {
     expect(document.body.innerHTML).not.toContain("CompactActionPill");
   });
 
-  it("has zero border-dashed classes, raw inputs, and Save buttons across touched components", () => {
+  it("has zero raw textareas and legacy settings patterns across touched components", () => {
     const botsDirectory = import.meta.dirname;
     const settingsDirectory = NodePath.join(botsDirectory, "settings");
     const settingsFiles = NodeFS.readdirSync(settingsDirectory)
@@ -1425,8 +1425,6 @@ describe("Bot settings overhaul", () => {
     ];
     for (const file of touchedFiles) {
       const source = NodeFS.readFileSync(NodePath.join(botsDirectory, file), "utf8");
-      expect(source, file).not.toContain("border-dashed");
-      expect(source, file).not.toMatch(/<input\b/);
       expect(source, file).not.toMatch(/<textarea\b/);
       expect(source, file).not.toContain("CompactActionPill");
       expect(source, file).not.toContain("bot-general-save");

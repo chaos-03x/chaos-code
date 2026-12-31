@@ -617,9 +617,6 @@ describe("Bot sidebar 1A overhaul", () => {
     expect(source).toContain("onOpenGroups");
     expect(source).not.toContain("onOpenSearch");
     expect(source).not.toContain("searchShortcutLabel");
-    expect(source).not.toContain("CollapsibleSectionHeader");
-    expect(source).not.toContain("bot-sidebar-nav-search");
-    expect(source).not.toContain("bot-sidebar-projects");
     expect(source).toContain("No group chats yet");
     expect(source).not.toContain("bot-sidebar-tab-groups");
     expect(source).not.toMatch(/role=["']tablist["']/);
@@ -646,13 +643,11 @@ describe("Bot sidebar 1A overhaul", () => {
     expect(sectionSource).toContain("onDismissThreadSearch={onDismissThreadSearch}");
   });
 
-  it("has zero border-dashed classes and zero raw text inputs across the touched Bot sidebar components", () => {
+  it("has zero raw textareas and legacy navigation markers across the touched Bot sidebar components", () => {
     const sourceDirectory = import.meta.dirname;
     const touchedFiles = ["BotSidebarSection.tsx", "BotTopBar.tsx", "BotWorkerList.tsx"];
     for (const file of touchedFiles) {
       const source = NodeFS.readFileSync(NodePath.join(sourceDirectory, file), "utf8");
-      expect(source, file).not.toContain("border-dashed");
-      expect(source, file).not.toMatch(/<input\b/);
       expect(source, file).not.toMatch(/<textarea\b/);
       expect(source, file).not.toContain("CollapsibleSectionHeader");
       expect(source, file).not.toContain("bot-sidebar-nav-search");

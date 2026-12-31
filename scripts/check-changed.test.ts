@@ -11,6 +11,7 @@ import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
+  botUiCheckInputs,
   changedInputCategories,
   compactStepOutput,
   runSteps,
@@ -106,6 +107,24 @@ describe("check:changed", () => {
     }
     // A script-only change still builds the app it opens.
     assert.isTrue(decide(["scripts/smoke-desktop-app.ts"], packages, false).outputs.build);
+  });
+
+  it("runs the Bot UI grammar check only for Bot UI and grammar inputs", () => {
+    for (const file of [
+      "apps/web/src/components/bots/BotHomePanel.tsx",
+      "apps/mobile/src/features/bots/BotSettingsScreen.tsx",
+      "scripts/check-bot-ui-grammar.mjs",
+      "scripts/check-bot-ui-grammar.test.ts",
+    ]) {
+      assert.isTrue(botUiCheckInputs([file]), file);
+    }
+    for (const file of [
+      "apps/web/src/components/chat/ChatView.tsx",
+      "apps/mobile/src/features/threads/ThreadList.tsx",
+      "scripts/check-changed.ts",
+    ]) {
+      assert.isFalse(botUiCheckInputs([file]), file);
+    }
   });
 });
 
