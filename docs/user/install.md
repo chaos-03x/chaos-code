@@ -1,10 +1,6 @@
 # Install Chaos
 
-Chaos runs coding agents on your computer (or server) and lets you control them from the desktop app, web app, or mobile app. Install Chaos on the machine where your agents will run first.
-
-## Requirements
-
-You need at least one installed, authenticated coding agent (provider) before starting a thread. You can launch Chaos first and set up providers from the [Welcome page](./welcome-page.md) or **Settings → Providers**.
+[Download the desktop app](https://t3.codes/download) or install the CLI below on the computer with your code. For local use, choose **Skip for now** at Chaos Connect sign-in. On the Welcome page choose **Set up** for one [provider](#providers), install it if needed and sign in. Choose **Start**, open a folder and select [New thread](./thread-sidebar.md#start-a-thread).
 
 ## Command line
 
@@ -12,44 +8,46 @@ Install the `chaos` command to `~/.local/bin`:
 
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/chaos-03x/chaos-code/main/scripts/install.sh | sh
+curl -fsSL https://t3.codes/install.sh | sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/chaos-03x/chaos-code/main/scripts/install.ps1 | iex
+irm https://t3.codes/install.ps1 | iex
 ```
 
-Set `T3CODE_CHANNEL=nightly` for nightly builds or `T3CODE_VERSION=<ver>` to pin a version. On macOS and Linux, if the desktop app already set up a newer `chaos`, the script keeps it unless you set one of these.
+Set `T3CODE_CHANNEL=nightly` for nightly builds or `T3CODE_VERSION=<ver>` to pin a version. On macOS and Linux, if the desktop app already set up a newer `chaos`, the script keeps it unless you set one of these. To try once without installing, run `npx t3@latest` (requires Node.js; always runs the latest stable release).
 
-| Task                          | Command                                                                 |
-| ----------------------------- | ----------------------------------------------------------------------- |
-| Start server and open web app | `chaos` (or `chaos ./my-project`)                                             |
-| Start server without browser  | `chaos serve`                                                              |
-| Set up remote access          | `chaos up` ([Remote access](./remote-access.md))                           |
-| Run in the background         | `chaos service install` ([Background service](./background-service.md))    |
-| Update                        | `chaos update`                                                             |
-| Reclaim database space        | `chaos doctor` ([Details](./background-service.md#reclaim-database-space)) |
-| Uninstall                     | `chaos uninstall`                                                          |
-
-If `chaos` reports a server is already running, connect with `chaos pair` or pass a separate `--base-dir`. Run `chaos --help` for all commands.
+Run `chaos` to open the web app, `chaos serve` for a headless server or [`chaos up`](./remote-access.md) for remote access. If a server already owns this data directory, use `chaos pair` to connect. See the [CLI reference](./cli.md).
 
 ### Intel Macs
 
-There is no standalone `chaos` binary for Intel Macs—use the desktop app, or build a server from source with `vp` ([development runbook](https://github.com/chaos-03x/chaos-code/blob/main/docs/operations/00_development.md#first-checkout)):
+Use the [desktop app](https://t3.codes/download). There is no standalone `chaos` binary for Intel Macs. To run a server from source, [set up Node and Vite+](https://github.com/pingdotgg/t3code/blob/main/docs/operations/00_development.md#first-checkout), then run:
 
-```bash
-git clone https://github.com/chaos-03x/chaos-code
-cd chaos-code && vp i && vp run build:desktop
+```sh
+git clone https://github.com/pingdotgg/t3code
+cd t3code && vp i && vp run build:desktop
 node apps/server/dist/bin.mjs
 ```
 
 ## Desktop app
 
-Choose your installer on the [releases page](https://github.com/chaos-03x/chaos-code/releases).
+Choose your installer on the [download page](https://t3.codes/download) or install via a package manager:
+
+| Platform                | Command                                                          |
+| ----------------------- | ---------------------------------------------------------------- |
+| macOS                   | `brew install --cask t3-code`                                    |
+| Windows                 | `winget install T3Tools.T3Code` or `scoop install extras/t3code` |
+| Debian / Ubuntu         | `sudo apt install ./T3-Code-*.deb`                               |
+| Arch Linux              | `yay -S t3code-bin` (or `yay -S t3code-nightly-bin`)             |
+| Nix (flakes, Nix 2.30+) | `nix profile add github:NixOS/nixpkgs/nixos-unstable#t3code`     |
+
+If you haven't added the Extras bucket, run `scoop bucket add extras` before installing with Scoop.
 
 - **Ubuntu and Debian**: Install the `.deb` package. Chaos asks for your password when it installs an update.
-- **Linux AppImage**: Make the file executable and run it directly (`chmod +x ./Chaos-*.AppImage && ./Chaos-*.AppImage`). Extracted copies cannot update themselves. If you already extracted the app, point your shortcut to the original AppImage. On Ubuntu or Debian, you can also install the `.deb` and use its launcher.
+- **Linux AppImage**: Make the file executable and run it directly (`chmod +x ./T3-Code-*.AppImage && ./T3-Code-*.AppImage`). Extracted copies cannot update themselves. If you already extracted the app, point your shortcut to the original AppImage. On Ubuntu or Debian, you can also install the `.deb` and use its launcher.
+- **Arch Linux**: Update AUR packages with your AUR helper (`yay -Syu`).
+- **NixOS / Home Manager**: Add `pkgs.t3code` to `environment.systemPackages` or `home.packages` (`t3code-desktop` launches the app; `chaos` is included). Update via Nix rather than the in-app updater.
 
 ### The `chaos` command
 
@@ -63,13 +61,14 @@ Select a WSL distro in **Settings → Sharing & access** to run agents and proje
 
 ## Mobile app
 
-Chaos mobile builds are not published to app stores yet; build the app from `apps/mobile` in the Chaos repository. The mobile app connects to a server on another machine via [remote access](./remote-access.md).
+Install from the [App Store](https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824) or [Google Play](https://play.google.com/store/apps/details?id=com.t3tools.t3code) (QR codes are also in **Settings → About → Mobile app**). The mobile app connects to a server on another machine via [remote access](./remote-access.md).
 
+- Store builds work with both Stable and Nightly servers. Optional Android beta APKs are under [Android beta releases](https://github.com/pingdotgg/t3code/releases?q=android-beta-).
 - If the mobile app crashes on launch, open **Settings → Diagnostics** on the next launch to copy recent startup crash reports.
 
 ## Providers
 
-Open **Settings → Providers**, select the environment, and enable the providers you use. Installation and sign-in always happen on the **environment's machine**. The mobile app lists each account once for all your environments: tap one, then an environment, to turn it on, sign in, or change its settings and environment variables. **Add provider** adds another account or provider to the environments you choose. If Codex, Claude or Antigravity is missing on an environment, you can install it there as you sign in. The same page updates a provider that is behind, or shows the command to run when Chaos can't update that installation.
+In **Settings → Providers**, select the machine running your agents. Choose **Add provider** for another account. If the service can't find a working CLI, set **Command** to its absolute path on that machine.
 
 | Provider           | Install and authenticate                                                                                                                | Guide                                     |
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
@@ -85,35 +84,12 @@ Open **Settings → Providers**, select the environment, and enable the provider
 | **GitHub Copilot** | Install the [Copilot CLI](./providers-copilot.md) (`npm install -g @github/copilot`), then sign in from the Welcome page or Settings.   | [GitHub Copilot](./providers-copilot.md)  |
 | **ACP Registry**   | Add other agents in **Settings → Providers → Add provider → More agents**.                                                              | [ACP](./providers-acp.md)                 |
 
-- **Command**: If a CLI isn't on the server's `PATH` (common with version managers), set **Command** in the provider's settings.
-- **Updates**: Select an outdated provider and click **Update** (supports Homebrew, mise `latest`, npm/pnpm/Yarn/Bun/Volta/Vite+, or the CLI's own updater; update Nix, Chocolatey, or pinned mise installs manually).
-- **Multiple instances**: Add extra provider instances for separate accounts, API keys, or custom endpoints (mark secret env vars as sensitive).
-
 ### Provider check timeouts
 
-If a working CLI times out during Chaos's readiness check, increase its probe deadline (in milliseconds) in the server's environment (or systemd override / `service.env`) and restart:
+If a working CLI times out, set `T3CODE_CODEX_PROBE_TIMEOUT_MS=60000` on the server or in [`service.env`](./background-service.md#configure-the-service-environment) and restart. Replace `CODEX` with `CLAUDE`, `CURSOR` (Grok Build), `ANTIGRAVITY`, `KIRO`, `FX`, `PI`, `MUSE`, `OPENCODE`, `COPILOT` or `ACP_REGISTRY`.
 
-```bash
-T3CODE_CODEX_PROBE_TIMEOUT_MS=60000 T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000 chaos serve
-```
+## Import projects and conversations
 
-| Provider     | Environment variable                   |
-| ------------ | -------------------------------------- |
-| Codex        | `T3CODE_CODEX_PROBE_TIMEOUT_MS`        |
-| Claude       | `T3CODE_CLAUDE_PROBE_TIMEOUT_MS`       |
-| Grok Build   | `T3CODE_CURSOR_PROBE_TIMEOUT_MS`       |
-| Antigravity  | `T3CODE_ANTIGRAVITY_PROBE_TIMEOUT_MS`  |
-| Kiro         | `T3CODE_KIRO_PROBE_TIMEOUT_MS`         |
-| fx           | `T3CODE_FX_PROBE_TIMEOUT_MS`           |
-| Pi           | `T3CODE_PI_PROBE_TIMEOUT_MS`           |
-| Muse Code    | `T3CODE_MUSE_PROBE_TIMEOUT_MS`         |
-| OpenCode     | `T3CODE_OPENCODE_PROBE_TIMEOUT_MS`     |
-| ACP Registry | `T3CODE_ACP_REGISTRY_PROBE_TIMEOUT_MS` |
+Open **Settings → Projects → Import projects and their threads** on the right environment, or **Settings → About → Welcome page → Open**. Choose **Review all** for Claude Code, Codex and Pi sessions active in the last 30 days. Enable Pi under **Add more agents** first. For your home, Downloads or temp directory, add the folder as a project first.
 
-## Next steps
-
-- [User guide index](./README.md): overview of how Chaos works.
-- [Working with threads](./thread-sidebar.md): start tasks and organize parallel work.
-- [Permission modes](./permission-modes.md): control when agents ask before acting.
-- [Remote access](./remote-access.md): connect from another device.
-- [Updating Chaos](./updating.md): keep apps, servers, and providers up to date.
+Repeat for more than 100 conversations or 4 GiB per project. Import skips duplicates and inactive sessions older than 30 days. It also skips sessions over 4 GiB, 100,000 records or 32 MiB of retained history. Imported threads keep the first prompt and recent messages (200 total), omitting attachments and tool activity. For an old Chaos database, see [V1 recovery](./updating.md#recover-v1-threads).

@@ -347,8 +347,8 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
   // legacy ~/.t3 is the live install. Left implicit, dev state goes to <home>/dev.
   const homeDirectory = yield* HostProcess.HomeDirectory;
   const isLiveHome =
-    resolvedBaseDir === path.join(homeDirectory, CHAOS_HOME_DIRECTORY_NAME) ||
-    resolvedBaseDir === path.join(homeDirectory, ".t3");
+    path.resolve(resolvedBaseDir) === path.resolve(homeDirectory, CHAOS_HOME_DIRECTORY_NAME) ||
+    path.resolve(resolvedBaseDir) === path.resolve(homeDirectory, ".t3");
   if (configuredBaseDir !== undefined && !isLiveHome) {
     output.T3CODE_HOME = resolvedBaseDir;
   } else {

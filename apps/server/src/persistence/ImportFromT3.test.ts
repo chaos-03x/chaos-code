@@ -545,12 +545,12 @@ describe("ImportFromT3", () => {
     }
   });
 
-  it("preflights migration compatibility, accepting 173/185/188 and rejecting 189, skipped, and corrupt databases", async () => {
+  it("preflights migration compatibility, accepting 173/185/188/192 and rejecting 193, skipped, and corrupt databases", async () => {
     const root = await NodeFSP.mkdtemp(
       NodePath.join(NodeOS.tmpdir(), "chaos-t3-import-migrations-"),
     );
     try {
-      for (const head of [173, 185, 188] as const) {
+      for (const head of [173, 185, 188, 192] as const) {
         const sourceDir = NodePath.join(root, `source-${head}`);
         const targetDir = NodePath.join(root, `target-${head}`);
         await NodeFSP.mkdir(sourceDir);
@@ -562,13 +562,13 @@ describe("ImportFromT3", () => {
         assert.isTrue(await exists(NodePath.join(staged.pendingDir, "statev2.sqlite")));
       }
 
-      const newerSource = NodePath.join(root, "source-189");
-      const newerTarget = NodePath.join(root, "target-189");
+      const newerSource = NodePath.join(root, "source-193");
+      const newerTarget = NodePath.join(root, "target-193");
       await NodeFSP.mkdir(NodePath.join(newerSource, "attachments"), { recursive: true });
       await NodeFSP.writeFile(NodePath.join(newerSource, "attachments", "a.bin"), "attachment");
       await writeMigrationDatabase(NodePath.join(newerSource, "statev2.sqlite"), [
-        ...migrationHistoryThrough(188),
-        [189, "FutureMigration"],
+        ...migrationHistoryThrough(192),
+        [193, "FutureMigration"],
       ]);
       const newerPhases: Array<string> = [];
       const newerError = await expectRejection(
@@ -579,7 +579,7 @@ describe("ImportFromT3", () => {
         }),
         T3ImportUnsupportedMigrationError,
       );
-      assert.include(newerError.message, "189_FutureMigration");
+      assert.include(newerError.message, "193_FutureMigration");
       assert.notInclude(newerPhases, "copying_attachments");
       assert.isFalse(await exists(NodePath.join(newerTarget, ".pending-t3-import")));
 
@@ -588,7 +588,7 @@ describe("ImportFromT3", () => {
       await NodeFSP.mkdir(skippedSource);
       await writeMigrationDatabase(
         NodePath.join(skippedSource, "statev2.sqlite"),
-        migrationHistoryThrough(188).filter(([id]) => id !== 173),
+        migrationHistoryThrough(192).filter(([id]) => id !== 173),
       );
       const skippedError = await expectRejection(
         stageT3UserDataFullSnapshot({ sourceDir: skippedSource, targetDir: skippedTarget }),

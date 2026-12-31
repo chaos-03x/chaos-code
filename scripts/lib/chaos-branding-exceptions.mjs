@@ -51,19 +51,19 @@ export const CHAOS_BRANDING_EXCEPTIONS = [
   },
   {
     path: "docs/user/telemetry.md",
-    line: /ingest\.t3\.codes|t3\.tools/,
+    line: /t3\.codes|t3\.tools/,
     reason:
-      "Describes upstream telemetry ingest and docs endpoints; Chaos disables telemetry unless configured.",
+      "Describes upstream telemetry ingest, privacy policy and docs endpoints; Chaos disables telemetry unless configured.",
+  },
+  {
+    path: "docs/user/install.md",
+    line: /t3\.codes|pingdotgg\/t3code|com\.t3tools/,
+    reason: "Links upstream download, CLI installer, repository and Play Store listing.",
   },
   {
     path: "docs/user/t3-json.md",
     line: /https:\/\/t3\.codes\/schema\/t3\.json/,
     reason: "The t3.json JSON Schema id that editors fetch from upstream.",
-  },
-  {
-    path: "docs/user/README.md",
-    line: /^# Publishes this page at t3\.codes\/docs\.$/,
-    reason: "A front matter comment for upstream's docs site.",
   },
   {
     path: "docs/user/t3-connect-troubleshooting.md",
@@ -340,6 +340,11 @@ export const CHAOS_BRANDING_EXCEPTIONS = [
     reason: "Story fixture uses upstream's repository name.",
   },
   {
+    path: "apps/server/stories/ProviderTurnStart.story.ts",
+    line: /pingdotgg\/t3code/,
+    reason: "Story fixture uses upstream's repository name.",
+  },
+  {
     path: "apps/web/src/components/clerk/",
     line: /T3 Chat|t3\.chat/,
     reason: "T3 Chat account linking: another product, named as is. Hidden by the t3Chat flag.",
@@ -506,6 +511,14 @@ export const CHAOS_BRANDING_EXCEPTIONS = [
     reason: "Maintainer README names upstream's dependency notes.",
   },
   {
+    path: "apps/mobile/deps/README.md",
+    reason: "Maintainer README names upstream's forked mobile dependency notes.",
+  },
+  {
+    path: "apps/mobile/plugins/android-baseline-prof.txt",
+    reason: "Android cold-start baseline profile lists upstream ART package rules and comment.",
+  },
+  {
     path: "scripts/notify-discord-release.ts",
     line: /T3 Code/,
     reason: "Maintainer release notifier names upstream's product.",
@@ -624,6 +637,10 @@ export const CHAOS_BRANDING_EXCEPTIONS = [
   {
     path: "infra/state-key/",
     reason: "Upstream's Alchemy state-key stack; maintainer infrastructure only.",
+  },
+  {
+    path: "infra/status/",
+    reason: "Upstream's status page stack; Chaos does not deploy it.",
   },
   {
     path: "infra/task-cache/scripts/install-ci.ts",

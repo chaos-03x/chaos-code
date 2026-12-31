@@ -40,6 +40,50 @@ vi.mock("react-native-gesture-handler", async () => {
   };
 });
 
+vi.mock("react-native-reanimated", async () => {
+  const React = await import("react");
+  const AnimatedView = React.forwardRef(
+    (
+      props: {
+        readonly children?: ReactNode;
+        readonly testID?: string;
+        readonly className?: string;
+        readonly style?: unknown;
+      },
+      ref: React.Ref<unknown>,
+    ) =>
+      React.createElement(
+        "div",
+        {
+          ref,
+          "data-testid": props.testID,
+          "data-class": props.className,
+          "data-style": props.style === undefined ? undefined : JSON.stringify(props.style),
+        },
+        props.children,
+      ),
+  );
+  return {
+    __esModule: true,
+    default: { View: AnimatedView, createAnimatedComponent: (component: unknown) => component },
+    View: AnimatedView,
+    createAnimatedComponent: (component: unknown) => component,
+    useReducedMotion: () => false,
+    useSharedValue: (value: unknown) => ({ value, get: () => value, set: () => {} }),
+    useAnimatedStyle: (factory: () => unknown) => factory(),
+    useAnimatedReaction: () => {},
+    useDerivedValue: (factory: () => unknown) => ({ value: factory() }),
+    withTiming: (value: unknown) => value,
+    ReduceMotion: { System: "system" },
+    FadeIn: {
+      duration: () => ({
+        duration: () => ({ reduceMotion: () => ({}) }),
+        reduceMotion: () => ({}),
+      }),
+    },
+  };
+});
+
 const ENVIRONMENT_ID = EnvironmentId.make("environment:test");
 const OTHER_ENVIRONMENT_ID = EnvironmentId.make("environment:other");
 const BOT_ID = BotId.make("bot-1");
@@ -253,6 +297,7 @@ vi.mock("react-native-safe-area-context", () => ({
 
 vi.mock("expo-clipboard", () => ({ setStringAsync: async () => true }));
 vi.mock("../../connection/runtime", () => ({ connectionAtomRuntime: {} }));
+vi.mock("../threads/useThreadServersMenu", () => ({ useThreadServersMenu: () => null }));
 vi.mock("expo-secure-store", () => {
   const values = new Map<string, string>();
   return {

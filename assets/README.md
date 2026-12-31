@@ -23,6 +23,15 @@ Run it with Node 26 and local Google Chrome (the script resolves Playwright from
   dark launch splash images (`splash/welcome-light.png`, `splash/welcome-dark.png`), and the
   transparent welcome-motion marks (`welcome-motion/mark.png`, `welcome-motion/light/mark.png`).
 
+The desktop app also ships `nightly/Assets.car` or `prod/Assets.car`, which macOS 26 and newer use instead of the `.icns`. After changing an Icon Composer project, recompile its catalog with Xcode 26 or newer (shown for `nightly`):
+
+```sh
+xcrun actool assets/nightly/app-icon.icon --compile assets/nightly --app-icon app-icon \
+  --output-partial-info-plist /dev/null --target-device mac --platform macosx \
+  --minimum-deployment-target 26.0
+rm assets/nightly/app-icon.icns
+```
+
 Each Icon Composer project uses `mascot.svg` as its foreground layer and has no upstream `text.svg`
 wordmark layer. Do not edit the generated PNG or ICO files by hand; change the Star-C contour or
 variant rendering in `scripts/generate-chaos-brand-icons.mjs` and rerun the script.

@@ -1,10 +1,12 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { parsePullRequestAnchor } from "@t3tools/shared/pullRequestAnchor";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, type ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate, useRouter } from "@tanstack/react-router";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { type MouseEvent } from "react";
 import { useMessages, msg } from "gt-react";
 
@@ -33,6 +35,8 @@ import { environmentServerConfigsAtom, serverEnvironment } from "../state/server
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { reviewEnvironment } from "../state/review";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
+
+const decodeEnvironmentId = Schema.decodeUnknownOption(EnvironmentId);
 
 export function usePullRequestPreviewTarget(
   environmentId: EnvironmentId | null,
@@ -157,6 +161,7 @@ export function useOpenChangeRequestLink(
             to: "/pull-requests",
             search: (previous) => ({
               ...previous,
+              environmentId: Option.getOrUndefined(decodeEnvironmentId(previous.environmentId)),
               involvement: previous.involvement ?? "all",
               state: previous.state ?? "all",
               ...pullRequestsSearch,

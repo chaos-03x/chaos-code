@@ -29,9 +29,17 @@ export function resolveDesktopBaseDir(input: {
   readonly chaosCodeHome?: Option.Option<string> | undefined;
   readonly t3Home?: Option.Option<string> | undefined;
 }): string {
-  return Option.getOrElse(configuredBaseDir(input), () =>
-    input.joinPath(input.homeDirectory, DEFAULT_CHAOS_CODE_HOME_DIR),
-  );
+  const configured = configuredBaseDir(input);
+  if (Option.isNone(configured)) {
+    return input.joinPath(input.homeDirectory, DEFAULT_CHAOS_CODE_HOME_DIR);
+  }
+  const baseDir = configured.value;
+  // Same rule as the server's resolveBaseDir, or the two would keep their state in different folders.
+  if (baseDir === "~") return input.homeDirectory;
+  if (baseDir.startsWith("~/") || baseDir.startsWith("~\\")) {
+    return input.joinPath(input.homeDirectory, baseDir.slice(2));
+  }
+  return baseDir;
 }
 
 export function resolveDesktopStateDir(input: {

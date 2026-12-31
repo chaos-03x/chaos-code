@@ -203,11 +203,6 @@ function ModelDefaultRow(props: {
       : unavailable
         ? gt`${{ provider: providerLabel }} · ${{ model: modelLabel }} (saved, unavailable)`
         : gt`${{ provider: providerLabel }} · ${{ model: modelLabel }}`;
-  const displayValue = selectedLabel ?? props.emptyLabel;
-  const rowAriaLabel =
-    props.field === "bot"
-      ? gt`Bot default model: ${{ value: displayValue }}`
-      : gt`Worker default model: ${{ value: displayValue }}`;
   const hasSelectableEnvironmentModel = props.instanceEntries.some(
     (candidate) =>
       isProviderInstancePickerReady(candidate) &&
@@ -267,7 +262,7 @@ function ModelDefaultRow(props: {
               disabled={pickerDisabled}
               popupAlign="end"
               triggerClassName={BOT_PANEL_PICKER_TRIGGER_CLASSNAME}
-              triggerAriaLabel={rowAriaLabel}
+              settingLabel={props.label}
               {...(triggerLabel === undefined ? {} : { triggerLabel })}
               onInstanceModelChange={(instanceId, model) =>
                 props.onSelect(pickModelSelection(selection, instanceId, model))

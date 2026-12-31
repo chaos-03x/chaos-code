@@ -171,9 +171,9 @@ const nextPublishedState = (emit: () => void) =>
   });
 
 describe("DesktopUpdates", () => {
-  it.effect("updates Linux .deb installs and leaves other non-AppImage installs off", () =>
+  it.effect("updates dpkg-owned Linux installs but leaves repackaged copies off", () =>
     Effect.gen(function* () {
-      const linuxState = (packageType: string | undefined) =>
+      const linuxState = (options: UpdatesHarnessOptions) =>
         Effect.scoped(
           Effect.gen(function* () {
             const updates = yield* DesktopUpdates.DesktopUpdates;
@@ -184,13 +184,27 @@ describe("DesktopUpdates", () => {
               canInstallUpdates: yield* Ref.get(desktopState.canInstallUpdates),
             };
           }),
-        ).pipe(Effect.provide(makeHarness({ platform: "linux", packageType }).layer));
+        ).pipe(Effect.provide(makeHarness({ platform: "linux", ...options }).layer));
 
-      const deb = yield* linuxState("deb\n");
+      const listed = yield* linuxState({
+        packageType: "deb\n",
+        dpkgFileList: "/usr/share/doc/t3code\n/opt/Chaos/t3code\n",
+      });
+      assert.equal(listed.state.status, "idle");
+      assert.isTrue(listed.canInstallUpdates);
+
+      const deb = yield* linuxState({ packageType: "deb\n", dpkgSearchFinds: true });
       assert.equal(deb.state.status, "idle");
       assert.isTrue(deb.canInstallUpdates);
 
-      const unmarked = yield* linuxState(undefined);
+      const repackaged = yield* linuxState({
+        packageType: "deb\n",
+        dpkgFileList: "/opt/Chaos (Nightly)/t3code\n",
+      });
+      assert.equal(repackaged.state.status, "disabled");
+      assert.isFalse(repackaged.canInstallUpdates);
+
+      const unmarked = yield* linuxState({ dpkgSearchFinds: true });
       assert.equal(unmarked.state.status, "disabled");
       assert.isFalse(unmarked.canInstallUpdates);
     }),
@@ -830,6 +844,10 @@ describe("DesktopUpdates", () => {
           assert.equal(interruptedState.status, "available");
           assert.isNull(interruptedState.message);
 
+          harness.emit("download-progress", { percent: 45 });
+          yield* flushCallbacks;
+          assert.deepEqual(yield* updates.getState, interruptedState);
+
           const retry = yield* updates.download;
           assert.isTrue(retry.accepted);
           assert.isTrue(retry.completed);
@@ -988,6 +1006,32 @@ describe("DesktopUpdates", () => {
       }),
   );
 
+  // regression: #20103 Squirrel.Mac renamed the app on a channel switch and could not relaunch it
+  it.effect("keeps the installed macOS app name when installing an update", () => {
+    const harness = makeHarness();
+    const statePath = `/tmp/t3-desktop-updates-home-${process.pid}/Library/Caches/com.chaoscode.desktop.ShipIt/ShipItState.plist`;
+    const staged = {
+      targetBundleURL: "file:///Applications/Chaos%20(Nightly).app/",
+      launchAfterInstallation: false,
+    };
+    harness.files.set(statePath, JSON.stringify({ ...staged, useUpdateBundleName: true }));
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        harness.emit("update-downloaded", { version: "1.2.4" });
+        yield* flushCallbacks;
+        yield* updates.install;
+        assert.equal(harness.quitAndInstalls(), 1);
+        assert.deepEqual(JSON.parse(harness.files.get(statePath) ?? ""), {
+          ...staged,
+          useUpdateBundleName: false,
+        });
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
   it.effect("keeps windows and restarts backends when quitAndInstall fails", () => {
     const harness = makeHarness({
       quitAndInstall: Effect.fail(
@@ -1010,6 +1054,10 @@ describe("DesktopUpdates", () => {
 
         const result = yield* updates.install;
         assert.isTrue(result.accepted);
+        assert.equal(
+          result.state.message,
+          "Electron updater failed to quit and install the update on channel latest (silent: true, force run after: true). Error: installer refused",
+        );
         assert.isFalse(yield* Ref.get(desktopState.quitting));
         assert.deepEqual(harness.installSteps, [
           "closeSshTunnels",
@@ -1069,7 +1117,12 @@ describe("DesktopUpdates", () => {
         const recovered = yield* Stream.runHead(changes).pipe(Effect.forkChild);
         yield* flushCallbacks;
         harness.emit("error", new Error("native installer refused"));
-        assert.equal(Option.getOrThrow(yield* Fiber.join(recovered)).errorContext, "install");
+        const failed = Option.getOrThrow(yield* Fiber.join(recovered));
+        assert.equal(failed.errorContext, "install");
+        assert.equal(
+          failed.message,
+          "Desktop updater install operation reported an error. Error: native installer refused",
+        );
 
         assert.deepEqual(starts, [wsl.id]);
         assert.isFalse((yield* primary.snapshot).desiredRunning);
@@ -1203,6 +1256,7 @@ describe("DesktopUpdates", () => {
       const harness = makeHarness({
         platform: "linux",
         packageType: "deb",
+        dpkgSearchFinds: true,
         appVersion: "0.2.0-rc.7",
         appUpdateYml: chaosAppUpdateYml(),
         env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },

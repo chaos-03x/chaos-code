@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { DesktopUpdateState } from "@t3tools/contracts/ipc";
 import * as Effect from "effect/Effect";
@@ -11,6 +12,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as PlatformError from "effect/PlatformError";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as DesktopAlwaysOn from "../backend/DesktopAlwaysOn.ts";
 import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
@@ -46,6 +48,10 @@ export interface UpdatesHarnessOptions {
   readonly env?: Record<string, string | undefined>;
   readonly platform?: NodeJS.Platform;
   readonly packageType?: string | undefined;
+  /** Whether `dpkg --search` finds the running executable. */
+  readonly dpkgSearchFinds?: boolean;
+  /** dpkg's file list for the t3code package. /opt links to /srv/opt, where the app runs. */
+  readonly dpkgFileList?: string;
   readonly extractedAppImage?: boolean;
   readonly installRecord?: string | undefined;
   readonly policy?: DesktopUpdatePolicy.UpdatePolicy;
@@ -250,6 +256,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     Layer.provide(
       Layer.mergeAll(
         NodeServices.layer,
+        NodePath.layerPosix,
         DesktopConfig.layerTest({
           T3CODE_HOME: `/tmp/t3-desktop-updates-test-${process.pid}`,
           T3CODE_DESKTOP_MOCK_UPDATES: "true",
@@ -307,6 +314,10 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
   const updateMarkerContents = new Map<string, string>();
   const installRecords = new Map<string, string>();
   const deletedFiles = new Set<string>();
+  const packageFiles: Record<string, string | undefined> = {
+    "/missing/resources/package-type": options.packageType,
+    "/var/lib/dpkg/info/t3code.list": options.dpkgFileList,
+  };
   let previousInstallRecord = options.installRecord;
   const isInstallRecord = (path: string) =>
     path.endsWith(DesktopUpdates.DESKTOP_UPDATE_INSTALL_RECORD_FILE);
@@ -320,9 +331,8 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     if (path === "/missing/resources/app-update.yml" && options.appUpdateYml !== undefined) {
       return options.appUpdateYml;
     }
-    if (path === "/missing/resources/package-type" && options.packageType !== undefined) {
-      return options.packageType;
-    }
+    const packageFile = packageFiles[path];
+    if (packageFile !== undefined) return packageFile;
     return yield* PlatformError.systemError({
       module: "FileSystem",
       method: "readFileString",
@@ -345,6 +355,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
               pathOrDescriptor: path,
             }),
           ),
+    realPath: (path) => Effect.succeed(path.replace(/^\/opt\//, "/srv/opt/")),
     readFileString: readTestFileString,
     exists: (path) => Effect.succeed(!deletedFiles.has(path)),
     makeDirectory: () => Effect.void,
@@ -372,7 +383,14 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
   });
 
   const layer = DesktopUpdates.layer.pipe(
+    Layer.provide(
+      Layer.mock(ChildProcessSpawner.ChildProcessSpawner, {
+        exitCode: () =>
+          Effect.succeed(ChildProcessSpawner.ExitCode(options.dpkgSearchFinds ? 0 : 1)),
+      }),
+    ),
     Layer.provide(Layer.succeed(HostProcess.UserId, 1000)),
+    Layer.provide(Layer.succeed(HostProcess.ExecutablePath, "/srv/opt/Chaos/t3code")),
     Layer.provide(layerFileSystem),
     Layer.provide(DesktopUpdatePolicy.layerTest(options.policy)),
     Layer.provide(
@@ -418,6 +436,8 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     updateInProgressMarker: () =>
       [...updateMarkerContents].find(([path]) => path.endsWith("/desktop-update-in-progress"))?.[1],
     installRecords,
+    /** Contents of the other files the updater reads and writes. */
+    files: updateMarkerContents,
     /** Paths removed behind the app's back, as by a cache cleaner. */
     deletedFiles,
     previousInstallRecord: () => previousInstallRecord,

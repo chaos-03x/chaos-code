@@ -624,13 +624,15 @@ const authorizeBotSocketRoute = Effect.fn("authorizeBotSocketRoute")(function* (
         });
       }
       if (profile.authorization === "t3-connect") {
-        const authorized = yield* remote.authorizeDpop({
+        const authorizedSocket = yield* remote.authorizeDpop({
           expectedEnvironmentId: environmentId,
           directEndpoint: {
             httpBaseUrl: profile.httpBaseUrl,
             wsBaseUrl: profile.wsBaseUrl,
           },
         });
+        const authorized =
+          "withTicket" in authorizedSocket ? yield* authorizedSocket.withTicket : authorizedSocket;
         return {
           socketUrl: withBotProtocolParams(authorized.socketUrl),
           socketHeaders: authorized.socketHeaders,
@@ -643,7 +645,7 @@ const authorizeBotSocketRoute = Effect.fn("authorizeBotSocketRoute")(function* (
           message: "The saved credential for this environment is missing.",
         });
       }
-      const authorized =
+      const authorizedSocket =
         credential.value._tag === "DpopConnectionCredential"
           ? yield* remote.authorizeDirectDpop({
               expectedEnvironmentId: environmentId,
@@ -658,15 +660,19 @@ const authorizeBotSocketRoute = Effect.fn("authorizeBotSocketRoute")(function* (
               bearerToken: credential.value.token,
               connectionMethod: "direct",
             });
+      const authorized =
+        "withTicket" in authorizedSocket ? yield* authorizedSocket.withTicket : authorizedSocket;
       return {
         socketUrl: withBotProtocolParams(authorized.socketUrl),
         socketHeaders: authorized.socketHeaders,
       };
     }
     case "RelayConnectionTarget": {
-      const authorized = yield* remote.authorizeDpop({
+      const authorizedSocket = yield* remote.authorizeDpop({
         expectedEnvironmentId: environmentId,
       });
+      const authorized =
+        "withTicket" in authorizedSocket ? yield* authorizedSocket.withTicket : authorizedSocket;
       return {
         socketUrl: withBotProtocolParams(authorized.socketUrl),
         socketHeaders: authorized.socketHeaders,
