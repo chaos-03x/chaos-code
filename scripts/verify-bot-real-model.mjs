@@ -12,6 +12,13 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
+import {
+  DEFAULT_EVIDENCE_OUTPUT_ROOT,
+  evaluateScheduledAutomation,
+  findNewAutomationRow,
+  writeScheduleEvidence,
+} from "./lib/verify-bot-schedule.mjs";
+
 const REPO_ROOT = NodePath.resolve(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)), "..");
 // The same entry point the cross-machine integration proof spawns.
 const BIN_PATH = NodePath.join(REPO_ROOT, "apps/server/src/bin.ts");
@@ -446,9 +453,37 @@ const readWaits = (baseDir, botId) =>
 const readAutomations = (baseDir, botId) =>
   queryRows(
     botsDbPath(baseDir),
-    "SELECT automation_id, name, schedule, time_zone, enabled, status FROM automations WHERE bot_id = ? ORDER BY created_at ASC",
+    `SELECT automation_id, bot_id, chat_id, kind, name, description, schedule, time_zone, enabled, status, config_json, next_run_at, last_run_at, created_at
+       FROM automations
+      WHERE bot_id = ?
+      ORDER BY created_at ASC, automation_id ASC`,
     [botId],
   );
+
+const readAutomationRuns = (baseDir, botId, automationId) =>
+  queryRows(
+    botsDbPath(baseDir),
+    `SELECT run_id, automation_id, bot_id, trigger, dedupe_key, status, scheduled_for,
+            execution_chat_id, delivery_chat_id, target_destination, wake_bot, model_woken,
+            delivery_status, created_at
+       FROM bot_automation_runs
+      WHERE bot_id = ? AND automation_id = ?
+      ORDER BY created_at ASC, run_id ASC`,
+    [botId, automationId],
+  );
+
+function currentCommitSha() {
+  try {
+    return (
+      NodeChildProcess.execFileSync("git", ["rev-parse", "--short=10", "HEAD"], {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+      }).trim() || "unknown"
+    );
+  } catch {
+    return "unknown";
+  }
+}
 
 const readWorkers = (baseDir, botId) =>
   queryRows(
@@ -982,12 +1017,11 @@ async function scenario3(ctx) {
     String(greeting.value.at(-1)?.text ?? "(no greeting)").slice(0, 160),
   );
   const baseline = readAssistantReplies(surface.baseDir, home.thread_id).length;
+  const expectedName = "Daily PR digest";
+  const request = `Create a scheduled automation named '${expectedName}' that runs every weekday at 09:00 in Asia/Shanghai and summarizes the open pull requests. Reply DONE when it exists.`;
+  const beforeRows = readAutomations(surface.baseDir, botId);
 
-  await sendTurn(
-    surface.rpc,
-    home.thread_id,
-    "Create a scheduled automation named 'Daily PR digest' that runs every weekday at 09:00 in Asia/Shanghai and summarizes the open pull requests. Reply DONE when it exists.",
-  );
+  await sendTurn(surface.rpc, home.thread_id, request);
   const reply = await waitForReplyCount(surface.baseDir, home.thread_id, baseline, timeoutMs);
   check(
     "the model answered the scheduling request",
@@ -995,24 +1029,66 @@ async function scenario3(ctx) {
     String(reply.value.at(-1)?.text ?? "").slice(0, 160),
   );
 
-  const automation = await waitFor(
-    "automation row",
+  await waitFor(
+    "new automation row after the request",
     () => readAutomations(surface.baseDir, botId),
-    (rows) => rows.length > 0,
-    timeoutMs,
+    (rows) =>
+      findNewAutomationRow({
+        beforeRows,
+        afterRows: rows,
+        botId,
+        name: expectedName,
+        requestText: request,
+      }).ok,
+    Math.min(timeoutMs, 15_000),
   );
-  const row = automation.value?.[0] ?? null;
-  check(
-    "a real automations row exists with a weekday schedule",
-    row !== null && String(row.schedule ?? "").length > 0 && Number(row.enabled) === 1,
-    JSON.stringify(row),
-  );
-  check(
-    "the automation kept the Bot's time zone",
-    row !== null && String(row.time_zone) === "Asia/Shanghai",
-    String(row?.time_zone),
-  );
-  return { botId, automation: row, trace: readTurnTrace(surface.baseDir, home.thread_id) };
+  const afterRows = readAutomations(surface.baseDir, botId);
+  const matched = findNewAutomationRow({
+    beforeRows,
+    afterRows,
+    botId,
+    name: expectedName,
+    requestText: request,
+  });
+  const row = matched.row;
+  const runs = row === null ? [] : readAutomationRuns(surface.baseDir, botId, row.automation_id);
+  const evaluation = evaluateScheduledAutomation({
+    beforeRows,
+    afterRows,
+    botId,
+    automationName: expectedName,
+    requestText: request,
+    runs,
+    expectedChatId: home.chat_id,
+  });
+  for (const assertion of evaluation.assertions) {
+    check(assertion.name, assertion.ok, assertion.detail ?? undefined);
+  }
+
+  const trace = readTurnTrace(surface.baseDir, home.thread_id);
+  const observedTool =
+    /\b(bot_automation_(?:upsert|list|pause))\b/u.exec(
+      trace.map((entry) => String(entry.text ?? "")).join("\n"),
+    )?.[1] ?? "bot_automation_upsert";
+  const written = writeScheduleEvidence({
+    outputRoot: DEFAULT_EVIDENCE_OUTPUT_ROOT,
+    sha: currentCommitSha(),
+    runId: ctx.runId,
+    toolName: observedTool,
+    timeZone: row?.time_zone ?? "Asia/Shanghai",
+    schedule: row?.schedule ?? "",
+    computedTimestamps: evaluation.computedTimestamps,
+    correlationSeed: `${ctx.runId}:${botId}:${row?.automation_id ?? "none"}`,
+    assertions: evaluation.assertions,
+  });
+  log(`schedule evidence: ${written.path}`);
+  return {
+    botId,
+    automation: row,
+    runCount: runs.length,
+    evidencePath: written.path,
+    trace,
+  };
 }
 
 /**
@@ -2087,6 +2163,7 @@ async function main() {
       const ctx = {
         model,
         timeoutMs,
+        runId,
         check: entries.check,
         boot,
       };
