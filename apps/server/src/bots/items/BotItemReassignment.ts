@@ -494,6 +494,32 @@ export const listItemLegacyAliasesWithSql = Effect.fnUntraced(function* (
   }));
 });
 
+const handoffStatusFromOutboxRow = (
+  row: { readonly status: string; readonly last_error: string | null } | undefined,
+): { readonly status: BotItemHandoffStatus; readonly error: string | null } => {
+  if (row === undefined) {
+    return { status: "pending_delivery" as const, error: "handoff_action_missing" };
+  }
+  switch (row.status) {
+    case "pending":
+    case "claimed":
+      return { status: "waiting_to_notify" as const, error: null };
+    case "accepted":
+    case "completed":
+      return { status: "notified" as const, error: null };
+    case "dispatched_unknown":
+    case "frozen_unknown":
+    case "rejected":
+    case "cancelled":
+      return {
+        status: "pending_delivery" as const,
+        error: row.last_error ?? row.status,
+      };
+    default:
+      return { status: "pending_delivery" as const, error: row.last_error ?? row.status };
+  }
+};
+
 export const resolveItemHandoffStatusWithSql = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   itemId: string,
@@ -516,28 +542,7 @@ export const resolveItemHandoffStatusWithSql = Effect.fnUntraced(function* (
        OR action_id = ${itemReassignActionId(itemId, assignmentVersion)}
     LIMIT 1
   `;
-  const row = rows[0];
-  if (row === undefined) {
-    return { status: "pending_delivery" as const, error: "handoff_action_missing" };
-  }
-  switch (row.status) {
-    case "pending":
-    case "claimed":
-      return { status: "waiting_to_notify" as const, error: null };
-    case "accepted":
-    case "completed":
-      return { status: "notified" as const, error: null };
-    case "dispatched_unknown":
-    case "frozen_unknown":
-    case "rejected":
-    case "cancelled":
-      return {
-        status: "pending_delivery" as const,
-        error: row.last_error ?? row.status,
-      };
-    default:
-      return { status: "pending_delivery" as const, error: row.last_error ?? row.status };
-  }
+  return handoffStatusFromOutboxRow(rows[0]);
 });
 
 export type ResolvedItemRecipient =
@@ -718,12 +723,156 @@ export const enrichBotItemRowWithSql = Effect.fnUntraced(function* (
   });
 });
 
-export const enrichBotItemRowsWithSql = Effect.fnUntraced(function* (
-  sql: SqlClient.SqlClient,
-  rows: ReadonlyArray<BotItemSqlRow>,
-): Effect.fn.Return<ReadonlyArray<BotItemRecord>, SqlError.SqlError> {
-  return yield* Effect.forEach(rows, (row) => enrichBotItemRowWithSql(sql, row));
-});
+const ITEM_ENRICHMENT_BATCH_SIZE = 200;
+
+const chunkArray = <T>(items: ReadonlyArray<T>, size: number): ReadonlyArray<ReadonlyArray<T>> => {
+  const chunks: Array<ReadonlyArray<T>> = [];
+  for (let index = 0; index < items.length; index += size) {
+    chunks.push(items.slice(index, index + size));
+  }
+  return chunks;
+};
+
+export const enrichBotItemRowsWithSql = Effect.fn("BotItemReassignment.enrichBotItemRowsWithSql")(
+  function* (
+    sql: SqlClient.SqlClient,
+    rows: ReadonlyArray<BotItemSqlRow>,
+  ): Effect.fn.Return<ReadonlyArray<BotItemRecord>, SqlError.SqlError> {
+    if (rows.length === 0) {
+      return [];
+    }
+    const itemIds = [...new Set(rows.map((row) => row.item_id))];
+    const assignmentVersionByItemId = new Map<string, number>();
+    const aliasGroupsByItemId = new Map<
+      string,
+      Array<{
+        readonly fromBotId: string;
+        readonly fromBotName: string | null;
+        readonly fromNumber: number;
+      }>
+    >();
+    for (const chunk of chunkArray(itemIds, ITEM_ENRICHMENT_BATCH_SIZE)) {
+      const eventRows = yield* sql<{
+        readonly item_id: string;
+        readonly from_bot_id: string;
+        readonly from_bot_name: string | null;
+        readonly from_number: number;
+        readonly latest_version: number;
+      }>`
+        SELECT
+          e.item_id,
+          e.from_bot_id,
+          MAX(fb.name) AS from_bot_name,
+          e.from_number,
+          MAX(e.version_after) AS latest_version
+        FROM item_assignment_events AS e
+        LEFT JOIN bots AS fb ON fb.bot_id = e.from_bot_id
+        WHERE e.item_id IN ${sql.in(chunk)}
+        GROUP BY e.item_id, e.from_bot_id, e.from_number
+        ORDER BY e.item_id ASC, latest_version DESC, e.from_bot_id ASC, e.from_number ASC
+      `;
+      for (const eventRow of eventRows) {
+        const latestVersion = Number(eventRow.latest_version);
+        const currentVersion = assignmentVersionByItemId.get(eventRow.item_id) ?? 0;
+        if (latestVersion > currentVersion) {
+          assignmentVersionByItemId.set(eventRow.item_id, latestVersion);
+        }
+        let groups = aliasGroupsByItemId.get(eventRow.item_id);
+        if (groups === undefined) {
+          groups = [];
+          aliasGroupsByItemId.set(eventRow.item_id, groups);
+        }
+        groups.push({
+          fromBotId: eventRow.from_bot_id,
+          fromBotName: eventRow.from_bot_name,
+          fromNumber: Number(eventRow.from_number),
+        });
+      }
+    }
+
+    const handoffPairs = new Map<string, { readonly key: string; readonly actionId: string }>();
+    for (const row of rows) {
+      const assignmentVersion = assignmentVersionByItemId.get(row.item_id) ?? 0;
+      if (assignmentVersion <= 0 || normalizeItemAssigneeKind(row.assignee_kind) === "owner") {
+        continue;
+      }
+      const key = itemReassignActionKey(row.item_id, assignmentVersion);
+      if (!handoffPairs.has(key)) {
+        handoffPairs.set(key, {
+          key,
+          actionId: itemReassignActionId(row.item_id, assignmentVersion),
+        });
+      }
+    }
+
+    const outboxByIdempotencyKey = new Map<
+      string,
+      { readonly status: string; readonly last_error: string | null }
+    >();
+    const outboxByActionId = new Map<
+      string,
+      { readonly status: string; readonly last_error: string | null }
+    >();
+    if (handoffPairs.size > 0) {
+      const pairList = [...handoffPairs.values()];
+      for (const chunk of chunkArray(pairList, ITEM_ENRICHMENT_BATCH_SIZE)) {
+        const keys = chunk.map((entry) => entry.key);
+        const actionIds = chunk.map((entry) => entry.actionId);
+        const outboxRows = yield* sql<{
+          readonly idempotency_key: string | null;
+          readonly action_id: string;
+          readonly status: string;
+          readonly last_error: string | null;
+        }>`
+          SELECT idempotency_key, action_id, status, last_error
+          FROM bot_outbox_actions
+          WHERE ${sql.in("idempotency_key", keys)}
+             OR ${sql.in("action_id", actionIds)}
+        `;
+        for (const outboxRow of outboxRows) {
+          const summary = { status: outboxRow.status, last_error: outboxRow.last_error };
+          if (
+            outboxRow.idempotency_key !== null &&
+            !outboxByIdempotencyKey.has(outboxRow.idempotency_key)
+          ) {
+            outboxByIdempotencyKey.set(outboxRow.idempotency_key, summary);
+          }
+          if (!outboxByActionId.has(outboxRow.action_id)) {
+            outboxByActionId.set(outboxRow.action_id, summary);
+          }
+        }
+      }
+    }
+
+    return rows.map((row) => {
+      const assignmentVersion = assignmentVersionByItemId.get(row.item_id) ?? 0;
+      const assigneeKind = normalizeItemAssigneeKind(row.assignee_kind);
+      const handoff =
+        assignmentVersion <= 0 || assigneeKind === "owner"
+          ? { status: "none" as const, error: null }
+          : handoffStatusFromOutboxRow(
+              outboxByIdempotencyKey.get(itemReassignActionKey(row.item_id, assignmentVersion)) ??
+                outboxByActionId.get(itemReassignActionId(row.item_id, assignmentVersion)),
+            );
+      const rowNumber = Number(row.number);
+      const legacyAliases: ReadonlyArray<BotItemLegacyAlias> = (
+        aliasGroupsByItemId.get(row.item_id) ?? []
+      )
+        .filter((entry) => entry.fromBotId !== row.bot_id || entry.fromNumber !== rowNumber)
+        .map((entry) => ({
+          botId: entry.fromBotId,
+          ...(entry.fromBotName === null ? {} : { botName: entry.fromBotName }),
+          number: entry.fromNumber,
+        }));
+      return botItemRecordFromRow(row, {
+        assignmentVersion,
+        handoffStatus: handoff.status,
+        handoffError: handoff.error,
+        legacyAliases,
+      });
+    });
+  },
+);
 
 export const enrichItemViewsWithSql = enrichBotItemRowsWithSql;
 export const enrichItemViewWithSql = enrichBotItemRowWithSql;

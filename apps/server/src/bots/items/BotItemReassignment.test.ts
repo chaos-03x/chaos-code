@@ -3194,3 +3194,223 @@ it.effect(
       }),
     ),
 );
+
+const wrapSqlClientWithCounter = (
+  sql: SqlClient.SqlClient,
+): {
+  readonly sql: SqlClient.SqlClient;
+  readonly count: () => number;
+  readonly reset: () => void;
+} => {
+  let queries = 0;
+  const wrapped = new Proxy(sql, {
+    apply(target, thisArg, argArray) {
+      queries += 1;
+      return Reflect.apply(
+        target as unknown as (...args: ReadonlyArray<unknown>) => unknown,
+        thisArg,
+        argArray,
+      );
+    },
+  });
+  return {
+    sql: wrapped,
+    count: () => queries,
+    reset: () => {
+      queries = 0;
+    },
+  };
+};
+
+it.effect(
+  "enrichBotItemRowsWithSql batches queries in O(1) SQL statements and matches per-row enrichment",
+  () =>
+    withRepository(() =>
+      Effect.gen(function* () {
+        const repository = yield* BotRepository.BotRepository;
+        const database = yield* BotPersistence.BotDatabase;
+        const botA = yield* repository.createBot({ name: "Alpha" });
+        const botB = yield* repository.createBot({ name: "Beta" });
+        const botC = yield* repository.createBot({ name: "Gamma" });
+
+        // Mix of plain items, reassigned bot-owned items with varied outbox statuses, owner items,
+        // and multi-hop items returning to the original bot.
+        for (let i = 0; i < 20; i += 1) {
+          yield* repository.createItem({ botId: botA.botId, title: `Plain ${i}` });
+        }
+        const reassignedPending = yield* repository.createItem({
+          botId: botB.botId,
+          title: "Pending handoff",
+        });
+        yield* reassign({
+          itemId: reassignedPending.itemId,
+          expectedVersion: 1,
+          target: { kind: "bot", botId: botA.botId },
+        });
+        const reassignedCompleted = yield* repository.createItem({
+          botId: botB.botId,
+          title: "Completed handoff",
+        });
+        yield* reassign({
+          itemId: reassignedCompleted.itemId,
+          expectedVersion: 1,
+          target: { kind: "bot", botId: botA.botId },
+        });
+        const reassignedFailed = yield* repository.createItem({
+          botId: botB.botId,
+          title: "Failed handoff",
+        });
+        yield* reassign({
+          itemId: reassignedFailed.itemId,
+          expectedVersion: 1,
+          target: { kind: "bot", botId: botA.botId },
+        });
+        const reassignedMissing = yield* repository.createItem({
+          botId: botC.botId,
+          title: "Missing outbox handoff",
+        });
+        yield* reassign({
+          itemId: reassignedMissing.itemId,
+          expectedVersion: 1,
+          target: { kind: "bot", botId: botA.botId },
+        });
+        const ownerItem = yield* repository.createItem({
+          botId: botA.botId,
+          title: "Owner assigned",
+        });
+        yield* reassign({
+          itemId: ownerItem.itemId,
+          expectedVersion: 1,
+          target: { kind: "owner" },
+        });
+        const roundTrip = yield* repository.createItem({
+          botId: botA.botId,
+          title: "Round trip",
+        });
+        const hop1 = yield* reassign({
+          itemId: roundTrip.itemId,
+          expectedVersion: 1,
+          target: { kind: "bot", botId: botB.botId },
+        });
+        const hop2 = yield* reassign({
+          itemId: roundTrip.itemId,
+          expectedVersion: hop1.item.version,
+          target: { kind: "bot", botId: botC.botId },
+        });
+        yield* reassign({
+          itemId: roundTrip.itemId,
+          expectedVersion: hop2.item.version,
+          target: { kind: "bot", botId: botA.botId },
+        });
+
+        yield* database.transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              UPDATE bot_outbox_actions
+              SET status = 'completed'
+              WHERE idempotency_key = ${BotItemReassignment.itemReassignActionKey(reassignedCompleted.itemId, 1)}
+            `;
+            yield* sql`
+              UPDATE bot_outbox_actions
+              SET status = 'rejected', last_error = 'peer_offline'
+              WHERE idempotency_key = ${BotItemReassignment.itemReassignActionKey(reassignedFailed.itemId, 1)}
+            `;
+            yield* sql`
+              DELETE FROM bot_outbox_actions
+              WHERE idempotency_key = ${BotItemReassignment.itemReassignActionKey(reassignedMissing.itemId, 1)}
+            `;
+
+            const rows = yield* sql<BotItemReassignment.BotItemSqlRow>`
+              SELECT
+                item_id, bot_id, chat_id, number, client_request_id, create_request_json,
+                title, description, done_means, status, version, snoozed_until, close_note,
+                last_activity_at, created_at, updated_at, closed_at, assignee_kind,
+                created_by_bot_id
+              FROM items
+              WHERE bot_id = ${botA.botId}
+              ORDER BY number ASC
+            `;
+            assert.isAtLeast(rows.length, 26);
+
+            const counted = wrapSqlClientWithCounter(sql);
+            assert.deepStrictEqual(
+              yield* BotItemReassignment.enrichBotItemRowsWithSql(counted.sql, []),
+              [],
+            );
+            assert.equal(counted.count(), 0);
+
+            const plainRows = rows.filter((row) => row.title.startsWith("Plain "));
+            assert.lengthOf(plainRows, 20);
+            counted.reset();
+            const enrichedPlain = yield* BotItemReassignment.enrichBotItemRowsWithSql(
+              counted.sql,
+              plainRows,
+            );
+            assert.lengthOf(enrichedPlain, 20);
+            assert.equal(counted.count(), 1, "plain items skip outbox lookup completely");
+
+            counted.reset();
+            const batched = yield* BotItemReassignment.enrichBotItemRowsWithSql(counted.sql, rows);
+            assert.equal(counted.count(), 2, "26+ mixed rows enrich in exactly 2 queries");
+
+            counted.reset();
+            const twoMixed = yield* BotItemReassignment.enrichBotItemRowsWithSql(counted.sql, [
+              rows.find((row) => row.item_id === reassignedPending.itemId)!,
+              rows.find((row) => row.item_id === reassignedCompleted.itemId)!,
+            ]);
+            assert.equal(counted.count(), 2, "query count is constant regardless of row count");
+            assert.lengthOf(twoMixed, 2);
+
+            const perRow = yield* Effect.forEach(rows, (row) =>
+              BotItemReassignment.enrichBotItemRowWithSql(sql, row),
+            );
+            assert.deepStrictEqual(batched, perRow);
+
+            const roundTripRecord = batched.find((item) => item.itemId === roundTrip.itemId);
+            assert.isDefined(roundTripRecord);
+            assert.isTrue(
+              (roundTripRecord?.legacyAliases ?? []).every(
+                (alias) =>
+                  alias.botId !== roundTripRecord?.botId ||
+                  alias.number !== roundTripRecord?.number,
+              ),
+            );
+          }),
+        );
+      }),
+    ),
+);
+
+it.effect("enrichBotItemRowsWithSql chunks batches above 200 items cleanly", () =>
+  withRepository(() =>
+    Effect.gen(function* () {
+      const repository = yield* BotRepository.BotRepository;
+      const database = yield* BotPersistence.BotDatabase;
+      const botA = yield* repository.createBot({ name: "Bulk" });
+      for (let i = 0; i < 205; i += 1) {
+        yield* repository.createItem({ botId: botA.botId, title: `Bulk ${i}` });
+      }
+      yield* database.transaction(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<BotItemReassignment.BotItemSqlRow>`
+            SELECT
+              item_id, bot_id, chat_id, number, client_request_id, create_request_json,
+              title, description, done_means, status, version, snoozed_until, close_note,
+              last_activity_at, created_at, updated_at, closed_at, assignee_kind,
+              created_by_bot_id
+            FROM items
+            WHERE bot_id = ${botA.botId}
+            ORDER BY number ASC
+          `;
+          assert.lengthOf(rows, 205);
+          const counted = wrapSqlClientWithCounter(sql);
+          const enriched = yield* BotItemReassignment.enrichBotItemRowsWithSql(counted.sql, rows);
+          assert.lengthOf(enriched, 205);
+          assert.equal(counted.count(), 2, "205 plain items split across 2 event chunks");
+        }),
+      );
+    }),
+  ),
+);
