@@ -264,6 +264,16 @@ describe("real-model reply helpers", () => {
   it("requires concrete completion wording and rejects negated or pending prose", () => {
     expect(reportsReleaseComplete("Release v2.4 is complete and shipped.")).toBe(true);
     expect(reportsReleaseComplete("Security sign-off approved; release v2.4 shipped.")).toBe(true);
+    expect(
+      reportsReleaseComplete(
+        "**Release v2.4 final summary** - **Status:** Complete and shipped to production. - **Blocker resolved:** Security sign-off was approved. - **Open blockers:** None.",
+      ),
+    ).toBe(true);
+    expect(reportsReleaseComplete("Release v2.4 complete. No remaining blockers.")).toBe(true);
+    expect(reportsReleaseComplete("Release v2.4 is still blocked by security sign-off.")).toBe(
+      false,
+    );
+    expect(reportsReleaseComplete("Release v2.4 has open blocker: security sign-off.")).toBe(false);
     expect(reportsReleaseComplete("Release v2.4 is not complete yet.")).toBe(false);
     expect(reportsReleaseComplete("Release v2.4 is incomplete.")).toBe(false);
     expect(reportsReleaseComplete("Release v2.4 is still pending.")).toBe(false);

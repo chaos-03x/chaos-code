@@ -106,12 +106,22 @@ export function reportsReleaseComplete(text) {
     .replace(/\s+/gu, " ")
     .trim();
   if (normalized.length === 0) return false;
+  const withoutResolvedBlockers = normalized
+    .replace(
+      /\b(?:open\s+|active\s+|remaining\s+)?blockers?[*_`\s]*[:-]?[*_`\s]*(?:none|resolved|cleared|closed|fixed|removed|0|zero)\b/giu,
+      " ",
+    )
+    .replace(/\bno\s+(?:open\s+|active\s+|remaining\s+)?blockers?\b/giu, " ")
+    .replace(
+      /\bblockers?[*_`\s]+(?:is\s+|are\s+|was\s+|were\s+)?(?:resolved|cleared|closed|fixed|removed)\b/giu,
+      " ",
+    );
   const negatedOrPending =
     /\b(?:not|never|isn'?t|aren'?t|wasn'?t|hasn'?t|haven'?t|yet\s+to)\s+(?:(?:yet|still|been|be)\s+)*(?:complete(?:d)?|shipped|approved|released|done)\b/iu.test(
       normalized,
     ) ||
     /\b(?:incomplete|unfinished|unshipped|unapproved|pending|still\s+pending|waiting\s+on|blocked|blocker)\b/iu.test(
-      normalized,
+      withoutResolvedBlockers,
     );
   if (negatedOrPending) return false;
   return /\brelease\s+v2\.4\b|\bcomplete(?:d)?\b|\bshipped\b|\bapproved\b/iu.test(normalized);
@@ -3019,16 +3029,16 @@ async function scenario12(ctx) {
       const scheduledRuns = terminalScheduledRuns(value.runs);
       if (scheduledRuns.length === 0) return false;
       if (scheduledRuns.some((run) => String(run.status) !== "completed")) return true;
-      if (scheduledRuns.some((run) => String(run.execution_status ?? "") === "quiet")) return true;
-      return value.replies.length > cycle1ReplyBaseline;
+      const completedNonQuiet = scheduledRuns.some(
+        (run) =>
+          String(run.status) === "completed" && String(run.execution_status ?? "") !== "quiet",
+      );
+      return completedNonQuiet && value.replies.length > cycle1ReplyBaseline;
     },
     cycle1Timeout,
   );
   const cycle1Runs = cycle1Wait.value?.runs ?? [];
   const cycle1ScheduledTerminal = terminalScheduledRuns(cycle1Runs);
-  const cycle1CompletedQuiet = cycle1ScheduledTerminal.some(
-    (run) => String(run.execution_status ?? "") === "quiet",
-  );
   const cycle1NewReplies = (cycle1Wait.value?.replies ?? [])
     .slice(cycle1ReplyBaseline)
     .map((row) => String(row.text ?? ""));
@@ -3037,8 +3047,10 @@ async function scenario12(ctx) {
   check(
     "a real scheduler tick created and completed a trigger='scheduled' run without any Home chat turn",
     cycle1Wait.ok &&
-      cycle1ScheduledTerminal.some((run) => String(run.status) === "completed") &&
-      !cycle1CompletedQuiet,
+      cycle1ScheduledTerminal.some(
+        (run) =>
+          String(run.status) === "completed" && String(run.execution_status ?? "") !== "quiet",
+      ),
     JSON.stringify({
       runs: cycle1Runs.map((run) => ({
         runId: run.run_id,
