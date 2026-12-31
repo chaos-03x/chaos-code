@@ -448,3 +448,23 @@ export function applyBotSnapshotUpdate(state: BotShellState, event: BotShellEven
     }
   }
 }
+
+export type BotSwitchMoveMode = "online" | "offline_takeover" | "home_offline";
+
+export interface BotSwitchPreflightFacts {
+  readonly ok: boolean;
+  readonly sourceReachability?: "reachable" | "unreachable" | "unknown" | undefined;
+  readonly homeReachable?: boolean | undefined;
+}
+
+/**
+ * Decides whether a machine move uses the normal online path or the explicit offline takeover
+ * confirmation. Only a successful preflight with Home answering and the source unreachable may
+ * enter offline takeover; normal auth/model/tool/conflict failures stay on the online path (and
+ * surface their own error) instead of degrading into takeover.
+ */
+export function botSwitchMoveMode(preflight: BotSwitchPreflightFacts): BotSwitchMoveMode {
+  if (preflight.homeReachable === false) return "home_offline";
+  if (preflight.ok && preflight.sourceReachability === "unreachable") return "offline_takeover";
+  return "online";
+}

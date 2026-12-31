@@ -2681,6 +2681,65 @@ describe("useBotHome RPC behavior", () => {
     expect(callsFor("bots.switch.preflight")).toHaveLength(0);
   });
 
+  it("sends a stable switchId with a sourceOffline move and replays the same request key", async () => {
+    const environmentId = nextEnvironmentId();
+    installDefaultHomeHandlers(environmentId);
+    setHandler("bots.workspace.get", () =>
+      workspaceSnapshot(environmentId, {
+        switchStatus: coordinatorState({ activeEpoch: 3, activeMachineId: String(environmentId) }),
+      }),
+    );
+    let attempt = 0;
+    setHandler("bots.switch.move", (payload) => {
+      attempt += 1;
+      if (attempt === 1) throw new Error("offline");
+      return {
+        replayed: false,
+        botId: BOT_ID,
+        switchId: (payload as { readonly switchId: string }).switchId,
+        fromMachineId: String(environmentId),
+        toMachineId: "environment:b",
+        expectedEpoch: 3,
+        newEpoch: 4,
+        snapshotDigest: "digest",
+        materializedDir: "/bots/alpha",
+        verifiedFiles: 2,
+        revokedSource: false,
+        state: coordinatorState({ activeMachineId: "environment:b", activeEpoch: 4 }),
+      };
+    });
+    await mountHome(environmentId);
+    const first = await actCall(() =>
+      latestHome!.moveBot({
+        targetEnvironmentId: "environment:b",
+        sourceOffline: true,
+        switchId: "switch-stable-1",
+      }),
+    );
+    expect(first).toMatchObject({ ok: false });
+    const second = await actCall(() =>
+      latestHome!.moveBot({
+        targetEnvironmentId: "environment:b",
+        sourceOffline: true,
+        switchId: "switch-stable-1",
+      }),
+    );
+    expect(second).toMatchObject({ ok: true });
+    const payloads = callsFor("bots.switch.move").map(
+      (call) =>
+        call.payload as {
+          readonly clientRequestId: string;
+          readonly switchId?: string;
+          readonly sourceOffline?: boolean;
+        },
+    );
+    expect(payloads).toHaveLength(2);
+    expect(payloads[0]?.switchId).toBe("switch-stable-1");
+    expect(payloads[1]?.switchId).toBe("switch-stable-1");
+    expect(payloads[0]?.sourceOffline).toBe(true);
+    expect(payloads[1]?.clientRequestId).toBe(payloads[0]?.clientRequestId);
+  });
+
   it("does not clear a newly selected Bot's chats when a delayed move settles", async () => {
     const environmentId = nextEnvironmentId();
     const otherBotId = BotId.make("bot-2");
@@ -9301,6 +9360,116 @@ describe("batch 2 native mobile bot UX", () => {
       targetEnvironmentId: String(OTHER_ENVIRONMENT_ID),
       expectedEpoch: 2,
     });
+  });
+
+  it("shows the native offline takeover sheet and confirms with sourceOffline plus a stable switch id", async () => {
+    const moveBot = vi.fn(async () => null);
+    const runSwitchPreflight = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        ok: true,
+        botId: String(BOT_ID),
+        targetMachineId: String(OTHER_ENVIRONMENT_ID),
+        requiredTools: [],
+        checkedAt: SNAPSHOT_TIMESTAMP,
+        sourceReachability: "unreachable" as const,
+        homeReachable: true,
+        lastConfirmedAt: SNAPSHOT_TIMESTAMP,
+        unresolvedActions: [
+          {
+            actionId: "action-a",
+            botId: String(BOT_ID),
+            source: "inflight" as const,
+            machineId: String(ENVIRONMENT_ID),
+            epoch: 2,
+            description: "send chat reply",
+            status: "unknown",
+            outcome: "unknown",
+            commandId: null,
+            recordedAt: SNAPSHOT_TIMESTAMP,
+          },
+        ],
+        sourceBoundWorkers: [
+          {
+            workerId: "worker-from-a",
+            botId: String(BOT_ID),
+            workerEnvironmentId: String(ENVIRONMENT_ID),
+            workerThreadId: String(THREAD_ID),
+            title: null,
+            status: "running",
+            runStatus: "running",
+            controlState: "bot_managed",
+            itemId: "item-1",
+            updatedAt: SNAPSHOT_TIMESTAMP,
+          },
+        ],
+      },
+    }));
+    configureComponentMocks({
+      home: {
+        moveBot,
+        runSwitchPreflight,
+        coordinatorStatus: coordinatorState({
+          activeMachineId: String(ENVIRONMENT_ID),
+          activeEpoch: 2,
+          status: "active",
+        }),
+      },
+    });
+    const mounted = await mountBotSection("machine");
+    await click(byLabelPrefix(mounted.host, "Run on"));
+    await click(byLabel(mounted.host, "Laptop"));
+    await flushMicrotasks();
+    expect(runSwitchPreflight).toHaveBeenCalledWith(String(OTHER_ENVIRONMENT_ID));
+    expect(mounted.host.textContent).toContain("Continue from last saved progress");
+    expect(mounted.host.textContent).toContain("send chat reply");
+    expect(mounted.host.textContent).toContain("worker-from-a");
+    expect(moveBot).not.toHaveBeenCalled();
+    await click(buttonsByText(mounted.host, "Continue from last saved progress")[0]);
+    await flushMicrotasks();
+    expect(moveBot).toHaveBeenCalledWith({
+      targetEnvironmentId: String(OTHER_ENVIRONMENT_ID),
+      expectedEpoch: 2,
+      sourceOffline: true,
+      switchId: expect.any(String),
+    });
+  });
+
+  it("refuses an offline takeover when Home is offline and never shows the takeover sheet", async () => {
+    const moveBot = vi.fn(async () => null);
+    const runSwitchPreflight = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        ok: false,
+        botId: String(BOT_ID),
+        targetMachineId: String(OTHER_ENVIRONMENT_ID),
+        requiredTools: [],
+        checkedAt: SNAPSHOT_TIMESTAMP,
+        sourceReachability: "unreachable" as const,
+        homeReachable: false,
+        lastConfirmedAt: null,
+        unresolvedActions: [],
+        sourceBoundWorkers: [],
+      },
+    }));
+    configureComponentMocks({
+      home: {
+        moveBot,
+        runSwitchPreflight,
+        coordinatorStatus: coordinatorState({
+          activeMachineId: String(ENVIRONMENT_ID),
+          activeEpoch: 2,
+          status: "active",
+        }),
+      },
+    });
+    const mounted = await mountBotSection("machine");
+    await click(byLabelPrefix(mounted.host, "Run on"));
+    await click(byLabel(mounted.host, "Laptop"));
+    await flushMicrotasks();
+    expect(mounted.host.textContent).toContain("Home machine is offline; cannot switch right now");
+    expect(mounted.host.textContent).not.toContain("Continue from last saved progress");
+    expect(moveBot).not.toHaveBeenCalled();
   });
 
   it("asks before leaving a connector app setup with a dirty draft", async () => {

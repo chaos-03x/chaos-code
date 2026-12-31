@@ -145,6 +145,15 @@ export const layer = McpToolAccess.toLayer(BotToolkit, {
       }),
     { linkedCallers },
   ),
+  bot_automation_pause: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.pauseAutomation(scope, input);
+      }),
+    { linkedCallers },
+  ),
   bot_ask_owner: McpToolAccess.writes(
     (input) =>
       Effect.gen(function* () {

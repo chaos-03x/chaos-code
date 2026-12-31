@@ -698,6 +698,7 @@ export const BOT_HOME_MCP_OPERATIONS = [
   "wait.resolve",
   "automation.list",
   "automation.upsert",
+  "automation.pause",
   "owner.ask",
   "worker.dispatch",
   "worker.list",

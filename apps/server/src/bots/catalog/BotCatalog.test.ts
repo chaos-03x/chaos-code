@@ -303,6 +303,12 @@ describe("Bot preamble builder", () => {
     expect(first).toContain("bot_automation_*");
     expect(first).toContain("bot_chat_*");
     expect(first).toContain("NO_REPLY");
+    expect(first).toContain("Continuous observation");
+    expect(first).toContain("t3_thread_list");
+    expect(first).toContain("t3_thread_read");
+    expect(first).toContain("afterPosition");
+    expect(first).toContain("nextPosition");
+    expect(first).toContain("linked work item");
     expect(first).not.toContain("## First run");
     expect(first).not.toContain(BOT_FIRST_RUN_RULES);
 
@@ -323,5 +329,18 @@ describe("Bot preamble builder", () => {
     expect(capBotMemoryIndex("", 2)).toBe("");
     expect(quotedBotMemory(null)).toContain("(empty)");
     expect(quotedBotMemory("> fact")).toContain("<<<\n> fact\n>>>");
+  });
+
+  it("documents continuous thread observation and self-pausing in the follow-up skill", () => {
+    const rules = botRulesBlock();
+    expect(rules).toContain("scheduled `bot_automation_upsert` rule");
+    expect(rules).toContain("excluding self-echo notifications");
+    expect(rules).toContain("when nothing changed, return only `NO_REPLY`");
+    expect(rules).toContain("pause this automation with its own `automationId`");
+    const skill = BOT_TEMPLATE_SKILL_TEXT["status-brief"];
+    expect(skill).toContain("bot_automation_pause");
+    expect(skill).toContain("automationId");
+    expect(skill).toContain("NO_REPLY");
+    expect(skill).toContain("linked work item");
   });
 });

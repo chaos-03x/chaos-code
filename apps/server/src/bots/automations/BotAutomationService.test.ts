@@ -1170,6 +1170,165 @@ describe("BotAutomationService", () => {
   );
 
   it.effect(
+    "non-Home old machine fails closed without Home authority confirmation and resumes once confirmed",
+    () =>
+      withTempDir((stateDir) => {
+        const dispatches: Array<string> = [];
+        const confirmations: Array<BotAutomationService.BotHomeAuthorityConfirmationRequest> = [];
+        let confirmation:
+          | { readonly confirmed: true; readonly leaseExpiresAt: number }
+          | { readonly confirmed: false; readonly reason: string; readonly code: string } = {
+          confirmed: false,
+          reason: "Home did not answer",
+          code: "coordinator_unconfirmed",
+        };
+        return withServices(
+          stateDir,
+          {
+            localMachineId: "machine-B",
+            confirmHomeAuthority: (input) =>
+              Effect.sync(() => {
+                confirmations.push(input);
+                return confirmation;
+              }),
+            dispatch: (input) =>
+              Effect.sync(() => {
+                dispatches.push(input.automation.automationId);
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Executor Bot" });
+            yield* upsertCoordinatorState(bot.botId, "machine-B", 2, "active");
+            yield* withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`
+                  UPDATE bot_coordinator_state
+                  SET home_machine_id = 'machine-H',
+                    active_switch_id = 'switch-to-b'
+                  WHERE bot_id = ${bot.botId}
+                `,
+              ),
+            );
+            yield* createAutomation(service, {
+              automationId: "executor-due",
+              botId: bot.botId,
+              name: "Executor schedule",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: {
+                dtstart: at("2026-12-31T00:00:00.000Z"),
+                wakeBot: true,
+                prompt: "Run on executor",
+              },
+            });
+
+            const unconfirmedTick = yield* service.tick(BASE);
+            assert.lengthOf(unconfirmedTick, 0);
+            assert.lengthOf(dispatches, 0);
+            assert.lengthOf(confirmations, 1);
+            assert.deepStrictEqual(confirmations[0], {
+              botId: bot.botId,
+              homeMachineId: "machine-H",
+              expectedEpoch: 2,
+              switchId: "switch-to-b",
+            });
+
+            const denied = yield* Effect.flip(service.runNow("executor-due", { nowMillis: BASE }));
+            assert.equal(denied._tag, "BotConflictError");
+            if (denied._tag === "BotConflictError") {
+              assert.include(denied.message, "coordinator_authority_unconfirmed");
+            }
+            yield* service.linkConnectorAccount({
+              botId: bot.botId,
+              platform: "slack",
+              externalAccountId: "T1",
+            });
+            const eventBlocked = yield* service.recordExternalEvent("executor-due", {
+              source: "slack",
+              eventId: "event-unconfirmed",
+              payload: {},
+            });
+            assert.isFalse(eventBlocked.accepted);
+            assert.equal(eventBlocked.reason, "coordinator_authority_unconfirmed");
+            assert.lengthOf(yield* service.listRuns("executor-due"), 0);
+
+            confirmation = { confirmed: true, leaseExpiresAt: BASE + 60_000 };
+            const confirmedTick = yield* service.tick(BASE);
+            assert.lengthOf(confirmedTick, 1);
+            assert.equal(confirmedTick[0]?.status, "dispatched");
+            assert.deepStrictEqual(dispatches, ["executor-due"]);
+            yield* service.tick(BASE + 1_000);
+            assert.deepStrictEqual(dispatches, ["executor-due"]);
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "non-Home machine demotes local schedules when Home reports an advanced epoch and never fires them",
+    () =>
+      withTempDir((stateDir) => {
+        const dispatches: Array<string> = [];
+        return withServices(
+          stateDir,
+          {
+            localMachineId: "machine-B",
+            confirmHomeAuthority: () =>
+              Effect.succeed({
+                confirmed: false,
+                reason: "bot is not active on machine-B at epoch 2",
+                code: "coordinator_not_active",
+              }),
+            dispatch: (input) =>
+              Effect.sync(() => {
+                dispatches.push(input.automation.automationId);
+              }),
+          },
+          Effect.gen(function* () {
+            const repository = yield* BotRepository.BotRepository;
+            const service = yield* BotAutomationService.BotAutomationService;
+            const bot = yield* repository.createBot({ name: "Stale Executor Bot" });
+            yield* upsertCoordinatorState(bot.botId, "machine-B", 2, "active");
+            yield* withSql(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) => sql`
+                  UPDATE bot_coordinator_state
+                  SET home_machine_id = 'machine-H',
+                    active_switch_id = 'switch-old'
+                  WHERE bot_id = ${bot.botId}
+                `,
+              ),
+            );
+            yield* createAutomation(service, {
+              automationId: "stale-local",
+              botId: bot.botId,
+              name: "Stale local schedule",
+              schedule: "0 9 * * *",
+              timeZone: "UTC",
+              config: { dtstart: at("2026-12-31T00:00:00.000Z"), wakeBot: true },
+            });
+            yield* service.saveProactiveSettings(bot.botId, {
+              lookAround: { on: true, schedule: "0 9 * * *", focus: "stale" },
+            });
+
+            const ticked = yield* service.tick(BASE);
+            assert.lengthOf(ticked, 0);
+            assert.lengthOf(dispatches, 0);
+            const automations = yield* repository.listAutomations(bot.botId);
+            assert.isFalse(automations[0]?.enabled);
+            assert.equal(automations[0]?.status, "paused");
+            const proactive = yield* service.getProactiveSettings(bot.botId);
+            assert.isFalse(proactive?.lookAround?.on);
+          }),
+        );
+      }),
+  );
+
+  it.effect(
     "scheduler source isolates failing and slow bots from other bots and ordinary T3 tasks",
     () =>
       withTempDir((stateDir) =>

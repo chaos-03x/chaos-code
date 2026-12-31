@@ -13,6 +13,7 @@ import {
 import {
   BotAskOwnerInput,
   BotAutomationListInput,
+  BotAutomationPauseInput,
   BotAutomationUpsertInput,
   BotChatListInput,
   BotChatOpenInput,
@@ -41,6 +42,7 @@ import {
   BotWorkerReportInput,
   type BotAskOwnerResult,
   type BotAutomationListResult,
+  type BotAutomationPauseResult,
   type BotAutomationUpsertResult,
   type BotChatListResult,
   type BotChatOpenResult,
@@ -1101,6 +1103,7 @@ const HOME_MCP_OPERATION_MODES: Readonly<
   "wait.resolve": "write",
   "automation.list": "read",
   "automation.upsert": "write",
+  "automation.pause": "write",
   "owner.ask": "write",
   "worker.dispatch": "write",
   "worker.list": "read",
@@ -2567,6 +2570,10 @@ export class BotMcpService extends Context.Service<
       scope: McpInvocationContext.McpInvocationScope,
       input: BotAutomationUpsertInput,
     ) => Effect.Effect<BotAutomationUpsertResult, OrchestratorMcpFailure>;
+    readonly pauseAutomation: (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: BotAutomationPauseInput,
+    ) => Effect.Effect<BotAutomationPauseResult, OrchestratorMcpFailure>;
     readonly askOwner: (
       scope: McpInvocationContext.McpInvocationScope,
       input: BotAskOwnerInput,
@@ -6027,6 +6034,49 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     return yield* upsertAutomationWithBinding(route.binding, input);
   });
 
+  const pauseAutomationWithBinding = Effect.fnUntraced(function* (
+    binding: ResolvedBotBinding,
+    input: BotAutomationPauseInput,
+  ) {
+    const automationId = input.automationId.trim();
+    if (automationId.length === 0) {
+      return yield* invalidRequest("automationId must not be empty.");
+    }
+    const automationService = yield* resolveAutomationService();
+    const owned = yield* automationService
+      .listAutomations(binding.botId)
+      .pipe(Effect.mapError(mapAutomationFailure));
+    if (!owned.some((candidate) => candidate.automationId === automationId)) {
+      return yield* invalidRequest(`Automation ${automationId} was not found for this bot.`);
+    }
+    const paused = yield* automationService
+      .pauseAutomation(automationId)
+      .pipe(Effect.mapError(mapAutomationFailure));
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      automation: toAutomationView(paused),
+    };
+  });
+
+  const pauseAutomation = Effect.fn("BotMcpService.pauseAutomation")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotAutomationPauseInput,
+  ) {
+    const route = yield* authorizeHomeRouted("automation.pause", "write", scope, input);
+    if (route.kind === "remote") {
+      return yield* forwardHomeMcp<BotAutomationPauseResult>({
+        operation: "automation.pause",
+        mode: "write",
+        scope,
+        binding: route.binding,
+        authority: route.authority,
+        payload: input,
+      });
+    }
+    return yield* pauseAutomationWithBinding(route.binding, input);
+  });
+
   const askOwnerWithSql = Effect.fnUntraced(function* (
     sql: SqlClient.SqlClient,
     binding: ResolvedBotBinding,
@@ -7041,6 +7091,14 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           );
           return yield* runFenced(upsertAutomationWithBinding(binding, payload));
         }
+        case "automation.pause": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotAutomationPauseInput),
+          );
+          return yield* runFenced(pauseAutomationWithBinding(binding, payload));
+        }
         case "owner.ask": {
           const payload = yield* decodeTrustedPayload(
             input.operation,
@@ -7172,6 +7230,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     listAutomations,
     upsertAutomation: Effect.fn("BotMcpService.upsertAutomation")((scope, input) =>
       withMaintenanceWrite(upsertAutomation(scope, input)),
+    ),
+    pauseAutomation: Effect.fn("BotMcpService.pauseAutomation")((scope, input) =>
+      withMaintenanceWrite(pauseAutomation(scope, input)),
     ),
     askOwner: Effect.fn("BotMcpService.askOwner")((scope, input) =>
       withMaintenanceWrite(askOwner(scope, input)),

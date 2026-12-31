@@ -14,6 +14,8 @@ import {
   BotOffersConfirmResult,
   BotOffersGetResult,
   BotOffersPreviewResult,
+  BotSwitchMoveInput,
+  BotSwitchPreflightResult,
   BotWsRpcGroup,
 } from "./botRpc.ts";
 import {
@@ -307,6 +309,84 @@ describe("Bot WebSocket RPC contracts", () => {
       groupId: "room-1",
       threadId: "topic-1",
       deleted: true,
+    });
+  });
+
+  it("decodes the switch preflight takeover facts and stable switch id input", () => {
+    const decodePreflight = Schema.decodeUnknownSync(BotSwitchPreflightResult);
+    const report = decodePreflight({
+      ok: true,
+      botId: "bot-1",
+      targetMachineId: "machine-b",
+      requiredTools: [],
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      sourceReachability: "unreachable",
+      homeReachable: true,
+      lastConfirmedAt: "2026-01-01T00:00:00.000Z",
+      unresolvedActions: [
+        {
+          actionId: "action-1",
+          botId: "bot-1",
+          source: "inflight",
+          machineId: "machine-a",
+          epoch: 2,
+          description: "send chat reply",
+          status: "unknown",
+          outcome: "unknown",
+          commandId: null,
+          recordedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      sourceBoundWorkers: [
+        {
+          workerId: "worker-1",
+          botId: "bot-1",
+          workerEnvironmentId: "machine-a",
+          workerThreadId: "thread-1",
+          title: null,
+          status: "running",
+          runStatus: "running",
+          controlState: "bot_managed",
+          itemId: "item-1",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+    });
+    expect(report.sourceReachability).toBe("unreachable");
+    expect(report.homeReachable).toBe(true);
+    expect(report.lastConfirmedAt).toBe("2026-01-01T00:00:00.000Z");
+    expect(report.unresolvedActions[0]?.actionId).toBe("action-1");
+    expect(report.sourceBoundWorkers[0]?.workerId).toBe("worker-1");
+    expect(() =>
+      decodePreflight({
+        ok: true,
+        botId: "bot-1",
+        targetMachineId: "machine-b",
+        requiredTools: [],
+        checkedAt: "2026-01-01T00:00:00.000Z",
+        sourceReachability: "offline",
+        homeReachable: true,
+        lastConfirmedAt: null,
+        unresolvedActions: [],
+        sourceBoundWorkers: [],
+      }),
+    ).toThrow();
+
+    const decodeMove = Schema.decodeUnknownSync(BotSwitchMoveInput);
+    expect(
+      decodeMove({
+        botId: "bot-1",
+        targetEnvironmentId: "machine-b",
+        switchId: " switch-stable-1 ",
+        expectedEpoch: 2,
+        sourceOffline: true,
+      }),
+    ).toEqual({
+      botId: "bot-1",
+      targetEnvironmentId: "machine-b",
+      switchId: "switch-stable-1",
+      expectedEpoch: 2,
+      sourceOffline: true,
     });
   });
 

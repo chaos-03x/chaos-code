@@ -53,6 +53,7 @@ import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import { buildWorkerPreamble } from "../catalog/botPreamble.ts";
 import * as BotMemoryTidyUpOps from "../automations/botMemoryTidyUpOps.ts";
 import * as BotLookAroundPrompt from "../automations/botLookAroundPrompt.ts";
+import { formatAutomationTurnPrompt } from "../automations/botAutomationPrompt.ts";
 import * as BotImportService from "../backup/BotImportService.ts";
 import * as BotBackupService from "../backup/BotBackupService.ts";
 import * as LocalConnectorHostService from "../connectors/LocalConnectorHostService.ts";
@@ -9388,13 +9389,14 @@ export const layerServerIntegrations: Layer.Layer<
       | ManagedProjectFolders.ManagedProjectFolders
       | ProviderRegistry.ProviderRegistry
     >();
+    const peerLinks = Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks));
     const coordinatorTurnServices: BotCoordinatorTurnServices = {
       environmentId: currentEnvironmentId,
       database,
       repository,
       conversation: botConversation,
       threadManagement,
-      peerLinks: Option.getOrUndefined(yield* Effect.serviceOption(PeerLinks.PeerLinks)),
+      peerLinks,
       mirror: Option.getOrUndefined(
         yield* Effect.serviceOption(BotChatHistoryMirror.BotChatHistoryMirror),
       ),
@@ -9449,12 +9451,7 @@ export const layerServerIntegrations: Layer.Layer<
             );
           }
           const chat = target.chat;
-          const prompt =
-            typeof input.automation.config.prompt === "string" &&
-            input.automation.config.prompt.trim().length > 0
-              ? input.automation.config.prompt.trim()
-              : input.automation.name;
-          const text = prompt;
+          const text = formatAutomationTurnPrompt(input.automation);
           const commandId = `bot-automation:${input.run.runId}`;
           const userMessageId = `bot-automation-message:${input.run.runId}`;
           const coordinator = yield* readBotCoordinatorTurnState(database, bot.botId).pipe(
@@ -9702,6 +9699,40 @@ export const layerServerIntegrations: Layer.Layer<
         dispatchLookAround,
         runTidyUpModelTurn,
         readTidyUpChats,
+        confirmHomeAuthority: (input) => {
+          if (peerLinks === undefined) {
+            return Effect.succeed({
+              confirmed: false as const,
+              reason: "no peer link service is available to confirm the Home authority",
+              code: "coordinator_unconfirmed",
+            });
+          }
+          const confirm = BotCoordinatorSwitch.makeCoordinatorConfirmation({
+            // Schedules and external dispatches always confirm live with Home instead of trusting
+            // a lease cached across a disconnect or a takeover on another machine.
+            cache: new Map<string, number>(),
+            localMachineId: String(currentEnvironmentId),
+            peerLinks,
+          });
+          return confirm({
+            homeMachineId: input.homeMachineId,
+            botId: input.botId,
+            expectedEpoch: input.expectedEpoch,
+            switchId: input.switchId,
+          }).pipe(
+            Effect.map((answer) => ({
+              confirmed: true as const,
+              leaseExpiresAt: answer.leaseExpiresAt,
+            })),
+            Effect.catch((cause) =>
+              Effect.succeed({
+                confirmed: false as const,
+                reason: cause.reason,
+                ...(cause.code === undefined ? {} : { code: cause.code }),
+              }),
+            ),
+          );
+        },
       }),
       Layer.succeed(ThreadObserverService.ThreadObserverService, threadObserver),
     ).pipe(

@@ -16,6 +16,7 @@ import {
   aggregateBotsAcrossEnvironments,
   applyBotSnapshotUpdate,
   botCreateDraftIdempotencyKey,
+  botSwitchMoveMode,
   buildBotCreateDraft,
   computeGlobalNeedsYouBadge,
   filterBotsByQuery,
@@ -693,5 +694,58 @@ describe("aggregateBotsAcrossEnvironments", () => {
     );
     expect(aggregated.find((entry) => entry.bot.id === "bot-moved")?.bot.name).toBe("Owner");
     expect(aggregated.find((entry) => entry.bot.id === "bot-epoch")?.bot.name).toBe("Epoch 4");
+  });
+});
+
+describe("botSwitchMoveMode", () => {
+  it("offers offline takeover only after a successful preflight with Home answering", () => {
+    expect(
+      botSwitchMoveMode({
+        ok: true,
+        sourceReachability: "unreachable",
+        homeReachable: true,
+      }),
+    ).toBe("offline_takeover");
+    expect(
+      botSwitchMoveMode({
+        ok: true,
+        sourceReachability: "reachable",
+        homeReachable: true,
+      }),
+    ).toBe("online");
+    expect(
+      botSwitchMoveMode({
+        ok: true,
+        sourceReachability: "unknown",
+        homeReachable: true,
+      }),
+    ).toBe("online");
+  });
+
+  it("keeps auth/model/tool/conflict failures on the normal online error path", () => {
+    expect(
+      botSwitchMoveMode({
+        ok: false,
+        sourceReachability: "unreachable",
+        homeReachable: true,
+      }),
+    ).toBe("online");
+  });
+
+  it("refuses switching when Home itself is unreachable", () => {
+    expect(
+      botSwitchMoveMode({
+        ok: false,
+        sourceReachability: "unreachable",
+        homeReachable: false,
+      }),
+    ).toBe("home_offline");
+    expect(
+      botSwitchMoveMode({
+        ok: true,
+        sourceReachability: "reachable",
+        homeReachable: false,
+      }),
+    ).toBe("home_offline");
   });
 });

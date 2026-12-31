@@ -1173,13 +1173,59 @@ const BotCoordinatorSwitchView = Schema.Struct({
   updatedAt: IsoDateTime,
 });
 
-const BotPreflightReportView = Schema.Struct({
+export const BotSwitchSourceReachability = Schema.Literals(["reachable", "unreachable", "unknown"]);
+export type BotSwitchSourceReachability = typeof BotSwitchSourceReachability.Type;
+
+/**
+ * One action whose outcome is not known yet: an in-flight record on the source machine, or an
+ * outbox row that was dispatched/frozen without a confirmed receipt. It is reconciled by the
+ * original command id and never replayed under a new epoch.
+ */
+export const BotSwitchUnresolvedActionView = Schema.Struct({
+  actionId: TrimmedNonEmptyString,
+  botId: BotId,
+  source: Schema.Literals(["inflight", "outbox"]),
+  machineId: TrimmedNonEmptyString,
+  epoch: PositiveInt,
+  description: Schema.String,
+  status: TrimmedNonEmptyString,
+  outcome: Schema.optionalKey(Schema.String),
+  commandId: Schema.NullOr(Schema.String),
+  commandType: Schema.optionalKey(Schema.String),
+  recordedAt: IsoDateTime,
+});
+export type BotSwitchUnresolvedActionView = typeof BotSwitchUnresolvedActionView.Type;
+
+/** One active worker still bound to the source execution machine. */
+export const BotSwitchSourceBoundWorkerView = Schema.Struct({
+  workerId: TrimmedNonEmptyString,
+  botId: BotId,
+  workerEnvironmentId: TrimmedNonEmptyString,
+  workerThreadId: Schema.NullOr(TrimmedNonEmptyString),
+  title: Schema.NullOr(Schema.String),
+  status: TrimmedNonEmptyString,
+  runStatus: Schema.optionalKey(Schema.String),
+  controlState: Schema.optionalKey(Schema.String),
+  itemId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  updatedAt: IsoDateTime,
+});
+export type BotSwitchSourceBoundWorkerView = typeof BotSwitchSourceBoundWorkerView.Type;
+
+export const BotSwitchPreflightResult = Schema.Struct({
   ok: Schema.Boolean,
   botId: BotId,
   targetMachineId: TrimmedNonEmptyString,
   requiredTools: Schema.Array(Schema.String),
   checkedAt: IsoDateTime,
+  /** Whether Home (the request's authority) could answer and reach the source machine. */
+  sourceReachability: BotSwitchSourceReachability,
+  homeReachable: Schema.Boolean,
+  /** Last recorded coordinator-state confirmation, or null when no watermark exists. */
+  lastConfirmedAt: Schema.NullOr(IsoDateTime),
+  unresolvedActions: Schema.Array(BotSwitchUnresolvedActionView),
+  sourceBoundWorkers: Schema.Array(BotSwitchSourceBoundWorkerView),
 });
+export type BotSwitchPreflightResult = typeof BotSwitchPreflightResult.Type;
 
 /** What one completed `bots.switch.move` did, including the digest the target machine computed. */
 const BotSwitchMoveResultView = Schema.Struct({
@@ -2004,9 +2050,11 @@ const BotSwitchCommitInput = Schema.Struct({
   switchId: TrimmedNonEmptyString,
 });
 
-const BotSwitchMoveInput = Schema.Struct({
+export const BotSwitchMoveInput = Schema.Struct({
   botId: BotId,
   targetEnvironmentId: EnvironmentId,
+  /** Stable per-intent id so a retry reconciles or replays the same switch instead of opening one. */
+  switchId: Schema.optionalKey(TrimmedNonEmptyString),
   /** Same key + same request replays the stored result instead of moving again. */
   clientRequestId: Schema.optionalKey(TrimmedNonEmptyString),
   expectedEpoch: Schema.optionalKey(PositiveInt),
@@ -2399,7 +2447,7 @@ const WsBotSwitchStatusRpc = Rpc.make(BOT_WS_METHODS.botSwitchStatus, {
 
 const WsBotSwitchPreflightRpc = Rpc.make(BOT_WS_METHODS.botSwitchPreflight, {
   payload: BotSwitchPreflightInput,
-  success: BotPreflightReportView,
+  success: BotSwitchPreflightResult,
   error: BotRpcFailure,
 });
 

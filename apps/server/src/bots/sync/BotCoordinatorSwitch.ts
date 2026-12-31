@@ -304,6 +304,11 @@ export interface PreflightProbe {
   readonly availableTools: ReadonlyArray<string>;
   readonly authValid: boolean;
   readonly snapshotDigest?: string;
+  readonly sourceReachability?: SwitchSourceReachability;
+  readonly homeReachable?: boolean;
+  readonly lastConfirmedAt?: string | null;
+  readonly unresolvedActions?: ReadonlyArray<UnresolvedActionSummary>;
+  readonly sourceBoundWorkers?: ReadonlyArray<SourceBoundWorkerSummary>;
 }
 
 export class BotSwitchAuthorityLock extends Context.Service<
@@ -1589,12 +1594,46 @@ export const createHttpBotSwitchPeerTransport = (
   };
 };
 
+export interface UnresolvedActionSummary {
+  readonly actionId: string;
+  readonly botId: string;
+  readonly source: "inflight" | "outbox";
+  readonly machineId: string;
+  readonly epoch: number;
+  readonly description: string;
+  readonly status: string;
+  readonly outcome?: string;
+  readonly commandId: string | null;
+  readonly commandType?: string;
+  readonly recordedAt: string;
+}
+
+export interface SourceBoundWorkerSummary {
+  readonly workerId: string;
+  readonly botId: string;
+  readonly workerEnvironmentId: string;
+  readonly workerThreadId: string | null;
+  readonly title: string | null;
+  readonly status: string;
+  readonly runStatus?: string;
+  readonly controlState?: string;
+  readonly itemId?: string | null;
+  readonly updatedAt: string;
+}
+
+export type SwitchSourceReachability = "reachable" | "unreachable" | "unknown";
+
 export interface PreflightReport {
   readonly ok: true;
   readonly botId: string;
   readonly targetMachineId: string;
   readonly requiredTools: ReadonlyArray<string>;
   readonly checkedAt: string;
+  readonly sourceReachability: SwitchSourceReachability;
+  readonly homeReachable: boolean;
+  readonly lastConfirmedAt: string | null;
+  readonly unresolvedActions: ReadonlyArray<UnresolvedActionSummary>;
+  readonly sourceBoundWorkers: ReadonlyArray<SourceBoundWorkerSummary>;
 }
 
 export interface InitiateSwitchPreflight {
@@ -1666,6 +1705,13 @@ export const MoveBotResultSchema = Schema.Struct({
     targetMachineId: Schema.String,
     requiredTools: Schema.Array(Schema.String),
     checkedAt: Schema.String,
+    sourceReachability: Schema.optionalKey(
+      Schema.Literals(["reachable", "unreachable", "unknown"]),
+    ),
+    homeReachable: Schema.optionalKey(Schema.Boolean),
+    lastConfirmedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
+    unresolvedActions: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+    sourceBoundWorkers: Schema.optionalKey(Schema.Array(Schema.Unknown)),
   }),
 });
 export type MoveBotResult = typeof MoveBotResultSchema.Type;
@@ -2277,18 +2323,186 @@ const runRegisterCoordinator = Effect.fn("BotCoordinatorSwitch.runRegisterCoordi
   );
 });
 
+const preflightTableColumns = (sql: SqlClient.SqlClient, table: string) =>
+  sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_info(${table})
+  `.pipe(Effect.map((rows) => new Set(rows.map((row) => row.name))));
+
+const readPreflightUnresolvedActions = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  state: CoordinatorState,
+) {
+  const actions: Array<UnresolvedActionSummary> = [];
+  if (yield* switchTableExists(sql, "bot_inflight_actions")) {
+    const rows = yield* sql<InflightActionRow>`
+      SELECT action_id, bot_id, machine_id, epoch, description, outcome, recorded_at
+      FROM bot_inflight_actions
+      WHERE bot_id = ${state.botId}
+        AND outcome = 'unknown'
+      ORDER BY recorded_at ASC, action_id ASC
+    `;
+    for (const row of rows) {
+      const action = rowToInflightAction(row);
+      actions.push({
+        actionId: action.actionId,
+        botId: action.botId,
+        source: "inflight",
+        machineId: action.machineId,
+        epoch: Math.max(1, action.epoch),
+        description: action.description,
+        status: action.outcome,
+        outcome: action.outcome,
+        commandId: null,
+        recordedAt: action.recordedAt,
+      });
+    }
+  }
+  if (yield* switchTableExists(sql, "bot_outbox_actions")) {
+    const columns = yield* preflightTableColumns(sql, "bot_outbox_actions");
+    const required = [
+      "action_id",
+      "bot_id",
+      "target_environment_id",
+      "command_type",
+      "command_id",
+      "bot_epoch",
+      "status",
+      "updated_at",
+    ];
+    if (required.every((column) => columns.has(column))) {
+      const rows = yield* sql<{
+        readonly action_id: string;
+        readonly bot_id: string;
+        readonly target_environment_id: string;
+        readonly command_type: string;
+        readonly command_id: string | null;
+        readonly bot_epoch: number;
+        readonly status: string;
+        readonly updated_at: string;
+      }>`
+        SELECT action_id, bot_id, target_environment_id, command_type, command_id, bot_epoch,
+          status, updated_at
+        FROM bot_outbox_actions
+        WHERE bot_id = ${state.botId}
+          AND status IN ('claimed', 'dispatched_unknown', 'frozen_unknown')
+        ORDER BY updated_at ASC, action_id ASC
+      `;
+      for (const row of rows) {
+        actions.push({
+          actionId: row.action_id,
+          botId: row.bot_id,
+          source: "outbox",
+          machineId: row.target_environment_id || state.activeMachineId,
+          epoch: Math.max(1, Number(row.bot_epoch) || 1),
+          description: row.command_type,
+          status: row.status,
+          commandId: row.command_id,
+          commandType: row.command_type,
+          recordedAt: row.updated_at,
+        });
+      }
+    }
+  }
+  return actions;
+});
+
+const readPreflightSourceBoundWorkers = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  sourceMachineId: string,
+) {
+  if (sourceMachineId.trim().length === 0) return [];
+  if (!(yield* switchTableExists(sql, "bot_workers"))) return [];
+  const workerColumns = yield* preflightTableColumns(sql, "bot_workers");
+  const required = [
+    "worker_id",
+    "bot_id",
+    "worker_environment_id",
+    "worker_thread_id",
+    "updated_at",
+  ];
+  if (!required.every((column) => workerColumns.has(column))) return [];
+  const hasTarget = workerColumns.has("target_environment_id");
+  const hasDispatchStatus = workerColumns.has("dispatch_status");
+  const hasItemId = workerColumns.has("item_id");
+  const rows = yield* sql.unsafe<{
+    readonly worker_id: string;
+    readonly bot_id: string;
+    readonly worker_environment_id: string;
+    readonly worker_thread_id: string;
+    readonly target_environment_id: string | null;
+    readonly item_id: string | null;
+    readonly dispatch_status: string | null;
+    readonly updated_at: string;
+  }>(
+    `SELECT worker_id, bot_id, worker_environment_id, worker_thread_id, ` +
+      `${hasTarget ? "target_environment_id" : "NULL AS target_environment_id"}, ` +
+      `${hasItemId ? "item_id" : "NULL AS item_id"}, ` +
+      `${hasDispatchStatus ? "dispatch_status" : "NULL AS dispatch_status"}, updated_at ` +
+      "FROM bot_workers WHERE bot_id = ? ORDER BY updated_at ASC, worker_id ASC",
+    [botId],
+  );
+  const workers: Array<SourceBoundWorkerSummary> = [];
+  for (const row of rows) {
+    const boundToSource =
+      row.worker_environment_id === sourceMachineId ||
+      (row.target_environment_id ?? "") === sourceMachineId;
+    if (!boundToSource) continue;
+    if (row.dispatch_status === "failed" || row.dispatch_status === "blocked") continue;
+    const threadId = row.worker_thread_id.trim();
+    workers.push({
+      workerId: row.worker_id,
+      botId: row.bot_id,
+      workerEnvironmentId: row.worker_environment_id,
+      workerThreadId: threadId.length === 0 ? null : threadId,
+      title: null,
+      status: row.dispatch_status ?? "unknown",
+      ...(row.dispatch_status === null ? {} : { runStatus: "unknown" }),
+      ...(row.item_id === null ? {} : { itemId: row.item_id }),
+      updatedAt: row.updated_at,
+    });
+  }
+  return workers;
+});
+
 const runPreflight = Effect.fn("BotCoordinatorSwitch.runPreflight")(function* (
   sql: SqlClient.SqlClient,
   botId: string,
   targetMachineId: string,
   probe: PreflightProbe,
   preflightTtlMs: number,
+  localMachineId?: string,
 ) {
   const outcome = yield* sql.withTransaction(
     Effect.gen(function* () {
-      const state = yield* requireStateRow(sql, botId);
-      const sourceEpoch = Number(state.active_epoch);
+      const stateRow = yield* requireStateRow(sql, botId);
+      const state = rowToCoordinatorState(stateRow);
+      const sourceEpoch = Number(state.activeEpoch);
       const failures: Array<string> = [];
+      const local = localMachineId?.trim();
+      const recordedHome = state.recordedHomeMachineId?.trim() ?? "";
+      const sourceReachability: SwitchSourceReachability =
+        probe.sourceReachability ??
+        (local !== undefined && local.length > 0 && state.activeMachineId === local
+          ? "reachable"
+          : "unknown");
+      const homeReachable =
+        probe.homeReachable ??
+        (recordedHome.length === 0 ||
+          local === undefined ||
+          local.length === 0 ||
+          recordedHome === local);
+      const lastConfirmedAt =
+        probe.lastConfirmedAt !== undefined
+          ? probe.lastConfirmedAt
+          : stateRow.updated_at.trim().length > 0
+            ? stateRow.updated_at
+            : null;
+      const unresolvedActions =
+        probe.unresolvedActions ?? (yield* readPreflightUnresolvedActions(sql, state));
+      const sourceBoundWorkers =
+        probe.sourceBoundWorkers ??
+        (yield* readPreflightSourceBoundWorkers(sql, botId, state.activeMachineId));
       if (!probe.connected) failures.push("connectivity");
       if (!probe.modelAvailable) failures.push("model");
       if (!probe.repoMapped) failures.push("repo_mapping");
@@ -2296,6 +2510,7 @@ const runPreflight = Effect.fn("BotCoordinatorSwitch.runPreflight")(function* (
         if (!probe.availableTools.includes(tool)) failures.push(`tool:${tool}`);
       }
       if (!probe.authValid) failures.push("auth");
+      if (!homeReachable) failures.push("home_unreachable");
       const snapshotDigest = probe.snapshotDigest ?? null;
       if (snapshotDigest !== null && !/^[0-9a-f]{64}$/.test(snapshotDigest)) {
         failures.push("snapshot_digest");
@@ -2349,6 +2564,11 @@ const runPreflight = Effect.fn("BotCoordinatorSwitch.runPreflight")(function* (
           targetMachineId,
           requiredTools: [...probe.requiredTools],
           checkedAt,
+          sourceReachability,
+          homeReachable,
+          lastConfirmedAt,
+          unresolvedActions: [...unresolvedActions],
+          sourceBoundWorkers: [...sourceBoundWorkers],
         } satisfies PreflightReport,
       };
     }),
@@ -4055,47 +4275,204 @@ const runMoveBot = Effect.fn("BotCoordinatorSwitch.runMoveBot")(function* (
     }));
   };
 
-  if (clientRequestId !== null) {
-    const existing = yield* readMoveRequest(sql, callerNamespace, clientRequestId);
-    if (existing !== undefined) {
-      const replayed = replayOf(existing);
-      if (Option.isSome(replayed)) return replayed.value;
-      return yield* conflictOnReuse(existing);
-    }
-  }
-
-  // Replaying an already completed `(switchId, snapshotDigest)` is a no-op returning the
-  // original result; reusing the switch id with another digest is refused before any mutation.
-  const existingSwitchRow = yield* getSwitchRow(sql, input.switchId);
-  if (existingSwitchRow !== undefined && existingSwitchRow.status === "ready") {
-    if (
-      existingSwitchRow.bot_id !== input.botId ||
-      existingSwitchRow.to_machine_id !== input.targetMachineId ||
-      (input.expectedEpoch !== undefined &&
-        Number(existingSwitchRow.expected_epoch) !== input.expectedEpoch)
-    ) {
+  // A stable switchId is the idempotency anchor: inspect the prior switch before the request
+  // ledger, a new reservation or any remote call. A committed/ready switch replays its result;
+  // an initiated switch is reconciled below; only a terminal failed switch opens a fresh one.
+  let existingSwitchRow = yield* getSwitchRow(sql, input.switchId);
+  const switchMatchesInput = (row: SwitchRow) =>
+    row.bot_id === input.botId &&
+    row.to_machine_id === input.targetMachineId &&
+    (input.expectedEpoch === undefined || Number(row.expected_epoch) === input.expectedEpoch) &&
+    (Number(row.source_offline) === 1) === (input.sourceOffline === true);
+  if (existingSwitchRow !== undefined) {
+    if (!switchMatchesInput(existingSwitchRow)) {
       return yield* new BotSwitchConflictError({
         botId: input.botId,
         switchId: input.switchId,
         reason: "switchId already exists with a different request payload",
       });
     }
-    const replayBundle = yield* homeSnapshot.exportSnapshotBundle(input.botId);
-    if (replayBundle.manifest.manifestDigest !== existingSwitchRow.snapshot_digest) {
-      return yield* new BotSwitchConflictError({
-        botId: input.botId,
-        switchId: input.switchId,
-        reason: "switchId already exists with a different snapshot digest",
-      });
+    if (existingSwitchRow.status === "ready" || existingSwitchRow.status === "committed") {
+      const stored = yield* readStoredSwitchResult(sql, input.switchId);
+      if (Option.isSome(stored)) return { ...stored.value, replayed: true };
     }
-    const stored = yield* readStoredSwitchResult(sql, input.switchId);
-    if (Option.isSome(stored)) return { ...stored.value, replayed: true };
+    if (existingSwitchRow.status === "failed") {
+      yield* sql`
+        DELETE FROM bot_switch_log
+        WHERE switch_id = ${input.switchId} AND status = 'failed'
+      `;
+      if (clientRequestId !== null) {
+        yield* sql`
+          DELETE FROM bot_requests
+          WHERE caller_namespace = ${callerNamespace}
+            AND operation = ${MOVE_BOT_OPERATION}
+            AND client_request_id = ${clientRequestId}
+            AND status = 'in_progress'
+        `;
+      }
+      existingSwitchRow = undefined;
+    }
+  }
+
+  if (clientRequestId !== null) {
+    const existing = yield* readMoveRequest(sql, callerNamespace, clientRequestId);
+    if (existing !== undefined) {
+      const replayed = replayOf(existing);
+      if (Option.isSome(replayed)) return replayed.value;
+      if (
+        existingSwitchRow?.status === "initiated" &&
+        existing.payload_digest === payloadDigest &&
+        existing.status === "in_progress"
+      ) {
+        // Recover a crash-interrupted request for the same stable switch instead of refusing it.
+        yield* releaseMoveRequest(sql, callerNamespace, clientRequestId);
+      } else {
+        return yield* conflictOnReuse(existing);
+      }
+    }
   }
 
   // A stale, non-active or same-machine request is refused before the reservation, the target
   // probe and `bot_switch_preflights`; nothing remote is contacted for a move that cannot run.
   const state = rowToCoordinatorState(yield* requireStateRow(sql, input.botId));
-  if (state.status !== "active") {
+  const resumingInitiated =
+    existingSwitchRow?.status === "initiated" &&
+    state.status === "paused_switching" &&
+    state.pendingSwitchId === input.switchId;
+  if (existingSwitchRow?.status === "committed") {
+    const committedEpoch = Number(existingSwitchRow.new_epoch ?? state.activeEpoch);
+    if (
+      state.status !== "recovering" ||
+      state.activeMachineId !== input.targetMachineId ||
+      state.pendingSwitchId !== input.switchId
+    ) {
+      return yield* new BotSwitchConflictError({
+        botId: input.botId,
+        switchId: input.switchId,
+        reason: "the prior switch is committed but the coordinator is no longer recovering for it",
+      });
+    }
+    const recordedHome = yield* readRecordedHomeAuthorityForSwitch(
+      sql,
+      input.botId,
+      localMachineId,
+    );
+    const bundle = yield* homeSnapshot.exportSnapshotBundle(input.botId);
+    const snapshotDigest = existingSwitchRow.snapshot_digest ?? bundle.manifest.manifestDigest;
+    const targetIsLocal = localMachineId !== undefined && input.targetMachineId === localMachineId;
+    let materializedDir = `${homeSnapshot.blobDir}/${input.botId}`;
+    let verifiedFiles = bundle.manifest.files.length;
+    if (targetIsLocal) {
+      const localReady = yield* ensureLocalTargetHomeReady(
+        sql,
+        {
+          botId: input.botId,
+          switchId: input.switchId,
+          expectedNewEpoch: committedEpoch,
+          localMachineId: input.targetMachineId,
+        },
+        defaultEnsureLocalTargetChatReady,
+      );
+      void localReady;
+    } else {
+      const committed = yield* transport.commitSnapshotActivation({
+        targetMachineId: input.targetMachineId,
+        botId: input.botId,
+        switchId: input.switchId,
+        expectedEpoch: committedEpoch,
+        snapshotDigest,
+        ...(recordedHome === undefined ? {} : { homeMachineId: recordedHome }),
+      });
+      if (
+        !committed.activated ||
+        !committed.ready ||
+        committed.activeSessionBindings < 1 ||
+        committed.snapshotDigest !== snapshotDigest
+      ) {
+        return yield* new BotSwitchPeerError({
+          machineId: input.targetMachineId,
+          operation: "verifyTargetReadiness",
+          reason: `Target activation is not ready at epoch ${committedEpoch} with active session bindings.`,
+          code: "target_not_ready",
+        });
+      }
+      materializedDir = committed.materializedDir || materializedDir;
+      verifiedFiles = committed.verifiedFiles || verifiedFiles;
+    }
+    const readySwitch = yield* runMarkTargetReady(
+      sql,
+      input.botId,
+      input.switchId,
+      input.targetMachineId,
+      committedEpoch,
+      snapshotDigest,
+    );
+    const revokedSource =
+      transport.revokeOldCoordinator === undefined
+        ? false
+        : yield* transport
+            .revokeOldCoordinator({
+              machineId: existingSwitchRow.from_machine_id,
+              botId: input.botId,
+              supersededByEpoch: committedEpoch,
+              switchId: input.switchId,
+              ...(recordedHome === undefined ? {} : { homeMachineId: recordedHome }),
+            })
+            .pipe(
+              Effect.as(true),
+              Effect.orElseSucceed(() => false),
+            );
+    const finalState = rowToCoordinatorState(yield* requireStateRow(sql, input.botId));
+    const preflightRow = yield* getPreflightRow(
+      sql,
+      input.botId,
+      Number(existingSwitchRow.expected_epoch),
+      input.targetMachineId,
+    );
+    const result = {
+      replayed: true,
+      botId: input.botId,
+      switchId: input.switchId,
+      fromMachineId: readySwitch.fromMachineId,
+      toMachineId: input.targetMachineId,
+      expectedEpoch: Number(existingSwitchRow.expected_epoch),
+      newEpoch: committedEpoch,
+      snapshotDigest,
+      materializedDir,
+      verifiedFiles,
+      revokedSource,
+      state: finalState,
+      preflight: {
+        ok: true,
+        botId: input.botId,
+        targetMachineId: input.targetMachineId,
+        requiredTools:
+          preflightRow === undefined ? [] : parseChecksJson(preflightRow.checks_json).requiredTools,
+        checkedAt: preflightRow?.verified_at ?? readySwitch.updatedAt,
+        sourceReachability: "unknown" as const,
+        homeReachable: true,
+        lastConfirmedAt: finalState.updatedAt,
+        unresolvedActions: [],
+        sourceBoundWorkers: [],
+      },
+    } satisfies MoveBotResult;
+    yield* storeSwitchResult(
+      sql,
+      input.switchId,
+      result,
+      DateTime.formatIso(yield* DateTime.now),
+    ).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Bot move reconciliation result could not be stored", {
+          botId: input.botId,
+          switchId: input.switchId,
+          cause: error,
+        }),
+      ),
+    );
+    return result;
+  }
+  if (state.status !== "active" && !resumingInitiated) {
     return yield* new BotSwitchIllegalStateError({
       botId: input.botId,
       switchId: input.switchId,
@@ -4864,7 +5241,14 @@ export const layerWithOptions = (
         ),
         preflight: Effect.fn("BotCoordinatorSwitch.preflight")(
           (botId: string, targetMachineId: string, probe: PreflightProbe) =>
-            runPreflight(sql, botId, targetMachineId, probe, preflightTtlMs),
+            runPreflight(
+              sql,
+              botId,
+              targetMachineId,
+              probe,
+              preflightTtlMs,
+              options?.localMachineId,
+            ),
         ),
         initiateSwitch: Effect.fn("BotCoordinatorSwitch.initiateSwitch")(
           (botId: string, targetMachineId: string, options: InitiateSwitchOptions) =>

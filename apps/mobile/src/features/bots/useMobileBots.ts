@@ -3735,11 +3735,13 @@ export function useBotHome(
     readonly targetEnvironmentId: string;
     readonly expectedEpoch?: number | null | undefined;
     readonly sourceOffline?: boolean | undefined;
+    readonly switchId?: string | null | undefined;
   }): Promise<BotCallResult<BotSwitchMoveResult> | null> => {
     if (botId === null) return null;
     const wireBotId = String(botId);
     const expectedEpoch = input.expectedEpoch ?? coordinatorStatus?.activeEpoch ?? null;
     const sourceOffline = input.sourceOffline === true;
+    const switchId = input.switchId?.trim() ?? "";
     const intentKey = [
       wireBotId,
       input.targetEnvironmentId.trim(),
@@ -3757,7 +3759,10 @@ export function useBotHome(
     if (!payload.ok) return validationFailure(payload.message);
     const moveToken = environmentId === null ? null : beginBotMoveRequest(environmentId, botId);
     const result = await runBotAction(environmentId, (client) =>
-      client[BOT_WS_METHODS.switchMove](payload.value),
+      client[BOT_WS_METHODS.switchMove]({
+        ...payload.value,
+        ...(switchId.length === 0 ? {} : { switchId }),
+      }),
     );
     if (result.ok) {
       // The target took the bot; a later identical move is a new intent, not a replay.

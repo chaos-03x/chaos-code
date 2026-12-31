@@ -507,6 +507,11 @@ function preflightReportFixture(
     targetMachineId: String(TARGET_ENVIRONMENT_ID),
     requiredTools: [],
     checkedAt: T0,
+    sourceReachability: "reachable",
+    homeReachable: true,
+    lastConfirmedAt: T0,
+    unresolvedActions: [],
+    sourceBoundWorkers: [],
     ...overrides,
   };
 }
@@ -8036,8 +8041,10 @@ describe("Bot Home declutter layout and interactions", () => {
         mockInvoker({
           groupsList: async () => ({ ok: true, value: { groups: [] } }),
           suggestionsList: async () => ({ ok: true, value: { suggestions: [] } }),
+          switchPreflight: async () => ({ ok: true, value: preflightReportFixture() }),
         }),
       );
+      seedSelectedBot();
       const base = baseHomeController();
       const controller: BotsControllerState = {
         ...base,
@@ -8100,6 +8107,245 @@ describe("Bot Home declutter layout and interactions", () => {
       expect(
         portalRoot.querySelector('[data-testid="bot-machine-inline-confirm-move"]'),
       ).toBeNull();
+    });
+
+    it("confirms an offline takeover with saved-progress facts and reuses its stable switch id on retry", async () => {
+      const moveInputs: Array<Parameters<BotRpcInvoker["switchMove"]>[0]> = [];
+      let attempts = 0;
+      setBotRpcInvokerFactoryForTest(() =>
+        mockInvoker({
+          switchPreflight: async () => ({
+            ok: true,
+            value: preflightReportFixture({
+              sourceReachability: "unreachable",
+              homeReachable: true,
+              lastConfirmedAt: null,
+              unresolvedActions: [
+                {
+                  actionId: "action-source-1",
+                  botId: BOT_ID,
+                  source: "inflight",
+                  machineId: String(ENVIRONMENT_ID),
+                  epoch: 1,
+                  description: "send chat reply",
+                  status: "unknown",
+                  outcome: "unknown",
+                  commandId: null,
+                  recordedAt: T0,
+                },
+              ],
+              sourceBoundWorkers: [
+                {
+                  workerId: "worker-source-1",
+                  botId: BOT_ID,
+                  workerEnvironmentId: String(ENVIRONMENT_ID),
+                  workerThreadId: String(THREAD_ID),
+                  title: null,
+                  status: "running",
+                  runStatus: "running",
+                  controlState: "bot_managed",
+                  itemId: "item-1",
+                  updatedAt: T0,
+                },
+              ],
+            }),
+          }),
+          switchMove: async (input) => {
+            moveInputs.push(input);
+            attempts += 1;
+            if (attempts === 1) {
+              return {
+                ok: false,
+                error: { kind: "unavailable", message: "transport interrupted" },
+              };
+            }
+            return { ok: true, value: switchMoveResultFixture() };
+          },
+        }),
+      );
+      seedSelectedBot();
+      const base = baseHomeController();
+      const controller: BotsControllerState = {
+        ...base,
+        coordinatorState: coordinatorStateFixture(),
+        shell: {
+          ...base.shell,
+          bots: [botSummary()],
+        },
+      };
+      const panelRoot = createContainer();
+      const portalRoot = createContainer();
+      await mountIn(
+        panelRoot,
+        createElement(
+          PortalContainerContext,
+          { value: portalRoot },
+          createElement(BotHomePanel, {
+            threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+            controller,
+            machines,
+            onOpenThread: noop,
+          }),
+        ),
+      );
+      await act(async () => {
+        panelRoot.querySelector<HTMLButtonElement>('[data-testid="bot-machine-switcher"]')?.click();
+      });
+      await act(async () => {
+        portalRoot
+          .querySelector<HTMLButtonElement>(
+            `[data-testid="bot-machine-option-${TARGET_ENVIRONMENT_ID}"]`,
+          )
+          ?.click();
+        await drain();
+      });
+      const offlinePanel = portalRoot.querySelector('[data-testid="bot-machine-offline-confirm"]');
+      expect(offlinePanel).not.toBeNull();
+      expect(offlinePanel?.textContent).toContain("Continue from last saved progress");
+      expect(offlinePanel?.textContent).toContain("Unknown");
+      expect(offlinePanel?.textContent).toContain("send chat reply");
+      expect(offlinePanel?.textContent).toContain("worker-source-1");
+      expect(moveInputs).toHaveLength(0);
+
+      await act(async () => {
+        portalRoot
+          .querySelector<HTMLButtonElement>('[data-testid="bot-machine-offline-confirm-move"]')
+          ?.click();
+        await drain();
+      });
+      expect(moveInputs).toHaveLength(1);
+      expect(moveInputs[0]).toMatchObject({
+        botId: BOT_ID,
+        targetEnvironmentId: TARGET_ENVIRONMENT_ID,
+        expectedEpoch: 1,
+        sourceOffline: true,
+        switchId: expect.any(String),
+      });
+      const stableSwitchId = moveInputs[0]?.switchId;
+      await act(async () => {
+        portalRoot
+          .querySelector<HTMLButtonElement>('[data-testid="bot-machine-move-error"] button')
+          ?.click();
+        await drain();
+      });
+      expect(moveInputs).toHaveLength(2);
+      expect(moveInputs[1]?.switchId).toBe(stableSwitchId);
+      expect(moveInputs[1]?.sourceOffline).toBe(true);
+    });
+
+    it("refuses to switch when Home is offline and never opens offline takeover", async () => {
+      const moves: Array<unknown> = [];
+      setBotRpcInvokerFactoryForTest(() =>
+        mockInvoker({
+          switchPreflight: async () => ({
+            ok: true,
+            value: preflightReportFixture({
+              ok: false,
+              sourceReachability: "unreachable",
+              homeReachable: false,
+            }),
+          }),
+          switchMove: async (input) => {
+            moves.push(input);
+            return { ok: true, value: switchMoveResultFixture() };
+          },
+        }),
+      );
+      seedSelectedBot();
+      const base = baseHomeController();
+      const panelRoot = createContainer();
+      const portalRoot = createContainer();
+      await mountIn(
+        panelRoot,
+        createElement(
+          PortalContainerContext,
+          { value: portalRoot },
+          createElement(BotHomePanel, {
+            threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+            controller: {
+              ...base,
+              coordinatorState: coordinatorStateFixture(),
+              shell: { ...base.shell, bots: [botSummary()] },
+            },
+            machines,
+            onOpenThread: noop,
+          }),
+        ),
+      );
+      await act(async () => {
+        panelRoot.querySelector<HTMLButtonElement>('[data-testid="bot-machine-switcher"]')?.click();
+      });
+      await act(async () => {
+        portalRoot
+          .querySelector<HTMLButtonElement>(
+            `[data-testid="bot-machine-option-${TARGET_ENVIRONMENT_ID}"]`,
+          )
+          ?.click();
+        await drain();
+      });
+      expect(portalRoot.querySelector('[data-testid="bot-machine-offline-confirm"]')).toBeNull();
+      expect(portalRoot.textContent).toContain("Home machine is offline; cannot switch right now");
+      expect(moves).toHaveLength(0);
+    });
+
+    it("does not degrade a normal preflight failure into offline takeover", async () => {
+      const moves: Array<Parameters<BotRpcInvoker["switchMove"]>[0]> = [];
+      setBotRpcInvokerFactoryForTest(() =>
+        mockInvoker({
+          switchPreflight: async () => ({
+            ok: true,
+            value: preflightReportFixture({
+              ok: false,
+              sourceReachability: "unreachable",
+              homeReachable: true,
+            }),
+          }),
+          switchMove: async (input) => {
+            moves.push(input);
+            return {
+              ok: false,
+              error: { kind: "conflict", message: "Preflight failed: auth" },
+            };
+          },
+        }),
+      );
+      seedSelectedBot();
+      const base = baseHomeController();
+      const panelRoot = createContainer();
+      const portalRoot = createContainer();
+      await mountIn(
+        panelRoot,
+        createElement(
+          PortalContainerContext,
+          { value: portalRoot },
+          createElement(BotHomePanel, {
+            threadRef: scopeThreadRef(ENVIRONMENT_ID, THREAD_ID),
+            controller: {
+              ...base,
+              coordinatorState: coordinatorStateFixture(),
+              shell: { ...base.shell, bots: [botSummary()] },
+            },
+            machines,
+            onOpenThread: noop,
+          }),
+        ),
+      );
+      await act(async () => {
+        panelRoot.querySelector<HTMLButtonElement>('[data-testid="bot-machine-switcher"]')?.click();
+      });
+      await act(async () => {
+        portalRoot
+          .querySelector<HTMLButtonElement>(
+            `[data-testid="bot-machine-option-${TARGET_ENVIRONMENT_ID}"]`,
+          )
+          ?.click();
+        await drain();
+      });
+      expect(portalRoot.querySelector('[data-testid="bot-machine-offline-confirm"]')).toBeNull();
+      expect(moves).toHaveLength(1);
+      expect(moves[0]?.sourceOffline).toBeUndefined();
+      expect(moves[0]?.switchId).toBeUndefined();
+      expect(portalRoot.textContent).toContain("Preflight failed: auth");
     });
 
     it("moves archive and reset into the overflow menu, confirms reset, and expands groups", async () => {

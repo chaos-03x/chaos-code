@@ -283,6 +283,10 @@ A brief is read in under a minute. Under ten lines, always.
 - Links instead of descriptions. Numbers instead of adjectives.
 - Leave out anything unchanged since the last brief.
 - If nothing changed, say so in one line.
+
+## Ongoing follow-up
+
+When you track threads or a release over time, use a scheduled \`bot_automation_upsert\` rule. Read an explicit thread, or list a project with \`t3_thread_list\` and page each thread with \`t3_thread_read\` using \`afterPosition\`/\`nextPosition\`; skip self-echo notifications and your own dispatch replies. Keep cursors, source links and previously reported blockers on the linked work item, never in \`SOUL.md\`, \`MEMORY.md\` or long-term memory. Report only new, resolved or decision-needed changes; return only \`NO_REPLY\` when nothing changed. When finished, call \`bot_automation_pause\` with this automation's own \`automationId\` (from the automation turn footer) and post a final summary.
 `,
   "spec-format": `---
 name: spec-format

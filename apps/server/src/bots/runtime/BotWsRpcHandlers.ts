@@ -3245,8 +3245,76 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           botWrite(
             Effect.gen(function* () {
               const currentEnvironmentId = yield* serverEnvironment.getEnvironmentId;
+              const localMachineId = String(currentEnvironmentId);
               const bot = yield* botRepository.getBot(input.botId);
-              const isLocal = String(input.targetEnvironmentId) === String(currentEnvironmentId);
+              const stateOption = yield* botCoordinatorSwitch
+                .getCoordinatorState(input.botId)
+                .pipe(
+                  Effect.orElseSucceed(() => Option.none<BotCoordinatorSwitch.CoordinatorState>()),
+                );
+              const coordinatorState = Option.getOrUndefined(stateOption);
+              const recordedHome = coordinatorState?.recordedHomeMachineId?.trim() ?? "";
+              const homeMachineId = recordedHome.length > 0 ? recordedHome : localMachineId;
+              const sourceMachineId = coordinatorState?.activeMachineId?.trim() ?? "";
+              const links = yield* peerLinks.list.pipe(Effect.orElseSucceed(() => []));
+              const linkStatusFor = (machineId: string) =>
+                links.find((link) => String(link.environmentId) === machineId)?.status;
+              let homeReachable = homeMachineId === localMachineId;
+              if (!homeReachable) {
+                homeReachable = linkStatusFor(homeMachineId) === "reachable";
+              }
+              let sourceReachability: BotCoordinatorSwitch.SwitchSourceReachability = "unknown";
+              if (sourceMachineId.length > 0) {
+                if (sourceMachineId === localMachineId) {
+                  sourceReachability = "reachable";
+                } else {
+                  const status = linkStatusFor(sourceMachineId);
+                  if (status === "reachable") sourceReachability = "reachable";
+                  else if (status === "unreachable" || status === "expired") {
+                    sourceReachability = "unreachable";
+                  }
+                }
+              }
+              const lastConfirmedAt = coordinatorState?.updatedAt ?? null;
+              const sourceBoundWorkers: Array<BotCoordinatorSwitch.SourceBoundWorkerSummary> = [];
+              if (coordinatorState !== undefined && sourceMachineId.length > 0) {
+                const rawWorkers = yield* botHandoff
+                  .listWorkers({ botId: input.botId })
+                  .pipe(Effect.orElseSucceed(() => []));
+                const views = yield* botWorkerViews(rawWorkers).pipe(
+                  Effect.orElseSucceed(() => []),
+                );
+                for (const worker of views) {
+                  const workerEnvironmentId = String(worker.workerEnvironmentId);
+                  const targetEnvironmentId = String(worker.targetEnvironmentId ?? "");
+                  if (
+                    workerEnvironmentId !== sourceMachineId &&
+                    targetEnvironmentId !== sourceMachineId
+                  ) {
+                    continue;
+                  }
+                  const runStatus = worker.runStatus ?? "unknown";
+                  const active =
+                    runStatus === "running" ||
+                    runStatus === "waiting" ||
+                    (runStatus === "unknown" && worker.control.state === "bot_managed");
+                  if (!active) continue;
+                  sourceBoundWorkers.push({
+                    workerId: worker.workerId,
+                    botId: String(worker.botId),
+                    workerEnvironmentId,
+                    workerThreadId:
+                      worker.workerThreadId === null ? null : String(worker.workerThreadId),
+                    title: null,
+                    status: runStatus,
+                    runStatus,
+                    controlState: worker.control.state,
+                    itemId: worker.itemId,
+                    updatedAt: worker.updatedAt,
+                  });
+                }
+              }
+              const isLocal = String(input.targetEnvironmentId) === localMachineId;
               let probe: BotCoordinatorSwitch.PreflightProbe;
               if (isLocal) {
                 const instances = yield* providerInstances.listInstances.pipe(
@@ -3359,6 +3427,13 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                   }
                 }
               }
+              probe = {
+                ...probe,
+                sourceReachability,
+                homeReachable,
+                lastConfirmedAt,
+                sourceBoundWorkers,
+              };
               return yield* botCoordinatorSwitch
                 .preflight(input.botId, input.targetEnvironmentId, probe)
                 .pipe(
@@ -3372,6 +3447,11 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                           targetMachineId: input.targetEnvironmentId,
                           requiredTools: [],
                           checkedAt,
+                          sourceReachability,
+                          homeReachable,
+                          lastConfirmedAt,
+                          unresolvedActions: [],
+                          sourceBoundWorkers,
                         };
                       },
                     ),
@@ -3419,7 +3499,85 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
         [WS_METHODS.botSwitchMove]: (input) =>
           botWrite(
             Effect.gen(function* () {
-              const switchId = yield* random.uuidV4().pipe(Effect.orDie);
+              const requestedSwitchId = input.switchId?.trim();
+              const switchId =
+                requestedSwitchId !== undefined && requestedSwitchId.length > 0
+                  ? requestedSwitchId
+                  : yield* random.uuidV4().pipe(Effect.orDie);
+              if (input.sourceOffline === true) {
+                const stateOption = yield* botCoordinatorSwitch
+                  .getCoordinatorState(input.botId)
+                  .pipe(
+                    Effect.orElseSucceed(() =>
+                      Option.none<BotCoordinatorSwitch.CoordinatorState>(),
+                    ),
+                  );
+                const state = Option.getOrUndefined(stateOption);
+                if (state !== undefined) {
+                  const localMachineId = String(currentEnvironmentId);
+                  const recordedHome = state.recordedHomeMachineId?.trim() ?? "";
+                  const homeMachineId = recordedHome.length > 0 ? recordedHome : localMachineId;
+                  if (homeMachineId !== localMachineId) {
+                    const links = yield* peerLinks.list.pipe(Effect.orElseSucceed(() => []));
+                    const homeReachable = links.some(
+                      (link) =>
+                        String(link.environmentId) === homeMachineId && link.status === "reachable",
+                    );
+                    if (!homeReachable) {
+                      return yield* new BotCoordinatorSwitch.BotSwitchConflictError({
+                        botId: input.botId,
+                        switchId,
+                        reason: "Home machine is offline; cannot switch right now",
+                      });
+                    }
+                    const activeSwitchRows = yield* botDatabase
+                      .transaction(
+                        Effect.flatMap(
+                          SqlClient.SqlClient,
+                          (sql) =>
+                            sql<{ readonly active_switch_id: string | null }>`
+                            SELECT active_switch_id
+                            FROM bot_coordinator_state
+                            WHERE bot_id = ${input.botId}
+                            LIMIT 1
+                          `,
+                        ),
+                      )
+                      .pipe(Effect.orElseSucceed(() => []));
+                    const activeSwitchId = activeSwitchRows[0]?.active_switch_id?.trim() ?? "";
+                    if (activeSwitchId.length === 0) {
+                      return yield* new BotCoordinatorSwitch.BotSwitchConflictError({
+                        botId: input.botId,
+                        switchId,
+                        reason: "Home authority could not confirm this machine's coordinator lease",
+                      });
+                    }
+                    const confirm = BotCoordinatorSwitch.makeCoordinatorConfirmation({
+                      cache: new Map<string, number>(),
+                      localMachineId,
+                      peerLinks,
+                    });
+                    yield* confirm({
+                      homeMachineId,
+                      botId: input.botId,
+                      expectedEpoch: input.expectedEpoch ?? state.activeEpoch,
+                      switchId: activeSwitchId,
+                    }).pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new BotCoordinatorSwitch.BotSwitchConflictError({
+                            botId: input.botId,
+                            switchId,
+                            reason:
+                              cause.code === "coordinator_unconfirmed"
+                                ? "Home machine is offline; cannot switch right now"
+                                : `Home authority rejected this move: ${cause.reason}`,
+                          }),
+                      ),
+                    );
+                  }
+                }
+              }
               // A move back to this machine still needs the peer transport for its remote source's
               // schedule demotion and revocation; a local target is activated in-process.
               const peerTransport = BotRuntimeLayer.makePeerLinksBotSwitchTransport({

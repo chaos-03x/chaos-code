@@ -1,21 +1,40 @@
 import type { BotId } from "@t3tools/contracts/botMcp";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { isBotWorkerActiveRunStatus } from "@t3tools/client-runtime/bots";
+import { botSwitchMoveMode, isBotWorkerActiveRunStatus } from "@t3tools/client-runtime/bots";
 import { useGT } from "gt-react";
 import { CheckIcon, ChevronDownIcon, CircleAlertIcon, ServerIcon } from "lucide-react";
 import { useState } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
-import { cn } from "~/lib/utils";
+import { randomUUID, cn } from "~/lib/utils";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Spinner } from "../ui/spinner";
-import { useBotsStore, type BotMachineOption, type BotsControllerState } from "./useBotsController";
+import {
+  useBotsStore,
+  type BotMachineOption,
+  type BotPreflightReportView,
+  type BotsControllerState,
+} from "./useBotsController";
 
 const RECONFIRM_SENTINEL_MACHINE_IDS = new Set(["restore-pending", "revoked-superseded"]);
+
+const formatLastConfirmedTime = (iso: string | null): string | null => {
+  if (iso === null || iso.trim().length === 0) return null;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    }).format(date);
+  } catch {
+    return iso;
+  }
+};
 
 /** Reconfirmation always targets a real environment, never a recovery sentinel. */
 export const resolveReconfirmTargetMachineId = (input: {
@@ -56,6 +75,11 @@ export function BotMachineSwitcher({
   const [lastTarget, setLastTarget] = useState<EnvironmentId | null>(null);
   const [inlineOpen, setInlineOpen] = useState(false);
   const [pendingTarget, setPendingTarget] = useState<EnvironmentId | null>(null);
+  const [offlineTakeover, setOfflineTakeover] = useState<{
+    readonly target: EnvironmentId;
+    readonly preflight: BotPreflightReportView;
+    readonly switchId: string;
+  } | null>(null);
 
   const coordinator =
     controller.coordinatorState?.botId === botId ? controller.coordinatorState : null;
@@ -100,25 +124,65 @@ export function BotMachineSwitcher({
     return true;
   };
 
-  const performMove = async (target: EnvironmentId) => {
+  const performMove = async (
+    target: EnvironmentId,
+    options?: { readonly sourceOffline?: boolean; readonly switchId?: string },
+  ) => {
     setBusy("move");
     setMoveError(null);
     setLastTarget(target);
     const result = await useBotsStore.getState().moveBot(botId, {
       targetEnvironmentId: target,
       expectedEpoch: coordinator?.activeEpoch ?? null,
+      ...(options?.sourceOffline === true ? { sourceOffline: true } : {}),
+      ...(options?.switchId === undefined ? {} : { switchId: options.switchId }),
     });
     if (!result.ok) {
       setMoveError(result.error.message);
-    } else if (variant === "inline") {
-      setPendingTarget(null);
-      setInlineOpen(false);
+    } else {
+      setOfflineTakeover(null);
+      if (variant === "inline") {
+        setPendingTarget(null);
+        setInlineOpen(false);
+      }
     }
     setBusy(null);
   };
 
+  const checkSwitchPreflight = async (target: EnvironmentId): Promise<boolean> => {
+    setBusy("preflight");
+    setMoveError(null);
+    const result = await useBotsStore.getState().runSwitchPreflight({
+      botId,
+      targetEnvironmentId: target,
+    });
+    setBusy(null);
+    if (!result.ok) {
+      setMoveError(result.error.message);
+      return false;
+    }
+    const mode = botSwitchMoveMode(result.value);
+    if (mode === "home_offline") {
+      setOfflineTakeover(null);
+      setMoveError(gt`Home machine is offline; cannot switch right now`);
+      return false;
+    }
+    if (mode === "offline_takeover") {
+      setPendingTarget(null);
+      setOfflineTakeover({
+        target,
+        preflight: result.value,
+        switchId: randomUUID(),
+      });
+      return false;
+    }
+    return true;
+  };
+
   const moveTo = async (target: EnvironmentId) => {
     if (!validateMoveTarget(target)) return;
+    setOfflineTakeover(null);
+    if (!(await checkSwitchPreflight(target))) return;
     if (activeWorkers.length > 0) {
       const confirmed =
         (await requestConfirmDialog(
@@ -132,12 +196,24 @@ export function BotMachineSwitcher({
 
   const requestInlineMove = (target: EnvironmentId) => {
     if (!validateMoveTarget(target)) return;
-    if (activeWorkers.length > 0) {
-      setPendingTarget(target);
-      setMoveError(null);
-      return;
-    }
-    void performMove(target);
+    setOfflineTakeover(null);
+    void (async () => {
+      if (!(await checkSwitchPreflight(target))) return;
+      if (activeWorkers.length > 0) {
+        setPendingTarget(target);
+        setMoveError(null);
+        return;
+      }
+      await performMove(target);
+    })();
+  };
+
+  const confirmOfflineTakeover = async () => {
+    if (offlineTakeover === null || busy !== null) return;
+    await performMove(offlineTakeover.target, {
+      sourceOffline: true,
+      switchId: offlineTakeover.switchId,
+    });
   };
 
   const cancel = async () => {
@@ -161,6 +237,16 @@ export function BotMachineSwitcher({
     setBusy(null);
   };
 
+  const retryLastMove = () => {
+    if (lastTarget === null) return;
+    if (offlineTakeover !== null && offlineTakeover.target === lastTarget) {
+      void confirmOfflineTakeover();
+      return;
+    }
+    if (variant === "inline") requestInlineMove(lastTarget);
+    else void moveTo(lastTarget);
+  };
+
   const moveErrorBlock =
     moveError !== null ? (
       <div
@@ -177,10 +263,7 @@ export function BotMachineSwitcher({
             size="micro"
             variant="ghost-muted"
             disabled={busy !== null}
-            onClick={() => {
-              if (variant === "inline") requestInlineMove(lastTarget);
-              else void moveTo(lastTarget);
-            }}
+            onClick={retryLastMove}
           >
             {gt`Retry`}
           </Button>
@@ -238,6 +321,95 @@ export function BotMachineSwitcher({
       </div>
     ) : null;
 
+  const offlineTargetMachine =
+    offlineTakeover === null
+      ? null
+      : (machines.find((machine) => machine.environmentId === offlineTakeover.target) ?? null);
+  const offlineTargetLabel = offlineTargetMachine?.label ?? offlineTakeover?.target ?? "";
+  const lastConfirmedTime =
+    offlineTakeover === null
+      ? null
+      : formatLastConfirmedTime(offlineTakeover.preflight.lastConfirmedAt);
+  const lastConfirmedLabel = lastConfirmedTime ?? gt`Unknown`;
+  const unresolvedActions = offlineTakeover?.preflight.unresolvedActions ?? [];
+  const sourceBoundWorkers = offlineTakeover?.preflight.sourceBoundWorkers ?? [];
+  const offlineTakeoverBlock =
+    offlineTakeover !== null && (coordinator === null || coordinator.status === "active") ? (
+      <div
+        data-testid="bot-machine-offline-confirm"
+        className="flex flex-col gap-1.5 rounded-md bg-warning/10 px-2 py-1.5 text-2xs"
+      >
+        <div className="flex flex-col gap-0.5">
+          <span className="font-medium text-warning-foreground">
+            {gt`Continue from last saved progress`}
+          </span>
+          <span className="text-muted-foreground">
+            {gt`The source machine stopped answering. Continue on ${{ machine: offlineTargetLabel }} from the last saved progress?`}
+          </span>
+        </div>
+        <div className="flex flex-col gap-0.5 text-muted-foreground">
+          <span data-testid="bot-machine-offline-last-confirmed">
+            {gt`Last confirmed: ${{ time: lastConfirmedLabel }}`}
+          </span>
+          <span data-testid="bot-machine-offline-actions">
+            {gt`Unsynced or in-flight actions: ${{ count: String(unresolvedActions.length) }}`}
+          </span>
+          {unresolvedActions.length > 0 ? (
+            <ul className="flex list-disc flex-col gap-0.5 pl-3">
+              {unresolvedActions.map((action) => (
+                <li
+                  key={action.actionId}
+                  data-testid={`bot-machine-offline-action-${action.actionId}`}
+                >
+                  {gt`${{ description: action.description || action.actionId }} (${{ status: action.status }})`}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          <span data-testid="bot-machine-offline-workers">
+            {gt`Workers bound to the source machine: ${{ count: String(sourceBoundWorkers.length) }}`}
+          </span>
+          {sourceBoundWorkers.length > 0 ? (
+            <ul className="flex list-disc flex-col gap-0.5 pl-3">
+              {sourceBoundWorkers.map((worker) => (
+                <li
+                  key={worker.workerId}
+                  data-testid={`bot-machine-offline-worker-${worker.workerId}`}
+                >
+                  {gt`${{ worker: worker.title || worker.workerId }} (${{ status: worker.status }})`}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+        <div className="flex items-center justify-end gap-1.5">
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost-muted"
+            disabled={busy !== null}
+            onClick={() => {
+              setOfflineTakeover(null);
+              setMoveError(null);
+            }}
+          >
+            {gt`Cancel`}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="default"
+            data-testid="bot-machine-offline-confirm-move"
+            disabled={busy !== null}
+            onClick={() => void confirmOfflineTakeover()}
+          >
+            {busy === "move" ? <Spinner size="xs" /> : null}
+            {gt`Continue from last saved progress`}
+          </Button>
+        </div>
+      </div>
+    ) : null;
+
   if (variant === "inline") {
     const selectedLabel = selectedMachine?.label ?? gt`Choose a machine`;
     const pendingMachine =
@@ -252,6 +424,7 @@ export function BotMachineSwitcher({
             setInlineOpen(open);
             if (!open) {
               setPendingTarget(null);
+              setOfflineTakeover(null);
               setMoveError(null);
             }
           }}
@@ -349,6 +522,7 @@ export function BotMachineSwitcher({
                 </Alert>
               ) : null}
               {moveErrorBlock}
+              {offlineTakeoverBlock}
               {recoveringBlock}
               {pausedBlock}
               {pendingTarget !== null && pendingMachine !== null && canSwitch ? (
@@ -437,6 +611,7 @@ export function BotMachineSwitcher({
       ) : null}
 
       {moveErrorBlock}
+      {offlineTakeoverBlock}
       {recoveringBlock}
       {pausedBlock}
     </div>

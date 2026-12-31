@@ -3,6 +3,8 @@ import {
   BotAskOwnerResult,
   BotAutomationListInput,
   BotAutomationListResult,
+  BotAutomationPauseInput,
+  BotAutomationPauseResult,
   BotAutomationUpsertInput,
   BotAutomationUpsertResult,
   BotChatListInput,
@@ -263,6 +265,17 @@ const BotAutomationUpsertTool = Tool.make("bot_automation_upsert", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, false);
 
+const BotAutomationPauseTool = Tool.make("bot_automation_pause", {
+  ...shared,
+  description: "Pause an automation owned by the bot bound to this thread session.",
+  parameters: BotAutomationPauseInput,
+  success: BotAutomationPauseResult,
+})
+  .annotate(Tool.Title, "Pause bot automation")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
 const BotAskOwnerTool = Tool.make("bot_ask_owner", {
   ...shared,
   description:
@@ -403,6 +416,7 @@ export const BotToolkit = Toolkit.make(
   BotWaitResolveTool,
   BotAutomationListTool,
   BotAutomationUpsertTool,
+  BotAutomationPauseTool,
   BotAskOwnerTool,
   BotWorkerDispatchTool,
   BotWorkerListTool,

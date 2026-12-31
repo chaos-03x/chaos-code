@@ -771,6 +771,21 @@ export const BotAutomationUpsertResult = Schema.Struct({
 });
 export type BotAutomationUpsertResult = typeof BotAutomationUpsertResult.Type;
 
+export const BotAutomationPauseInput = Schema.Struct({
+  automationId: BotAutomationId.annotate({
+    description: "Automation id owned by this bot to pause.",
+  }),
+  ...botClaimFields,
+});
+export type BotAutomationPauseInput = typeof BotAutomationPauseInput.Type;
+
+export const BotAutomationPauseResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  automation: BotMcpAutomationView,
+});
+export type BotAutomationPauseResult = typeof BotAutomationPauseResult.Type;
+
 export const BotAskOwnerInput = Schema.Struct({
   clientRequestId: Schema.optionalKey(
     OrchestratorMcpClientRequestId.annotate({

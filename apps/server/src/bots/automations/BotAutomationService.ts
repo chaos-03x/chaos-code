@@ -784,12 +784,34 @@ export interface BotTidyUpChatsInput {
     | undefined;
 }
 
+export interface BotHomeAuthorityConfirmationRequest {
+  readonly botId: string;
+  readonly homeMachineId: string;
+  readonly expectedEpoch: number;
+  readonly switchId: string;
+}
+
+export type BotHomeAuthorityConfirmation =
+  | { readonly confirmed: true; readonly leaseExpiresAt: number }
+  | {
+      readonly confirmed: false;
+      readonly reason: string;
+      readonly code?: string | undefined;
+    };
+
 export interface BotAutomationServiceOptions {
   readonly botTimeoutMs?: number | undefined;
   readonly catchUpWindowMs?: number | undefined;
   readonly hangTimeoutMs?: number | undefined;
   readonly dispatchTimeoutMs?: number | undefined;
   readonly localMachineId?: string | undefined;
+  /**
+   * Live Home-authority confirmation used before a non-Home machine may fire schedules or
+   * dispatch external work. Absent means fail closed for non-Home coordinators.
+   */
+  readonly confirmHomeAuthority?:
+    | ((input: BotHomeAuthorityConfirmationRequest) => Effect.Effect<BotHomeAuthorityConfirmation>)
+    | undefined;
   readonly dispatch?:
     | ((input: {
         readonly automation: BotRepository.AutomationRecord;
@@ -1561,10 +1583,22 @@ type BotExecutionIneligibleReason =
   | "coordinator_paused_switching"
   | "coordinator_recovering"
   | "coordinator_not_active"
-  | "coordinator_other_machine";
+  | "coordinator_other_machine"
+  | "coordinator_authority_unconfirmed";
+
+interface BotExecutionAuthority {
+  readonly homeMachineId: string;
+  readonly expectedEpoch: number;
+  readonly switchId: string;
+}
 
 type BotExecutionEligibility =
-  | { readonly eligible: true; readonly reason: null; readonly activeEpoch: number }
+  | {
+      readonly eligible: true;
+      readonly reason: null;
+      readonly activeEpoch: number;
+      readonly authority: BotExecutionAuthority | null;
+    }
   | {
       readonly eligible: false;
       readonly reason: BotExecutionIneligibleReason;
@@ -1951,8 +1985,8 @@ const automationRuleError = (input: {
   return null;
 };
 
-const resolveBotExecutionEligibility = Effect.fn(
-  "BotAutomationService.resolveBotExecutionEligibility",
+const inspectBotExecutionEligibility = Effect.fn(
+  "BotAutomationService.inspectBotExecutionEligibility",
 )(function* (sql: SqlClient.SqlClient, botId: string, localMachineId: string | undefined) {
   const botRows = yield* sql<{
     readonly status?: string | null;
@@ -1987,6 +2021,11 @@ const resolveBotExecutionEligibility = Effect.fn(
     LIMIT 1
   `;
   if (coordinatorTable.length > 0) {
+    const coordinatorColumns = yield* sql<{ readonly name: string }>`
+      SELECT name FROM pragma_table_info(${"bot_coordinator_state"})
+    `;
+    const hasHomeMachine = coordinatorColumns.some((column) => column.name === "home_machine_id");
+    const hasActiveSwitch = coordinatorColumns.some((column) => column.name === "active_switch_id");
     const coordinatorRows = yield* sql<{
       readonly active_machine_id: string;
       readonly active_epoch: number;
@@ -2022,14 +2061,72 @@ const resolveBotExecutionEligibility = Effect.fn(
           activeEpoch,
         } satisfies BotExecutionEligibility;
       }
-      return { eligible: true, reason: null, activeEpoch } satisfies BotExecutionEligibility;
+      let authority: BotExecutionAuthority | null = null;
+      if (hasHomeMachine && localMachineId !== undefined) {
+        const homeRows = yield* sql<{ readonly home_machine_id: string | null }>`
+          SELECT home_machine_id
+          FROM bot_coordinator_state
+          WHERE bot_id = ${botId}
+          LIMIT 1
+        `;
+        const recordedHome = homeRows[0]?.home_machine_id;
+        const homeMachineId =
+          typeof recordedHome === "string" && recordedHome.trim().length > 0
+            ? recordedHome.trim()
+            : null;
+        if (homeMachineId !== null && homeMachineId !== localMachineId) {
+          const switchRows = hasActiveSwitch
+            ? yield* sql<{ readonly active_switch_id: string | null }>`
+                SELECT active_switch_id
+                FROM bot_coordinator_state
+                WHERE bot_id = ${botId}
+                LIMIT 1
+              `
+            : [];
+          authority = {
+            homeMachineId,
+            expectedEpoch: activeEpoch,
+            switchId: (switchRows[0]?.active_switch_id ?? "").trim(),
+          };
+        }
+      }
+      return {
+        eligible: true,
+        reason: null,
+        activeEpoch,
+        authority,
+      } satisfies BotExecutionEligibility;
     }
   }
   return {
     eligible: true,
     reason: null,
     activeEpoch: fallbackEpoch,
+    authority: null,
   } satisfies BotExecutionEligibility;
+});
+
+const resolveBotExecutionEligibility = Effect.fn(
+  "BotAutomationService.resolveBotExecutionEligibility",
+)(function* (
+  sql: SqlClient.SqlClient,
+  botId: string,
+  localMachineId: string | undefined,
+  options?: { readonly authorityConfirmed?: boolean | undefined },
+) {
+  const eligibility = yield* inspectBotExecutionEligibility(sql, botId, localMachineId);
+  if (
+    eligibility.eligible &&
+    eligibility.authority !== null &&
+    options?.authorityConfirmed !== true
+  ) {
+    return {
+      eligible: false,
+      reason: "coordinator_authority_unconfirmed",
+      activeEpoch: eligibility.activeEpoch,
+    } satisfies BotExecutionEligibility;
+  }
+  return eligibility;
 });
 
 /**
@@ -2633,12 +2730,130 @@ export const layerWithOptions = (
         );
       });
 
-      const getEligibility = Effect.fnUntraced(function* (botId: string) {
-        return yield* withSql(
-          Effect.flatMap(SqlClient.SqlClient, (sql) =>
-            resolveBotExecutionEligibility(sql, botId, localMachineId),
+      const demoteLocalSchedulesForBot = Effect.fnUntraced(function* (botId: string) {
+        const nowIso = isoFromMillis(yield* nowMillisEffect);
+        yield* withSql(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              UPDATE automations
+              SET enabled = 0,
+                status = 'paused',
+                updated_at = ${nowIso}
+              WHERE bot_id = ${botId}
+                AND enabled = 1
+                AND status = 'active'
+            `;
+            const proactiveRows = yield* sql<{
+              readonly look_around_json: string | null;
+              readonly tidy_up_json: string | null;
+            }>`
+              SELECT look_around_json, tidy_up_json
+              FROM bot_proactive_settings
+              WHERE bot_id = ${botId}
+              LIMIT 1
+            `;
+            const row = proactiveRows[0];
+            if (row === undefined) return;
+            const pause = (raw: string | null): string | null => {
+              if (raw === null) return null;
+              const parsed = parseJsonObject(raw);
+              if (parsed["on"] !== true) return raw;
+              return serializeJson({ ...parsed, on: false });
+            };
+            const nextLook = pause(row.look_around_json);
+            const nextTidy = pause(row.tidy_up_json);
+            if (nextLook === row.look_around_json && nextTidy === row.tidy_up_json) return;
+            yield* sql`
+              UPDATE bot_proactive_settings
+              SET look_around_json = ${nextLook},
+                tidy_up_json = ${nextTidy},
+                updated_at = ${nowIso}
+              WHERE bot_id = ${botId}
+            `;
+          }),
+        ).pipe(
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning("Bot local schedules could not be demoted", { botId, cause }),
           ),
         );
+      });
+
+      const confirmHomeAuthority = Effect.fnUntraced(function* (
+        botId: string,
+        authority: BotExecutionAuthority,
+      ) {
+        if (authority.switchId.length === 0) {
+          return {
+            confirmed: false as const,
+            reason: `bot ${botId} has no switch authorizing its coordinator lease`,
+            code: "coordinator_not_active",
+          } satisfies BotHomeAuthorityConfirmation;
+        }
+        const confirm = options.confirmHomeAuthority;
+        if (confirm === undefined) {
+          return {
+            confirmed: false as const,
+            reason: `bot ${botId} cannot confirm its Home authority on ${authority.homeMachineId}`,
+            code: "coordinator_unconfirmed",
+          } satisfies BotHomeAuthorityConfirmation;
+        }
+        const result = yield* confirm({
+          botId,
+          homeMachineId: authority.homeMachineId,
+          expectedEpoch: authority.expectedEpoch,
+          switchId: authority.switchId,
+        });
+        if (!result.confirmed) {
+          const reason = result.reason.toLowerCase();
+          const epochAdvanced =
+            result.code === "coordinator_not_active" ||
+            result.code === "bot_not_active" ||
+            reason.includes("not active") ||
+            reason.includes("epoch");
+          if (epochAdvanced) {
+            yield* demoteLocalSchedulesForBot(botId);
+            yield* Effect.logWarning(
+              "Bot local schedules were demoted after Home authority changed",
+              {
+                botId,
+                homeMachineId: authority.homeMachineId,
+                expectedEpoch: authority.expectedEpoch,
+                reason: result.reason,
+              },
+            );
+          }
+        }
+        return result;
+      });
+
+      const confirmEligibility = Effect.fnUntraced(function* (
+        botId: string,
+        eligibility: BotExecutionEligibility,
+      ) {
+        if (!eligibility.eligible || eligibility.authority === null) {
+          return eligibility;
+        }
+        const confirmation = yield* confirmHomeAuthority(botId, eligibility.authority);
+        if (confirmation.confirmed) {
+          return eligibility;
+        }
+        return {
+          eligible: false,
+          reason: "coordinator_authority_unconfirmed",
+          activeEpoch: eligibility.activeEpoch,
+        } satisfies BotExecutionEligibility;
+      });
+
+      const getEligibility = Effect.fnUntraced(function* (botId: string) {
+        const raw = yield* withSql(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            inspectBotExecutionEligibility(sql, botId, localMachineId),
+          ),
+        );
+        return yield* confirmEligibility(botId, raw);
       });
 
       const assertExpectedEpoch = Effect.fnUntraced(function* (
@@ -2717,7 +2932,9 @@ export const layerWithOptions = (
                       ? "the bot coordinator is recovering on its target machine"
                       : eligibility.reason === "coordinator_other_machine"
                         ? "the bot is coordinated by another machine"
-                        : "the bot coordinator is not active",
+                        : eligibility.reason === "coordinator_authority_unconfirmed"
+                          ? "the bot's Home authority could not be confirmed (coordinator_authority_unconfirmed)"
+                          : "the bot coordinator is not active",
           });
         }
         return eligibility;
@@ -2750,6 +2967,7 @@ export const layerWithOptions = (
         nowMillis: number,
       ) {
         const nowIso = isoFromMillis(nowMillis);
+        const preEligibility = yield* getEligibility(automation.botId);
         const claimed = yield* withSql(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
@@ -2766,6 +2984,7 @@ export const layerWithOptions = (
               sql,
               automation.botId,
               localMachineId,
+              { authorityConfirmed: preEligibility.eligible },
             );
             if (eligibility.reason === "bot_missing") {
               const failed = yield* markRunTerminal(
@@ -2779,6 +2998,17 @@ export const layerWithOptions = (
               return { claimed: false as const, run: failed ?? currentRun };
             }
             if (!eligibility.eligible) {
+              if (eligibility.reason === "coordinator_authority_unconfirmed") {
+                const failed = yield* markRunTerminal(
+                  sql,
+                  runId,
+                  "skipped_closed",
+                  "coordinator_authority_unconfirmed",
+                  "The bot's Home authority could not be confirmed, so the run was skipped.",
+                  nowIso,
+                );
+                return { claimed: false as const, run: failed ?? currentRun };
+              }
               if (
                 eligibility.reason === "bot_paused" ||
                 eligibility.reason === "bot_archived" ||
@@ -2859,6 +3089,7 @@ export const layerWithOptions = (
           runEpoch: number,
           errorNowIso: string,
         ) {
+          const confirmed = yield* getEligibility(automation.botId);
           return yield* withSql(
             Effect.gen(function* () {
               const sql = yield* SqlClient.SqlClient;
@@ -2866,6 +3097,7 @@ export const layerWithOptions = (
                 sql,
                 automation.botId,
                 localMachineId,
+                { authorityConfirmed: confirmed.eligible },
               );
               if (eligibility.eligible && eligibility.activeEpoch === runEpoch) {
                 return { ok: true as const, epoch: eligibility.activeEpoch };
@@ -2878,7 +3110,9 @@ export const layerWithOptions = (
                     eligibility.reason === "bot_not_active" ||
                     eligibility.reason === "bot_missing"
                   ? "The bot is not active, so the run was skipped."
-                  : "The bot coordinator is no longer active on this machine.";
+                  : eligibility.reason === "coordinator_authority_unconfirmed"
+                    ? "The bot's Home authority could not be confirmed, so the run was skipped."
+                    : "The bot coordinator is no longer active on this machine.";
               const updated = yield* markRunTerminal(
                 sql,
                 runId,
@@ -4528,6 +4762,7 @@ export const layerWithOptions = (
         bots: ReadonlyArray<BotRepository.BotRecord>,
         nowMillis: number,
         nowIso: string,
+        knownEligibility?: ReadonlyMap<string, BotExecutionEligibility>,
       ) {
         const proactiveRuns: Array<BotAutomationRunRecord> = [];
         interface LookCandidate {
@@ -4582,11 +4817,8 @@ export const layerWithOptions = (
         for (const bot of bots) {
           if (bot.status !== "active") continue;
           const prepared = yield* Effect.gen(function* () {
-            const eligibility = yield* withSql(
-              Effect.flatMap(SqlClient.SqlClient, (sql) =>
-                resolveBotExecutionEligibility(sql, bot.botId, localMachineId),
-              ),
-            );
+            const eligibility =
+              knownEligibility?.get(bot.botId) ?? (yield* getEligibility(bot.botId));
             if (!eligibility.eligible) return null;
             const settings = yield* withSql(
               Effect.flatMap(SqlClient.SqlClient, (sql) => getProactiveSettingsSql(sql, bot.botId)),
@@ -4734,6 +4966,10 @@ export const layerWithOptions = (
         lookCandidates.sort(byDueThenBot);
         for (const candidate of lookCandidates.slice(0, PROACTIVE_LOOK_AROUND_TICK_CAP)) {
           const run = yield* Effect.gen(function* () {
+            const liveEligibility = yield* getEligibility(candidate.bot.botId);
+            if (!liveEligibility.eligible || liveEligibility.activeEpoch !== candidate.epoch) {
+              return null;
+            }
             const result = yield* performLookAround({
               bot: candidate.bot,
               setting: candidate.setting,
@@ -4931,28 +5167,25 @@ export const layerWithOptions = (
         const automationById = new Map(
           automations.map((automation) => [automation.automationId, automation] as const),
         );
+        const eligibilityByBot = new Map<string, BotExecutionEligibility>();
+        for (const bot of bots) {
+          const eligibility = yield* getEligibility(bot.botId);
+          eligibilityByBot.set(bot.botId, eligibility);
+        }
         const planned = yield* withSql(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
             const touched = new Set<string>();
             const toDispatch: Array<{ readonly automationId: string; readonly runId: string }> = [];
-            const eligibilityByBot = new Map<string, BotExecutionEligibility>();
             const botBoundaryByBot = new Map<string, BotResumeBoundary>();
-            const getEligibilityFor = Effect.fn("BotAutomationService.tick.eligibilityFor")(
-              function* (botId: string) {
-                const cached = eligibilityByBot.get(botId);
-                if (cached !== undefined) {
-                  return cached;
-                }
-                const eligibility = yield* resolveBotExecutionEligibility(
-                  sql,
-                  botId,
-                  localMachineId,
-                );
-                eligibilityByBot.set(botId, eligibility);
-                return eligibility;
-              },
-            );
+            const getEligibilityFor = (botId: string): Effect.Effect<BotExecutionEligibility> =>
+              Effect.succeed(
+                eligibilityByBot.get(botId) ?? {
+                  eligible: false,
+                  reason: "bot_missing",
+                  activeEpoch: 1,
+                },
+              );
             const getBotBoundaryFor = Effect.fn("BotAutomationService.tick.botBoundaryFor")(
               function* (botId: string) {
                 const cached = botBoundaryByBot.get(botId);
@@ -4998,6 +5231,18 @@ export const layerWithOptions = (
               }
               const eligibility = yield* getEligibilityFor(automation.botId);
               if (eligibility.reason === "bot_missing" || !eligibility.eligible) {
+                if (eligibility.reason === "coordinator_authority_unconfirmed") {
+                  yield* markRunTerminal(
+                    sql,
+                    run.runId,
+                    "skipped_closed",
+                    "coordinator_authority_unconfirmed",
+                    "The bot's Home authority could not be confirmed, so this pending run was skipped.",
+                    nowIso,
+                  );
+                  touched.add(run.runId);
+                  continue;
+                }
                 if (
                   eligibility.reason === "bot_missing" ||
                   eligibility.reason === "bot_paused" ||
@@ -5334,7 +5579,12 @@ export const layerWithOptions = (
             { concurrency: "unbounded", discard: true },
           );
         }
-        const proactiveRuns = yield* runProactiveMaintenance(bots, nowMillis, nowIso).pipe(
+        const proactiveRuns = yield* runProactiveMaintenance(
+          bots,
+          nowMillis,
+          nowIso,
+          eligibilityByBot,
+        ).pipe(
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>
@@ -5955,6 +6205,7 @@ export const layerWithOptions = (
               : reason === "declined"
                 ? "skipped_declined"
                 : "cancelled";
+        const preEligibility = yield* getEligibility(automation.botId);
         const inserted = yield* withSql(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
@@ -5962,6 +6213,7 @@ export const layerWithOptions = (
               sql,
               automation.botId,
               localMachineId,
+              { authorityConfirmed: preEligibility.eligible },
             );
             const runs = yield* sql<RunRow>`
               SELECT * FROM bot_automation_runs
@@ -6288,6 +6540,8 @@ export const layerWithOptions = (
           const prKeyLegacy = prKeyAliasesLower.find((alias) => alias !== prKeyLower) ?? prKeyLower;
           const headSha = input.headSha?.trim() || undefined;
           const payload = input.payload ?? {};
+          const eventAutomation = yield* getAutomationOrThrow(automationId);
+          const eventEligibility = yield* getEligibility(eventAutomation.botId);
           const outcome = yield* withSql(
             Effect.gen(function* () {
               const sql = yield* SqlClient.SqlClient;
@@ -6303,6 +6557,7 @@ export const layerWithOptions = (
                 sql,
                 automation.botId,
                 localMachineId,
+                { authorityConfirmed: eventEligibility.eligible },
               );
               if (eligibility.reason === "bot_missing") {
                 return yield* new BotRepository.BotNotFoundError({

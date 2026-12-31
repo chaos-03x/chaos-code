@@ -209,3 +209,223 @@ it.effect("moveBot transfers persisted model preferences and omits absent legacy
     }),
   ),
 );
+
+const passingProbe = (overrides: Partial<Coordinator.PreflightProbe> = {}) => ({
+  connected: true,
+  modelAvailable: true,
+  repoMapped: true,
+  requiredTools: [],
+  availableTools: [],
+  authValid: true,
+  ...overrides,
+});
+
+it.effect(
+  "preflight reports source reachability, Home reachability, last confirmation and source facts",
+  () =>
+    withSwitch((env) =>
+      Effect.gen(function* () {
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        yield* coordinator.registerCoordinator("bot-facts", "machine-A", { initialEpoch: 1 });
+        yield* runSql(
+          env.dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              CREATE TABLE bot_workers (
+                worker_id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL,
+                worker_environment_id TEXT NOT NULL,
+                worker_thread_id TEXT NOT NULL,
+                target_environment_id TEXT NOT NULL DEFAULT '',
+                item_id TEXT,
+                dispatch_status TEXT NOT NULL DEFAULT 'launched',
+                updated_at TEXT NOT NULL
+              )
+            `;
+            yield* sql`
+              CREATE TABLE bot_outbox_actions (
+                action_id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL,
+                target_environment_id TEXT NOT NULL,
+                command_type TEXT NOT NULL,
+                command_id TEXT,
+                bot_epoch INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+              )
+            `;
+            yield* sql`
+              UPDATE bot_coordinator_state
+              SET updated_at = '2026-01-02T03:04:05.000Z'
+              WHERE bot_id = 'bot-facts'
+            `;
+            yield* sql`
+              INSERT INTO bot_workers (
+                worker_id, bot_id, worker_environment_id, worker_thread_id,
+                target_environment_id, item_id, dispatch_status, updated_at
+              ) VALUES (
+                'worker-a', 'bot-facts', 'machine-A', 'thread-a', 'machine-A',
+                'item-1', 'launched', '2026-01-02T00:00:00.000Z'
+              )
+            `;
+            yield* sql`
+              INSERT INTO bot_workers (
+                worker_id, bot_id, worker_environment_id, worker_thread_id,
+                target_environment_id, item_id, dispatch_status, updated_at
+              ) VALUES (
+                'worker-other', 'bot-facts', 'machine-C', 'thread-c', 'machine-C',
+                'item-2', 'launched', '2026-01-02T00:00:00.000Z'
+              )
+            `;
+            yield* sql`
+              INSERT INTO bot_outbox_actions (
+                action_id, bot_id, target_environment_id, command_type, command_id,
+                bot_epoch, status, updated_at
+              ) VALUES (
+                'outbox-unknown', 'bot-facts', 'machine-A', 'thread.send', 'command-original',
+                1, 'frozen_unknown', '2026-01-02T00:00:00.000Z'
+              )
+            `;
+          }),
+        );
+        yield* coordinator.recordInflightAction(
+          "bot-facts",
+          "inflight-1",
+          "machine-A",
+          1,
+          "send chat reply",
+        );
+        const report = yield* coordinator.preflight(
+          "bot-facts",
+          "machine-B",
+          passingProbe({
+            sourceReachability: "unreachable",
+            homeReachable: true,
+          }),
+        );
+        assert.equal(report.sourceReachability, "unreachable");
+        assert.equal(report.homeReachable, true);
+        assert.equal(report.lastConfirmedAt, "2026-01-02T03:04:05.000Z");
+        assert.deepStrictEqual(
+          report.unresolvedActions.map((action) => [action.actionId, action.source, action.status]),
+          [
+            ["inflight-1", "inflight", "unknown"],
+            ["outbox-unknown", "outbox", "frozen_unknown"],
+          ],
+        );
+        assert.equal(report.unresolvedActions[1]?.commandId, "command-original");
+        assert.deepStrictEqual(
+          report.sourceBoundWorkers.map((worker) => worker.workerId),
+          ["worker-a"],
+        );
+
+        const homeOffline = yield* coordinator
+          .preflight(
+            "bot-facts",
+            "machine-B",
+            passingProbe({ homeReachable: false, sourceReachability: "unknown" }),
+          )
+          .pipe(Effect.flip);
+        assert.equal(homeOffline._tag, "BotPreflightFailedError");
+        if (homeOffline._tag === "BotPreflightFailedError") {
+          assert.include(homeOffline.failures, "home_unreachable");
+        }
+      }),
+    ),
+);
+
+it.effect(
+  "sourceOffline moveBot reuses a stable switchId, replays ready results and reconciles committed switches",
+  () =>
+    withSwitch((env) =>
+      Effect.gen(function* () {
+        const home = yield* Home.BotHomeSnapshot;
+        const coordinator = yield* Coordinator.BotCoordinatorSwitch;
+        yield* home.syncFile("bot-stable", "SOUL.md", "# Soul\n");
+        yield* coordinator.registerCoordinator("bot-stable", "machine-A", { initialEpoch: 1 });
+        const transfers: Array<Coordinator.BotSwitchPeerTransferSnapshotInput> = [];
+        const transport = makeTransport(env, transfers);
+        const input = {
+          botId: "bot-stable",
+          targetMachineId: "machine-B",
+          switchId: "switch-stable-offline",
+          expectedEpoch: 1,
+          sourceOffline: true,
+          clientRequestId: "move-stable-offline",
+          peerTransport: transport,
+          homeSnapshot: home,
+        } as const;
+        const first = yield* coordinator.moveBot(input);
+        assert.isFalse(first.replayed);
+        assert.equal(first.state.activeMachineId, "machine-B");
+        assert.equal(first.state.activeEpoch, 2);
+        assert.lengthOf(transfers, 1);
+
+        const replay = yield* coordinator.moveBot(input);
+        assert.isTrue(replay.replayed);
+        assert.equal(replay.switchId, "switch-stable-offline");
+        assert.equal(replay.state.activeEpoch, 2);
+        assert.lengthOf(transfers, 1, "a same-switch replay never transfers again");
+
+        // A crash after commit leaves the switch committed and the coordinator recovering.
+        yield* runSql(
+          env.dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              UPDATE bot_switch_log
+              SET status = 'committed', snapshot_digest = NULL, result_json = NULL
+              WHERE switch_id = 'switch-stable-offline'
+            `;
+            yield* sql`
+              UPDATE bot_coordinator_state
+              SET status = 'recovering',
+                active_machine_id = 'machine-B',
+                active_epoch = 2,
+                pending_switch_id = 'switch-stable-offline'
+              WHERE bot_id = 'bot-stable'
+            `;
+          }),
+        );
+        const reconciled = yield* coordinator.moveBot(input);
+        assert.isTrue(reconciled.replayed);
+        assert.equal(reconciled.newEpoch, 2);
+        assert.equal(reconciled.state.status, "active");
+        assert.equal(reconciled.state.activeMachineId, "machine-B");
+
+        // A terminal failed switch with the same stable id opens a fresh attempt instead of sticking.
+        yield* coordinator.registerCoordinator("bot-retry", "machine-A", { initialEpoch: 1 });
+        yield* home.syncFile("bot-retry", "SOUL.md", "# Retry\n");
+        yield* runSql(
+          env.dbPath,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              INSERT INTO bot_switch_log (
+                switch_id, bot_id, from_machine_id, to_machine_id, expected_epoch, new_epoch,
+                source_offline, status, in_flight_json, snapshot_digest, preflight_verified_at,
+                created_at, updated_at
+              ) VALUES (
+                'switch-retry-terminal', 'bot-retry', 'machine-A', 'machine-B', 1, NULL,
+                1, 'failed', '[]', NULL, NULL, '2026-01-01T00:00:00.000Z',
+                '2026-01-01T00:00:00.000Z'
+              )
+            `;
+          }),
+        );
+        const retried = yield* coordinator.moveBot({
+          botId: "bot-retry",
+          targetMachineId: "machine-B",
+          switchId: "switch-retry-terminal",
+          expectedEpoch: 1,
+          sourceOffline: true,
+          peerTransport: transport,
+          homeSnapshot: home,
+        });
+        assert.isFalse(retried.replayed);
+        assert.equal(retried.switchId, "switch-retry-terminal");
+        assert.equal(retried.state.activeMachineId, "machine-B");
+      }),
+    ),
+);

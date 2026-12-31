@@ -13,14 +13,14 @@ import { ListSection } from "../../../components/ui/ListSection";
 import { Sheet } from "../../../components/ui/Sheet";
 import { SheetScrollView } from "../../../components/ui/SheetScrollView";
 import * as Dialog from "../../../components/ui/Dialog";
-import { isBotHomeAuthorityMismatchText } from "@t3tools/client-runtime/bots";
+import { botSwitchMoveMode, isBotHomeAuthorityMismatchText } from "@t3tools/client-runtime/bots";
 import {
   activeBotWorkers,
   botMachineLabel,
   botSwitchMovesAllowed,
   resolveBotReconfirmTargetEnvironmentId,
 } from "../botLogic";
-import { useBotHome } from "../useMobileBots";
+import { useBotHome, type BotPreflightReportView } from "../useMobileBots";
 import {
   AdvancedActionsCard,
   AdvancedHomeAuthorityCard,
@@ -28,8 +28,21 @@ import {
   BotStatusHostCard,
 } from "./BotDiagnosticsDetails";
 import { ThreadControlCard } from "./BotWorkersSection";
-import { BotNotice, errorMessage, type WorkspaceEnvironment } from "./botSectionPrimitives";
+import {
+  BotNotice,
+  errorMessage,
+  formatMoment,
+  type WorkspaceEnvironment,
+} from "./botSectionPrimitives";
 import { BotSectionFrame, BotSectionState } from "./BotSectionFrame";
+
+const createSwitchId = (): string => {
+  const cryptoApi = (
+    globalThis as { readonly crypto?: { readonly randomUUID?: () => string } | undefined }
+  ).crypto;
+  if (typeof cryptoApi?.randomUUID === "function") return cryptoApi.randomUUID();
+  return `switch-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+};
 
 export function BotMachineSection(props: {
   readonly environmentId: EnvironmentId | null;
@@ -47,6 +60,11 @@ export function BotMachineSection(props: {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [offlineTakeover, setOfflineTakeover] = useState<{
+    readonly targetEnvironmentId: string;
+    readonly preflight: BotPreflightReportView;
+    readonly switchId: string;
+  } | null>(null);
   const bot = home.bot;
   const localEnvironmentId = props.environmentId === null ? null : String(props.environmentId);
   const rawActiveMachineId =
@@ -77,8 +95,19 @@ export function BotMachineSection(props: {
       : null;
   const busy = moving !== null || reconfirming || cancelling;
   const machineChoices = environments.filter((environment) => environment.isEnabled !== false);
+  const offlineTargetLabel =
+    offlineTakeover === null
+      ? ""
+      : botMachineLabel(environments, offlineTakeover.targetEnvironmentId, gt`Unknown machine`);
+  const offlineLastConfirmed =
+    formatMoment(offlineTakeover?.preflight.lastConfirmedAt ?? null) ?? gt`Unknown`;
+  const offlineActions = offlineTakeover?.preflight.unresolvedActions ?? [];
+  const offlineWorkers = offlineTakeover?.preflight.sourceBoundWorkers ?? [];
 
-  const moveTo = async (targetEnvironmentId: string) => {
+  const moveTo = async (
+    targetEnvironmentId: string,
+    options?: { readonly sourceOffline?: boolean; readonly switchId?: string },
+  ) => {
     if (!movesAllowed || moving !== null) return;
     setMoving(targetEnvironmentId);
     setError(null);
@@ -86,19 +115,21 @@ export function BotMachineSection(props: {
     const result = await home.moveBot({
       targetEnvironmentId,
       expectedEpoch: home.coordinatorStatus?.activeEpoch ?? null,
+      ...(options?.sourceOffline === true ? { sourceOffline: true } : {}),
+      ...(options?.switchId === undefined ? {} : { switchId: options.switchId }),
     });
     setMoving(null);
     if (result !== null && !result.ok) {
       setError(errorMessage(result));
       return;
     }
+    setOfflineTakeover(null);
     setNotice(
       gt`Moved to ${{ machine: botMachineLabel(environments, targetEnvironmentId, gt`Unknown machine`) }}.`,
     );
   };
 
-  const pickMachine = (targetEnvironmentId: string) => {
-    if (moving !== null || !movesAllowed || targetEnvironmentId === activeMachineId) return;
+  const proceedWithMove = (targetEnvironmentId: string) => {
     if (activeWorkers.length > 0) {
       Dialog.confirm({
         title: gt`Move this bot?`,
@@ -112,6 +143,42 @@ export function BotMachineSection(props: {
       return;
     }
     void moveTo(targetEnvironmentId);
+  };
+
+  const pickMachine = (targetEnvironmentId: string) => {
+    if (moving !== null || !movesAllowed || targetEnvironmentId === activeMachineId) return;
+    setError(null);
+    setNotice(null);
+    const runPreflight = (home as { readonly runSwitchPreflight?: typeof home.runSwitchPreflight })
+      .runSwitchPreflight;
+    if (typeof runPreflight !== "function") {
+      proceedWithMove(targetEnvironmentId);
+      return;
+    }
+    setMoving(targetEnvironmentId);
+    void (async () => {
+      const result = await runPreflight(targetEnvironmentId);
+      setMoving(null);
+      if (result === null) return;
+      if (!result.ok) {
+        setError(errorMessage(result));
+        return;
+      }
+      const mode = botSwitchMoveMode(result.value);
+      if (mode === "home_offline") {
+        setError(gt`Home machine is offline; cannot switch right now`);
+        return;
+      }
+      if (mode === "offline_takeover") {
+        setOfflineTakeover({
+          targetEnvironmentId,
+          preflight: result.value,
+          switchId: createSwitchId(),
+        });
+        return;
+      }
+      proceedWithMove(targetEnvironmentId);
+    })();
   };
 
   const reconfirm = async () => {
@@ -311,6 +378,70 @@ export function BotMachineSection(props: {
                   />
                 );
               })}
+            </ListSection>
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+      {offlineTakeover !== null ? (
+        <Sheet
+          title={gt`Continue from last saved progress`}
+          onClose={() => {
+            if (moving !== null) return;
+            setOfflineTakeover(null);
+            setError(null);
+          }}
+        >
+          <SheetScrollView
+            accessibilityViewIsModal
+            contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 16 }}
+          >
+            <ListSection
+              title={gt`Source machine is offline`}
+              separated
+              footer={gt`The source machine stopped answering. Continue on ${{ machine: offlineTargetLabel }} from the last saved progress?`}
+            >
+              {error !== null ? <BotNotice tone="danger" message={error} /> : null}
+              <Text className="px-4 py-3 text-sm text-foreground">
+                {gt`Last confirmed: ${{ time: offlineLastConfirmed }}`}
+              </Text>
+              <Text className="px-4 pb-2 text-sm text-foreground">
+                {gt`Unsynced or in-flight actions: ${{ count: String(offlineActions.length) }}`}
+              </Text>
+              {offlineActions.map((action) => (
+                <Text key={action.actionId} className="px-4 pb-1 text-xs text-foreground-muted">
+                  {gt`${{ description: action.description || action.actionId }} (${{ status: action.status }})`}
+                </Text>
+              ))}
+              <Text className="px-4 pt-2 pb-2 text-sm text-foreground">
+                {gt`Workers bound to the source machine: ${{ count: String(offlineWorkers.length) }}`}
+              </Text>
+              {offlineWorkers.map((worker) => (
+                <Text key={worker.workerId} className="px-4 pb-1 text-xs text-foreground-muted">
+                  {gt`${{ worker: worker.title || worker.workerId }} (${{ status: worker.status }})`}
+                </Text>
+              ))}
+              <ListActionRow
+                icon="checkmark"
+                label={moving !== null ? gt`Continuing…` : gt`Continue from last saved progress`}
+                loading={moving !== null}
+                disabled={busy}
+                onPress={() => {
+                  const draft = offlineTakeover;
+                  void moveTo(draft.targetEnvironmentId, {
+                    sourceOffline: true,
+                    switchId: draft.switchId,
+                  });
+                }}
+              />
+              <ListActionRow
+                icon="xmark"
+                label={gt`Cancel`}
+                disabled={moving !== null}
+                onPress={() => {
+                  setOfflineTakeover(null);
+                  setError(null);
+                }}
+              />
             </ListSection>
           </SheetScrollView>
         </Sheet>

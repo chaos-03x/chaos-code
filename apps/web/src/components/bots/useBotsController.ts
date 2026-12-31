@@ -1022,6 +1022,7 @@ export interface BotRpcInvoker {
   readonly switchMove: (input: {
     readonly botId: BotId;
     readonly targetEnvironmentId: EnvironmentId;
+    readonly switchId?: string;
     readonly clientRequestId?: string;
     readonly expectedEpoch?: number;
     readonly sourceOffline?: boolean;
@@ -3926,6 +3927,7 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
         client[BOT_WS_METHODS.switchMove]({
           botId: input.botId,
           targetEnvironmentId: input.targetEnvironmentId,
+          ...(input.switchId === undefined ? {} : { switchId: input.switchId }),
           ...(input.clientRequestId === undefined
             ? {}
             : { clientRequestId: input.clientRequestId }),
@@ -4406,6 +4408,7 @@ export interface BotsStore {
       readonly targetEnvironmentId: EnvironmentId;
       readonly expectedEpoch?: number | null | undefined;
       readonly sourceOffline?: boolean | undefined;
+      readonly switchId?: string | undefined;
     },
   ) => Promise<BotRpcResult<BotSwitchMoveResultView>>;
   readonly cancelSwitch: (
@@ -7308,6 +7311,7 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
           ? input.expectedEpoch
           : null;
       const sourceOffline = input.sourceOffline === true;
+      const switchId = input.switchId?.trim();
       const originEnvironmentId = environmentId;
       const originSelectedBotId = get().controller.selectedBotId;
       const originToken = beginRequest(
@@ -7330,6 +7334,7 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
         botId,
         targetEnvironmentId: input.targetEnvironmentId,
         clientRequestId,
+        ...(switchId === undefined || switchId.length === 0 ? {} : { switchId }),
         ...(expectedEpoch === null ? {} : { expectedEpoch }),
         ...(sourceOffline ? { sourceOffline: true } : {}),
       });

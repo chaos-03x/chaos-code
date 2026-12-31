@@ -493,6 +493,10 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Save", "Saving", "Saved", "a bot automation"],
     "environment-update",
   ),
+  bot_automation_pause: tool(
+    ["Pause", "Pausing", "Paused", "a bot automation"],
+    "environment-update",
+  ),
   bot_ask_owner: tool(["Ask", "Asking", "Asked", "the bot owner"], "environment-update"),
   bot_suggest: tool(["Suggest", "Suggesting", "Suggested", "a next step"], "environment-update"),
   bot_worker_dispatch: tool(
