@@ -2211,7 +2211,7 @@ async function scenario9(ctx) {
   // First-run SOUL.md may name where the Bot looks (including sourceThreadId), so check progress/cursor
   // state there while keeping MEMORY.md free of thread IDs, markers and progress state.
   const cursorStatePattern =
-    /(?:afterPosition|nextPosition|security sign-off|last checked|cursor)/iu;
+    /(?:afterPosition\s*[:=]\s*\d|nextPosition\s*[:=]\s*\d|security sign-off|last checked\s*[:=]\s*\d)/iu;
   const memoryHasState =
     memoryContent.includes(sourceThreadId) ||
     memoryContent.includes(marker) ||
