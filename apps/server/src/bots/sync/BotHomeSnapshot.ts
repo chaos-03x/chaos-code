@@ -694,6 +694,7 @@ export const BOT_HOME_MCP_OPERATIONS = [
   "item.create",
   "item.update",
   "item.comment",
+  "item.reassign",
   "wait.upsert",
   "wait.resolve",
   "automation.list",

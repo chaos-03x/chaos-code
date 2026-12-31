@@ -18,6 +18,27 @@ import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import { assertLocalHomeWriter, BotHomeWriteNotHomeError } from "./BotHomeWriterGuard.ts";
 import {
+  BotConflictError,
+  BotDeleteBlockedError,
+  type BotDeleteBlocker,
+  BotIdempotencyConflictError,
+  BotItemReassignmentRejectedError,
+  BotItemVersionConflictError,
+  BotNotFoundError,
+  BotValidationError,
+  allocateNextItemNumberWithSql,
+  botItemRecordFromRow,
+  enrichBotItemRowWithSql,
+  enrichBotItemRowsWithSql,
+  reassignItemWithSql,
+  resolveItemByReferenceWithSql,
+  listItemAssignmentEventsWithSql,
+  type BotItemReassignOutcome,
+  type BotItemRecord,
+  type BotItemSqlRow,
+  type ReassignItemWithSqlInput,
+} from "../items/BotItemReassignment.ts";
+import {
   BotModelPreferences,
   decodeBotModelPreferencesJson,
   decodeBotModelPreferencesJsonEffect,
@@ -69,59 +90,20 @@ export class BotRepositoryStorageError extends Schema.TaggedError<BotRepositoryS
   }
 }
 
-export class BotNotFoundError extends Schema.TaggedError<BotNotFoundError>()("BotNotFoundError", {
-  entity: Schema.Literals([
-    "bot",
-    "chat",
-    "item",
-    "wait",
-    "revision",
-    "template",
-    "automation",
-    "intent",
-  ]),
-  id: Schema.String,
-}) {
-  override get message(): string {
-    return `Bot repository ${this.entity} ${this.id} was not found.`;
-  }
-}
-
-export class BotConflictError extends Schema.TaggedError<BotConflictError>()("BotConflictError", {
-  entity: Schema.Literals(["bot", "chat", "item", "wait", "template", "automation", "intent"]),
-  id: Schema.String,
-  reason: Schema.String,
-}) {
-  override get message(): string {
-    return `Bot repository ${this.entity} ${this.id} conflicts: ${this.reason}.`;
-  }
-}
-
-export class BotIdempotencyConflictError extends Schema.TaggedError<BotIdempotencyConflictError>()(
-  "BotIdempotencyConflictError",
-  {
-    entity: Schema.Literals(["bot", "item", "memory", "comment"]),
-    clientRequestId: Schema.String,
-    existingId: Schema.String,
-  },
-) {
-  override get message(): string {
-    return `clientRequestId ${this.clientRequestId} was already used for a different ${this.entity} request (existing ${this.existingId}).`;
-  }
-}
-
-export class BotValidationError extends Schema.TaggedError<BotValidationError>()(
-  "BotValidationError",
-  {
-    field: Schema.String,
-    reason: Schema.String,
-    cause: Schema.optional(Schema.Defect()),
-  },
-) {
-  override get message(): string {
-    return `Invalid ${this.field}: ${this.reason}.`;
-  }
-}
+export {
+  BotConflictError,
+  BotDeleteBlockedError,
+  BotIdempotencyConflictError,
+  BotItemReassignmentRejectedError,
+  BotItemVersionConflictError,
+  BotNotFoundError,
+  BotValidationError,
+} from "../items/BotItemReassignment.ts";
+export type {
+  BotDeleteBlocker,
+  BotItemReassignOutcome,
+  BotItemRecord,
+} from "../items/BotItemReassignment.ts";
 
 export class BotMemoryVersionConflictError extends Schema.TaggedError<BotMemoryVersionConflictError>()(
   "BotMemoryVersionConflictError",
@@ -149,19 +131,6 @@ export class BotMemoryRevisionNotFoundError extends Schema.TaggedError<BotMemory
   }
 }
 
-export class BotItemVersionConflictError extends Schema.TaggedError<BotItemVersionConflictError>()(
-  "BotItemVersionConflictError",
-  {
-    itemId: Schema.String,
-    expectedVersion: Schema.Int,
-    currentVersion: Schema.Int,
-  },
-) {
-  override get message(): string {
-    return `Item ${this.itemId} expected version ${this.expectedVersion}, but is at version ${this.currentVersion}.`;
-  }
-}
-
 export class BotInvalidTimeZoneError extends Schema.TaggedError<BotInvalidTimeZoneError>()(
   "BotInvalidTimeZoneError",
   {
@@ -181,6 +150,8 @@ export const BotRepositoryDomainError = Schema.Union([
   BotMemoryVersionConflictError,
   BotMemoryRevisionNotFoundError,
   BotItemVersionConflictError,
+  BotItemReassignmentRejectedError,
+  BotDeleteBlockedError,
   BotInvalidTimeZoneError,
   BotHomeWriteNotHomeError,
 ]);
@@ -400,24 +371,7 @@ export interface UndoMemoryRevisionResult {
   readonly replayed: boolean;
 }
 
-export interface ItemRecord {
-  readonly itemId: string;
-  readonly botId: string;
-  readonly chatId: string | null;
-  readonly number: number;
-  readonly clientRequestId: string | null;
-  readonly title: string;
-  readonly description: string | null;
-  readonly doneMeans: string | null;
-  readonly status: ItemStatus;
-  readonly version: number;
-  readonly snoozedUntil: string | null;
-  readonly closeNote: string | null;
-  readonly lastActivityAt: string;
-  readonly createdAt: string;
-  readonly updatedAt: string;
-  readonly closedAt: string | null;
-}
+export type ItemRecord = BotItemRecord;
 
 export interface CreateItemInput {
   readonly botId: string;
@@ -434,6 +388,10 @@ export interface CreateItemInput {
 export interface ListItemsOptions {
   readonly status?: ItemStatus | undefined;
 }
+
+export type BotItemReferenceInput =
+  | { readonly itemId: string }
+  | { readonly botId: string; readonly number: number };
 
 export interface UpdateItemInput {
   readonly itemId: string;
@@ -890,6 +848,23 @@ export class BotRepository extends Context.Service<
 
     readonly createItem: (input: CreateItemInput) => Effect.Effect<ItemRecord, BotRepositoryError>;
     readonly getItem: (itemId: string) => Effect.Effect<ItemRecord, BotRepositoryError>;
+    readonly getItemByReference: (input: BotItemReferenceInput) => Effect.Effect<
+      {
+        readonly item: ItemRecord;
+        readonly movedFrom: {
+          readonly botId: string;
+          readonly botName?: string | null;
+          readonly number: number;
+        } | null;
+        readonly assignmentEvents: ReadonlyArray<
+          import("@t3tools/contracts/bots").BotItemAssignmentEvent
+        >;
+      },
+      BotRepositoryError
+    >;
+    readonly reassignItem: (
+      input: ReassignItemWithSqlInput,
+    ) => Effect.Effect<BotItemReassignOutcome, BotRepositoryError>;
     readonly listItems: (
       botId: string,
       options?: ListItemsOptions,
@@ -1127,25 +1102,7 @@ interface MemoryRevisionRow {
   readonly reverted_from_revision: number | null;
 }
 
-interface ItemRow {
-  readonly item_id: string;
-  readonly bot_id: string;
-  readonly chat_id: string | null;
-  readonly number: number;
-  readonly client_request_id: string | null;
-  readonly create_request_json: string | null;
-  readonly title: string;
-  readonly description: string | null;
-  readonly done_means: string | null;
-  readonly status: string;
-  readonly version: number;
-  readonly snoozed_until: string | null;
-  readonly close_note: string | null;
-  readonly last_activity_at: string;
-  readonly created_at: string;
-  readonly updated_at: string;
-  readonly closed_at: string | null;
-}
+type ItemRow = BotItemSqlRow;
 
 interface ItemCommentRow {
   readonly comment_id: string;
@@ -1316,24 +1273,7 @@ const toMemoryRevisionRecord = (row: MemoryRevisionRow): MemoryRevisionRecord =>
   createdAt: row.created_at,
 });
 
-const toItemRecord = (row: ItemRow): ItemRecord => ({
-  itemId: row.item_id,
-  botId: row.bot_id,
-  chatId: row.chat_id,
-  number: Number(row.number),
-  clientRequestId: row.client_request_id,
-  title: row.title,
-  description: row.description,
-  doneMeans: row.done_means,
-  status: toItemStatus(row.status),
-  version: Number(row.version),
-  snoozedUntil: row.snoozed_until,
-  closeNote: row.close_note,
-  lastActivityAt: row.last_activity_at,
-  createdAt: row.created_at,
-  updatedAt: row.updated_at,
-  closedAt: row.closed_at,
-});
+const toItemRecord = (row: ItemRow): ItemRecord => botItemRecordFromRow(row);
 
 const toItemCommentRecord = (row: ItemCommentRow): ItemCommentRecord => ({
   commentId: row.comment_id,
@@ -3516,6 +3456,178 @@ const make = Effect.gen(function* () {
         const existing = existingRows[0];
         if (existing === undefined) return false;
         const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const blockers: Array<BotDeleteBlocker> = [];
+        const ownerItemRows = yield* sql<{
+          readonly item_id: string;
+          readonly number: number;
+          readonly title: string;
+          readonly status: string;
+        }>`
+          SELECT item_id, number, title, status
+          FROM items
+          WHERE bot_id = ${botId}
+            AND assignee_kind = 'owner'
+            AND status NOT IN ('done', 'canceled')
+          ORDER BY number ASC, item_id ASC
+        `;
+        for (const row of ownerItemRows) {
+          blockers.push({
+            kind: "owner_item",
+            itemId: row.item_id,
+            number: Number(row.number),
+            title: row.title,
+            status: row.status,
+          });
+        }
+        if (yield* tableExistsWithSql(sql, "bot_workers")) {
+          const hasDispatchStatus = yield* tableHasColumnWithSql(
+            sql,
+            "bot_workers",
+            "dispatch_status",
+          );
+          const hasTargetEnvironment = yield* tableHasColumnWithSql(
+            sql,
+            "bot_workers",
+            "target_environment_id",
+          );
+          const hasThreadControl = yield* tableExistsWithSql(sql, "bot_thread_control");
+          const workerEnvironment = hasTargetEnvironment
+            ? sql`COALESCE(NULLIF(w.target_environment_id, ''), w.worker_environment_id)`
+            : sql`w.worker_environment_id`;
+          const workerRows = yield* sql<{
+            readonly worker_id: string;
+            readonly item_id: string;
+            readonly worker_thread_id: string;
+            readonly dispatch_status: string | null;
+            readonly item_status: string | null;
+            readonly item_bot_id: string | null;
+          }>`
+            SELECT
+              w.worker_id,
+              w.item_id,
+              w.worker_thread_id,
+              ${hasDispatchStatus ? sql`w.dispatch_status` : sql`'planned'`} AS dispatch_status,
+              i.status AS item_status,
+              i.bot_id AS item_bot_id
+            FROM bot_workers AS w
+            LEFT JOIN items AS i ON i.item_id = w.item_id
+            WHERE w.bot_id = ${botId}
+              ${
+                hasDispatchStatus
+                  ? sql`AND COALESCE(w.dispatch_status, 'planned') NOT IN ('failed', 'blocked')`
+                  : sql``
+              }
+              AND i.item_id IS NOT NULL
+              ${
+                hasThreadControl
+                  ? sql`
+                    AND NOT EXISTS (
+                      SELECT 1 FROM bot_thread_control AS tc
+                      WHERE tc.environment_id = ${workerEnvironment}
+                        AND tc.thread_id = w.worker_thread_id
+                        AND tc.state <> 'bot_managed'
+                    )
+                  `
+                  : sql``
+              }
+            ORDER BY w.created_at ASC, w.worker_id ASC
+          `;
+          for (const row of workerRows) {
+            blockers.push({
+              kind: "active_worker",
+              workerId: row.worker_id,
+              itemId: row.item_id,
+              workerThreadId: row.worker_thread_id,
+              status: row.dispatch_status ?? "planned",
+            });
+          }
+        }
+        if (
+          (yield* tableExistsWithSql(sql, "connector_accounts")) &&
+          (yield* tableExistsWithSql(sql, "waits"))
+        ) {
+          const hasChats = yield* tableExistsWithSql(sql, "chats");
+          const connectorRows = yield* sql<{
+            readonly account_id: string;
+            readonly platform: string;
+            readonly external_account_id: string;
+            readonly status: string;
+          }>`
+            SELECT ca.account_id, ca.platform, ca.external_account_id, ca.status
+            FROM connector_accounts AS ca
+            WHERE ca.bot_id = ${botId}
+              AND ca.status = 'paired'
+              AND (
+                EXISTS (
+                  SELECT 1
+                  FROM waits AS w
+                  WHERE w.status = 'active'
+                    AND w.item_id IS NOT NULL
+                    AND json_valid(w.metadata_json) = 1
+                    AND (
+                      json_extract(w.metadata_json, '$.accountId') = ca.account_id
+                      OR json_extract(w.metadata_json, '$.connectorAccountId') = ca.account_id
+                      OR json_extract(w.metadata_json, '$.externalAccountId') = ca.external_account_id
+                      OR (
+                        (
+                          json_extract(w.metadata_json, '$.platform') = ca.platform
+                          OR json_extract(w.metadata_json, '$.connectorPlatform') = ca.platform
+                          OR json_extract(w.metadata_json, '$.channel') = ca.platform
+                        )
+                        AND COALESCE(json_extract(w.metadata_json, '$.accountId'), '') IN ('', ca.account_id)
+                        AND COALESCE(json_extract(w.metadata_json, '$.connectorAccountId'), '') IN ('', ca.account_id)
+                        AND COALESCE(json_extract(w.metadata_json, '$.externalAccountId'), '') IN ('', ca.external_account_id)
+                      )
+                    )
+                )
+                ${
+                  hasChats
+                    ? sql`
+                      OR EXISTS (
+                        SELECT 1
+                        FROM chats AS c
+                        JOIN items AS i ON i.chat_id = c.chat_id
+                        WHERE c.bot_id = ${botId}
+                          AND c.kind = 'external'
+                          AND c.status = 'open'
+                          AND i.bot_id = ${botId}
+                          AND i.status NOT IN ('done', 'canceled')
+                          AND json_valid(c.metadata_json) = 1
+                          AND (
+                            json_extract(c.metadata_json, '$.accountId') = ca.account_id
+                            OR json_extract(c.metadata_json, '$.connectorAccountId') = ca.account_id
+                            OR json_extract(c.metadata_json, '$.externalAccountId') = ca.external_account_id
+                            OR (
+                              (
+                                json_extract(c.metadata_json, '$.platform') = ca.platform
+                                OR json_extract(c.metadata_json, '$.connectorPlatform') = ca.platform
+                                OR json_extract(c.metadata_json, '$.channel') = ca.platform
+                              )
+                              AND COALESCE(json_extract(c.metadata_json, '$.accountId'), '') IN ('', ca.account_id)
+                              AND COALESCE(json_extract(c.metadata_json, '$.connectorAccountId'), '') IN ('', ca.account_id)
+                              AND COALESCE(json_extract(c.metadata_json, '$.externalAccountId'), '') IN ('', ca.external_account_id)
+                            )
+                          )
+                      )
+                    `
+                    : sql``
+                }
+              )
+            ORDER BY ca.platform ASC, ca.account_id ASC
+          `;
+          for (const row of connectorRows) {
+            blockers.push({
+              kind: "connector_account",
+              platform: row.platform,
+              accountId: row.account_id,
+              externalAccountId: row.external_account_id,
+              status: row.status,
+            });
+          }
+        }
+        if (blockers.length > 0) {
+          return yield* new BotDeleteBlockedError({ botId, blockers });
+        }
         // Deleting a Bot retires work that could still run, but never its audit history: only
         // rows in a non-terminal state are moved to a terminal one, so completed runs, sent
         // connector intents and finished handoffs keep their original evidence.
@@ -4650,7 +4762,8 @@ const make = Effect.gen(function* () {
           const existingRows = yield* sql<ItemRow>`
             SELECT *
             FROM items
-            WHERE bot_id = ${input.botId} AND client_request_id = ${clientRequestId}
+            WHERE created_by_bot_id = ${input.botId}
+              AND client_request_id = ${clientRequestId}
             LIMIT 1
           `;
           const existing = existingRows[0];
@@ -4676,12 +4789,7 @@ const make = Effect.gen(function* () {
             });
           }
         }
-        const numberRows = yield* sql<{ readonly number: number }>`
-          SELECT COALESCE(MAX(number), 0) + 1 AS number
-          FROM items
-          WHERE bot_id = ${input.botId}
-        `;
-        const number = Number(numberRows[0]?.number ?? 1);
+        const number = yield* allocateNextItemNumberWithSql(sql, input.botId);
         const nowIso = DateTime.formatIso(yield* DateTime.now);
         const closedAt = isItemTerminal(status) ? nowIso : null;
         yield* sql`
@@ -4702,7 +4810,9 @@ const make = Effect.gen(function* () {
             last_activity_at,
             created_at,
             updated_at,
-            closed_at
+            closed_at,
+            assignee_kind,
+            created_by_bot_id
           ) VALUES (
             ${itemId},
             ${input.botId},
@@ -4720,7 +4830,9 @@ const make = Effect.gen(function* () {
             ${nowIso},
             ${nowIso},
             ${nowIso},
-            ${closedAt}
+            ${closedAt},
+            'bot',
+            ${input.botId}
           )
         `;
         return toItemRecord(yield* requireItemRow(sql, itemId));
@@ -4733,7 +4845,38 @@ const make = Effect.gen(function* () {
       "getItem",
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        return toItemRecord(yield* requireItemRow(sql, itemId));
+        const row = yield* requireItemRow(sql, itemId);
+        return yield* enrichBotItemRowWithSql(sql, row);
+      }),
+    );
+
+  const getItemByReference: BotRepository["Service"]["getItemByReference"] = (input) =>
+    runTransaction(
+      database,
+      "getItemByReference",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const resolved = yield* resolveItemByReferenceWithSql(sql, input);
+        const item = yield* enrichBotItemRowWithSql(sql, resolved.item, {
+          includeEvents: true,
+        });
+        const assignmentEvents = yield* listItemAssignmentEventsWithSql(sql, resolved.item.item_id);
+        return {
+          item,
+          movedFrom: resolved.movedFrom,
+          assignmentEvents,
+        };
+      }),
+    );
+
+  const reassignItem: BotRepository["Service"]["reassignItem"] = (input) =>
+    runTransaction(
+      database,
+      "reassignItem",
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const localMachineId = input.localMachineId ?? (yield* resolveLocalMachineId());
+        return yield* reassignItemWithSql(sql, { ...input, localMachineId });
       }),
     );
 
@@ -4752,7 +4895,7 @@ const make = Effect.gen(function* () {
             AND (${status} IS NULL OR status = ${status})
           ORDER BY number ASC, item_id ASC
         `;
-        return rows.map(toItemRecord);
+        return yield* enrichBotItemRowsWithSql(sql, rows);
       }),
     );
 
@@ -5142,13 +5285,20 @@ const make = Effect.gen(function* () {
         const itemId = filter?.itemId ?? null;
         const chatId = filter?.chatId ?? null;
         const rows = yield* sql<WaitRow>`
-          SELECT *
-          FROM waits
-          WHERE status = 'active'
-            AND (${botId} IS NULL OR bot_id = ${botId})
-            AND (${itemId} IS NULL OR item_id = ${itemId})
-            AND (${chatId} IS NULL OR chat_id = ${chatId})
-          ORDER BY created_at ASC, wait_id ASC
+          SELECT w.*
+          FROM waits AS w
+          LEFT JOIN items AS i ON i.item_id = w.item_id
+          WHERE w.status = 'active'
+            AND (
+              ${botId} IS NULL
+              OR (
+                (w.item_id IS NULL AND w.bot_id = ${botId})
+                OR (w.item_id IS NOT NULL AND i.bot_id = ${botId})
+              )
+            )
+            AND (${itemId} IS NULL OR w.item_id = ${itemId})
+            AND (${chatId} IS NULL OR w.chat_id = ${chatId})
+          ORDER BY w.created_at ASC, w.wait_id ASC
         `;
         return rows.map(toWaitRecord);
       }),
@@ -5622,6 +5772,8 @@ const make = Effect.gen(function* () {
     undoMemoryRevision,
     createItem,
     getItem,
+    getItemByReference,
+    reassignItem,
     listItems,
     updateItem,
     addItemComment,

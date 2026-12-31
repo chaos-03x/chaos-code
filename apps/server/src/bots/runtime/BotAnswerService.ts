@@ -13,6 +13,7 @@ import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeWriterGuard from "../store/BotHomeWriterGuard.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import { resolveItemRecipientWithSql } from "../items/BotItemReassignment.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 
 /**
@@ -265,8 +266,10 @@ interface WaitRow {
 interface ItemRow {
   readonly item_id: string;
   readonly bot_id: string;
+  readonly chat_id: string | null;
   readonly status: string;
   readonly version: number;
+  readonly assignee_kind?: "bot" | "owner";
 }
 
 interface ChatRow {
@@ -577,9 +580,23 @@ export const layer: Layer.Layer<BotAnswerService, never, BotPersistence.BotDatab
     const loadItem = Effect.fn("BotAnswerService.loadItem")(function* (itemId: string) {
       const sql = yield* SqlClient.SqlClient;
       const rows = yield* sql<ItemRow>`
-          SELECT item_id, bot_id, status, version FROM items WHERE item_id = ${itemId} LIMIT 1
+          SELECT item_id, bot_id, chat_id, status, version, assignee_kind
+          FROM items
+          WHERE item_id = ${itemId}
+          LIMIT 1
         `;
       return Option.fromUndefinedOr(rows[0]);
+    });
+
+    const loadWaitWithItem = Effect.fn("BotAnswerService.loadWaitWithItem")(function* (
+      waitId: string,
+    ) {
+      const wait = yield* loadWait(waitId);
+      if (Option.isNone(wait))
+        return Option.none<{ readonly wait: WaitRow; readonly item: ItemRow | null }>();
+      const item =
+        wait.value.item_id === null ? null : Option.getOrNull(yield* loadItem(wait.value.item_id));
+      return Option.some({ wait: wait.value, item });
     });
 
     /** The chat a Bot question resumes, falling back to the open Home chat when it closed. */
@@ -675,8 +692,16 @@ export const layer: Layer.Layer<BotAnswerService, never, BotPersistence.BotDatab
       readonly target: AnswerTarget;
       readonly commandType: string;
       readonly payload: Readonly<Record<string, unknown>>;
+      readonly step?: "deliver" | "notify_assignee";
     }) {
       const waitId = input.wait.wait_id;
+      const step = input.step ?? "deliver";
+      const actionId =
+        step === "deliver"
+          ? botAnswerActionId(waitId)
+          : `${botAnswerOperationId(waitId)}:notify_assignee`;
+      const commandId =
+        step === "deliver" ? botAnswerCommandId(waitId) : `${botAnswerCommandId(waitId)}:assignee`;
       const sql = yield* SqlClient.SqlClient;
       const authority = yield* BotHomeWriterGuard.localOutboxAuthority(sql, {
         botId: input.botId,
@@ -684,15 +709,15 @@ export const layer: Layer.Layer<BotAnswerService, never, BotPersistence.BotDatab
       }).pipe(Effect.orElseSucceed(() => "coordinator" as const));
       return yield* BotActionOutbox.enqueueWithBusinessEffect(
         {
-          actionId: botAnswerActionId(waitId),
-          idempotencyKey: botAnswerActionId(waitId),
+          actionId,
+          idempotencyKey: actionId,
           targetEnvironmentId: input.target.environmentId,
           targetThreadId: input.target.threadId,
           commandType: input.commandType,
           payload: input.payload,
           operationId: botAnswerOperationId(waitId),
-          stepKey: BOT_ANSWER_DELIVERY_STEP,
-          commandId: botAnswerCommandId(waitId),
+          stepKey: step,
+          commandId,
           itemId: input.wait.item_id,
           botId: input.botId,
           botEpoch: input.botEpoch,
@@ -742,7 +767,7 @@ export const layer: Layer.Layer<BotAnswerService, never, BotPersistence.BotDatab
             last_activity_at = ${input.nowIso},
             updated_at = ${input.nowIso}
           WHERE item_id = ${itemId}
-          RETURNING item_id, bot_id, status, version
+          RETURNING item_id, bot_id, chat_id, status, version, assignee_kind
         `;
       const row = updated[0] ?? { ...current, status: nextStatus, version: nextVersion };
       yield* input.sql`
@@ -763,7 +788,7 @@ export const layer: Layer.Layer<BotAnswerService, never, BotPersistence.BotDatab
         yield* appendChange(input.sql, {
           resourceKind: "item",
           resourceId: itemId,
-          botId: input.wait.bot_id,
+          botId: row.bot_id,
           version: nextVersion,
           createdAt: input.nowIso,
         });
@@ -791,12 +816,16 @@ export const layer: Layer.Layer<BotAnswerService, never, BotPersistence.BotDatab
 
       // Classification and the native liveness probe run before the write transaction, so an
       // unreachable provider never blocks the owner's decision from being recorded.
-      const preflight = yield* runTransaction(loadWait(waitId));
+      const preflight = yield* runTransaction(loadWaitWithItem(waitId));
       if (Option.isNone(preflight)) {
         return yield* new BotRepository.BotNotFoundError({ entity: "wait", id: waitId });
       }
-      const preflightWait = preflight.value;
-      if (preflightWait.bot_id !== botId) {
+      const preflightWait = preflight.value.wait;
+      const preflightItem = preflight.value.item;
+      if (
+        preflightWait.bot_id !== botId &&
+        (preflightItem === null || preflightItem.bot_id !== botId)
+      ) {
         return yield* new BotAnswerValidationError({
           field: "botId",
           reason: `wait ${waitId} belongs to another bot`,
@@ -902,12 +931,13 @@ export const layer: Layer.Layer<BotAnswerService, never, BotPersistence.BotDatab
             });
 
           // 2. The wait itself decides whether this answer is still the only one.
-          const current = yield* loadWait(waitId);
+          const current = yield* loadWaitWithItem(waitId);
           if (Option.isNone(current)) {
             return yield* new BotRepository.BotNotFoundError({ entity: "wait", id: waitId });
           }
-          const wait = current.value;
-          if (wait.bot_id !== botId) {
+          const wait = current.value.wait;
+          const itemRow = current.value.item;
+          if (wait.bot_id !== botId && (itemRow === null || itemRow.bot_id !== botId)) {
             return yield* new BotAnswerValidationError({
               field: "botId",
               reason: `wait ${waitId} belongs to another bot`,
@@ -929,8 +959,6 @@ export const layer: Layer.Layer<BotAnswerService, never, BotPersistence.BotDatab
               reason: classification.reason,
             });
           }
-          const itemRow =
-            wait.item_id === null ? null : Option.getOrNull(yield* loadItem(wait.item_id));
           const waitVersion = waitVersionOf(parseMetadata(wait.metadata_json));
           if (wait.status !== "active") {
             if (input.requireApply === true) {
@@ -1033,13 +1061,74 @@ export const layer: Layer.Layer<BotAnswerService, never, BotPersistence.BotDatab
           let deliveryActionId: string | null = null;
           let deliveryCommandId: string | null = null;
           let deliveryDeferredReason: string | null = null;
+          const recipient =
+            wait.item_id === null ? null : yield* resolveItemRecipientWithSql(sql, wait.item_id);
+          const ownerRecipient = recipient?.kind === "owner";
+          const targetBotId = recipient?.kind === "bot" ? recipient.botId : wait.bot_id;
+          const reassignedBot =
+            recipient?.kind === "bot" && recipient.botId !== wait.bot_id
+              ? { botId: recipient.botId, chatId: recipient.chatId }
+              : null;
+
+          const enqueueOriginalChatDelivery = Effect.fnUntraced(function* () {
+            const resumeChatId = yield* resolveResumeChat(wait.bot_id, wait.chat_id);
+            const target = yield* resolveChatTarget(resumeChatId);
+            if (Option.isNone(target)) {
+              deliveryDeferredReason = "chat_unbound";
+              return;
+            }
+            const botEpoch = yield* activeEpochOf(wait.bot_id);
+            const action = yield* enqueueDelivery({
+              wait,
+              botId: wait.bot_id,
+              botEpoch,
+              target: target.value,
+              commandType: "chat.turn",
+              payload: { waitId, botId: wait.bot_id, chatId: resumeChatId, text: body, decision },
+            });
+            deliveryActionId = action.actionId;
+            deliveryCommandId = action.commandId ?? botAnswerCommandId(waitId);
+          });
+
+          const enqueueAssigneeNotification = Effect.fnUntraced(function* (assignee: {
+            readonly botId: string;
+            readonly chatId: string | null;
+          }) {
+            const resumeChatId =
+              assignee.chatId ?? (yield* resolveResumeChat(assignee.botId, null));
+            const target = yield* resolveChatTarget(resumeChatId);
+            if (Option.isNone(target)) {
+              deliveryDeferredReason ??= "assignee_chat_unbound";
+              return;
+            }
+            const botEpoch = yield* activeEpochOf(assignee.botId);
+            yield* enqueueDelivery({
+              wait,
+              botId: assignee.botId,
+              botEpoch,
+              target: target.value,
+              commandType: "chat.turn",
+              payload: {
+                waitId,
+                botId: assignee.botId,
+                chatId: resumeChatId,
+                text: body,
+                decision,
+                itemId: wait.item_id,
+                assignmentVersion: recipient?.kind === "bot" ? recipient.assignmentVersion : 0,
+              },
+              step: "notify_assignee",
+            });
+          });
+
           if (stale) {
             deliveryDeferredReason = "stale_original_request";
           } else if (classification.kind === "native_runtime_request") {
-            const botEpoch = yield* activeEpochOf(botId);
+            // Native runtime requests always answer the original blocked run once.
+            const botEpoch = yield* activeEpochOf(wait.bot_id);
             const action = yield* enqueueDelivery({
               wait,
-              botId,
+              botId: wait.bot_id,
               botEpoch,
               target: {
                 kind: "native",
@@ -1049,7 +1138,7 @@ export const layer: Layer.Layer<BotAnswerService, never, BotPersistence.BotDatab
               commandType: "native.decision",
               payload: {
                 waitId,
-                botId,
+                botId: wait.bot_id,
                 commandId: botAnswerCommandId(waitId),
                 requestId: classification.origin.requestId,
                 origin: classification.origin,
@@ -1058,34 +1147,38 @@ export const layer: Layer.Layer<BotAnswerService, never, BotPersistence.BotDatab
             });
             deliveryActionId = action.actionId;
             deliveryCommandId = action.commandId ?? botAnswerCommandId(waitId);
-          } else {
-            // A closed chat hands the answer to the open Home chat, which owns the resume today.
-            const resumeChatId = yield* resolveResumeChat(botId, wait.chat_id);
-            const target = yield* resolveChatTarget(resumeChatId);
-            if (Option.isNone(target)) {
-              deliveryDeferredReason = "chat_unbound";
-            } else {
-              const botEpoch = yield* activeEpochOf(botId);
-              const action = yield* enqueueDelivery({
-                wait,
-                botId,
-                botEpoch,
-                target: target.value,
-                commandType: "chat.turn",
-                payload: { waitId, botId, chatId: resumeChatId, text: body, decision },
-              });
-              deliveryActionId = action.actionId;
-              deliveryCommandId = action.commandId ?? botAnswerCommandId(waitId);
+            if (reassignedBot !== null) {
+              yield* enqueueAssigneeNotification(reassignedBot);
             }
+          } else if (ownerRecipient) {
+            // Owner-assigned item: never wake a Bot as current assignee, but still deliver the
+            // answer to the original waiting chat/run when there was one.
+            if (wait.chat_id !== null) {
+              yield* enqueueOriginalChatDelivery();
+            } else {
+              deliveryDeferredReason = "assignee_owner";
+            }
+          } else if (reassignedBot !== null) {
+            // Deliver the answer to the original waiting run once, then notify the current Bot.
+            yield* enqueueOriginalChatDelivery();
+            yield* enqueueAssigneeNotification(reassignedBot);
+          } else {
+            // Same bot (or item without an assignee): keep the original delivery channel.
+            void targetBotId;
+            yield* enqueueOriginalChatDelivery();
           }
 
-          yield* appendChange(sql, {
-            resourceKind: "wait",
-            resourceId: waitId,
-            botId,
-            version: nextVersion,
-            createdAt: nowIso,
-          });
+          const changeBotIds = new Set<string>([wait.bot_id]);
+          if (itemRow !== null) changeBotIds.add(itemRow.bot_id);
+          for (const changeBotId of changeBotIds) {
+            yield* appendChange(sql, {
+              resourceKind: "wait",
+              resourceId: waitId,
+              botId: changeBotId,
+              version: nextVersion,
+              createdAt: nowIso,
+            });
+          }
 
           return yield* completeRequest({
             outcome: stale ? "stale_original_request" : "applied",

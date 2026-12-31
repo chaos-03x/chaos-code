@@ -42,18 +42,18 @@ const decodeOffersPreviewResult = Schema.decodeSync(BotOffersPreviewResult);
 const decodeOffersConfirmResult = Schema.decodeSync(BotOffersConfirmResult);
 
 describe("Bot WebSocket RPC contracts", () => {
-  it("registers every BOT_WS_METHODS key in WS_METHODS and exposes all 99 methods on the group", () => {
+  it("registers every BOT_WS_METHODS key in WS_METHODS and exposes all 101 methods on the group", () => {
     const keys = Object.keys(BOT_WS_METHODS) as Array<keyof typeof BOT_WS_METHODS>;
     const wsMethods: Readonly<Record<string, string>> = WS_METHODS;
 
-    expect(keys).toHaveLength(99);
+    expect(keys).toHaveLength(101);
     for (const key of keys) {
       expect(wsMethods[key]).toBe(BOT_WS_METHODS[key]);
     }
 
     const requestTags = [...BotWsRpcGroup.requests.keys()];
-    expect(requestTags).toHaveLength(99);
-    expect(new Set(requestTags).size).toBe(99);
+    expect(requestTags).toHaveLength(101);
+    expect(new Set(requestTags).size).toBe(101);
     expect(requestTags.toSorted()).toEqual(Object.values(BOT_WS_METHODS).toSorted());
   });
 
@@ -388,6 +388,78 @@ describe("Bot WebSocket RPC contracts", () => {
       expectedEpoch: 2,
       sourceOffline: true,
     });
+  });
+
+  it("decodes item get/reassign contracts with optional assignment metadata", () => {
+    const T0 = "2026-01-01T00:00:00.000Z";
+    expect(BOT_WS_METHODS.botItemGet).toBe("bots.items.get");
+    expect(BOT_WS_METHODS.botItemReassign).toBe("bots.items.reassign");
+    const item = {
+      itemId: "item-1",
+      botId: "bot-b",
+      chatId: "chat-b",
+      number: 2,
+      title: "Reassigned work",
+      description: null,
+      doneMeans: "Done",
+      status: "working" as const,
+      version: 4,
+      snoozedUntil: null,
+      closeNote: null,
+      lastActivityAt: T0,
+      createdAt: T0,
+      updatedAt: T0,
+      closedAt: null,
+      assigneeKind: "bot" as const,
+      assignmentVersion: 3,
+      handoffStatus: "waiting_to_notify" as const,
+      handoffError: null,
+      legacyAliases: [{ botId: "bot-a", botName: "Planner", number: 1 }],
+      assignmentEvents: [
+        {
+          eventId: "event-1",
+          itemId: "item-1",
+          versionAfter: 3,
+          fromBotId: "bot-a",
+          fromBotName: "Planner",
+          fromAssigneeKind: "bot" as const,
+          fromChatId: "chat-a",
+          fromNumber: 1,
+          toBotId: "bot-b",
+          toBotName: "Builder",
+          toAssigneeKind: "bot" as const,
+          toChatId: "chat-b",
+          toNumber: 2,
+          actorKind: "owner" as const,
+          actorId: "ws:owner",
+          note: "Take over",
+          createdAt: T0,
+        },
+      ],
+    };
+    const decodeGet = Schema.decodeUnknownSync(botRpc.BotItemGetResult);
+    expect(decodeGet({ item, movedFrom: null, assignmentEvents: [] }).item.itemId).toBe("item-1");
+    const decodeReassign = Schema.decodeUnknownSync(botRpc.BotItemReassignInput);
+    expect(
+      decodeReassign({
+        itemId: "item-1",
+        expectedVersion: 3,
+        target: { kind: "bot", botId: "bot-b", chatId: "chat-b" },
+        note: "Please take over",
+        clientRequestId: "reassign-1",
+      }).target,
+    ).toEqual({ kind: "bot", botId: "bot-b", chatId: "chat-b" });
+    const decodeResult = Schema.decodeUnknownSync(botRpc.BotItemReassignResult);
+    expect(
+      decodeResult({
+        item,
+        event: item.assignmentEvents[0],
+        unchanged: false,
+        replayed: false,
+        handoffStatus: "waiting_to_notify",
+        handoffError: null,
+      }).handoffStatus,
+    ).toBe("waiting_to_notify");
   });
 
   it("decodes the bots capability and stays compatible with official servers that omit it", () => {

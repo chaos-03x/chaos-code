@@ -486,6 +486,10 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Comment on", "Commenting on", "Commented on", "a bot item"],
     "environment-update",
   ),
+  bot_item_reassign: tool(
+    ["Reassign", "Reassigning", "Reassigned", "a bot item"],
+    "environment-update",
+  ),
   bot_wait_upsert: tool(["Record", "Recording", "Recorded", "a bot wait"], "environment-update"),
   bot_wait_resolve: tool(["Resolve", "Resolving", "Resolved", "a bot wait"], "environment-update"),
   bot_automation_list: tool(["List", "Listing", "Listed", "bot automations"], "environment-read"),

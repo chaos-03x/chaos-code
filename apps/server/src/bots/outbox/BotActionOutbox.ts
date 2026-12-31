@@ -90,9 +90,11 @@ export type BotOutboxAuthority = (typeof BOT_OUTBOX_AUTHORITIES)[number];
  */
 export const BOT_FIRST_GREETING_COMMAND_TYPE = "first.greeting";
 export const BOT_WORKER_REPORT_WAKE_COMMAND_TYPE = "worker.report";
+export const BOT_ITEM_REASSIGN_NOTIFY_COMMAND_TYPE = "item.reassign.notify";
 export const BOT_COORDINATOR_LOCAL_WAKE_COMMAND_TYPES = [
   BOT_FIRST_GREETING_COMMAND_TYPE,
   BOT_WORKER_REPORT_WAKE_COMMAND_TYPE,
+  BOT_ITEM_REASSIGN_NOTIFY_COMMAND_TYPE,
 ] as const;
 
 /** Retry backoff for a transient delivery failure: base · 3ⁿ. */

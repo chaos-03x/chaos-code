@@ -90,6 +90,11 @@ import type {
   BotConnectorPlatform,
   BotFolderId,
   BotFolderView,
+  BotItemAssigneeKind,
+  BotItemAssignmentEvent,
+  BotItemHandoffStatus,
+  BotItemLegacyAlias,
+  BotItemReassignTarget,
   LarkConnectionMode,
   LarkRegion,
   BotNeedKind,
@@ -367,6 +372,12 @@ export interface BotItemView {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly closedAt: string | null;
+  readonly assigneeKind?: BotItemAssigneeKind;
+  readonly assignmentVersion?: number;
+  readonly handoffStatus?: BotItemHandoffStatus;
+  readonly handoffError?: string | null;
+  readonly legacyAliases?: ReadonlyArray<BotItemLegacyAlias>;
+  readonly assignmentEvents?: ReadonlyArray<BotItemAssignmentEvent>;
 }
 
 export interface BotCommentView {
@@ -450,6 +461,8 @@ type BotWsRpcClient = RpcClient.FromGroup<typeof BotWsRpcGroup, RpcClientError.R
 type BotRpcSuccess<M extends keyof BotWsRpcClient> = Effect.Success<ReturnType<BotWsRpcClient[M]>>;
 
 export type BotWorkerView = BotRpcSuccess<typeof BOT_WS_METHODS.workersList>["workers"][number];
+export type BotItemGetResultView = BotRpcSuccess<typeof BOT_WS_METHODS.itemGet>;
+export type BotItemReassignResultView = BotRpcSuccess<typeof BOT_WS_METHODS.itemReassign>;
 export type BotActionTraceView = BotRpcSuccess<
   typeof BOT_WS_METHODS.actionsList
 >["actions"][number];
@@ -577,6 +590,28 @@ export interface BotHandoffRpcInput {
   readonly goal?: string;
   readonly targetChatId?: string | null;
 }
+
+export type BotItemReassignActionInput = {
+  readonly itemId: string;
+  readonly expectedVersion: number;
+  readonly target: BotItemReassignTarget;
+  readonly note?: string | null | undefined;
+  readonly clientRequestId?: string | undefined;
+  /** Source hosting Bot the item belonged to before the move, used to refresh both sides. */
+  readonly sourceBotId?: BotId | null | undefined;
+};
+
+export type BotItemGetRpcInput =
+  | { readonly itemId: string }
+  | { readonly botId: BotId; readonly number: number };
+
+export type BotItemReassignRpcInput = {
+  readonly itemId: string;
+  readonly expectedVersion: number;
+  readonly target: BotItemReassignTarget;
+  readonly note?: string | null | undefined;
+  readonly clientRequestId?: string | undefined;
+};
 
 export interface BotAutomationUpsertRpcInput {
   readonly botId: BotId;
@@ -766,6 +801,10 @@ export interface BotRpcInvoker {
       readonly closeNote?: string | null;
     },
   ) => Promise<BotRpcResult<{ readonly item: BotItemView }>>;
+  readonly itemGet: (input: BotItemGetRpcInput) => Promise<BotRpcResult<BotItemGetResultView>>;
+  readonly itemReassign: (
+    input: BotItemReassignRpcInput,
+  ) => Promise<BotRpcResult<BotItemReassignResultView>>;
   readonly itemCommentAdd: (
     itemId: string,
     input: {
@@ -1294,6 +1333,33 @@ export function botItemSummaryFromView(view: BotItemView): BotShellState["items"
     createdAt: view.createdAt,
     updatedAt: view.updatedAt,
     closedAt: view.closedAt,
+    ...(view.assigneeKind === undefined ? {} : { assigneeKind: view.assigneeKind }),
+    ...(view.assignmentVersion === undefined ? {} : { assignmentVersion: view.assignmentVersion }),
+    ...(view.handoffStatus === undefined ? {} : { handoffStatus: view.handoffStatus }),
+    ...(view.handoffError === undefined ? {} : { handoffError: view.handoffError }),
+    ...(view.legacyAliases === undefined ? {} : { legacyAliases: view.legacyAliases }),
+    ...(view.assignmentEvents === undefined ? {} : { assignmentEvents: view.assignmentEvents }),
+  };
+}
+
+function mergeBotItemDetailResult(result: BotItemGetResultView): BotItemView {
+  const item = result.item;
+  const movedFrom = result.movedFrom;
+  const legacyAliases =
+    movedFrom === null
+      ? item.legacyAliases
+      : [
+          ...(item.legacyAliases ?? []).filter(
+            (alias) =>
+              String(alias.botId) !== String(movedFrom.botId) || alias.number !== movedFrom.number,
+          ),
+          movedFrom,
+        ];
+  return {
+    ...item,
+    assigneeKind: item.assigneeKind ?? "bot",
+    assignmentEvents: item.assignmentEvents ?? result.assignmentEvents,
+    ...(legacyAliases === undefined ? {} : { legacyAliases }),
   };
 }
 
@@ -1716,6 +1782,8 @@ export type BotsControllerAction =
       readonly items: ReadonlyArray<BotItemView>;
     }
   | { readonly type: "item-upserted"; readonly item: BotItemView }
+  | { readonly type: "item-detail-loaded"; readonly item: BotItemView }
+  | { readonly type: "item-reassigned"; readonly item: BotItemView }
   | { readonly type: "comment-added"; readonly comment: BotCommentView }
   | {
       readonly type: "waits-loaded";
@@ -2227,6 +2295,45 @@ export function reduceBotsControllerState(
           ...state.serverItemStatusById,
           [action.item.itemId]: action.item.status,
         },
+        globalNeedsYou: recomputeGlobalNeeds(state, shell),
+      };
+    }
+    case "item-detail-loaded": {
+      const summary = botItemSummaryFromView(action.item);
+      const belongsToSelected =
+        state.selectedBotId !== null && String(state.selectedBotId) === String(summary.botId);
+      const exists = state.shell.items.some((row) => row.id === summary.id);
+      const applies = exists || belongsToSelected;
+      const shell = applies
+        ? applyBotSnapshotUpdate(state.shell, { type: "item.update", item: summary })
+        : state.shell;
+      return {
+        ...state,
+        shell,
+        serverItemStatusById: applies
+          ? { ...state.serverItemStatusById, [action.item.itemId]: action.item.status }
+          : state.serverItemStatusById,
+        globalNeedsYou: applies ? recomputeGlobalNeeds(state, shell) : state.globalNeedsYou,
+      };
+    }
+    case "item-reassigned": {
+      const summary = botItemSummaryFromView(action.item);
+      const belongsToSelected =
+        state.selectedBotId !== null && String(state.selectedBotId) === String(summary.botId);
+      const exists = state.shell.items.some((row) => row.id === summary.id);
+      const items = belongsToSelected
+        ? exists
+          ? state.shell.items.map((row) => (row.id === summary.id ? summary : row))
+          : [...state.shell.items, summary]
+        : state.shell.items.filter((row) => row.id !== summary.id);
+      const shell = { ...state.shell, items };
+      const serverItemStatusById = { ...state.serverItemStatusById };
+      if (belongsToSelected) serverItemStatusById[action.item.itemId] = action.item.status;
+      else delete serverItemStatusById[action.item.itemId];
+      return {
+        ...state,
+        shell,
+        serverItemStatusById,
         globalNeedsYou: recomputeGlobalNeeds(state, shell),
       };
     }
@@ -3492,6 +3599,24 @@ export function makeDefaultBotRpcInvoker(environmentId: EnvironmentId): BotRpcIn
           ...(input.closeNote === undefined ? {} : { closeNote: input.closeNote }),
         }),
       ),
+    itemGet: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        "itemId" in input
+          ? client[BOT_WS_METHODS.itemGet]({ itemId: input.itemId })
+          : client[BOT_WS_METHODS.itemGet]({ botId: input.botId, number: input.number }),
+      ),
+    itemReassign: (input) =>
+      wrapBotRpc(environmentId, (client) =>
+        client[BOT_WS_METHODS.itemReassign]({
+          itemId: input.itemId,
+          expectedVersion: input.expectedVersion,
+          target: input.target,
+          ...(input.note === undefined ? {} : { note: input.note }),
+          ...(input.clientRequestId === undefined
+            ? {}
+            : { clientRequestId: input.clientRequestId }),
+        }),
+      ),
     itemCommentAdd: (itemId, input) =>
       wrapBotRpc(environmentId, (client) =>
         client[BOT_WS_METHODS.itemCommentAdd]({
@@ -4236,6 +4361,10 @@ export interface BotsStore {
       readonly expectedVersion?: number;
     },
   ) => Promise<void>;
+  readonly getItem: (input: BotItemGetRpcInput) => Promise<BotRpcResult<BotItemGetResultView>>;
+  readonly reassignItem: (
+    input: BotItemReassignActionInput,
+  ) => Promise<BotRpcResult<BotItemReassignResultView>>;
   readonly addComment: (itemId: string, body: string) => Promise<void>;
   readonly upsertWait: (
     botId: BotId,
@@ -6127,6 +6256,105 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
         }),
       }));
       await loadCurrent();
+    },
+    getItem: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const resourceKey =
+        "itemId" in input
+          ? `bots.item:${input.itemId}`
+          : `bots.item:${String(input.botId)}#${input.number}`;
+      const token = beginRequest(
+        environmentId,
+        resourceKey,
+        get().controller.selectedBotId ?? undefined,
+      );
+      const generation = connectionGeneration;
+      const environmentGeneration = getEnvironmentConnectionGeneration(environmentId);
+      const result = await defaultInvokerFor(environmentId).itemGet(input);
+      const stillCurrent = (): boolean =>
+        generation === connectionGeneration &&
+        environmentGeneration === getEnvironmentConnectionGeneration(environmentId) &&
+        canApply(token);
+      if (!result.ok) {
+        if (stillCurrent()) reportActionFailure(result.error);
+        return result;
+      }
+      if (!stillCurrent()) return result;
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "item-detail-loaded",
+          item: mergeBotItemDetailResult(result.value),
+        }),
+      }));
+      return result;
+    },
+    reassignItem: async (input) => {
+      const environmentId = get().controller.environmentId;
+      if (environmentId === null) return noEnvironmentFailure();
+      const existingItem = get().controller.shell.items.find((item) => item.id === input.itemId);
+      const sourceBotId = input.sourceBotId ?? existingItem?.botId ?? null;
+      const selectedBotId = get().controller.selectedBotId;
+      const token = beginRequest(
+        environmentId,
+        `bots.item-reassign:${input.itemId}`,
+        selectedBotId ?? undefined,
+      );
+      const generation = connectionGeneration;
+      const environmentGeneration = getEnvironmentConnectionGeneration(environmentId);
+      const stillCurrent = (): boolean =>
+        generation === connectionGeneration &&
+        environmentGeneration === getEnvironmentConnectionGeneration(environmentId) &&
+        canApply(token);
+      const note = input.note?.trim() ?? "";
+      const targetKey =
+        input.target.kind === "owner"
+          ? "owner"
+          : `bot:${String(input.target.botId)}:${input.target.chatId ?? ""}`;
+      const intentKey = `${input.itemId}|${input.expectedVersion}|${targetKey}|${note}`;
+      const clientRequestId =
+        input.clientRequestId ?? idempotency.clientRequestIdFor("bots.items.reassign", intentKey);
+      const result = await defaultInvokerFor(environmentId).itemReassign({
+        itemId: input.itemId,
+        expectedVersion: input.expectedVersion,
+        target: input.target,
+        ...(note.length === 0 ? {} : { note }),
+        clientRequestId,
+      });
+      if (!result.ok) {
+        if (stillCurrent()) reportActionFailure(result.error);
+        return result;
+      }
+      idempotency.acknowledge("bots.items.reassign", intentKey);
+      if (!stillCurrent()) return result;
+      const updatedItem: BotItemView = {
+        ...result.value.item,
+        assigneeKind:
+          result.value.item.assigneeKind ?? (input.target.kind === "owner" ? "owner" : "bot"),
+        handoffStatus: result.value.handoffStatus,
+        handoffError: result.value.handoffError,
+        ...(result.value.item.assignmentEvents === undefined && result.value.event !== null
+          ? { assignmentEvents: [result.value.event] }
+          : {}),
+      };
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "item-reassigned",
+          item: updatedItem,
+        }),
+      }));
+      const affectedBotIds = new Set<string>();
+      if (sourceBotId !== null) affectedBotIds.add(String(sourceBotId));
+      if (input.target.kind === "bot") affectedBotIds.add(String(input.target.botId));
+      affectedBotIds.add(String(result.value.item.botId));
+      await refreshSummariesQuiet(environmentId);
+      // Only the selected Bot's workspace lives in controller state; summaries cover both sides
+      // and the target workspace loads fresh when the user switches to it.
+      const selectedAfter = get().controller.selectedBotId;
+      if (selectedAfter !== null && affectedBotIds.has(String(selectedAfter))) {
+        await loadWorkspaceFor(selectedAfter, { fresh: true });
+      }
+      return result;
     },
     addComment: async (itemId, body) => {
       const environmentId = get().controller.environmentId;

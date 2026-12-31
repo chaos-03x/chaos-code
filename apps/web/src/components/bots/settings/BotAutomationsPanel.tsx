@@ -1,14 +1,28 @@
 import type { BotId } from "@t3tools/contracts/botMcp";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type {
+  BotItemAssignmentEvent,
+  BotItemHandoffStatus,
+  BotItemLegacyAlias,
+  BotItemReassignTarget,
+} from "@t3tools/contracts/bots";
 import type { BotProactiveKind, BotProactiveSettingsView } from "@t3tools/contracts/rpc";
 import {
   botItemStatusLabel,
+  formatBotItemLegacyAlias,
   humanizeBotScheduleLocalized,
   localizedBotTimeZoneLabel,
 } from "@t3tools/client-runtime/bots";
 import { useGT, useLocale, useMessages } from "gt-react";
-import { CircleAlertIcon, MoreVertical, PlusIcon, RefreshCwIcon, WorkflowIcon } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import {
+  CircleAlertIcon,
+  ClockIcon,
+  MoreVertical,
+  PlusIcon,
+  RefreshCwIcon,
+  WorkflowIcon,
+} from "lucide-react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
 import { useBotDraftDiscard, useBotDraftRegistration } from "../botDraftGuard";
@@ -24,6 +38,7 @@ import { Empty, EmptyHeader, EmptyTitle } from "../../ui/empty";
 import { Input } from "../../ui/input";
 import { Label } from "../../ui/label";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../../ui/menu";
+import { Popover, PopoverPopup, PopoverTrigger } from "../../ui/popover";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../../ui/select";
 import { Switch } from "../../ui/switch";
 import { Textarea } from "../../ui/textarea";
@@ -32,10 +47,13 @@ import {
   botItemSummaryStatusToServer,
   defaultAutomationTimeZone,
   effectiveBotTimeZone,
+  resolveBotRpcInvoker,
   useBotsStore,
   type BotsControllerState,
   type BotAutomationRunView,
   type BotAutomationView,
+  type BotChatView,
+  type BotFailureInfo,
 } from "../useBotsController";
 
 const RECURRING_KINDS: ReadonlyArray<ScheduleKind> = [
@@ -1096,6 +1114,526 @@ export function BotAutomationsPanel({
 
 export const AutomationsPanel = BotAutomationsPanel;
 
+type BotItemSummaryRow = BotsControllerState["shell"]["items"][number];
+type GtFn = ReturnType<typeof useGT>;
+
+export interface BotItemReassignBotOption {
+  readonly botId: BotId;
+  readonly name: string;
+}
+
+function botNameForController(controller: BotsControllerState, botId: BotId): string | null {
+  const record = controller.botRecords.find((bot) => String(bot.botId) === String(botId));
+  if (record !== undefined) return record.name;
+  const summary = controller.shell.bots.find((bot) => String(bot.id) === String(botId));
+  return summary?.name ?? null;
+}
+
+/** Same-Home Bots that can receive work; paused and archived Bots are never offered. */
+export function botItemReassignCandidateBots(
+  controller: BotsControllerState,
+): ReadonlyArray<BotItemReassignBotOption> {
+  const byId = new Map<
+    string,
+    { readonly botId: BotId; readonly name: string; readonly status: string }
+  >();
+  for (const record of controller.botRecords) {
+    byId.set(String(record.botId), {
+      botId: record.botId,
+      name: record.name,
+      status: record.status,
+    });
+  }
+  for (const summary of controller.shell.bots) {
+    const existing = byId.get(String(summary.id));
+    if (
+      existing === undefined ||
+      existing.name !== summary.name ||
+      existing.status !== summary.status
+    ) {
+      byId.set(String(summary.id), {
+        botId: summary.id,
+        name: summary.name,
+        status: summary.status,
+      });
+    }
+  }
+  const candidates: BotItemReassignBotOption[] = [];
+  for (const bot of byId.values()) {
+    if (bot.status === "active") candidates.push({ botId: bot.botId, name: bot.name });
+  }
+  return candidates;
+}
+
+export function botItemAssigneeLabel(
+  controller: BotsControllerState,
+  item: Pick<BotItemSummaryRow, "botId" | "assigneeKind">,
+  gt: GtFn,
+): string {
+  if (item.assigneeKind === "owner") return gt`Assigned to me`;
+  return botNameForController(controller, item.botId) ?? String(item.botId);
+}
+
+export function botItemHandoffStatusPresentation(
+  status: BotItemHandoffStatus | undefined,
+  gt: GtFn,
+): { readonly label: string; readonly tone: BotStatusTone } | null {
+  switch (status) {
+    case "waiting_to_notify":
+      return { label: gt`Reassigned, waiting to notify`, tone: "warning" };
+    case "notified":
+      return { label: gt`Notified`, tone: "success" };
+    case "pending_delivery":
+      return { label: gt`Notification pending`, tone: "warning" };
+    default:
+      return null;
+  }
+}
+
+export function botItemReassignErrorMessage(failure: BotFailureInfo, gt: GtFn): string {
+  switch (failure.code) {
+    case "item_closed":
+      return gt`This item is closed. Reopen it before reassigning.`;
+    case "target_bot_paused":
+      return gt`The target Bot is paused. Resume it before assigning work to it.`;
+    case "target_bot_unavailable":
+      return gt`The target Bot is unavailable. Choose an active Bot on this Home.`;
+    case "different_home":
+      return gt`Items can only be reassigned within the same Home.`;
+    case "target_home_unavailable":
+      return gt`The target Bot's Home could not be verified. Try again.`;
+    case "target_chat_invalid":
+      return gt`That chat can no longer receive items. Choose an open Home or side chat.`;
+    case "item_not_assigned_to_bot":
+      return gt`This item is no longer assigned to the Bot.`;
+    case "version_conflict":
+      return gt`This item changed since it was loaded. Review it and try again.`;
+    default:
+      return failure.message.trim().length > 0
+        ? failure.message
+        : gt`Could not reassign this item.`;
+  }
+}
+
+function assignmentEventActorLabel(
+  controller: BotsControllerState,
+  kind: "bot" | "owner",
+  botId: BotId,
+  botName: string | null | undefined,
+  gt: GtFn,
+): string {
+  if (kind === "owner") return gt`Me`;
+  const trimmed = botName?.trim();
+  if (trimmed !== undefined && trimmed.length > 0) return trimmed;
+  return botNameForController(controller, botId) ?? String(botId);
+}
+
+export function botItemAssignmentEventText(
+  event: BotItemAssignmentEvent,
+  controller: BotsControllerState,
+  gt: GtFn,
+): string {
+  const from = assignmentEventActorLabel(
+    controller,
+    event.fromAssigneeKind,
+    event.fromBotId,
+    event.fromBotName,
+    gt,
+  );
+  const to = assignmentEventActorLabel(
+    controller,
+    event.toAssigneeKind,
+    event.toBotId,
+    event.toBotName,
+    gt,
+  );
+  return gt`Reassigned from ${{ from }} to ${{ to }}`;
+}
+
+/** Quiet legacy alias line for an item moved out of another Bot. */
+export function botItemLegacyAliasLabel(alias: BotItemLegacyAlias | null | undefined): string {
+  return formatBotItemLegacyAlias(alias);
+}
+
+export interface BotItemAssigneeControlProps {
+  readonly controller: BotsControllerState;
+  readonly item: BotItemSummaryRow;
+  readonly hostingBotId: BotId;
+  readonly testIdPrefix: string;
+  readonly compact?: boolean | undefined;
+}
+
+export function BotItemAssigneeControl({
+  controller,
+  item,
+  hostingBotId,
+  testIdPrefix,
+  compact = false,
+}: BotItemAssigneeControlProps) {
+  const gt = useGT();
+  const noteFieldId = useId();
+  const [open, setOpen] = useState(false);
+  const [targetKind, setTargetKind] = useState<"owner" | "bot">(
+    item.assigneeKind === "owner" ? "owner" : "bot",
+  );
+  const [targetBotId, setTargetBotId] = useState<BotId>(item.botId);
+  const [note, setNote] = useState("");
+  const [targetChatId, setTargetChatId] = useState("");
+  const [targetChats, setTargetChats] = useState<ReadonlyArray<BotChatView>>([]);
+  const [chatsLoading, setChatsLoading] = useState(false);
+  const [chatsError, setChatsError] = useState<string | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const chatRequestRef = useRef(0);
+  const closed = item.status === "done" || item.status === "cancelled";
+  const candidates = botItemReassignCandidateBots(controller);
+  const handoff = botItemHandoffStatusPresentation(item.handoffStatus, gt);
+  const legacyAliases = item.legacyAliases ?? [];
+  const assigneeLabel = botItemAssigneeLabel(controller, item, gt);
+
+  const loadTargetChats = (botId: BotId) => {
+    const environmentId = controller.environmentId;
+    chatRequestRef.current += 1;
+    const requestId = chatRequestRef.current;
+    if (environmentId === null) {
+      setTargetChats([]);
+      setChatsError(gt`No environment is selected.`);
+      return;
+    }
+    setChatsLoading(true);
+    setChatsError(null);
+    void resolveBotRpcInvoker(environmentId)
+      .chatsList({ botId })
+      .then(
+        (result) => {
+          if (chatRequestRef.current !== requestId) return;
+          setChatsLoading(false);
+          if (!result.ok) {
+            setTargetChats([]);
+            setChatsError(
+              result.error.message.trim().length > 0
+                ? result.error.message
+                : gt`Could not load this Bot's chats.`,
+            );
+            return;
+          }
+          const eligible = result.value.chats
+            .filter(
+              (chat) => chat.status === "open" && (chat.kind === "home" || chat.kind === "side"),
+            )
+            .toSorted(
+              (left, right) => Number(right.kind === "home") - Number(left.kind === "home"),
+            );
+          setTargetChats(eligible);
+        },
+        () => {
+          if (chatRequestRef.current !== requestId) return;
+          setChatsLoading(false);
+          setTargetChats([]);
+          setChatsError(gt`Could not load this Bot's chats.`);
+        },
+      );
+  };
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    setOpen(nextOpen);
+    setSubmitting(false);
+    setError(null);
+    chatRequestRef.current += 1;
+    setChatsLoading(false);
+    if (!nextOpen) return;
+    setTargetKind(item.assigneeKind === "owner" ? "owner" : "bot");
+    setTargetBotId(item.botId);
+    setNote("");
+    setTargetChatId("");
+    setTargetChats([]);
+    setChatsError(null);
+    setAdvancedOpen(false);
+  };
+
+  const chooseOwner = () => {
+    chatRequestRef.current += 1;
+    setChatsLoading(false);
+    setTargetKind("owner");
+    setTargetChatId("");
+    setTargetChats([]);
+    setChatsError(null);
+  };
+
+  const chooseBot = (botId: BotId) => {
+    setChatsLoading(false);
+    setTargetKind("bot");
+    setTargetBotId(botId);
+    setTargetChatId("");
+    setTargetChats([]);
+    setChatsError(null);
+    if (advancedOpen) loadTargetChats(botId);
+  };
+
+  const toggleAdvanced = () => {
+    const next = !advancedOpen;
+    setAdvancedOpen(next);
+    if (next && targetKind === "bot") loadTargetChats(targetBotId);
+  };
+
+  const submit = () => {
+    if (submitting || closed) return;
+    const validTarget =
+      targetKind === "owner" || candidates.some((bot) => String(bot.botId) === String(targetBotId));
+    if (!validTarget) {
+      setError(gt`Choose Me or an active Bot.`);
+      return;
+    }
+    const trimmedNote = note.trim();
+    const target: BotItemReassignTarget =
+      targetKind === "owner"
+        ? { kind: "owner" }
+        : {
+            kind: "bot",
+            botId: targetBotId,
+            ...(targetChatId.length === 0 ? {} : { chatId: targetChatId }),
+          };
+    setSubmitting(true);
+    setError(null);
+    void useBotsStore
+      .getState()
+      .reassignItem({
+        itemId: item.id,
+        expectedVersion: item.version,
+        target,
+        ...(trimmedNote.length === 0 ? {} : { note: trimmedNote }),
+        sourceBotId: hostingBotId,
+      })
+      .then(
+        (result) => {
+          setSubmitting(false);
+          if (!result.ok) {
+            setError(botItemReassignErrorMessage(result.error, gt));
+            return;
+          }
+          setOpen(false);
+          setNote("");
+          setTargetChatId("");
+          setError(null);
+        },
+        () => {
+          setSubmitting(false);
+          setError(gt`Could not reassign this item. Try again.`);
+        },
+      );
+  };
+
+  return (
+    <div
+      className={
+        compact
+          ? "flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs"
+          : "flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-2xs"
+      }
+      data-testid={`${testIdPrefix}-assignee-row`}
+    >
+      <span className="shrink-0 text-muted-foreground">{gt`Assignee`}</span>
+      <Popover open={open} onOpenChange={handleOpenChange}>
+        <PopoverTrigger
+          render={
+            <Button
+              type="button"
+              size="micro"
+              variant="ghost-muted"
+              data-testid={`${testIdPrefix}-assignee`}
+            />
+          }
+        >
+          <span className="truncate">{assigneeLabel}</span>
+        </PopoverTrigger>
+        <PopoverPopup
+          align="start"
+          sideOffset={4}
+          width="sm"
+          padding="compact"
+          data-testid={`${testIdPrefix}-assignee-popover`}
+        >
+          <div className="flex w-full flex-col gap-2">
+            <span className="font-medium text-xs">{gt`Assignee`}</span>
+            {closed ? (
+              <p
+                data-testid={`${testIdPrefix}-closed-notice`}
+                className="text-warning-foreground text-2xs"
+              >
+                {gt`This item is closed. Reopen it before reassigning.`}
+              </p>
+            ) : null}
+            <div className="flex flex-col gap-0.5" role="group" aria-label={gt`Choose assignee`}>
+              <Button
+                type="button"
+                size="xs-multiline"
+                variant="ghost-muted"
+                aria-pressed={targetKind === "owner"}
+                data-testid={`${testIdPrefix}-assignee-option-owner`}
+                disabled={submitting}
+                onClick={chooseOwner}
+                className="w-full justify-start text-left"
+              >
+                {gt`Me`}
+              </Button>
+              {candidates.map((bot) => {
+                const selected = targetKind === "bot" && String(targetBotId) === String(bot.botId);
+                return (
+                  <Button
+                    key={String(bot.botId)}
+                    type="button"
+                    size="xs-multiline"
+                    variant="ghost-muted"
+                    aria-pressed={selected}
+                    data-testid={`${testIdPrefix}-assignee-option-${String(bot.botId)}`}
+                    disabled={submitting}
+                    onClick={() => chooseBot(bot.botId)}
+                    className="w-full justify-start text-left"
+                  >
+                    {bot.name}
+                  </Button>
+                );
+              })}
+            </div>
+            <div className="flex flex-col gap-1">
+              <Label htmlFor={noteFieldId}>{gt`Handoff note (optional)`}</Label>
+              <Textarea
+                id={noteFieldId}
+                rows={2}
+                size="sm"
+                value={note}
+                disabled={submitting}
+                placeholder={gt`What should the new assignee know?`}
+                data-testid={`${testIdPrefix}-handoff-note`}
+                onChange={(event) => setNote(event.currentTarget.value)}
+              />
+            </div>
+            {targetKind === "bot" ? (
+              <div className="flex flex-col gap-1">
+                <Button
+                  type="button"
+                  size="micro"
+                  variant="ghost-muted"
+                  aria-expanded={advancedOpen}
+                  data-testid={`${testIdPrefix}-advanced-toggle`}
+                  disabled={submitting}
+                  onClick={toggleAdvanced}
+                  className="w-fit"
+                >
+                  {advancedOpen ? gt`Hide target chat` : gt`Advanced: choose target chat`}
+                </Button>
+                {advancedOpen ? (
+                  <div className="flex flex-col gap-1" data-testid={`${testIdPrefix}-target-chats`}>
+                    {chatsLoading ? (
+                      <p className="text-muted-foreground text-2xs">{gt`Loading chats...`}</p>
+                    ) : chatsError !== null ? (
+                      <p className="text-destructive text-2xs">{chatsError}</p>
+                    ) : (
+                      <div
+                        className="flex flex-col gap-0.5"
+                        role="group"
+                        aria-label={gt`Target chat`}
+                      >
+                        <Button
+                          type="button"
+                          size="xs-multiline"
+                          variant="ghost-muted"
+                          aria-pressed={targetChatId.length === 0}
+                          data-testid={`${testIdPrefix}-target-chat-default`}
+                          disabled={submitting}
+                          onClick={() => setTargetChatId("")}
+                          className="w-full justify-start text-left"
+                        >
+                          {gt`Home chat (default)`}
+                        </Button>
+                        {targetChats.map((chat) => {
+                          const chatLabel =
+                            chat.title?.trim() ||
+                            (chat.kind === "home" ? gt`Home chat` : gt`Side chat`);
+                          return (
+                            <Button
+                              key={chat.chatId}
+                              type="button"
+                              size="xs-multiline"
+                              variant="ghost-muted"
+                              aria-pressed={targetChatId === chat.chatId}
+                              data-testid={`${testIdPrefix}-target-chat-${chat.chatId}`}
+                              disabled={submitting}
+                              onClick={() => setTargetChatId(chat.chatId)}
+                              className="w-full justify-start text-left"
+                            >
+                              {chatLabel}
+                            </Button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+            {error !== null ? (
+              <Alert variant="error" size="compact" data-testid={`${testIdPrefix}-reassign-error`}>
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
+            ) : null}
+            <div className="flex items-center justify-end gap-1.5">
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost-muted"
+                disabled={submitting}
+                onClick={() => handleOpenChange(false)}
+              >
+                {gt`Cancel`}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                data-testid={`${testIdPrefix}-reassign-submit`}
+                disabled={submitting || closed}
+                onClick={submit}
+              >
+                {submitting ? gt`Reassigning...` : gt`Reassign`}
+              </Button>
+            </div>
+          </div>
+        </PopoverPopup>
+      </Popover>
+      {legacyAliases.map((alias) => {
+        const aliasLabel = botItemLegacyAliasLabel(alias);
+        if (aliasLabel.length === 0) return null;
+        return (
+          <span
+            key={`${String(alias.botId)}:${alias.number}`}
+            data-testid={`${testIdPrefix}-legacy-alias`}
+            className="min-w-0 truncate text-muted-foreground"
+          >
+            {gt`From ${{ alias: aliasLabel }}`}
+          </span>
+        );
+      })}
+      {handoff === null ? null : (
+        <BotStatusDotText tone={handoff.tone} dot data-testid={`${testIdPrefix}-handoff-status`}>
+          {handoff.label}
+        </BotStatusDotText>
+      )}
+      {item.handoffError !== undefined &&
+      item.handoffError !== null &&
+      item.handoffError.trim().length > 0 ? (
+        <span
+          data-testid={`${testIdPrefix}-handoff-error`}
+          className="min-w-0 truncate text-destructive"
+        >
+          {item.handoffError}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 export function ItemsPanel({
   controller,
   botId,
@@ -1110,7 +1648,16 @@ export function ItemsPanel({
   const [newDescription, setNewDescription] = useState("");
   const [newDoneMeans, setNewDoneMeans] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
+  const [expandedItemIds, setExpandedItemIds] = useState<ReadonlyArray<string>>([]);
   const items = controller.shell.items;
+  const toggleItemDetail = (itemId: string) => {
+    if (expandedItemIds.includes(itemId)) {
+      setExpandedItemIds((ids) => ids.filter((id) => id !== itemId));
+      return;
+    }
+    setExpandedItemIds((ids) => [...ids, itemId]);
+    void useBotsStore.getState().getItem({ itemId });
+  };
   const createItem = () => {
     const title = newTitle.trim();
     if (title.length === 0 || busy !== null) return;
@@ -1175,6 +1722,8 @@ export function ItemsPanel({
               const serverStatus =
                 controller.serverItemStatusById[item.id] ??
                 botItemSummaryStatusToServer(item.status);
+              const expanded = expandedItemIds.includes(item.id);
+              const assignmentEvents = item.assignmentEvents ?? [];
               return (
                 <li
                   key={item.id}
@@ -1193,6 +1742,62 @@ export function ItemsPanel({
                     <span className="whitespace-pre-wrap text-muted-foreground text-xs">
                       {item.description}
                     </span>
+                  ) : null}
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <BotItemAssigneeControl
+                      controller={controller}
+                      item={item}
+                      hostingBotId={botId}
+                      testIdPrefix={`bot-item-${item.id}`}
+                    />
+                    <Button
+                      type="button"
+                      size="micro"
+                      variant="ghost-muted"
+                      aria-expanded={expanded}
+                      data-testid={`bot-item-${item.id}-details`}
+                      onClick={() => toggleItemDetail(item.id)}
+                    >
+                      {expanded ? gt`Hide details` : gt`Details`}
+                    </Button>
+                  </div>
+                  {expanded ? (
+                    <div
+                      className="flex flex-col gap-1 pt-1"
+                      data-testid={`bot-item-${item.id}-detail`}
+                    >
+                      {assignmentEvents.length === 0 ? (
+                        <span className="text-muted-foreground text-2xs">
+                          {gt`No assignment activity yet.`}
+                        </span>
+                      ) : (
+                        <div
+                          className="flex flex-col gap-1"
+                          data-testid={`bot-item-${item.id}-events`}
+                        >
+                          <span className="font-medium text-muted-foreground text-2xs">
+                            {gt`Activity`}
+                          </span>
+                          {assignmentEvents.map((event) => (
+                            <div
+                              key={event.eventId}
+                              data-testid={`bot-item-${item.id}-assignment-event-${event.eventId}`}
+                              className="flex items-start gap-1.5 text-2xs text-muted-foreground"
+                            >
+                              <ClockIcon aria-hidden className="mt-0.5 size-3 shrink-0" />
+                              <span className="min-w-0 flex-1">
+                                {botItemAssignmentEventText(event, controller, gt)}
+                                {event.note !== null && event.note.trim().length > 0 ? (
+                                  <span className="block text-foreground/75">
+                                    {gt`Handoff note: ${{ note: event.note.trim() }}`}
+                                  </span>
+                                ) : null}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   ) : null}
                 </li>
               );

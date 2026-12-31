@@ -41,6 +41,7 @@ import * as BotMemoryLines from "../memory/botMemoryLines.ts";
 import * as BotMemoryState from "../memory/memoryState.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import { assertLocalHomeWriter } from "../store/BotHomeWriterGuard.ts";
+import { resolveItemRecipientWithSql } from "../items/BotItemReassignment.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import * as BotHomeSnapshot from "../sync/BotHomeSnapshot.ts";
 import * as BotPrWatchBridge from "../github/BotPrWatchBridge.ts";
@@ -3130,13 +3131,73 @@ export const layerWithOptions = (
           return initialEligibility.run ?? run;
         }
         const config = readConfig(automation.config);
-        const homeChat = yield* repository.getHomeChat(automation.botId);
-        const chats = yield* repository.listChats(automation.botId);
+        const recipientItemId = config.itemId ?? config.once?.itemId ?? null;
+        let effectiveBotId = automation.botId;
+        let recipientItemChatId: string | null = null;
+        let itemOwnerAssigned = false;
+        if (recipientItemId !== null && recipientItemId.length > 0) {
+          const recipient = yield* withSql(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              resolveItemRecipientWithSql(sql, recipientItemId),
+            ),
+          );
+          if (recipient.kind === "owner") {
+            itemOwnerAssigned = true;
+          } else if (recipient.kind === "bot" && recipient.botId !== automation.botId) {
+            effectiveBotId = recipient.botId;
+            recipientItemChatId = recipient.chatId;
+          }
+        }
+        if (
+          effectiveBotId !== automation.botId &&
+          automation.eventSource !== null &&
+          automation.eventSource.length > 0 &&
+          !(isInternalBotAutomation(automation) && automation.eventSource === "github")
+        ) {
+          const platform = connectorPlatformFor(automation.eventSource);
+          const paired = yield* withSql(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              isConnectorPairedSql(sql, effectiveBotId, platform),
+            ),
+          );
+          if (!paired) {
+            const skipped = yield* withSql(
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                const updated = yield* markRunTerminal(
+                  sql,
+                  runId,
+                  "skipped_unavailable",
+                  "target_connector_missing",
+                  `Target bot ${effectiveBotId} lacks the ${platform} connector; delivery is pending.`,
+                  nowIso,
+                );
+                if (updated === null) return updated;
+                const rows = yield* sql<RunRow>`
+                  UPDATE bot_automation_runs
+                  SET delivery_status = 'pending', wake_bot = 0, updated_at = ${nowIso}
+                  WHERE run_id = ${runId}
+                  RETURNING *
+                `;
+                return rows[0] === undefined ? updated : rowToRun(rows[0]);
+              }),
+            );
+            return skipped ?? run;
+          }
+        }
+        const homeChat = yield* repository.getHomeChat(effectiveBotId);
+        const chats = yield* repository.listChats(effectiveBotId);
         const targets = chats.map(mapChatTarget);
         const home = mapChatTarget(homeChat);
-        const plannedExecutionChatId = config.executionChatId ?? automation.chatId ?? null;
+        const plannedExecutionChatId =
+          effectiveBotId !== automation.botId
+            ? (recipientItemChatId ?? home.id)
+            : (config.executionChatId ?? automation.chatId ?? null);
         let executionKind: AutomationTargetKind;
-        if (config.targetKind !== undefined) {
+        if (effectiveBotId !== automation.botId) {
+          const planned = targets.find((target) => target.id === plannedExecutionChatId);
+          executionKind = planned?.kind === "home" ? "home" : "user-named";
+        } else if (config.targetKind !== undefined) {
           executionKind = config.targetKind;
         } else if (!plannedExecutionChatId) {
           executionKind = config.once?.systemWait === true ? "system-wait" : "home";
@@ -3183,7 +3244,9 @@ export const layerWithOptions = (
         }
         let deliveryChatId: string | null = null;
         if (config.resultsTo !== "none") {
-          if (config.deliveryChatId != null) {
+          if (effectiveBotId !== automation.botId) {
+            deliveryChatId = routed.chatId;
+          } else if (config.deliveryChatId != null) {
             const deliveryKind: AutomationTargetKind =
               config.deliveryChatId === home.id ? "home" : "user-named";
             const deliveryRoute = routeAutomationTarget({
@@ -3216,7 +3279,7 @@ export const layerWithOptions = (
             deliveryChatId = routed.chatId;
           }
         }
-        const wakeBot = config.wakeBot ?? true;
+        const wakeBot = (config.wakeBot ?? true) && !itemOwnerAssigned;
         const dispatch = options.dispatch;
         if (wakeBot && dispatch === undefined) {
           const failed = yield* withSql(
@@ -3253,8 +3316,12 @@ export const layerWithOptions = (
           }
           const timeoutMs =
             config.dispatchTimeoutMs ?? options.dispatchTimeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS;
+          const dispatchAutomation =
+            effectiveBotId === automation.botId
+              ? automation
+              : { ...automation, botId: effectiveBotId, chatId: routed.chatId };
           const hookAttempt = yield* dispatch({
-            automation,
+            automation: dispatchAutomation,
             run,
             executionChatId: routed.chatId,
             deliveryChatId,

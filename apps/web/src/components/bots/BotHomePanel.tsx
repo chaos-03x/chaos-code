@@ -63,6 +63,7 @@ import { botChatDisplayTitle } from "./botChatLabel";
 import { confirmDiscardBotDraft, hasNonProfileBotDraft } from "./botDraftGuard";
 import { BotPanelList, BotPanelSection } from "./botPanelPrimitives";
 import { openBotGroup } from "./groups/botGroupNavigation";
+import { BotItemAssigneeControl } from "./settings/BotAutomationsPanel";
 import {
   botChatThreadRef,
   botThreadBindingBelongsToHome,
@@ -150,6 +151,14 @@ function ownerEntryIsApproval(entry: OwnerEntry): boolean {
 
 function ownerEntryApprovalRank(entry: OwnerEntry): number {
   return ownerEntryIsApproval(entry) ? 0 : 1;
+}
+
+function waitBelongsToWorkspace(
+  wait: BotsControllerState["waits"][number],
+  botId: BotId,
+  itemIds: ReadonlySet<string>,
+): boolean {
+  return String(wait.botId) === String(botId) || (wait.itemId !== null && itemIds.has(wait.itemId));
 }
 
 function waitKindMetaLabel(kind: string): string | null {
@@ -384,6 +393,7 @@ export function BotHomePanel({
         : "focus";
   const coordinatorItems = coordinatorWorkspaceMatches ? controller.shell.items : [];
   const coordinatorWaits = coordinatorWorkspaceMatches ? controller.waits : [];
+  const coordinatorItemIds = new Set(coordinatorItems.map((item) => item.id));
   const coordinatorOwnerNeeds =
     coordinatorBotId === null
       ? []
@@ -400,7 +410,9 @@ export function BotHomePanel({
     coordinatorBotId === null
       ? []
       : coordinatorWaits.filter(
-          (wait) => wait.status === "active" && String(wait.botId) === String(coordinatorBotId),
+          (wait) =>
+            wait.status === "active" &&
+            waitBelongsToWorkspace(wait, coordinatorBotId, coordinatorItemIds),
         );
   const coordinatorMainState: BotMascotState =
     coordinatorBotSummary?.status === "paused" || coordinatorBotSummary?.status === "archived"
@@ -525,6 +537,8 @@ export function BotHomePanel({
   const bot = summaryForBinding(controller, botId);
   const workspaceMatches = controller.selectedBotId === botId && controller.selectedBot !== null;
   const items = workspaceMatches ? controller.shell.items : [];
+  const itemIds = new Set(items.map((item) => item.id));
+  const itemById = new Map(items.map((item) => [item.id, item] as const));
   const waits = workspaceMatches ? controller.waits : [];
   const sideChats = workspaceMatches ? controller.sideChats : [];
   const homeChat = workspaceMatches ? controller.selectedHomeChat : null;
@@ -533,8 +547,15 @@ export function BotHomePanel({
   const ownerNeeds = needs.filter((need) => need.passive !== true);
   const passiveNeeds = needs.filter((need) => need.passive === true);
   const activeWaits = waits.filter(
-    (wait) => wait.status === "active" && String(wait.botId) === String(botId),
+    (wait) => wait.status === "active" && waitBelongsToWorkspace(wait, botId, itemIds),
   );
+  const waitChatIdFor = (wait: BotsControllerState["waits"][number]): string | null => {
+    if (String(wait.botId) !== String(botId)) {
+      const item = wait.itemId === null ? undefined : itemById.get(wait.itemId);
+      return item?.chatId ?? homeChat?.chatId ?? null;
+    }
+    return wait.chatId;
+  };
   const matchedNeedIds = new Set(activeWaits.map((wait) => `${botId}:wait:${wait.waitId}`));
   const unmatchedNeeds = ownerNeeds.filter((need) => !matchedNeedIds.has(need.id));
   const ownerEntries: OwnerEntry[] = [
@@ -1265,7 +1286,7 @@ export function BotHomePanel({
                                   size="xs-multiline"
                                   data-testid={`bot-wait-open-${wait.waitId}`}
                                   disabled={isBusy}
-                                  onClick={() => openChatById(wait.chatId)}
+                                  onClick={() => openChatById(waitChatIdFor(wait))}
                                   className="min-w-0 flex-1 justify-start text-left"
                                 >
                                   <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
@@ -1661,35 +1682,46 @@ export function BotHomePanel({
                         return (
                           <li
                             key={item.id}
-                            className="group relative flex min-w-0 items-center gap-1 rounded-xl pr-2 hover:bg-accent/50"
+                            className="group relative flex min-w-0 flex-col gap-1 rounded-xl pr-2 pb-1 hover:bg-accent/50"
                           >
-                            <Button
-                              type="button"
-                              variant="ghost-muted"
-                              size="xs-multiline"
-                              data-testid={`bot-home-item-${item.id}`}
-                              onClick={() => openItem(item.chatId)}
-                              className="min-w-0 flex-1 justify-start text-left"
-                            >
-                              <span
-                                aria-hidden="true"
-                                className="flex size-[22px] shrink-0 items-center justify-center text-muted-foreground"
+                            <div className="flex min-w-0 items-center gap-1">
+                              <Button
+                                type="button"
+                                variant="ghost-muted"
+                                size="xs-multiline"
+                                data-testid={`bot-home-item-${item.id}`}
+                                onClick={() => openItem(item.chatId)}
+                                className="min-w-0 flex-1 justify-start text-left"
                               >
-                                <ListTodoIcon className="size-3.5" />
-                              </span>
-                              <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
-                                <span className="line-clamp-2 font-medium text-xs leading-snug">
-                                  {item.title}
+                                <span
+                                  aria-hidden="true"
+                                  className="flex size-[22px] shrink-0 items-center justify-center text-muted-foreground"
+                                >
+                                  <ListTodoIcon className="size-3.5" />
                                 </span>
-                                <span className="line-clamp-2 text-2xs text-muted-foreground leading-snug">
-                                  {meta}
+                                <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+                                  <span className="line-clamp-2 font-medium text-xs leading-snug">
+                                    {item.title}
+                                  </span>
+                                  <span className="line-clamp-2 text-2xs text-muted-foreground leading-snug">
+                                    {meta}
+                                  </span>
                                 </span>
-                              </span>
-                            </Button>
-                            <ChevronRightIcon
-                              aria-hidden
-                              className="size-3.5 shrink-0 text-muted-foreground/60"
-                            />
+                              </Button>
+                              <ChevronRightIcon
+                                aria-hidden
+                                className="size-3.5 shrink-0 text-muted-foreground/60"
+                              />
+                            </div>
+                            <div className="pl-7.25 pr-5">
+                              <BotItemAssigneeControl
+                                controller={controller}
+                                item={item}
+                                hostingBotId={botId}
+                                testIdPrefix={`bot-home-item-${item.id}`}
+                                compact
+                              />
+                            </div>
                           </li>
                         );
                       })}

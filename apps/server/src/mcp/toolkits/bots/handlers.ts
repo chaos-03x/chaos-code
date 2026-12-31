@@ -111,6 +111,15 @@ export const layer = McpToolAccess.toLayer(BotToolkit, {
       }),
     { linkedCallers },
   ),
+  bot_item_reassign: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* BotMcpService.BotMcpService;
+        return yield* service.reassignItem(scope, input);
+      }),
+    { linkedCallers },
+  ),
   bot_wait_upsert: McpToolAccess.writes(
     (input) =>
       Effect.gen(function* () {

@@ -54,9 +54,12 @@ import { NeedsYouSection, TopSummaryCard } from "./sections/BotHomeOverviewSecti
 import { SuggestionsSection } from "./sections/BotSuggestionsSection";
 import { useBotFocusAndForeground } from "./useBotFocusAndForeground";
 import {
+  openBotReassignTargetChats,
   useBotHome,
   useBotMascotTurnItemActivity,
+  useMobileBots,
   useResolvedBotEnvironmentId,
+  type BotChatView,
   type BotGroupView,
 } from "./useMobileBots";
 
@@ -110,9 +113,26 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
   const botId = params.botId;
   const active = useBotFocusAndForeground();
   const home = useBotHome(environmentId, botId, active);
+  const botList = useMobileBots(environmentId, active);
   const [newItemOpen, setNewItemOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const [reassignTargetChats, setReassignTargetChats] = useState<
+    Readonly<Record<string, ReadonlyArray<BotChatView>>>
+  >({});
+
+  const sameHomeActiveBots = (botList?.bots ?? []).filter((bot) => bot.status === "active");
+  const loadReassignTargetChats = async (targetBotId: string) => {
+    if (home.loadReassignTargetChats === undefined) return null;
+    const result = await home.loadReassignTargetChats(targetBotId);
+    if (result !== null && result.ok) {
+      setReassignTargetChats((current) => ({
+        ...current,
+        [targetBotId]: openBotReassignTargetChats(result.value.chats),
+      }));
+    }
+    return result;
+  };
 
   const openSettings = () => {
     if (params.botId === null) return;
@@ -451,6 +471,11 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
       mascot: home.bot?.mascot ?? null,
       environments,
       activeMachineId,
+      bots: sameHomeActiveBots,
+      currentBotId,
+      currentBotName: home.bot?.name ?? null,
+      targetChats: reassignTargetChats,
+      onLoadTargetChats: loadReassignTargetChats,
       onOpenWorker: (worker: (typeof home.workers)[number]) =>
         openThread({
           environmentId: String(worker.environmentId),
@@ -460,6 +485,8 @@ export function BotHomeScreen({ route }: StaticScreenProps<BotHomeScreenParams>)
       onAddItem: () => setNewItemOpen(true),
       onUpdateItem: home.updateItem,
       onComment: home.addItemComment,
+      onGetItem: home.getItem,
+      onReassignItem: home.reassignItem,
     },
     chats: {
       sideChats: home.sideChats ?? [],

@@ -1903,6 +1903,68 @@ export const BOT_V11_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   BOT_SCHEMA_MIGRATIONS_V11,
 ];
 
+export const BOT_SCHEMA_MIGRATIONS_V12: BotPersistence.BotMigration = {
+  version: 12,
+  name: "BotItemReassignment",
+  sql: Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* addColumnIfMissing(
+      sql,
+      "items",
+      "assignee_kind",
+      "TEXT NOT NULL DEFAULT 'bot' CHECK (assignee_kind IN ('bot', 'owner'))",
+    );
+    yield* addColumnIfMissing(sql, "items", "created_by_bot_id", "TEXT");
+    yield* sql`
+      UPDATE items
+      SET created_by_bot_id = bot_id
+      WHERE created_by_bot_id IS NULL
+    `;
+    yield* sql`DROP INDEX IF EXISTS items_client_request_idx`;
+    yield* sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS items_creator_client_request_idx
+      ON items (created_by_bot_id, client_request_id)
+      WHERE client_request_id IS NOT NULL
+    `;
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS item_assignment_events (
+        event_id TEXT PRIMARY KEY,
+        item_id TEXT NOT NULL REFERENCES items(item_id) ON DELETE CASCADE,
+        version_after INTEGER NOT NULL CHECK (version_after >= 1),
+        from_bot_id TEXT NOT NULL,
+        from_assignee_kind TEXT NOT NULL CHECK (from_assignee_kind IN ('bot', 'owner')),
+        from_chat_id TEXT,
+        from_number INTEGER NOT NULL,
+        to_bot_id TEXT NOT NULL,
+        to_assignee_kind TEXT NOT NULL CHECK (to_assignee_kind IN ('bot', 'owner')),
+        to_chat_id TEXT,
+        to_number INTEGER NOT NULL,
+        actor_kind TEXT NOT NULL CHECK (actor_kind IN ('owner', 'bot', 'system')),
+        actor_id TEXT,
+        note TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE (item_id, version_after)
+      )
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS item_assignment_events_item_idx
+      ON item_assignment_events (item_id, version_after DESC)
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS item_assignment_events_from_number_idx
+      ON item_assignment_events (from_bot_id, from_number)
+    `;
+    yield* sql`
+      CREATE INDEX IF NOT EXISTS item_assignment_events_to_number_idx
+      ON item_assignment_events (to_bot_id, to_number)
+    `;
+  }),
+};
+
+export const BOT_V12_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
+  BOT_SCHEMA_MIGRATIONS_V12,
+];
+
 export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BotPersistence.CORE_BOT_MIGRATIONS,
   ...BOT_V2_MIGRATIONS,
@@ -1915,4 +1977,5 @@ export const BOT_FULL_MIGRATIONS: ReadonlyArray<BotPersistence.BotMigration> = [
   ...BOT_V9_MIGRATIONS,
   ...BOT_V10_MIGRATIONS,
   ...BOT_V11_MIGRATIONS,
+  ...BOT_V12_MIGRATIONS,
 ];

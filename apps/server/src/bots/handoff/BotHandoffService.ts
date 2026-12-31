@@ -39,6 +39,7 @@ import * as BotService from "../runtime/BotService.ts";
 import * as BotTurnRouter from "../runtime/BotTurnRouter.ts";
 import * as BotHomeWriterGuard from "../store/BotHomeWriterGuard.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import { resolveItemRecipientWithSql } from "../items/BotItemReassignment.ts";
 import * as WorkerModelSelection from "../workers/workerModelSelection.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 
@@ -2117,10 +2118,13 @@ const make = Effect.gen(function* () {
 
         yield* repository.getBot(normalized.botId);
         const item = yield* repository.getItem(normalized.itemId);
-        if (item.botId !== normalized.botId) {
+        if (item.botId !== normalized.botId || item.assigneeKind !== "bot") {
           return yield* new BotHandoffValidationError({
             field: "itemId",
-            reason: "item belongs to another bot",
+            reason:
+              item.botId !== normalized.botId
+                ? "item belongs to another bot"
+                : "item is currently assigned to the owner",
           });
         }
         const chatRows = yield* sql<{ readonly chat_id: string }>`
@@ -2853,26 +2857,6 @@ const make = Effect.gen(function* () {
 
     const reportClientRequestId = optionalTrimmed(input.clientRequestId);
     const reportKind = input.kind ?? "completed";
-    const homeChat = yield* bots.openOrGetHomeChat(input.botId);
-    const chats = yield* repository.listChats(input.botId);
-    // Re-read who owns the worker and whether its work is still open before writing anything. A
-    // late report is history: it may not touch an item the owner archived, and it may not speak for
-    // a thread someone took over, so its comment never counts as fresh activity there.
-    const retainedOnly = yield* Effect.gen(function* () {
-      const item = yield* repository.getItem(worker.item_id);
-      const itemClosed = item.status === "done" || item.status === "canceled";
-      const workerThreadId = optionalTrimmed(worker.worker_thread_id);
-      if (workerThreadId === null) return itemClosed;
-      const control = yield* controlStore.getState(
-        effectiveEnvironmentOf(worker),
-        workerThreadId as ThreadId,
-      );
-      const stillOwned =
-        control.state === "bot_managed" &&
-        control.botId === worker.bot_id &&
-        control.bindingId === worker.binding_id;
-      return itemClosed || !stillOwned;
-    }).pipe(Effect.orElseSucceed(() => true));
     const explicitRequested =
       input.explicitDeliveryChatId !== undefined && input.explicitDeliveryChatId !== null;
     const explicitChatId = optionalTrimmed(input.explicitDeliveryChatId);
@@ -2883,6 +2867,46 @@ const make = Effect.gen(function* () {
       });
     }
 
+    const resolvedRecipient = yield* database.transaction(
+      Effect.flatMap(SqlClient.SqlClient, (sql) =>
+        resolveItemRecipientWithSql(sql, worker.item_id),
+      ),
+    );
+    if (resolvedRecipient.kind === "missing") {
+      return yield* new BotRepository.BotNotFoundError({
+        entity: "item",
+        id: worker.item_id,
+      });
+    }
+    const itemClosed = resolvedRecipient.kind === "closed";
+    const recipientBotId =
+      resolvedRecipient.kind === "bot" ? resolvedRecipient.botId : resolvedRecipient.item.bot_id;
+    const recipientChatId = resolvedRecipient.kind === "bot" ? resolvedRecipient.chatId : null;
+    const recipientAssignmentVersion =
+      resolvedRecipient.kind === "owner" ? 0 : resolvedRecipient.assignmentVersion;
+
+    // Re-read whether the worker still owns its thread. A late report is history: it may not
+    // touch an item the owner archived, and it may not speak for a thread someone took over.
+    const retainedByOwnership = yield* Effect.gen(function* () {
+      if (itemClosed) return true;
+      const workerThreadId = optionalTrimmed(worker.worker_thread_id);
+      if (workerThreadId === null) return false;
+      const control = yield* controlStore.getState(
+        effectiveEnvironmentOf(worker),
+        workerThreadId as ThreadId,
+      );
+      const stillOwned =
+        control.state === "bot_managed" &&
+        control.botId === worker.bot_id &&
+        control.bindingId === worker.binding_id;
+      return !stillOwned;
+    }).pipe(Effect.orElseSucceed(() => true));
+
+    const chats = yield* repository
+      .listChats(recipientBotId)
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotRepository.ChatRecord>));
+    const homeChat = chats.find((chat) => chat.kind === "home" && chat.status === "open");
+
     let target:
       | {
           readonly chatId: string;
@@ -2892,12 +2916,11 @@ const make = Effect.gen(function* () {
         }
       | undefined;
     if (explicitChatId !== null) {
-      // An explicitly named delivery target follows the Orca rule: closed, missing or wrong-bot
-      // targets fail honestly instead of being silently rerouted to Home Chat.
+      // Explicit delivery targets fail honestly instead of being silently rerouted to Home.
       const explicitChat = chats.find((chat) => chat.chatId === explicitChatId);
       const deliverable =
         explicitChat !== undefined &&
-        explicitChat.botId === input.botId &&
+        explicitChat.botId === recipientBotId &&
         explicitChat.status === "open";
       if (!deliverable) {
         return {
@@ -2915,9 +2938,73 @@ const make = Effect.gen(function* () {
         destination: explicitChat.kind === "home" ? "home" : "chat",
         handedOver: false,
       };
+    } else if (resolvedRecipient.kind === "owner") {
+      const preserved =
+        resolvedRecipient.item.chat_id === null
+          ? undefined
+          : chats.find(
+              (chat) =>
+                chat.chatId === resolvedRecipient.item.chat_id &&
+                chat.botId === recipientBotId &&
+                chat.status === "open" &&
+                (chat.kind === "home" || chat.kind === "side"),
+            );
+      const chosen = preserved ?? homeChat;
+      if (chosen === undefined) {
+        return {
+          ok: false,
+          workerId: worker.worker_id,
+          botId: worker.bot_id,
+          itemId: worker.item_id,
+          commentId: null,
+          error: "target_chat_missing",
+        } satisfies WorkerReportRouteResult;
+      }
+      target = {
+        chatId: chosen.chatId,
+        sessionId: chosen.chatId,
+        destination: chosen.kind === "home" ? "home" : "chat",
+        handedOver: false,
+      };
+    } else if (recipientBotId !== worker.bot_id) {
+      // Reassigned to another Bot: ignore the old worker chat and route to the new assignee's
+      // current Home/item chat (or the validated explicit chat), never the old Bot's chat.
+      const desired =
+        recipientChatId === null
+          ? undefined
+          : chats.find(
+              (chat) =>
+                chat.chatId === recipientChatId &&
+                chat.botId === recipientBotId &&
+                chat.status === "open",
+            );
+      const route: MailRouteResult = routeWorkerMail({
+        ownerChat: desired === undefined ? null : chatToTarget(desired),
+        home:
+          homeChat === undefined
+            ? { id: "", kind: "home" as const, open: false, sessionId: null }
+            : chatToTarget(homeChat),
+      });
+      if (!route.ok) {
+        return {
+          ok: false,
+          workerId: worker.worker_id,
+          botId: worker.bot_id,
+          itemId: worker.item_id,
+          commentId: null,
+          error: route.error,
+        } satisfies WorkerReportRouteResult;
+      }
+      target = {
+        chatId: route.chatId,
+        sessionId: route.sessionId,
+        destination: route.destination,
+        handedOver:
+          route.handedOver || (recipientChatId !== null && recipientChatId !== route.chatId),
+      };
     } else {
-      // The worker's active chat id is its delivery route. closeSideChat moves it to the bot's open
-      // Home chat while keeping origin_chat_id as provenance, so a late report still lands there.
+      // Same Bot: the worker's active chat is its delivery route. closeSideChat moves it to the
+      // bot's open Home chat while keeping origin_chat_id as provenance.
       const deliveryChatId = optionalTrimmed(worker.chat_id) ?? optionalTrimmed(input.originChatId);
       const deliveryChat = chats.find((chat) => chat.chatId === deliveryChatId);
       const migrated =
@@ -2926,7 +3013,10 @@ const make = Effect.gen(function* () {
         worker.chat_id !== worker.origin_chat_id;
       const route: MailRouteResult = routeWorkerMail({
         ownerChat: deliveryChat === undefined ? null : chatToTarget(deliveryChat),
-        home: chatToTarget(homeChat),
+        home:
+          homeChat === undefined
+            ? { id: "", kind: "home" as const, open: false, sessionId: null }
+            : chatToTarget(homeChat),
       });
       if (!route.ok) {
         return {
@@ -2952,66 +3042,82 @@ const make = Effect.gen(function* () {
     }
 
     const bot = yield* repository
-      .getBot(input.botId)
+      .getBot(recipientBotId)
       .pipe(Effect.catchTags({ BotNotFoundError: () => Effect.succeed(null) }));
+
     // Only the active coordinator drains a local wake. On Home, a bot coordinated by another
-    // machine still enqueues an authority=home wake so H's outbox can forward it to the active
-    // coordinator. Any other machine records the report as history and leaves no local wake.
-    const coordinatorRoute = yield* database.transaction(
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        const local = optionalTrimmed(localMachineId);
-        const homeVerdict = yield* BotHomeWriterGuard.classifyLocalHomeWriter(sql, {
-          botId: input.botId,
-          localMachineId: local,
-        });
-        const authority =
-          homeVerdict.kind === "local" ? ("home" as const) : ("coordinator" as const);
-        const rows = yield* sql<{
-          readonly active_machine_id: string;
-          readonly active_epoch: number;
-          readonly status: string;
-        }>`
-          SELECT active_machine_id, active_epoch, status
-          FROM bot_coordinator_state
-          WHERE bot_id = ${input.botId}
-          LIMIT 1
-        `;
-        const row = rows[0];
-        const fallbackEpoch = bot?.activeEpoch ?? 1;
-        if (row === undefined) {
-          // No coordinator row is the single-machine default: this machine is the coordinator.
-          return {
-            localCoordinator: true,
+    // machine still enqueues an authority=home wake so H's outbox can forward it.
+    const coordinatorRoute =
+      resolvedRecipient.kind === "bot" && !itemClosed
+        ? yield* database.transaction(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const local = optionalTrimmed(localMachineId);
+              const homeVerdict = yield* BotHomeWriterGuard.classifyLocalHomeWriter(sql, {
+                botId: recipientBotId,
+                localMachineId: local,
+              });
+              const authority =
+                homeVerdict.kind === "local" ? ("home" as const) : ("coordinator" as const);
+              const rows = yield* sql<{
+                readonly active_machine_id: string;
+                readonly active_epoch: number;
+                readonly status: string;
+              }>`
+                SELECT active_machine_id, active_epoch, status
+                FROM bot_coordinator_state
+                WHERE bot_id = ${recipientBotId}
+                LIMIT 1
+              `;
+              const row = rows[0];
+              const fallbackEpoch = bot?.activeEpoch ?? 1;
+              if (row === undefined) {
+                return {
+                  localCoordinator: true,
+                  homeForwarding: false,
+                  targetEnvironmentId: local,
+                  epoch: fallbackEpoch,
+                  authority,
+                };
+              }
+              const activeMachine = optionalTrimmed(row.active_machine_id);
+              const activeCoordinator =
+                row.status === "active" &&
+                activeMachine !== null &&
+                !BotTurnRouter.isBotCoordinatorSentinelMachineId(activeMachine);
+              const localCoordinator =
+                activeCoordinator && local !== null && activeMachine === local;
+              const homeForwarding =
+                activeCoordinator &&
+                homeVerdict.kind === "local" &&
+                local !== null &&
+                activeMachine !== local;
+              const parsedEpoch = Number(row.active_epoch);
+              return {
+                localCoordinator,
+                homeForwarding,
+                targetEnvironmentId: localCoordinator
+                  ? local
+                  : homeForwarding
+                    ? activeMachine
+                    : null,
+                epoch:
+                  Number.isFinite(parsedEpoch) && parsedEpoch > 0 ? parsedEpoch : fallbackEpoch,
+                authority,
+              };
+            }),
+          )
+        : {
+            localCoordinator: false,
             homeForwarding: false,
-            targetEnvironmentId: local,
-            epoch: fallbackEpoch,
-            authority,
+            targetEnvironmentId: null,
+            epoch: bot?.activeEpoch ?? 1,
+            authority: "coordinator" as const,
           };
-        }
-        const activeMachine = optionalTrimmed(row.active_machine_id);
-        const activeCoordinator =
-          row.status === "active" &&
-          activeMachine !== null &&
-          !BotTurnRouter.isBotCoordinatorSentinelMachineId(activeMachine);
-        const localCoordinator = activeCoordinator && local !== null && activeMachine === local;
-        const homeForwarding =
-          activeCoordinator &&
-          homeVerdict.kind === "local" &&
-          local !== null &&
-          activeMachine !== local;
-        const parsedEpoch = Number(row.active_epoch);
-        return {
-          localCoordinator,
-          homeForwarding,
-          targetEnvironmentId: localCoordinator ? local : homeForwarding ? activeMachine : null,
-          epoch: Number.isFinite(parsedEpoch) && parsedEpoch > 0 ? parsedEpoch : fallbackEpoch,
-          authority,
-        };
-      }),
-    );
-    const historyOnly =
-      retainedOnly || !(coordinatorRoute.localCoordinator || coordinatorRoute.homeForwarding);
+    const deliveryUnavailable =
+      resolvedRecipient.kind === "bot" &&
+      !(coordinatorRoute.localCoordinator || coordinatorRoute.homeForwarding);
+    const historyOnly = retainedByOwnership || deliveryUnavailable;
     const effectiveCommentRequestId =
       reportClientRequestId ??
       `worker-report:${NodeCrypto.createHash("sha256")
@@ -3026,7 +3132,11 @@ const make = Effect.gen(function* () {
       ...(historyOnly ? { touchActivity: false } : {}),
       clientRequestId: effectiveCommentRequestId,
     });
-    const wakeEligible = reportKind !== "progress" && !historyOnly;
+    const wakeEligible =
+      resolvedRecipient.kind === "bot" &&
+      reportKind !== "progress" &&
+      !retainedByOwnership &&
+      !deliveryUnavailable;
     let comment: BotRepository.ItemCommentRecord | null = null;
     let wakeAction: BotActionOutbox.BotOutboxAction | null = null;
     if (
@@ -3037,7 +3147,7 @@ const make = Effect.gen(function* () {
     ) {
       const wakeEnvironmentId = coordinatorRoute.targetEnvironmentId;
       const wakeKey = NodeCrypto.createHash("sha256")
-        .update(`${worker.worker_id}\u0000${effectiveCommentRequestId}`)
+        .update(`${worker.worker_id}\u0000${effectiveCommentRequestId}\u0000${recipientBotId}`)
         .digest("hex")
         .slice(0, 32);
       const actionId = `worker-report:${wakeKey}`;
@@ -3059,13 +3169,16 @@ const make = Effect.gen(function* () {
               commandType: BOT_WORKER_REPORT_WAKE_COMMAND_TYPE,
               payload: {
                 workerId: worker.worker_id,
+                workerBotId: worker.bot_id,
+                recipientBotId,
+                assignmentVersion: recipientAssignmentVersion,
                 itemId: worker.item_id,
                 kind: reportKind,
                 body,
                 explicitDeliveryChatId: explicitChatId,
               },
               itemId: worker.item_id,
-              botId: worker.bot_id,
+              botId: recipientBotId,
               botEpoch: coordinatorRoute.epoch,
               authority: coordinatorRoute.authority,
             },
@@ -3081,12 +3194,23 @@ const make = Effect.gen(function* () {
     }
     yield* database.transaction(
       Effect.flatMap(SqlClient.SqlClient, (sql) =>
-        appendHandoffChangeWithSql(sql, {
-          resourceKind: "item",
-          resourceId: `worker:${worker.worker_id}`,
-          botId: worker.bot_id,
-          version: 1,
-          deleted: false,
+        Effect.gen(function* () {
+          yield* appendHandoffChangeWithSql(sql, {
+            resourceKind: "item",
+            resourceId: `worker:${worker.worker_id}`,
+            botId: worker.bot_id,
+            version: 1,
+            deleted: false,
+          });
+          if (recipientBotId !== worker.bot_id) {
+            yield* appendHandoffChangeWithSql(sql, {
+              resourceKind: "item",
+              resourceId: `worker:${worker.worker_id}`,
+              botId: recipientBotId,
+              version: 1,
+              deleted: false,
+            });
+          }
         }),
       ),
     );
@@ -3104,7 +3228,7 @@ const make = Effect.gen(function* () {
       destination: target.destination,
       handedOver: target.handedOver,
       wakeDelivered,
-      retainedOnly: historyOnly,
+      retainedOnly: retainedByOwnership || deliveryUnavailable,
     } satisfies WorkerReportRouteResult;
   });
 

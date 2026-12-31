@@ -18,6 +18,17 @@ import {
   BotOfferState,
   BotOfferTemplateId,
   BotWorkerControlState,
+  BotItemAssigneeKind as BotItemAssigneeKindSchema,
+  BotItemHandoffStatus as BotItemHandoffStatusSchema,
+  BotItemLegacyAlias as BotItemLegacyAliasSchema,
+  BotItemAssignmentEvent as BotItemAssignmentEventSchema,
+} from "./botMcp.ts";
+export {
+  BotItemAssigneeKind,
+  BotItemHandoffStatus,
+  BotItemLegacyAlias,
+  BotItemAssignmentEvent,
+  BotItemReassignTarget,
 } from "./botMcp.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { OrchestratorMcpClientRequestId } from "./orchestratorMcp.ts";
@@ -223,6 +234,12 @@ export const BotItemSummary = Schema.Struct({
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   closedAt: Schema.NullOr(IsoDateTime),
+  assigneeKind: Schema.optionalKey(BotItemAssigneeKindSchema),
+  assignmentVersion: Schema.optionalKey(NonNegativeInt),
+  handoffStatus: Schema.optionalKey(BotItemHandoffStatusSchema),
+  handoffError: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  legacyAliases: Schema.optionalKey(Schema.Array(BotItemLegacyAliasSchema)),
+  assignmentEvents: Schema.optionalKey(Schema.Array(BotItemAssignmentEventSchema)),
 });
 export type BotItemSummary = typeof BotItemSummary.Type;
 

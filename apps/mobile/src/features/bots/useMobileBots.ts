@@ -25,12 +25,15 @@ import {
 } from "@t3tools/contracts/environment";
 import type {
   BotCreateInput,
+  BotItemAssignmentEvent,
+  BotItemLegacyAlias,
+  BotItemReassignTarget,
   BotNeedSummary,
   BotSummary,
   BotTemplateCategory,
   BotTemplateSummary,
 } from "@t3tools/contracts/bots";
-import type { BotId } from "@t3tools/contracts/botMcp";
+import { BotId } from "@t3tools/contracts/botMcp";
 import { EnvironmentId, ThreadId, type RunId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -304,6 +307,11 @@ type BotSideChatCloseResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.sideChatClose]>
 >;
 type BotItemsResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.itemList]>>;
+type BotItemGetResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.itemGet]>>;
+type BotItemReassignResult = Effect.Success<
+  ReturnType<BotRpcClient[typeof BOT_WS_METHODS.itemReassign]>
+>;
+type BotChatsListResult = Effect.Success<ReturnType<BotRpcClient[typeof BOT_WS_METHODS.chatsList]>>;
 type BotItemCreateResult = Effect.Success<
   ReturnType<BotRpcClient[typeof BOT_WS_METHODS.itemCreate]>
 >;
@@ -813,6 +821,8 @@ const botGroupMessages = createBotIdempotencyRegistry();
 const botSwitchMoves = createBotIdempotencyRegistry();
 // One request id per status toggle intent: a retried pause/resume replays instead of repeating.
 const botStatusUpdates = createBotIdempotencyRegistry();
+// One request id per reassignment submission: a retried tap replays server-side instead of duplicating.
+const botItemReassignments = createBotIdempotencyRegistry();
 // A second tap on Send joins the first in-flight RPC instead of posting the same text twice.
 interface InFlightBotGroupSend {
   promise: Promise<BotCallResult<BotGroupsMessageSendResult> | null>;
@@ -826,6 +836,18 @@ type BotChangesErrorListener = (message: string) => void;
 const botChangesListeners = new Set<BotChangesListener>();
 const botChangesResetListeners = new Set<BotChangesResetListener>();
 const botChangesErrorListeners = new Set<BotChangesErrorListener>();
+const botSummaryRefreshListeners = new Set<() => void>();
+
+function notifyBotSummaryRefresh(): void {
+  for (const listener of Array.from(botSummaryRefreshListeners)) listener();
+}
+
+function subscribeBotSummaryRefresh(listener: () => void): () => void {
+  botSummaryRefreshListeners.add(listener);
+  return () => {
+    botSummaryRefreshListeners.delete(listener);
+  };
+}
 let activeBotChangesConsumers = 0;
 let sharedBotChangesSync: BotChangesSync | null = null;
 
@@ -1106,6 +1128,74 @@ export interface BotHomeSnapshotState {
   readonly groups: ReadonlyArray<BotGroupView>;
   readonly coordinator: BotCoordinatorStateView | null;
   readonly changeSeq: number;
+}
+
+export function openBotReassignTargetChats<
+  T extends { readonly kind: string; readonly status: string },
+>(chats: ReadonlyArray<T>): T[] {
+  return chats
+    .map((chat, index) => ({ chat, index }))
+    .filter(({ chat }) => chat.status === "open" && (chat.kind === "home" || chat.kind === "side"))
+    .sort(
+      (left, right) =>
+        Number(right.chat.kind === "home") - Number(left.chat.kind === "home") ||
+        left.index - right.index,
+    )
+    .map(({ chat }) => chat);
+}
+
+export type MobileBotItemReferenceInput =
+  | { readonly itemId: string }
+  | { readonly botId: BotId | string; readonly number: number };
+
+export interface MobileBotItemReassignInput {
+  readonly itemId: string;
+  readonly expectedVersion: number;
+  readonly target:
+    | { readonly kind: "owner" }
+    | {
+        readonly kind: "bot";
+        readonly botId: BotId | string;
+        readonly chatId?: string | null | undefined;
+      };
+  readonly note?: string | null | undefined;
+}
+
+function botItemViewWithAssignment(
+  item: BotItemView,
+  extras: {
+    readonly assigneeKind?: BotItemView["assigneeKind"] | undefined;
+    readonly assignmentVersion?: number | undefined;
+    readonly handoffStatus?: BotItemView["handoffStatus"] | undefined;
+    readonly handoffError?: string | null | undefined;
+    readonly legacyAliases?: ReadonlyArray<BotItemLegacyAlias> | undefined;
+    readonly movedFrom?: BotItemLegacyAlias | null | undefined;
+    readonly assignmentEvents?: ReadonlyArray<BotItemAssignmentEvent> | undefined;
+  } = {},
+): BotItemView {
+  const baseAliases = extras.legacyAliases ?? item.legacyAliases;
+  const legacyAliases =
+    extras.movedFrom === null || extras.movedFrom === undefined
+      ? baseAliases
+      : baseAliases?.some(
+            (alias) =>
+              String(alias.botId) === String(extras.movedFrom?.botId) &&
+              alias.number === extras.movedFrom?.number,
+          )
+        ? baseAliases
+        : [extras.movedFrom, ...(baseAliases ?? [])];
+  const assignmentEvents = extras.assignmentEvents ?? item.assignmentEvents;
+  return {
+    ...item,
+    ...(extras.assigneeKind === undefined ? {} : { assigneeKind: extras.assigneeKind }),
+    ...(extras.assignmentVersion === undefined
+      ? {}
+      : { assignmentVersion: extras.assignmentVersion }),
+    ...(extras.handoffStatus === undefined ? {} : { handoffStatus: extras.handoffStatus }),
+    ...(extras.handoffError === undefined ? {} : { handoffError: extras.handoffError }),
+    ...(legacyAliases === undefined ? {} : { legacyAliases }),
+    ...(assignmentEvents === undefined ? {} : { assignmentEvents }),
+  };
 }
 
 export function botHomeSnapshotFromView(view: BotWorkspaceSnapshotView): BotHomeSnapshotState {
@@ -1542,10 +1632,12 @@ export function useMobileBots(environmentId: EnvironmentId | null, active = true
     botChangesResetListeners.add(resetListener);
     botChangesErrorListeners.add(errorListener);
     const release = retainBotChangesSync();
+    const releaseSummaryRefresh = subscribeBotSummaryRefresh(resetListener);
     return () => {
       botChangesListeners.delete(listener);
       botChangesResetListeners.delete(resetListener);
       botChangesErrorListeners.delete(errorListener);
+      releaseSummaryRefresh();
       release();
     };
   }, [environmentId, active, supported]);
@@ -1763,10 +1855,12 @@ export function useMobileAggregatedBots(
     botChangesResetListeners.add(resetListener);
     botChangesErrorListeners.add(errorListener);
     const release = retainBotChangesSync();
+    const releaseSummaryRefresh = subscribeBotSummaryRefresh(resetListener);
     return () => {
       botChangesListeners.delete(listener);
       botChangesResetListeners.delete(resetListener);
       botChangesErrorListeners.delete(errorListener);
+      releaseSummaryRefresh();
       release();
     };
   }, [singleTargetId, active]);
@@ -2357,7 +2451,19 @@ export function useBotHome(
       setError(null);
       setBot(snapshot.bot);
       setHomeChat(snapshot.homeChat);
-      setItems(snapshot.items);
+      setItems((current) => {
+        const eventsByItemId = new Map(
+          current.flatMap((item) =>
+            item.assignmentEvents === undefined
+              ? []
+              : [[item.itemId, item.assignmentEvents] as const],
+          ),
+        );
+        return snapshot.items.map((item) => {
+          const assignmentEvents = item.assignmentEvents ?? eventsByItemId.get(item.itemId);
+          return assignmentEvents === undefined ? item : { ...item, assignmentEvents };
+        });
+      });
       setNow(snapshot.now);
       setSideChats(snapshot.sideChats);
       setWaits(snapshot.waits);
@@ -2852,6 +2958,137 @@ export function useBotHome(
       }));
     }
     return result;
+  };
+
+  const removeItemFromCurrentBot = (itemId: string) => {
+    setItems((current) =>
+      current.some((candidate) => candidate.itemId === itemId)
+        ? current.filter((candidate) => candidate.itemId !== itemId)
+        : current,
+    );
+    setComments((current) => {
+      if (!(itemId in current)) return current;
+      const next = { ...current };
+      delete next[itemId];
+      return next;
+    });
+  };
+
+  const getItem = async (
+    input: MobileBotItemReferenceInput,
+  ): Promise<BotCallResult<BotItemGetResult> | null> => {
+    if (environmentId === null || botId === null) return null;
+    const payload =
+      "itemId" in input
+        ? { itemId: input.itemId }
+        : { botId: BotId.make(String(input.botId)), number: input.number };
+    const token = beginBotHomeRequest(environmentId, botId, null);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.itemGet](payload),
+    );
+    if (!result.ok || !acceptBotHomeResult(token)) return result;
+    const detail = result.value;
+    const nextItem = botItemViewWithAssignment(detail.item, {
+      assigneeKind: detail.item.assigneeKind ?? "bot",
+      assignmentEvents: detail.assignmentEvents,
+      movedFrom: detail.movedFrom,
+    });
+    if (String(nextItem.botId) === String(botId)) {
+      setItems((current) =>
+        current.map((candidate) =>
+          candidate.itemId === nextItem.itemId ? { ...candidate, ...nextItem } : candidate,
+        ),
+      );
+    } else {
+      removeItemFromCurrentBot(nextItem.itemId);
+    }
+    return result;
+  };
+
+  const reassignItem = async (
+    input: MobileBotItemReassignInput,
+  ): Promise<BotCallResult<BotItemReassignResult> | null> => {
+    if (environmentId === null || botId === null) return null;
+    const note = input.note?.trim() ?? "";
+    const target: BotItemReassignTarget =
+      input.target.kind === "owner"
+        ? { kind: "owner" }
+        : {
+            kind: "bot",
+            botId: BotId.make(String(input.target.botId)),
+            ...(input.target.chatId === undefined ||
+            input.target.chatId === null ||
+            input.target.chatId.trim().length === 0
+              ? {}
+              : { chatId: input.target.chatId.trim() }),
+          };
+    const targetKey =
+      target.kind === "owner" ? "owner" : `bot:${String(target.botId)}:${target.chatId ?? ""}`;
+    const intentKey = `${String(environmentId)}|${String(botId)}|${input.itemId}|${String(
+      input.expectedVersion,
+    )}|${targetKey}|${note}`;
+    const clientRequestId = botItemReassignments.clientRequestIdFor(
+      BOT_WS_METHODS.itemReassign,
+      intentKey,
+    );
+    const token = beginBotHomeRequest(environmentId, botId, null);
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.itemReassign]({
+        itemId: input.itemId,
+        expectedVersion: input.expectedVersion,
+        target,
+        ...(note.length === 0 ? {} : { note }),
+        clientRequestId,
+      }),
+    );
+    if (result.ok) {
+      botItemReassignments.acknowledge(BOT_WS_METHODS.itemReassign, intentKey);
+      if (!acceptBotHomeResult(token)) return result;
+      const outcome = result.value;
+      if (String(outcome.item.botId) !== String(botId)) {
+        removeItemFromCurrentBot(outcome.item.itemId);
+      } else {
+        setItems((current) =>
+          current.map((candidate) => {
+            if (candidate.itemId !== outcome.item.itemId) return candidate;
+            const assignmentEvents =
+              outcome.item.assignmentEvents ??
+              (outcome.event === null
+                ? candidate.assignmentEvents
+                : [...(candidate.assignmentEvents ?? []), outcome.event]);
+            return {
+              ...candidate,
+              ...botItemViewWithAssignment(outcome.item, {
+                assigneeKind:
+                  outcome.item.assigneeKind ?? (target.kind === "owner" ? "owner" : "bot"),
+                assignmentVersion: outcome.item.assignmentVersion ?? outcome.event?.versionAfter,
+                handoffStatus: outcome.handoffStatus,
+                handoffError: outcome.handoffError,
+                assignmentEvents,
+              }),
+            };
+          }),
+        );
+      }
+      refresh();
+      notifyBotSummaryRefresh();
+    }
+    return result;
+  };
+
+  const loadReassignTargetChats = async (
+    targetBotId: string,
+  ): Promise<BotCallResult<BotChatsListResult> | null> => {
+    const trimmed = targetBotId.trim();
+    if (trimmed.length === 0) return null;
+    const result = await runBotAction(environmentId, (client) =>
+      client[BOT_WS_METHODS.chatsList]({ botId: BotId.make(trimmed), status: "open" }),
+    );
+    if (!result.ok) return result;
+    return {
+      ok: true,
+      value: { chats: openBotReassignTargetChats(result.value.chats) },
+    };
   };
 
   const upsertWait = async (input: {
@@ -4370,6 +4607,9 @@ export function useBotHome(
     createItem,
     updateItem,
     addItemComment,
+    getItem,
+    reassignItem,
+    loadReassignTargetChats,
     upsertWait,
     resolveWait,
     answerWait,

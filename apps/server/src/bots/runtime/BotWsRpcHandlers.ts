@@ -1672,11 +1672,23 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
                 AND status NOT IN ('done', 'canceled')
               ORDER BY bot_id ASC, number ASC, item_id ASC
             `;
-            const waitRows = yield* sql<WsBotWaitRow>`
-              SELECT * FROM waits
-              WHERE ${sql.in("bot_id", botIds)}
-                AND status = 'active'
-              ORDER BY created_at ASC, wait_id ASC
+            const waitRows = yield* sql<WsBotWaitRow & { readonly item_bot_id: string | null }>`
+              SELECT w.*, i.bot_id AS item_bot_id
+              FROM waits AS w
+              LEFT JOIN items AS i ON i.item_id = w.item_id
+              WHERE w.status = 'active'
+                AND (
+                  (
+                    w.item_id IS NULL
+                    AND ${sql.or(botIds.map((botId) => sql`w.bot_id = ${botId}`))}
+                  )
+                  OR (
+                    w.item_id IS NOT NULL
+                    AND i.bot_id IS NOT NULL
+                    AND ${sql.or(botIds.map((botId) => sql`i.bot_id = ${botId}`))}
+                  )
+                )
+              ORDER BY w.created_at ASC, w.wait_id ASC
             `;
             const homeRows = yield* sql<{ readonly bot_id: string; readonly chat_id: string }>`
               SELECT bot_id, chat_id FROM chats
@@ -1694,9 +1706,11 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
             const waitsByBot = new Map<string, Array<BotRepository.WaitRecord>>();
             for (const row of waitRows) {
               const wait = toWsBotWaitRecord(row);
-              const list = waitsByBot.get(wait.botId) ?? [];
+              const ownerBotId = row.item_id === null ? row.bot_id : row.item_bot_id;
+              if (ownerBotId === null) continue;
+              const list = waitsByBot.get(ownerBotId) ?? [];
               list.push(wait);
-              waitsByBot.set(wait.botId, list);
+              waitsByBot.set(ownerBotId, list);
             }
             const homeChatIdByBot = new Map<string, string>();
             for (const row of homeRows) {
@@ -2236,6 +2250,38 @@ export const layerBotOnlyWsRpc = (currentSession: EnvironmentAuth.AuthenticatedS
           botRead(
             bots.listItems(input.botId, input.status === undefined ? {} : { status: input.status }),
           ).pipe(Effect.map((items) => ({ items }))),
+        [WS_METHODS.botItemGet]: (input) =>
+          botRead(botRepository.getItemByReference(input)).pipe(
+            Effect.map(({ item, movedFrom, assignmentEvents }) => ({
+              item,
+              movedFrom,
+              assignmentEvents,
+            })),
+          ),
+        [WS_METHODS.botItemReassign]: (input) =>
+          botWrite(
+            Effect.gen(function* () {
+              const outcome = yield* botRepository.reassignItem({
+                itemId: input.itemId,
+                expectedVersion: input.expectedVersion,
+                target: input.target,
+                ...(input.note === undefined ? {} : { note: input.note }),
+                ...(input.clientRequestId === undefined
+                  ? {}
+                  : { clientRequestId: input.clientRequestId }),
+                callerNamespace: botCallerNamespace,
+                actor: { kind: "owner", id: botCallerNamespace },
+              });
+              return {
+                item: outcome.item,
+                event: outcome.event,
+                unchanged: outcome.unchanged,
+                replayed: outcome.replayed,
+                handoffStatus: outcome.handoffStatus,
+                handoffError: outcome.handoffError,
+              };
+            }),
+          ),
         [WS_METHODS.botItemCreate]: (input) =>
           botWrite(
             bots.createItem({

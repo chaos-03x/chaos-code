@@ -424,6 +424,55 @@ export const BotMcpChatView = Schema.Struct({
 });
 export type BotMcpChatView = typeof BotMcpChatView.Type;
 
+export const BotItemAssigneeKind = Schema.Literals(["bot", "owner"]);
+export type BotItemAssigneeKind = typeof BotItemAssigneeKind.Type;
+
+export const BotItemHandoffStatus = Schema.Literals([
+  "none",
+  "waiting_to_notify",
+  "notified",
+  "pending_delivery",
+]);
+export type BotItemHandoffStatus = typeof BotItemHandoffStatus.Type;
+
+export const BotItemLegacyAlias = Schema.Struct({
+  botId: BotId,
+  botName: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  number: PositiveInt,
+});
+export type BotItemLegacyAlias = typeof BotItemLegacyAlias.Type;
+
+export const BotItemAssignmentEvent = Schema.Struct({
+  eventId: TrimmedNonEmptyString,
+  itemId: BotItemId,
+  versionAfter: PositiveInt,
+  fromBotId: BotId,
+  fromBotName: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  fromAssigneeKind: BotItemAssigneeKind,
+  fromChatId: Schema.NullOr(BotChatId),
+  fromNumber: PositiveInt,
+  toBotId: BotId,
+  toBotName: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  toAssigneeKind: BotItemAssigneeKind,
+  toChatId: Schema.NullOr(BotChatId),
+  toNumber: PositiveInt,
+  actorKind: Schema.Literals(["owner", "bot", "system"]),
+  actorId: Schema.NullOr(TrimmedNonEmptyString),
+  note: Schema.NullOr(Schema.String),
+  createdAt: IsoDateTime,
+});
+export type BotItemAssignmentEvent = typeof BotItemAssignmentEvent.Type;
+
+export const BotItemReassignTarget = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("owner") }),
+  Schema.Struct({
+    kind: Schema.Literal("bot"),
+    botId: BotId,
+    chatId: Schema.optionalKey(Schema.NullOr(BotChatId)),
+  }),
+]);
+export type BotItemReassignTarget = typeof BotItemReassignTarget.Type;
+
 export const BotMcpItemView = Schema.Struct({
   itemId: BotItemId,
   botId: BotId,
@@ -440,6 +489,11 @@ export const BotMcpItemView = Schema.Struct({
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   closedAt: Schema.NullOr(IsoDateTime),
+  assigneeKind: Schema.optionalKey(BotItemAssigneeKind),
+  assignmentVersion: Schema.optionalKey(NonNegativeInt),
+  handoffStatus: Schema.optionalKey(BotItemHandoffStatus),
+  handoffError: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  legacyAliases: Schema.optionalKey(Schema.Array(BotItemLegacyAlias)),
 });
 export type BotMcpItemView = typeof BotMcpItemView.Type;
 
@@ -676,6 +730,42 @@ export const BotItemCommentResult = Schema.Struct({
   replayed: Schema.Boolean,
 });
 export type BotItemCommentResult = typeof BotItemCommentResult.Type;
+
+export const BotItemReassignInput = Schema.Struct({
+  itemId: BotItemId.annotate({ description: "Work item to reassign." }),
+  expectedVersion: PositiveInt.annotate({
+    description: "Latest item version seen; stale values are rejected with a version conflict.",
+  }),
+  target: BotItemReassignTarget.annotate({
+    description:
+      "New owner: `{ kind: 'owner' }` for the human owner, or `{ kind: 'bot', botId, chatId? }` for a Bot. A Bot target defaults to its open Home chat; an explicit chatId must be its own open home or side chat.",
+  }),
+  note: Schema.optionalKey(
+    Schema.NullOr(Schema.String).annotate({
+      description: "Optional handoff note for the recipient.",
+    }),
+  ),
+  clientRequestId: Schema.optionalKey(
+    OrchestratorMcpClientRequestId.annotate({
+      description:
+        "Optional idempotency key; retry with the same key and identical fields to replay the result without sending another notification.",
+    }),
+  ),
+  ...botClaimFields,
+});
+export type BotItemReassignInput = typeof BotItemReassignInput.Type;
+
+export const BotItemReassignResult = Schema.Struct({
+  botId: BotId,
+  epoch: PositiveInt,
+  item: BotMcpItemView,
+  event: Schema.NullOr(BotItemAssignmentEvent),
+  unchanged: Schema.Boolean,
+  replayed: Schema.Boolean,
+  handoffStatus: BotItemHandoffStatus,
+  handoffError: Schema.NullOr(Schema.String),
+});
+export type BotItemReassignResult = typeof BotItemReassignResult.Type;
 
 export const BotWaitUpsertInput = Schema.Struct({
   waitId: Schema.optionalKey(

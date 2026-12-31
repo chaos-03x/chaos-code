@@ -294,7 +294,7 @@ it.effect(
         const seeded = yield* seedBackup(root);
         const verification = yield* BotBackup.verifyBackup(seeded.backupDir);
         assert.equal(verification.manifest.manifestVersion, 1);
-        assert.equal(verification.manifest.db.schemaVersion, 11);
+        assert.equal(verification.manifest.db.schemaVersion, 12);
         assert.equal(verification.manifest.blobs.length, 1);
         assert.equal(verification.manifest.blobs[0]?.sha256, seeded.blobSha);
 
@@ -1718,7 +1718,7 @@ it.effect(
         }).pipe(Effect.provide(botLayerFor(stateDir)));
 
         assert.equal(outcome.before, 1);
-        assert.equal(outcome.restored.schemaVersion, 11);
+        assert.equal(outcome.restored.schemaVersion, 12);
         assert.deepStrictEqual(outcome.after, []);
         assert.deepStrictEqual(
           outcome.bots.map((bot) => bot.bot_id),
@@ -2227,7 +2227,7 @@ it.effect("refuses a pre-V9 backup into a live V9 store but still migrates it of
           ),
         };
       }).pipe(Effect.provide(botLayerFor(offlineStateDir)));
-      assert.equal(rows.health.schemaVersion, 11);
+      assert.equal(rows.health.schemaVersion, 12);
       assert.deepEqual(rows.outcomes, [{ outcome_id: "outcome-pre-v9", result_state: "success" }]);
     }),
   ),
@@ -2266,7 +2266,7 @@ it.effect(
             blobDir,
             backupDir,
           });
-          assert.equal(manifest.db.schemaVersion, 11);
+          assert.equal(manifest.db.schemaVersion, 12);
         }).pipe(Effect.provide(botLayerFor(stateDir)));
 
         const verification = yield* BotBackup.verifyBackup(backupDir);
@@ -2332,7 +2332,7 @@ it.effect(
 );
 
 it.effect(
-  "restores a V10 backup offline, migrates it to V11 and keeps legacy model preferences absent",
+  "restores a V10 backup offline, migrates it to V12 and keeps legacy model preferences absent",
   () =>
     withTempRoot((root) =>
       Effect.gen(function* () {
@@ -2391,7 +2391,7 @@ it.effect(
         assert.equal(stillLiveRefused._tag, "BotBackupError");
         if (stillLiveRefused._tag === "BotBackupError") {
           assert.include(stillLiveRefused.detail, "schema version");
-          assert.include(stillLiveRefused.detail, "11");
+          assert.include(stillLiveRefused.detail, "12");
         }
 
         const offlineStateDir = path.join(root, "v10-offline");
@@ -2438,7 +2438,7 @@ it.effect(
             bot: yield* repo.getBot(botId),
           };
         }).pipe(Effect.provide(botLayerFor(offlineStateDir)));
-        assert.equal(outcome.health.schemaVersion, 11);
+        assert.equal(outcome.health.schemaVersion, 12);
         assert.equal(outcome.row[0]?.name, "Old V10 Bot");
         assert.isNull(outcome.row[0]?.model_preferences_json ?? null);
         assert.deepStrictEqual(outcome.column, [

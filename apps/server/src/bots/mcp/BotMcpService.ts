@@ -21,6 +21,8 @@ import {
   BotItemCommentInput,
   BotItemCreateInput,
   BotItemListInput,
+  BotItemReassignInput,
+  BotItemReassignResult,
   BotItemUpdateInput,
   BotMemoryForgetInput,
   BotMemoryForgetResult,
@@ -95,7 +97,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import type * as SqlError from "effect/sql/SqlError";
+import * as SqlError from "effect/sql/SqlError";
 
 import { LOOK_AROUND_REFUSAL } from "../automations/botLookAroundPrompt.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
@@ -132,6 +134,13 @@ import * as BotMemoryWriteGuard from "../memory/memoryWriteGuard.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
 import * as BotRepository from "../store/BotRepository.ts";
+import {
+  allocateNextItemNumberWithSql,
+  getItemAssignmentVersionWithSql,
+  listItemLegacyAliasesWithSql,
+  reassignItemWithSql,
+  resolveItemHandoffStatusWithSql,
+} from "../items/BotItemReassignment.ts";
 import { assertLocalHomeWriter } from "../store/BotHomeWriterGuard.ts";
 import * as BotHomeAuthorityClient from "../sync/BotHomeAuthorityClient.ts";
 import * as BotCoordinatorSwitch from "../sync/BotCoordinatorSwitch.ts";
@@ -1098,6 +1107,7 @@ const HOME_MCP_OPERATION_MODES: Readonly<
   "item.list": "read",
   "item.create": "write",
   "item.update": "write",
+  "item.reassign": "write",
   "item.comment": "write",
   "wait.upsert": "write",
   "wait.resolve": "write",
@@ -1479,6 +1489,16 @@ interface ItemRow {
   readonly created_at: string;
   readonly updated_at: string;
   readonly closed_at: string | null;
+  readonly assignee_kind?: "bot" | "owner";
+  readonly created_by_bot_id?: string | null;
+  readonly assignmentVersion?: number;
+  readonly handoffStatus?: "none" | "waiting_to_notify" | "notified" | "pending_delivery";
+  readonly handoffError?: string | null;
+  readonly legacyAliases?: ReadonlyArray<{
+    readonly botId: string;
+    readonly botName?: string | null;
+    readonly number: number;
+  }>;
 }
 
 interface ItemCommentRow {
@@ -2302,6 +2322,39 @@ const toItemView = (row: ItemRow): BotMcpItemView => ({
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   closedAt: row.closed_at,
+  ...(row.assignee_kind === undefined ? {} : { assigneeKind: row.assignee_kind }),
+  ...(row.assignmentVersion === undefined ? {} : { assignmentVersion: row.assignmentVersion }),
+  ...(row.handoffStatus === undefined ? {} : { handoffStatus: row.handoffStatus }),
+  ...(row.handoffError === undefined ? {} : { handoffError: row.handoffError }),
+  ...(row.legacyAliases === undefined ? {} : { legacyAliases: row.legacyAliases }),
+});
+
+const enrichItemRowWithSql = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  row: ItemRow,
+): Effect.fn.Return<ItemRow, SqlError.SqlError> {
+  const assigneeKind = row.assignee_kind === "owner" ? ("owner" as const) : ("bot" as const);
+  const assignmentVersion = yield* getItemAssignmentVersionWithSql(sql, row.item_id);
+  const handoff = yield* resolveItemHandoffStatusWithSql(
+    sql,
+    row.item_id,
+    assigneeKind,
+    assignmentVersion,
+  );
+  const legacyAliases = yield* listItemLegacyAliasesWithSql(sql, {
+    item_id: row.item_id,
+    bot_id: row.bot_id,
+    number: Number(row.number),
+  });
+  return {
+    ...row,
+    assignee_kind: assigneeKind,
+    created_by_bot_id: row.created_by_bot_id ?? row.bot_id,
+    assignmentVersion,
+    handoffStatus: handoff.status,
+    handoffError: handoff.error,
+    legacyAliases,
+  };
 });
 
 const toItemCommentView = (row: ItemCommentRow): BotMcpItemCommentView => ({
@@ -2370,7 +2423,9 @@ const requireOwnedItemRow = Effect.fnUntraced(function* (
   itemId: string,
 ) {
   const rows = yield* sql<ItemRow>`
-    SELECT * FROM items WHERE item_id = ${itemId} AND bot_id = ${botId} LIMIT 1
+    SELECT * FROM items
+    WHERE item_id = ${itemId} AND bot_id = ${botId} AND assignee_kind = 'bot'
+    LIMIT 1
   `;
   const row = rows[0];
   if (row === undefined) {
@@ -2379,16 +2434,32 @@ const requireOwnedItemRow = Effect.fnUntraced(function* (
   return row;
 });
 
-const requireOwnedWaitRow = Effect.fnUntraced(function* (
+interface WaitAccessRow extends WaitRow {
+  readonly item_bot_id: string | null;
+  readonly item_assignee_kind: string | null;
+}
+
+const waitAccessibleToBot = (row: WaitAccessRow, botId: string): boolean => {
+  if (row.item_id === null) {
+    return row.bot_id === botId;
+  }
+  return row.item_assignee_kind === "bot" && row.item_bot_id === botId;
+};
+
+const requireAccessibleWaitRow = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   botId: string,
   waitId: string,
 ) {
-  const rows = yield* sql<WaitRow>`
-    SELECT * FROM waits WHERE wait_id = ${waitId} AND bot_id = ${botId} LIMIT 1
+  const rows = yield* sql<WaitAccessRow>`
+    SELECT w.*, i.bot_id AS item_bot_id, i.assignee_kind AS item_assignee_kind
+    FROM waits AS w
+    LEFT JOIN items AS i ON i.item_id = w.item_id
+    WHERE w.wait_id = ${waitId}
+    LIMIT 1
   `;
   const row = rows[0];
-  if (row === undefined) {
+  if (row === undefined || !waitAccessibleToBot(row, botId)) {
     return yield* invalidRequest(`Bot wait "${waitId}" was not found for the bound bot.`);
   }
   return row;
@@ -2422,8 +2493,8 @@ const upsertWaitWithSql = Effect.fn("BotMcpService.upsertWaitWithSql")(function*
   }
   const chatId = optionalTrimmed(input.chatId);
   if (chatId !== null) yield* requireOwnedChatRow(sql, botId, chatId);
-  const itemId = optionalTrimmed(input.itemId);
-  if (itemId !== null) yield* requireOwnedItemRow(sql, botId, itemId);
+  const requestedItemId = optionalTrimmed(input.itemId);
+  if (requestedItemId !== null) yield* requireOwnedItemRow(sql, botId, requestedItemId);
   const kind = optionalTrimmed(input.kind) ?? "event";
   const metadataJson = serializeJson(input.metadata ?? {});
   const waitId = explicitWaitId ?? newId("wait");
@@ -2431,8 +2502,31 @@ const upsertWaitWithSql = Effect.fn("BotMcpService.upsertWaitWithSql")(function*
     SELECT * FROM waits WHERE wait_id = ${waitId} LIMIT 1
   `;
   const existing = existingRows[0];
-  if (existing !== undefined && existing.bot_id !== botId) {
-    return yield* invalidRequest(`Bot wait "${waitId}" belongs to another bot.`);
+  let itemId: string | null = requestedItemId;
+  if (existing !== undefined) {
+    if (existing.item_id === null) {
+      if (existing.bot_id !== botId) {
+        return yield* invalidRequest(`Bot wait "${waitId}" belongs to another bot.`);
+      }
+    } else {
+      const existingItemRows = yield* sql<{
+        readonly bot_id: string;
+        readonly assignee_kind: string;
+      }>`
+        SELECT bot_id, assignee_kind FROM items WHERE item_id = ${existing.item_id} LIMIT 1
+      `;
+      const existingItem = existingItemRows[0];
+      if (
+        existingItem === undefined ||
+        existingItem.assignee_kind !== "bot" ||
+        existingItem.bot_id !== botId
+      ) {
+        return yield* invalidRequest(`Bot wait "${waitId}" belongs to another bot.`);
+      }
+      if (input.itemId === undefined) {
+        itemId = existing.item_id;
+      }
+    }
   }
   const nowIso = DateTime.formatIso(yield* DateTime.now);
   const resolvedAt = isWaitTerminal(status) ? (existing?.resolved_at ?? nowIso) : null;
@@ -2482,7 +2576,7 @@ const upsertWaitWithSql = Effect.fn("BotMcpService.upsertWaitWithSql")(function*
         metadata_json = ${metadataJson},
         updated_at = ${nowIso},
         resolved_at = ${resolvedAt}
-      WHERE wait_id = ${waitId} AND bot_id = ${botId}
+      WHERE wait_id = ${waitId}
     `;
   }
   if (itemId !== null) {
@@ -2554,6 +2648,10 @@ export class BotMcpService extends Context.Service<
       scope: McpInvocationContext.McpInvocationScope,
       input: BotItemCommentInput,
     ) => Effect.Effect<BotItemCommentResult, OrchestratorMcpFailure>;
+    readonly reassignItem: (
+      scope: McpInvocationContext.McpInvocationScope,
+      input: BotItemReassignInput,
+    ) => Effect.Effect<BotItemReassignResult, OrchestratorMcpFailure>;
     readonly upsertWait: (
       scope: McpInvocationContext.McpInvocationScope,
       input: BotWaitUpsertInput,
@@ -5249,16 +5347,18 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     const existingRows = yield* sql<ItemRow>`
           SELECT *
           FROM items
-          WHERE bot_id = ${binding.botId} AND client_request_id = ${clientRequestId}
+          WHERE created_by_bot_id = ${binding.botId}
+            AND client_request_id = ${clientRequestId}
           LIMIT 1
         `;
     const existing = existingRows[0];
     if (existing !== undefined) {
       if (existing.create_request_json === requestJson) {
+        const enriched = yield* enrichItemRowWithSql(sql, existing);
         return {
           botId: binding.botId,
           epoch: binding.epoch,
-          item: toItemView(existing),
+          item: toItemView(enriched),
           replayed: true,
         };
       }
@@ -5275,12 +5375,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         return yield* invalidRequest(`Bot item "${itemId}" already exists.`);
       }
     }
-    const numberRows = yield* sql<{ readonly number: number }>`
-          SELECT COALESCE(MAX(number), 0) + 1 AS number
-          FROM items
-          WHERE bot_id = ${binding.botId}
-        `;
-    const number = Number(numberRows[0]?.number ?? 1);
+    const number = yield* allocateNextItemNumberWithSql(sql, binding.botId);
     const nowIso = DateTime.formatIso(yield* DateTime.now);
     const closedAt = isItemTerminal(status) ? nowIso : null;
     yield* sql`
@@ -5301,7 +5396,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             last_activity_at,
             created_at,
             updated_at,
-            closed_at
+            closed_at,
+            assignee_kind,
+            created_by_bot_id
           ) VALUES (
             ${itemId},
             ${binding.botId},
@@ -5319,16 +5416,19 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             ${nowIso},
             ${nowIso},
             ${nowIso},
-            ${closedAt}
+            ${closedAt},
+            'bot',
+            ${binding.botId}
           )
         `;
     const createdRows = yield* sql<ItemRow>`
           SELECT * FROM items WHERE item_id = ${itemId} LIMIT 1
         `;
-    const created = createdRows[0];
-    if (created === undefined) {
+    const rawCreated = createdRows[0];
+    if (rawCreated === undefined) {
       return yield* invalidRequest(`Bot item "${itemId}" was not found after creating.`);
     }
+    const created = yield* enrichItemRowWithSql(sql, rawCreated);
     yield* appendMcpBotChangeWithSql(
       sql,
       binding.botId,
@@ -5366,10 +5466,11 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         AND (${status} IS NULL OR status = ${status})
       ORDER BY number ASC, item_id ASC
     `;
+    const enrichedRows = yield* Effect.forEach(rows, (row) => enrichItemRowWithSql(sql, row));
     return {
       botId: binding.botId,
       epoch: binding.epoch,
-      items: rows.map(toItemView),
+      items: enrichedRows.map(toItemView),
     };
   });
 
@@ -5433,7 +5534,8 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       return yield* invalidRequest(`Bot item "${input.itemId}" was not found for the bound bot.`);
     }
     yield* appendMcpBotChangeWithSql(sql, binding.botId, "item", row.item_id, Number(row.version));
-    return { botId: binding.botId, epoch: binding.epoch, item: toItemView(row) };
+    const enriched = yield* enrichItemRowWithSql(sql, row);
+    return { botId: binding.botId, epoch: binding.epoch, item: toItemView(enriched) };
   });
 
   const updateItem = Effect.fn("BotMcpService.updateItem")(function* (
@@ -5543,6 +5645,143 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
       (sql, binding) => addItemCommentWithSql(sql, binding, input),
       { access: "worker" },
     );
+  });
+
+  const reassignItem = Effect.fn("BotMcpService.reassignItem")(function* (
+    scope: McpInvocationContext.McpInvocationScope,
+    input: BotItemReassignInput,
+  ) {
+    const serverEnvironment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+    const localMachineId = Option.isSome(serverEnvironment)
+      ? String(yield* serverEnvironment.value.getEnvironmentId)
+      : null;
+    return yield* withHomeRoutedBot("item.reassign", "write", scope, input, (sql, binding) =>
+      reassignItemForBindingWithSql(
+        sql,
+        binding,
+        input,
+        scope.requestNamespace,
+        localMachineId ?? String(binding.environmentId),
+      ),
+    );
+  });
+
+  const itemRecordToView = (record: {
+    readonly itemId: string;
+    readonly botId: string;
+    readonly chatId: string | null;
+    readonly number: number;
+    readonly title: string;
+    readonly description: string | null;
+    readonly doneMeans: string | null;
+    readonly status: BotMcpItemStatus;
+    readonly version: number;
+    readonly snoozedUntil: string | null;
+    readonly closeNote: string | null;
+    readonly lastActivityAt: string;
+    readonly createdAt: string;
+    readonly updatedAt: string;
+    readonly closedAt: string | null;
+    readonly assigneeKind?: "bot" | "owner";
+    readonly assignmentVersion?: number;
+    readonly handoffStatus?: "none" | "waiting_to_notify" | "notified" | "pending_delivery";
+    readonly handoffError?: string | null;
+    readonly legacyAliases?: ReadonlyArray<{
+      readonly botId: string;
+      readonly botName?: string | null;
+      readonly number: number;
+    }>;
+  }): BotMcpItemView => ({
+    itemId: record.itemId,
+    botId: record.botId,
+    chatId: record.chatId,
+    number: record.number,
+    title: record.title,
+    description: record.description,
+    doneMeans: record.doneMeans,
+    status: record.status,
+    version: record.version,
+    snoozedUntil: record.snoozedUntil,
+    closeNote: record.closeNote,
+    lastActivityAt: record.lastActivityAt,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    closedAt: record.closedAt,
+    ...(record.assigneeKind === undefined ? {} : { assigneeKind: record.assigneeKind }),
+    ...(record.assignmentVersion === undefined
+      ? {}
+      : { assignmentVersion: record.assignmentVersion }),
+    ...(record.handoffStatus === undefined ? {} : { handoffStatus: record.handoffStatus }),
+    ...(record.handoffError === undefined ? {} : { handoffError: record.handoffError }),
+    ...(record.legacyAliases === undefined ? {} : { legacyAliases: record.legacyAliases }),
+  });
+
+  const resolveBindingChatIdWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
+  ) {
+    const rows = yield* sql<{ readonly chat_id: string }>`
+      SELECT chat_id
+      FROM chat_bindings
+      WHERE environment_id = ${String(binding.environmentId)}
+        AND thread_id = ${String(binding.threadId)}
+        AND is_current = 1
+        AND status = 'ready'
+      ORDER BY generation DESC
+      LIMIT 1
+    `;
+    if (rows[0] !== undefined) return rows[0].chat_id;
+    const prefix = "chat:";
+    if (binding.bindingId.startsWith(prefix)) {
+      const rest = binding.bindingId.slice(prefix.length);
+      const separator = rest.lastIndexOf(":g");
+      if (separator > 0) return rest.slice(0, separator);
+    }
+    return null;
+  });
+
+  const reassignItemForBindingWithSql = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    binding: ResolvedBotBinding,
+    input: BotItemReassignInput,
+    callerNamespace: string,
+    localMachineId: string,
+  ): Effect.fn.Return<BotItemReassignResult, OrchestratorMcpFailure | SqlError.SqlError> {
+    const actorChatId = yield* resolveBindingChatIdWithSql(sql, binding);
+    const outcome = yield* reassignItemWithSql(sql, {
+      itemId: input.itemId,
+      expectedVersion: input.expectedVersion,
+      target: input.target,
+      ...(input.note === undefined ? {} : { note: input.note }),
+      ...(input.clientRequestId === undefined ? {} : { clientRequestId: input.clientRequestId }),
+      callerNamespace,
+      actor: {
+        kind: "bot",
+        id: binding.botId,
+        ...(actorChatId === null ? {} : { chatId: actorChatId }),
+      },
+      localMachineId,
+    }).pipe(
+      Effect.mapError((error) =>
+        SqlError.isSqlError(error)
+          ? error
+          : invalidRequest(
+              typeof error === "object" && error !== null && "message" in error
+                ? String((error as { readonly message: unknown }).message)
+                : "Bot item reassignment failed.",
+            ),
+      ),
+    );
+    return {
+      botId: binding.botId,
+      epoch: binding.epoch,
+      item: itemRecordToView(outcome.item),
+      event: outcome.event,
+      unchanged: outcome.unchanged,
+      replayed: outcome.replayed,
+      handoffStatus: outcome.handoffStatus,
+      handoffError: outcome.handoffError,
+    } satisfies BotItemReassignResult;
   });
 
   /**
@@ -5845,7 +6084,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
             })
             .pipe(Effect.mapError(mapPrWatchFailure));
     const registeredWait = toWaitView(
-      yield* requireOwnedWaitRow(sql, binding.botId, registration.wait.waitId),
+      yield* requireAccessibleWaitRow(sql, binding.botId, registration.wait.waitId),
     );
     yield* appendMcpBotChangeWithSql(sql, binding.botId, "wait", registeredWait.waitId, 1);
     return {
@@ -5885,7 +6124,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     binding: ResolvedBotBinding,
     input: BotWaitResolveInput,
   ) {
-    const current = yield* requireOwnedWaitRow(sql, binding.botId, input.waitId);
+    const current = yield* requireAccessibleWaitRow(sql, binding.botId, input.waitId);
     if (toWaitStatus(current.status) !== "active") {
       return {
         botId: binding.botId,
@@ -5903,7 +6142,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         resolution = ${resolution},
         resolved_at = ${nowIso},
         updated_at = ${nowIso}
-      WHERE wait_id = ${input.waitId} AND bot_id = ${binding.botId}
+      WHERE wait_id = ${input.waitId}
       RETURNING *
     `;
     const row = updatedRows[0];
@@ -6153,7 +6392,8 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         const existingRows = yield* sql<ItemRow>`
               SELECT *
               FROM items
-              WHERE bot_id = ${binding.botId} AND client_request_id = ${clientRequestId}
+              WHERE created_by_bot_id = ${binding.botId}
+                AND client_request_id = ${clientRequestId}
               LIMIT 1
             `;
         const existing = existingRows[0];
@@ -6167,10 +6407,11 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
                   LIMIT 1
                 `;
             const activeWait = waitRows[0];
+            const enrichedExisting = yield* enrichItemRowWithSql(sql, existing);
             return {
               botId: binding.botId,
               epoch: binding.epoch,
-              item: toItemView(existing),
+              item: toItemView(enrichedExisting),
               wait: activeWait === undefined ? null : toWaitView(activeWait),
               replayed: true,
             };
@@ -6180,12 +6421,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           );
         }
       }
-      const numberRows = yield* sql<{ readonly number: number }>`
-            SELECT COALESCE(MAX(number), 0) + 1 AS number
-            FROM items
-            WHERE bot_id = ${binding.botId}
-          `;
-      const number = Number(numberRows[0]?.number ?? 1);
+      const number = yield* allocateNextItemNumberWithSql(sql, binding.botId);
       const itemId = newId("item");
       yield* sql`
             INSERT INTO items (
@@ -6205,7 +6441,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
               last_activity_at,
               created_at,
               updated_at,
-              closed_at
+              closed_at,
+              assignee_kind,
+              created_by_bot_id
             ) VALUES (
               ${itemId},
               ${binding.botId},
@@ -6223,7 +6461,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
               ${nowIso},
               ${nowIso},
               ${nowIso},
-              NULL
+              NULL,
+              'bot',
+              ${binding.botId}
             )
           `;
       const createdRows = yield* sql<ItemRow>`
@@ -6262,10 +6502,11 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     if (wait !== null) {
       yield* appendMcpBotChangeWithSql(sql, binding.botId, "wait", wait.waitId, 1);
     }
+    const enrichedItemRow = yield* enrichItemRowWithSql(sql, itemRow);
     return {
       botId: binding.botId,
       epoch: binding.epoch,
-      item: toItemView(itemRow),
+      item: toItemView(enrichedItemRow),
       wait,
       replayed: false,
     };
@@ -6350,6 +6591,17 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     input: BotWorkerDispatchInput,
     options?: { readonly localMachineId?: string | undefined },
   ) {
+    yield* database
+      .transaction(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          requireOwnedItemRow(sql, binding.botId, input.itemId),
+        ),
+      )
+      .pipe(
+        Effect.mapError((error) =>
+          isOrchestratorMcpFailure(error) ? error : mapStorageFailure(error),
+        ),
+      );
     const handoff = yield* resolveHandoffService();
     const dispatchId = optionalTrimmed(input.dispatchId) ?? input.clientRequestId;
     const targetEnvironmentId = input.targetEnvironmentId ?? scope.environmentId;
@@ -7043,6 +7295,22 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
           );
           return yield* runSql((sql) => addItemCommentWithSql(sql, binding, payload));
         }
+        case "item.reassign": {
+          const payload = yield* decodeTrustedPayload(
+            input.operation,
+            input.payload,
+            Schema.decodeUnknownOption(BotItemReassignInput),
+          );
+          return yield* runSql((sql) =>
+            reassignItemForBindingWithSql(
+              sql,
+              binding,
+              payload,
+              input.callerNamespace,
+              localMachineId,
+            ),
+          );
+        }
         case "wait.upsert": {
           const payload = yield* decodeTrustedPayload(
             input.operation,
@@ -7220,6 +7488,9 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
     ),
     addItemComment: Effect.fn("BotMcpService.addItemComment")((scope, input) =>
       withMaintenanceWrite(addItemComment(scope, input)),
+    ),
+    reassignItem: Effect.fn("BotMcpService.reassignItem")((scope, input) =>
+      withMaintenanceWrite(reassignItem(scope, input)),
     ),
     upsertWait: Effect.fn("BotMcpService.upsertWait")((scope, input) =>
       withMaintenanceWrite(upsertWait(scope, input)),

@@ -75,6 +75,7 @@ import type {
 } from "../memory/memorySource.ts";
 import { applyTurnEndMemory } from "../memory/turnEndMemory.ts";
 import * as BotActionOutbox from "../outbox/BotActionOutbox.ts";
+import { resolveItemRecipientWithSql } from "../items/BotItemReassignment.ts";
 import * as BotPersistence from "../persistence/BotDatabase.ts";
 import { botTurnTargetFromChat, resolveExplicitTurnChat } from "../domain/botTurnTarget.ts";
 import * as BotRepository from "../store/BotRepository.ts";
@@ -281,6 +282,20 @@ export const toBotRpcError = (error: {
       return new BotValidationError({
         message,
         ...(typeof record.field === "string" ? { field: record.field } : {}),
+      });
+    case "BotItemReassignmentRejectedError":
+      return new BotConflictError({
+        message,
+        ...(botId === undefined ? {} : { botId }),
+        ...(typeof record.code === "string" ? { code: record.code } : {}),
+        ...(expectedVersion === undefined ? {} : { expectedVersion }),
+        ...(actualVersion === undefined ? {} : { actualVersion }),
+      });
+    case "BotDeleteBlockedError":
+      return new BotConflictError({
+        message,
+        ...(botId === undefined ? {} : { botId }),
+        code: "delete_blocked",
       });
     case "BotConflictError":
     case "BotHandoffConflictError":
@@ -6218,6 +6233,7 @@ interface WorkerReportWakePayload {
   readonly kind: "completed" | "failed" | "needs_input";
   readonly body: string;
   readonly explicitDeliveryChatId: string | null;
+  readonly assignmentVersion: number;
 }
 
 const parseWorkerReportWakePayload = (
@@ -6232,15 +6248,26 @@ const parseWorkerReportWakePayload = (
     payload.explicitDeliveryChatId.trim().length > 0
       ? payload.explicitDeliveryChatId.trim()
       : null;
+  const rawAssignmentVersion = payload.assignmentVersion;
+  const assignmentVersion =
+    rawAssignmentVersion === undefined || rawAssignmentVersion === null
+      ? 0
+      : typeof rawAssignmentVersion === "number" &&
+          Number.isFinite(rawAssignmentVersion) &&
+          Number.isInteger(rawAssignmentVersion) &&
+          rawAssignmentVersion >= 0
+        ? rawAssignmentVersion
+        : null;
   if (
     workerId.length === 0 ||
     itemId.length === 0 ||
     body.length === 0 ||
+    assignmentVersion === null ||
     (kind !== "completed" && kind !== "failed" && kind !== "needs_input")
   ) {
     return null;
   }
-  return { workerId, itemId, kind, body, explicitDeliveryChatId };
+  return { workerId, itemId, kind, body, explicitDeliveryChatId, assignmentVersion };
 };
 
 const workerReportWakeText = (payload: WorkerReportWakePayload): string =>
@@ -6258,6 +6285,144 @@ const workerReportWakeText = (payload: WorkerReportWakePayload): string =>
     `Item: ${payload.itemId}`,
     `Worker report:\n${payload.body}`,
   ].join("\n");
+
+interface ItemReassignNotifyPayload {
+  readonly itemId: string;
+  readonly assignmentVersion: number;
+  readonly fromBotId: string | null;
+  readonly fromBotName: string | null;
+  readonly fromAssigneeKind: "bot" | "owner";
+  readonly fromNumber: number | null;
+  readonly toBotId: string;
+  readonly toChatId: string | null;
+  readonly toNumber: number;
+  readonly actorKind: string;
+  readonly note: string | null;
+}
+
+const parseItemReassignNotifyPayload = (
+  payload: Record<string, unknown>,
+): ItemReassignNotifyPayload | null => {
+  const readString = (key: string): string | null =>
+    typeof payload[key] === "string" && payload[key].trim().length > 0 ? payload[key].trim() : null;
+  const itemId = readString("itemId");
+  const toBotId = readString("toBotId");
+  const assignmentVersion =
+    typeof payload.assignmentVersion === "number" &&
+    Number.isInteger(payload.assignmentVersion) &&
+    payload.assignmentVersion >= 1
+      ? payload.assignmentVersion
+      : null;
+  const toNumber =
+    typeof payload.toNumber === "number" && Number.isInteger(payload.toNumber)
+      ? payload.toNumber
+      : null;
+  if (itemId === null || toBotId === null || assignmentVersion === null || toNumber === null) {
+    return null;
+  }
+  const fromNumber =
+    typeof payload.fromNumber === "number" && Number.isInteger(payload.fromNumber)
+      ? payload.fromNumber
+      : null;
+  const fromAssigneeKind = payload.fromAssigneeKind === "owner" ? "owner" : "bot";
+  const actorKind =
+    typeof payload.actorKind === "string" && payload.actorKind.length > 0
+      ? payload.actorKind
+      : "system";
+  return {
+    itemId,
+    assignmentVersion,
+    fromBotId: readString("fromBotId"),
+    fromBotName: readString("fromBotName"),
+    fromAssigneeKind,
+    fromNumber,
+    toBotId,
+    toChatId: readString("toChatId"),
+    toNumber,
+    actorKind,
+    note: readString("note"),
+  };
+};
+
+const itemReassignNotifyText = (input: {
+  readonly notify: ItemReassignNotifyPayload;
+  readonly item: {
+    readonly item_id: string;
+    readonly bot_id: string;
+    readonly number: number;
+    readonly title: string;
+    readonly description: string | null;
+    readonly done_means: string | null;
+    readonly status: string;
+  };
+  readonly waits: ReadonlyArray<{
+    readonly wait_id: string;
+    readonly kind: string;
+    readonly reason: string;
+  }>;
+  readonly workers: ReadonlyArray<{
+    readonly worker_id: string;
+    readonly worker_thread_id: string;
+    readonly dispatch_status: string | null;
+    readonly chat_id: string;
+  }>;
+  readonly links: ReadonlyArray<{
+    readonly kind: string;
+    readonly ref: string;
+    readonly label: string | null;
+  }>;
+}): string => {
+  const { notify, item, waits, workers, links } = input;
+  const lines: Array<string> = [
+    `A work item was assigned to this bot (reassignment v${notify.assignmentVersion}).`,
+    `Item #${Number(item.number)}: ${item.title}`,
+    `Item ID: ${item.item_id}`,
+    `Status: ${item.status}`,
+  ];
+  if (notify.fromBotId !== null && notify.fromBotId !== item.bot_id) {
+    const fromName = notify.fromBotName ?? notify.fromBotId;
+    const fromNumber = notify.fromNumber ?? "?";
+    lines.push(
+      `Legacy alias: ${fromName}#${fromNumber} (formerly on ${fromName}; now #${Number(item.number)} here).`,
+    );
+  }
+  const description = item.description?.trim() ?? "";
+  if (description.length > 0) lines.push(`Description / goal:\n${description}`);
+  const doneMeans = item.done_means?.trim() ?? "";
+  if (doneMeans.length > 0) lines.push(`Done means:\n${doneMeans}`);
+  if (notify.note !== null) lines.push(`Handoff note:\n${notify.note}`);
+  if (waits.length > 0) {
+    lines.push(
+      "Open unanswered waits:",
+      ...waits.map((wait) => `- ${wait.wait_id} (${wait.kind}): ${wait.reason}`),
+    );
+  } else {
+    lines.push("Open unanswered waits: none.");
+  }
+  if (workers.length > 0) {
+    lines.push(
+      "Still-running workers:",
+      ...workers.map(
+        (worker) =>
+          `- ${worker.worker_id} on thread ${worker.worker_thread_id || "(unbound)"} (${worker.dispatch_status ?? "planned"}, chat ${worker.chat_id})`,
+      ),
+    );
+  } else {
+    lines.push("Still-running workers: none.");
+  }
+  if (links.length > 0) {
+    lines.push(
+      "Source links:",
+      ...links.map(
+        (link) => `- ${link.kind}: ${link.ref}${link.label === null ? "" : ` (${link.label})`}`,
+      ),
+    );
+  }
+  lines.push(
+    "Check existing progress, comments, and workers first; do not duplicate in-flight work.",
+  );
+  return lines.join("\n");
+};
 
 const CHAT_CLOSE_SUMMARY_REASONS: Readonly<Record<string, string>> = {
   closed: "the user closed it",
@@ -6982,7 +7147,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
             FROM bot_outbox_actions AS a
             JOIN bot_coordinator_state AS c ON c.bot_id = a.bot_id
             WHERE a.status IN ('pending', 'claimed')
-              AND a.command_type IN (${BotActionOutbox.BOT_FIRST_GREETING_COMMAND_TYPE}, ${BotActionOutbox.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE})
+              AND a.command_type IN (${BotActionOutbox.BOT_FIRST_GREETING_COMMAND_TYPE}, ${BotActionOutbox.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE}, ${BotActionOutbox.BOT_ITEM_REASSIGN_NOTIFY_COMMAND_TYPE})
               AND c.active_machine_id <> ${currentEnvironmentId}
               ${authorityFilter}
             ORDER BY a.bot_id ASC
@@ -7247,21 +7412,47 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
         )
         .pipe(Effect.orElseSucceed(() => []));
       const worker = workerRows[0];
-      if (
-        worker === undefined ||
-        worker.bot_id !== action.botId ||
-        worker.item_id !== report.itemId
-      ) {
+      if (worker === undefined || worker.item_id !== report.itemId) {
         return {
           kind: "rejected",
           reason: `Worker ${report.workerId} no longer belongs to this report.`,
         };
       }
-      const item = yield* repository.getItem(worker.item_id).pipe(Effect.orElseSucceed(() => null));
-      if (item === null || item.status === "done" || item.status === "canceled") {
+      const recipient = yield* database
+        .transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            resolveItemRecipientWithSql(sql, worker.item_id),
+          ),
+        )
+        .pipe(Effect.orElseSucceed(() => null));
+      if (recipient === null || recipient.kind === "missing") {
+        return {
+          kind: "rejected",
+          reason: `Item ${worker.item_id} was not found; the worker report remains history only.`,
+        };
+      }
+      if (recipient.kind === "closed") {
         return {
           kind: "rejected",
           reason: `Item ${worker.item_id} is closed; the worker report remains history only.`,
+        };
+      }
+      if (recipient.kind !== "bot") {
+        return {
+          kind: "rejected",
+          reason: `Item ${worker.item_id} is assigned to the owner; the worker report does not wake a bot.`,
+        };
+      }
+      if (recipient.botId !== action.botId) {
+        return {
+          kind: "rejected",
+          reason: `Item ${worker.item_id} is no longer assigned to bot ${action.botId}.`,
+        };
+      }
+      if (recipient.assignmentVersion !== report.assignmentVersion) {
+        return {
+          kind: "rejected",
+          reason: `Worker report was created for assignment v${report.assignmentVersion}; the latest version is v${recipient.assignmentVersion} (stale_reassignment_version).`,
         };
       }
       const workerThreadId = worker.worker_thread_id.trim();
@@ -7305,12 +7496,14 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
       }
       if (chat === undefined) {
         chat =
-          currentChats.find(
-            (candidate) =>
-              candidate.chatId === worker.chat_id &&
-              candidate.botId === action.botId &&
-              candidate.status === "open",
-          ) ??
+          (recipient.chatId === null
+            ? undefined
+            : currentChats.find(
+                (candidate) =>
+                  candidate.chatId === recipient.chatId &&
+                  candidate.botId === action.botId &&
+                  candidate.status === "open",
+              )) ??
           currentChats.find(
             (candidate) =>
               candidate.kind === "home" &&
@@ -7365,6 +7558,183 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
           return {
             kind: "rejected",
             reason: `Worker report chat ${selectedChat.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
+          };
+        }
+        return { kind: "target", threadId: bound.value.threadId, text };
+      }
+      return { kind: "target", threadId: bound.value.threadId, text };
+    }
+    if (action.commandType === BotActionOutbox.BOT_ITEM_REASSIGN_NOTIFY_COMMAND_TYPE) {
+      const notify = parseItemReassignNotifyPayload(payload);
+      if (notify === null) {
+        return {
+          kind: "rejected",
+          reason: "Reassignment notification payload is incomplete.",
+        };
+      }
+      const bot = yield* repository.getBot(action.botId).pipe(Effect.orElseSucceed(() => null));
+      if (bot === null || bot.status !== "active") {
+        return {
+          kind: "rejected",
+          reason: `Bot ${action.botId} is ${bot?.status ?? "missing"}; the reassignment notification does not wake it.`,
+        };
+      }
+      const snapshot = yield* database
+        .transaction(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const recipient = yield* resolveItemRecipientWithSql(sql, notify.itemId);
+            if (recipient.kind !== "bot" || recipient.botId !== action.botId) {
+              return { recipient, waits: [], workers: [], links: [] } as const;
+            }
+            const waits = yield* sql<{
+              readonly wait_id: string;
+              readonly kind: string;
+              readonly reason: string;
+            }>`
+              SELECT wait_id, kind, reason
+              FROM waits
+              WHERE item_id = ${notify.itemId} AND status = 'active'
+              ORDER BY created_at ASC, wait_id ASC
+            `;
+            const workers = yield* sql<{
+              readonly worker_id: string;
+              readonly worker_thread_id: string;
+              readonly dispatch_status: string | null;
+              readonly chat_id: string;
+            }>`
+              SELECT worker_id, worker_thread_id, dispatch_status, chat_id
+              FROM bot_workers
+              WHERE item_id = ${notify.itemId}
+                AND COALESCE(dispatch_status, 'planned') NOT IN ('failed', 'blocked')
+              ORDER BY created_at ASC, worker_id ASC
+            `;
+            const links = yield* sql<{
+              readonly kind: string;
+              readonly ref: string;
+              readonly label: string | null;
+            }>`
+              SELECT kind, ref, label
+              FROM item_links
+              WHERE item_id = ${notify.itemId}
+              ORDER BY kind ASC, ref ASC
+            `;
+            return { recipient, waits, workers, links } as const;
+          }),
+        )
+        .pipe(Effect.orElseSucceed(() => null));
+      if (snapshot === null) {
+        return {
+          kind: "retry",
+          reason: "Reassignment notification state could not be read.",
+        };
+      }
+      const recipient = snapshot.recipient;
+      if (recipient.kind === "missing") {
+        return {
+          kind: "rejected",
+          reason: `Item ${notify.itemId} was not found; the reassignment notification was dropped.`,
+        };
+      }
+      if (recipient.kind === "closed") {
+        return {
+          kind: "rejected",
+          reason: `Item ${notify.itemId} is closed (item_closed); the reassignment notification was dropped.`,
+        };
+      }
+      if (recipient.kind !== "bot" || recipient.botId !== action.botId) {
+        return {
+          kind: "rejected",
+          reason: `Item ${notify.itemId} is no longer assigned to bot ${action.botId} (item_no_longer_assigned_to_bot).`,
+        };
+      }
+      if (recipient.assignmentVersion !== notify.assignmentVersion) {
+        return {
+          kind: "rejected",
+          reason: `Reassignment notification v${notify.assignmentVersion} is stale; the latest version is v${recipient.assignmentVersion} (stale_reassignment_version).`,
+        };
+      }
+      const currentChats = yield* chats();
+      let chat =
+        notify.toChatId === null
+          ? undefined
+          : currentChats.find(
+              (candidate) =>
+                candidate.chatId === notify.toChatId &&
+                candidate.botId === action.botId &&
+                candidate.status === "open" &&
+                (candidate.kind === "home" || candidate.kind === "side"),
+            );
+      if (chat === undefined && recipient.chatId !== null) {
+        chat = currentChats.find(
+          (candidate) =>
+            candidate.chatId === recipient.chatId &&
+            candidate.botId === action.botId &&
+            candidate.status === "open" &&
+            (candidate.kind === "home" || candidate.kind === "side"),
+        );
+      }
+      if (chat === undefined) {
+        chat = currentChats.find(
+          (candidate) =>
+            candidate.kind === "home" &&
+            candidate.botId === action.botId &&
+            candidate.status === "open",
+        );
+      }
+      if (chat === undefined) {
+        return {
+          kind: "rejected",
+          reason: `Bot ${action.botId} has no open chat for the reassignment notification.`,
+        };
+      }
+      let selectedChat = chat;
+      let bound = yield* resolveBoundBotThread(database, action.botId, selectedChat);
+      if (Option.isNone(bound)) {
+        yield* botConversation.ensureChatReady(action.botId, selectedChat.chatId).pipe(
+          Effect.asVoid,
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Bot outbox could not make the reassignment chat ready", {
+                  botId: action.botId,
+                  chatId: selectedChat.chatId,
+                  cause,
+                }),
+          ),
+        );
+        const refreshed = yield* repository
+          .listChats(action.botId)
+          .pipe(Effect.orElseSucceed(() => currentChats));
+        selectedChat =
+          refreshed.find((candidate) => candidate.chatId === selectedChat.chatId) ?? selectedChat;
+        bound = yield* resolveBoundBotThread(database, action.botId, selectedChat);
+      }
+      if (Option.isNone(bound)) {
+        return {
+          kind: "rejected",
+          reason: `Reassignment chat ${selectedChat.chatId} has no bound Chaos thread yet.`,
+        };
+      }
+      const text = itemReassignNotifyText({
+        notify,
+        item: recipient.item,
+        waits: snapshot.waits,
+        workers: snapshot.workers,
+        links: snapshot.links,
+      });
+      if (
+        bound.value.environmentId !== undefined &&
+        bound.value.environmentId !== String(currentEnvironmentId)
+      ) {
+        const authority = yield* readAuthorityForAction(action.botId);
+        if (authority === null) {
+          return { kind: "retry", reason: "coordinator state could not be read" };
+        }
+        if (authority.kind !== "remote" || authority.machineId !== bound.value.environmentId) {
+          return {
+            kind: "rejected",
+            reason: `Reassignment chat ${selectedChat.chatId} is bound to thread ${bound.value.threadId} on another environment.`,
           };
         }
         return { kind: "target", threadId: bound.value.threadId, text };
@@ -7705,69 +8075,192 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
       ...(retryable === undefined ? {} : { retryable }),
     });
 
+  type ForwardedChatResolution =
+    | { readonly kind: "resolved"; readonly chatId: string }
+    | { readonly kind: "rejected"; readonly reason: string };
+  const resolveForwardedChat = (chatId: string): ForwardedChatResolution => ({
+    kind: "resolved",
+    chatId,
+  });
+  const rejectForwardedChat = (reason: string): ForwardedChatResolution => ({
+    kind: "rejected",
+    reason,
+  });
+
   const resolveForwardedChatId = Effect.fnUntraced(function* (
     action: BotActionOutbox.BotOutboxAction,
     payload: Record<string, unknown>,
-  ) {
+  ): Effect.fn.Return<ForwardedChatResolution> {
     const readId = (value: unknown): string | null =>
       typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
-    const direct =
-      readId(payload.chatId) ?? readId(payload.toChatId) ?? readId(payload.explicitDeliveryChatId);
-    if (direct !== null) return direct;
-    const nested = payload.notification;
-    if (typeof nested === "object" && nested !== null && !Array.isArray(nested)) {
-      const nestedId = readId((nested as Record<string, unknown>).chatId);
-      if (nestedId !== null) return nestedId;
-    }
     const chats = yield* repository
       .listChats(action.botId)
       .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotRepository.ChatRecord>));
-    if (action.commandType === BotHandoffService.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE) {
-      const report = parseWorkerReportWakePayload(payload);
-      if (report?.explicitDeliveryChatId) return report.explicitDeliveryChatId;
-      if (report !== null) {
+    const openHome = () =>
+      chats.find(
+        (chat) => chat.kind === "home" && chat.botId === action.botId && chat.status === "open",
+      );
+    if (
+      action.commandType === BotActionOutbox.BOT_ITEM_REASSIGN_NOTIFY_COMMAND_TYPE ||
+      action.commandType === BotHandoffService.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE
+    ) {
+      const isReassignNotify =
+        action.commandType === BotActionOutbox.BOT_ITEM_REASSIGN_NOTIFY_COMMAND_TYPE;
+      const report = isReassignNotify ? null : parseWorkerReportWakePayload(payload);
+      const notify = isReassignNotify ? parseItemReassignNotifyPayload(payload) : null;
+      if (isReassignNotify && notify === null) {
+        return rejectForwardedChat("Reassignment notification payload is incomplete.");
+      }
+      if (!isReassignNotify && report === null) {
+        return rejectForwardedChat("Worker report wake payload is incomplete.");
+      }
+      const itemId = isReassignNotify ? notify!.itemId : report!.itemId;
+      if (!isReassignNotify) {
         const workerRows = yield* database
           .transaction(
             Effect.flatMap(
               SqlClient.SqlClient,
               (sql) =>
-                sql<{ readonly chat_id: string; readonly origin_chat_id: string | null }>`
-                SELECT chat_id, origin_chat_id
-                FROM bot_workers
-                WHERE worker_id = ${report.workerId}
-                LIMIT 1
-              `,
+                sql<{
+                  readonly worker_id: string;
+                  readonly item_id: string;
+                }>`
+                  SELECT worker_id, item_id
+                  FROM bot_workers
+                  WHERE worker_id = ${report!.workerId}
+                  LIMIT 1
+                `,
             ),
           )
           .pipe(
             Effect.orElseSucceed(
-              () =>
-                [] as ReadonlyArray<{
-                  readonly chat_id: string;
-                  readonly origin_chat_id: string | null;
-                }>,
+              () => [] as ReadonlyArray<{ readonly worker_id: string; readonly item_id: string }>,
             ),
           );
         const worker = workerRows[0];
-        if (worker !== undefined) {
-          for (const candidateId of [worker.chat_id, worker.origin_chat_id]) {
-            if (typeof candidateId !== "string" || candidateId.trim().length === 0) continue;
-            const found = chats.find(
-              (chat) =>
-                chat.chatId === candidateId &&
-                chat.botId === action.botId &&
-                chat.status === "open",
-            );
-            if (found !== undefined) return found.chatId;
-          }
+        if (worker === undefined || worker.item_id !== report!.itemId) {
+          return rejectForwardedChat(
+            `Worker ${report!.workerId} no longer belongs to this report.`,
+          );
         }
       }
+      const recipient = yield* database
+        .transaction(
+          Effect.flatMap(SqlClient.SqlClient, (sql) => resolveItemRecipientWithSql(sql, itemId)),
+        )
+        .pipe(Effect.orElseSucceed(() => ({ kind: "missing" as const })));
+      if (recipient.kind === "missing") {
+        return rejectForwardedChat(
+          isReassignNotify
+            ? `Item ${itemId} was not found; the reassignment notification was dropped.`
+            : `Item ${itemId} was not found; the worker report remains history only.`,
+        );
+      }
+      if (recipient.kind === "closed") {
+        return rejectForwardedChat(
+          isReassignNotify
+            ? `Item ${itemId} is closed (item_closed); the reassignment notification was dropped.`
+            : `Item ${itemId} is closed; the worker report remains history only.`,
+        );
+      }
+      if (recipient.kind !== "bot") {
+        return rejectForwardedChat(
+          isReassignNotify
+            ? `Item ${itemId} is no longer assigned to a bot; the reassignment notification was dropped.`
+            : `Item ${itemId} is assigned to the owner; the worker report does not wake a bot.`,
+        );
+      }
+      if (recipient.botId !== action.botId) {
+        return rejectForwardedChat(
+          isReassignNotify
+            ? `Item ${itemId} is no longer assigned to bot ${action.botId}.`
+            : `Item ${itemId} is no longer assigned to bot ${action.botId}.`,
+        );
+      }
+      if (isReassignNotify) {
+        if (recipient.assignmentVersion !== notify!.assignmentVersion) {
+          return rejectForwardedChat(
+            `Reassignment notification v${notify!.assignmentVersion} is stale; the latest version is v${recipient.assignmentVersion} (stale_reassignment_version).`,
+          );
+        }
+        const selected =
+          (notify!.toChatId === null
+            ? undefined
+            : chats.find(
+                (candidate) =>
+                  candidate.chatId === notify!.toChatId &&
+                  candidate.botId === action.botId &&
+                  candidate.status === "open" &&
+                  (candidate.kind === "home" || candidate.kind === "side"),
+              )) ??
+          (recipient.chatId === null
+            ? undefined
+            : chats.find(
+                (candidate) =>
+                  candidate.chatId === recipient.chatId &&
+                  candidate.botId === action.botId &&
+                  candidate.status === "open" &&
+                  (candidate.kind === "home" || candidate.kind === "side"),
+              )) ??
+          openHome();
+        if (selected === undefined) {
+          return rejectForwardedChat(
+            `Bot ${action.botId} has no open chat for the reassignment notification.`,
+          );
+        }
+        return resolveForwardedChat(selected.chatId);
+      }
+      if (recipient.assignmentVersion !== report!.assignmentVersion) {
+        return rejectForwardedChat(
+          `Worker report was created for assignment v${report!.assignmentVersion}; the latest version is v${recipient.assignmentVersion} (stale_reassignment_version).`,
+        );
+      }
+      const explicit =
+        report!.explicitDeliveryChatId === null
+          ? undefined
+          : chats.find(
+              (candidate) =>
+                candidate.chatId === report!.explicitDeliveryChatId &&
+                candidate.botId === action.botId &&
+                candidate.status === "open",
+            );
+      if (report!.explicitDeliveryChatId !== null && explicit === undefined) {
+        return rejectForwardedChat(
+          `Worker report delivery chat ${report!.explicitDeliveryChatId} is closed or missing.`,
+        );
+      }
+      const selected =
+        explicit ??
+        (recipient.chatId === null
+          ? undefined
+          : chats.find(
+              (candidate) =>
+                candidate.chatId === recipient.chatId &&
+                candidate.botId === action.botId &&
+                candidate.status === "open",
+            )) ??
+        openHome();
+      if (selected === undefined) {
+        return rejectForwardedChat(`Worker ${report!.workerId} has no open delivery chat.`);
+      }
+      return resolveForwardedChat(selected.chatId);
+    }
+    const direct =
+      readId(payload.chatId) ?? readId(payload.toChatId) ?? readId(payload.explicitDeliveryChatId);
+    if (direct !== null) return resolveForwardedChat(direct);
+    const nested = payload.notification;
+    if (typeof nested === "object" && nested !== null && !Array.isArray(nested)) {
+      const nestedId = readId((nested as Record<string, unknown>).chatId);
+      if (nestedId !== null) return resolveForwardedChat(nestedId);
     }
     const home =
-      chats.find(
-        (chat) => chat.kind === "home" && chat.botId === action.botId && chat.status === "open",
-      ) ?? chats.find((chat) => chat.kind === "home" && chat.botId === action.botId);
-    return home?.chatId ?? null;
+      openHome() ?? chats.find((chat) => chat.kind === "home" && chat.botId === action.botId);
+    if (home === undefined) {
+      return rejectForwardedChat(
+        `Action ${action.actionId} has no chat to forward to ${action.targetEnvironmentId}.`,
+      );
+    }
+    return resolveForwardedChat(home.chatId);
   });
 
   const forwardedOutboxSource = (commandType: string): BotCoordinatorSwitch.BotSwitchTurnSource => {
@@ -8074,13 +8567,11 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
       });
       return result;
     }
-    const chatId = yield* resolveForwardedChatId(input.action, payload);
-    if (chatId === null) {
-      return yield* outboxDispatchError(
-        `Action ${input.action.actionId} has no chat to forward to ${input.action.targetEnvironmentId}.`,
-        "target_rejected",
-      );
+    const forwardedChat = yield* resolveForwardedChatId(input.action, payload);
+    if (forwardedChat.kind === "rejected") {
+      return yield* outboxDispatchError(forwardedChat.reason, "target_rejected");
     }
+    const chatId = forwardedChat.chatId;
     const result = yield* executeBotTurnWithServices(coordinatorTurnServices, {
       botId: input.action.botId,
       text: input.text,
@@ -8322,6 +8813,7 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
             }
             const queuedTurn =
               input.action.commandType === BotHandoffService.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE ||
+              input.action.commandType === BotActionOutbox.BOT_ITEM_REASSIGN_NOTIFY_COMMAND_TYPE ||
               input.action.commandType === BotService.BOT_FIRST_GREETING_COMMAND_TYPE;
             if (queuedTurn) {
               if (input.action.commandType === BotService.BOT_FIRST_GREETING_COMMAND_TYPE) {
@@ -8404,7 +8896,9 @@ const runBotBackgroundTickInner = Effect.fn("BotRuntimeLayer.runBotBackgroundTic
                   ? {}
                   : { modelSelection: explicitWorkerModelSelection }),
                 mode:
-                  input.action.commandType === BotHandoffService.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE
+                  input.action.commandType ===
+                    BotHandoffService.BOT_WORKER_REPORT_WAKE_COMMAND_TYPE ||
+                  input.action.commandType === BotActionOutbox.BOT_ITEM_REASSIGN_NOTIFY_COMMAND_TYPE
                     ? "queue"
                     : "auto",
                 createdBy: input.conversationThread ? "agent" : "system",

@@ -24,6 +24,10 @@ import {
   BotFolderView,
   BotOfferPreviewView,
   BotOfferView,
+  BotItemAssignmentEvent,
+  BotItemHandoffStatus,
+  BotItemLegacyAlias,
+  BotItemReassignTarget,
   BotRpcError,
   BotTemplateSummary,
   BotUpdateInput,
@@ -58,8 +62,10 @@ export const BOT_WS_METHODS = {
   botHomeWriteIntentRetry: "bots.homeWriteIntent.retry",
   botHomeWriteIntentAbandon: "bots.homeWriteIntent.abandon",
   botItemList: "bots.items.list",
+  botItemGet: "bots.items.get",
   botItemCreate: "bots.items.create",
   botItemUpdate: "bots.items.update",
+  botItemReassign: "bots.items.reassign",
   botItemCommentAdd: "bots.items.comment.add",
   botWaitUpsert: "bots.waits.upsert",
   botWaitResolve: "bots.waits.resolve",
@@ -286,6 +292,12 @@ const BotItemView = Schema.Struct({
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   closedAt: Schema.NullOr(IsoDateTime),
+  assigneeKind: Schema.optionalKey(Schema.Literals(["bot", "owner"])),
+  assignmentVersion: Schema.optionalKey(NonNegativeInt),
+  handoffStatus: Schema.optionalKey(BotItemHandoffStatus),
+  handoffError: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  legacyAliases: Schema.optionalKey(Schema.Array(BotItemLegacyAlias)),
+  assignmentEvents: Schema.optionalKey(Schema.Array(BotItemAssignmentEvent)),
 });
 
 const BotItemCommentView = Schema.Struct({
@@ -512,6 +524,19 @@ const BotItemListInput = Schema.Struct({
   ),
 });
 
+export const BotItemGetInput = Schema.Union([
+  Schema.Struct({ itemId: TrimmedNonEmptyString }),
+  Schema.Struct({ botId: BotId, number: PositiveInt }),
+]);
+
+export const BotItemReassignInput = Schema.Struct({
+  itemId: TrimmedNonEmptyString,
+  expectedVersion: PositiveInt,
+  target: BotItemReassignTarget,
+  note: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  clientRequestId: Schema.optionalKey(TrimmedNonEmptyString),
+});
+
 const BotItemCreateInput = Schema.Struct({
   botId: BotId,
   chatId: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
@@ -725,6 +750,33 @@ const WsBotHomeWriteIntentAbandonRpc = Rpc.make(BOT_WS_METHODS.botHomeWriteInten
 const WsBotItemListRpc = Rpc.make(BOT_WS_METHODS.botItemList, {
   payload: BotItemListInput,
   success: Schema.Struct({ items: Schema.Array(BotItemView) }),
+  error: BotRpcFailure,
+});
+
+export const BotItemGetResult = Schema.Struct({
+  item: BotItemView,
+  movedFrom: Schema.NullOr(BotItemLegacyAlias),
+  assignmentEvents: Schema.Array(BotItemAssignmentEvent),
+});
+
+export const BotItemReassignResult = Schema.Struct({
+  item: BotItemView,
+  event: Schema.NullOr(BotItemAssignmentEvent),
+  unchanged: Schema.Boolean,
+  replayed: Schema.Boolean,
+  handoffStatus: BotItemHandoffStatus,
+  handoffError: Schema.NullOr(Schema.String),
+});
+
+const WsBotItemGetRpc = Rpc.make(BOT_WS_METHODS.botItemGet, {
+  payload: BotItemGetInput,
+  success: BotItemGetResult,
+  error: BotRpcFailure,
+});
+
+const WsBotItemReassignRpc = Rpc.make(BOT_WS_METHODS.botItemReassign, {
+  payload: BotItemReassignInput,
+  success: BotItemReassignResult,
   error: BotRpcFailure,
 });
 
@@ -2544,8 +2596,10 @@ export const BotWsRpcGroup = RpcGroup.make(
   WsBotHomeWriteIntentRetryRpc,
   WsBotHomeWriteIntentAbandonRpc,
   WsBotItemListRpc,
+  WsBotItemGetRpc,
   WsBotItemCreateRpc,
   WsBotItemUpdateRpc,
+  WsBotItemReassignRpc,
   WsBotItemCommentAddRpc,
   WsBotWaitUpsertRpc,
   WsBotWaitResolveRpc,

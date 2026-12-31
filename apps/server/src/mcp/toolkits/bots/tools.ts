@@ -19,6 +19,8 @@ import {
   BotItemCreateResult,
   BotItemListInput,
   BotItemListResult,
+  BotItemReassignInput,
+  BotItemReassignResult,
   BotItemUpdateInput,
   BotItemUpdateResult,
   BotMemoryForgetInput,
@@ -218,6 +220,18 @@ const BotItemCommentTool = Tool.make("bot_item_comment", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
 
+const BotItemReassignTool = Tool.make("bot_item_reassign", {
+  ...shared,
+  description:
+    "Transfer ongoing ownership of a work item within this Home: reassign it to the human owner or another active Bot, with an optional handoff note. Use this when the owner says another Bot should own the work from now on; use `bot_worker_dispatch` instead when you should stay the owner and only delegate an investigation or task. Requires the current item version; stale versions fail with a version conflict, closed items must be reopened first, and paused/archived or foreign-Home targets are refused before any change. Retry with the same `clientRequestId` and identical fields to replay the result without sending another notification.",
+  parameters: BotItemReassignInput,
+  success: BotItemReassignResult,
+})
+  .annotate(Tool.Title, "Reassign bot item")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
 const BotWaitUpsertTool = Tool.make("bot_wait_upsert", {
   ...shared,
   description:
@@ -412,6 +426,7 @@ export const BotToolkit = Toolkit.make(
   BotItemListTool,
   BotItemUpdateTool,
   BotItemCommentTool,
+  BotItemReassignTool,
   BotWaitUpsertTool,
   BotWaitResolveTool,
   BotAutomationListTool,

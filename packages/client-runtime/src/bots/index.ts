@@ -17,6 +17,7 @@ export * from "./botEnvironmentGuard.ts";
 export * from "./botWorkspaceLoader.ts";
 export * from "./botChangesSync.ts";
 export * from "./botStatusCopy.ts";
+export * from "./botItemReassignment.ts";
 export * from "./botHomeWriteIntents.ts";
 export * from "./botOffers.ts";
 export * from "./botTemplateCopy.ts";
@@ -64,8 +65,10 @@ export const BOT_WS_METHODS = {
   memoryRevisionsList: "bots.memoryRevisions.list",
   memoryRevisionUndo: "bots.memoryRevision.undo",
   itemList: "bots.items.list",
+  itemGet: "bots.items.get",
   itemCreate: "bots.items.create",
   itemUpdate: "bots.items.update",
+  itemReassign: "bots.items.reassign",
   itemCommentAdd: "bots.items.comment.add",
   waitUpsert: "bots.waits.upsert",
   waitResolve: "bots.waits.resolve",
@@ -160,6 +163,7 @@ export const BOT_MUTATING_WS_METHODS: ReadonlySet<BotWsMethod> = new Set([
   BOT_WS_METHODS.memoryRevisionUndo,
   BOT_WS_METHODS.itemCreate,
   BOT_WS_METHODS.itemUpdate,
+  BOT_WS_METHODS.itemReassign,
   BOT_WS_METHODS.itemCommentAdd,
   BOT_WS_METHODS.waitUpsert,
   BOT_WS_METHODS.waitResolve,

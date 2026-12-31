@@ -120,8 +120,8 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
       );
 
       assert.isTrue(first.health.ok);
-      assert.equal(first.health.schemaVersion, 11);
-      assert.equal(first.health.latestMigrationVersion, 11);
+      assert.equal(first.health.schemaVersion, 12);
+      assert.equal(first.health.latestMigrationVersion, 12);
       assert.deepStrictEqual(first.reapplied, []);
       assert.deepStrictEqual(first.migrations, [
         { version: 1, name: "CoreBotTables" },
@@ -135,6 +135,7 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
         { version: 9, name: "BotRunOutcomeSettlement" },
         { version: 10, name: "BotFirstGreetingAndTidyCursor" },
         { version: 11, name: "BotModelPreferences" },
+        { version: 12, name: "BotItemReassignment" },
       ]);
       const tableNames = first.tables.map((row) => row.name);
       for (const table of [
@@ -147,6 +148,7 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
         "items",
         "item_comments",
         "item_links",
+        "item_assignment_events",
         "waits",
         "automations",
         "bot_automation_runs",
@@ -163,7 +165,8 @@ it.effect("applies BOT_FULL_MIGRATIONS on a fresh database and is idempotent on 
         "bot_memory_revisions_client_request_idx",
         "bot_session_bindings_identity_idx",
         "chats_active_home_idx",
-        "items_client_request_idx",
+        "items_creator_client_request_idx",
+        "item_assignment_events_item_idx",
       ]) {
         assert.include(indexNames, index);
       }

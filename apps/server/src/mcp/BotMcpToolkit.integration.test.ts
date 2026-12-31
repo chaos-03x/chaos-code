@@ -10017,6 +10017,7 @@ it.live("work-role escalation is rejected on B and on H without writing either s
         ["item.create", "write"],
         ["item.update", "write"],
         ["item.comment", "write"],
+        ["item.reassign", "write"],
         ["wait.upsert", "write"],
         ["wait.resolve", "write"],
         ["automation.upsert", "write"],

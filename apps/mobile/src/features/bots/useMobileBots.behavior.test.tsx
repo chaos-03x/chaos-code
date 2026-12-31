@@ -1586,6 +1586,67 @@ function makeChat(
   };
 }
 
+function itemView(overrides: Record<string, unknown> = {}) {
+  return {
+    itemId: "item-1",
+    botId: String(BOT_ID),
+    chatId: "chat-home",
+    number: 1,
+    title: "Ship fix",
+    description: null,
+    doneMeans: null,
+    status: "working",
+    version: 1,
+    snoozedUntil: null,
+    closeNote: null,
+    lastActivityAt: SNAPSHOT_TIMESTAMP,
+    createdAt: SNAPSHOT_TIMESTAMP,
+    updatedAt: SNAPSHOT_TIMESTAMP,
+    closedAt: null,
+    assigneeKind: "bot",
+    assignmentVersion: 0,
+    handoffStatus: "none",
+    handoffError: null,
+    legacyAliases: [],
+    ...overrides,
+  };
+}
+
+function assignmentEventView(overrides: Record<string, unknown> = {}) {
+  return {
+    eventId: "event-1",
+    itemId: "item-1",
+    versionAfter: 1,
+    fromBotId: "bot-a",
+    fromBotName: "Alpha",
+    fromAssigneeKind: "bot",
+    fromChatId: "chat-home",
+    fromNumber: 1,
+    toBotId: "bot-b",
+    toBotName: "Beta",
+    toAssigneeKind: "bot",
+    toChatId: "chat-b-home",
+    toNumber: 1,
+    actorKind: "owner",
+    actorId: "owner",
+    note: "Please take over",
+    createdAt: SNAPSHOT_TIMESTAMP,
+    ...overrides,
+  };
+}
+
+function commentView(overrides: Record<string, unknown> = {}) {
+  return {
+    commentId: "comment-1",
+    itemId: "item-1",
+    authorKind: "owner",
+    authorId: "owner",
+    body: "Keep the context",
+    createdAt: SNAPSHOT_TIMESTAMP,
+    ...overrides,
+  };
+}
+
 function workspaceSnapshot(environmentId: EnvironmentId, overrides: Record<string, unknown> = {}) {
   const homeChat = makeChat(environmentId);
   return {
@@ -2143,6 +2204,7 @@ afterEach(async () => {
 });
 
 let latestHome: ReturnType<typeof useBotHome> | null = null;
+let latestHomeRaw: ReturnType<typeof useBotHome> | null = null;
 let latestList: ReturnType<typeof useMobileBots> | null = null;
 let latestTemplates: ReturnType<typeof useBotTemplates> | null = null;
 let latestThreadTarget: ReturnType<typeof useThreadBotHomeTarget> | null = null;
@@ -2176,6 +2238,7 @@ function wrapHookValue<T extends object>(value: T): T {
 function HomeProbe(props: { readonly environmentId: EnvironmentId; readonly botId: BotId }) {
   const home = useBotHome(props.environmentId, props.botId);
   useEffect(() => {
+    latestHomeRaw = home;
     latestHome = wrapHookValue(home);
   });
   return null;
@@ -2235,6 +2298,7 @@ async function mountHome(environmentId: EnvironmentId, botId: BotId = BOT_ID) {
   mocks.canOperate = true;
   mocks.useRealHooks = true;
   latestHome = null;
+  latestHomeRaw = null;
   return mount(createElement(HomeProbe, { environmentId, botId }));
 }
 
@@ -4252,6 +4316,504 @@ describe("folder, profile, connector and automation RPC behavior", () => {
       automationId: "automation-1",
     });
   });
+
+  it("loads item assignment detail through bots.items.get and propagates events and aliases", async () => {
+    const environmentId = nextEnvironmentId();
+    installDefaultHomeHandlers(environmentId);
+    const baseItem = itemView({
+      version: 2,
+      assigneeKind: "bot",
+      assignmentVersion: 1,
+      handoffStatus: "waiting_to_notify",
+      legacyAliases: [],
+    });
+    setHandler("bots.workspace.get", () => workspaceSnapshot(environmentId, { items: [baseItem] }));
+    const event = assignmentEventView({ note: "Context is in the side chat" });
+    const movedItem = itemView({
+      ...baseItem,
+      legacyAliases: [{ botId: "bot-a", botName: "Planner", number: 4 }],
+    });
+    setHandler("bots.items.get", () => ({
+      item: movedItem,
+      movedFrom: null,
+      assignmentEvents: [event],
+    }));
+
+    await mountHome(environmentId);
+    await flushMicrotasks();
+    expect(latestHome?.items[0]).toMatchObject({
+      assigneeKind: "bot",
+      assignmentVersion: 1,
+      handoffStatus: "waiting_to_notify",
+    });
+
+    const result = await latestHome!.getItem({ itemId: "item-1" });
+    await flushMicrotasks();
+    expect(result).toMatchObject({ ok: true });
+    expect(callsFor("bots.items.get")[0]?.payload).toEqual({ itemId: "item-1" });
+    expect(latestHome?.items[0]).toMatchObject({
+      assigneeKind: "bot",
+      assignmentVersion: 1,
+      handoffStatus: "waiting_to_notify",
+      handoffError: null,
+      legacyAliases: [{ botId: "bot-a", botName: "Planner", number: 4 }],
+      assignmentEvents: [event],
+    });
+
+    await latestHome!.getItem({ botId: BOT_ID, number: 4 });
+    await flushMicrotasks();
+    expect(callsFor("bots.items.get")[1]?.payload).toEqual({ botId: BOT_ID, number: 4 });
+  });
+
+  it("reassigns with a retry-stable clientRequestId and refreshes the workspace and summaries", async () => {
+    const environmentId = nextEnvironmentId();
+    installDefaultHomeHandlers(environmentId);
+    const initialItem = itemView({
+      version: 2,
+      assigneeKind: "bot",
+      assignmentVersion: 1,
+      handoffStatus: "notified",
+    });
+    let reassigned = false;
+    setHandler("bots.workspace.get", () => {
+      const item = reassigned
+        ? itemView({
+            ...initialItem,
+            version: 3,
+            assigneeKind: "owner",
+            assignmentVersion: 2,
+            handoffStatus: "none",
+          })
+        : initialItem;
+      return workspaceSnapshot(environmentId, { items: [item] });
+    });
+    let workspaceCalls = 0;
+    const originalWorkspaceHandler = mocks.handlers.get("bots.workspace.get")!;
+    setHandler("bots.workspace.get", (payload, envId) => {
+      workspaceCalls += 1;
+      return originalWorkspaceHandler(payload, envId);
+    });
+    let summaryCalls = 0;
+    setHandler("bots.summaries.list", () => {
+      summaryCalls += 1;
+      return { summaries: [] };
+    });
+    setHandler("bots.folders.list", () => ({ folders: [] }));
+    const reassignPayloads: Array<Record<string, unknown>> = [];
+    let attempts = 0;
+    setHandler("bots.items.reassign", (payload) => {
+      reassignPayloads.push(payload as Record<string, unknown>);
+      attempts += 1;
+      if (attempts === 1) throw new Error("offline");
+      reassigned = true;
+      const event = assignmentEventView({
+        versionAfter: 3,
+        toBotId: String(BOT_ID),
+        toBotName: "Alpha",
+        toAssigneeKind: "owner",
+        toChatId: "chat-home",
+        toNumber: 1,
+      });
+      return {
+        item: itemView({
+          ...initialItem,
+          version: 3,
+          assigneeKind: "owner",
+          assignmentVersion: 2,
+          handoffStatus: "none",
+          handoffError: null,
+          assignmentEvents: [event],
+        }),
+        event,
+        unchanged: false,
+        replayed: false,
+        handoffStatus: "none",
+        handoffError: null,
+      };
+    });
+
+    const mountedHome = await mountHome(environmentId);
+    const mountedList = await mount(createElement(ListProbe, { environmentId }));
+    await flushMicrotasks();
+    expect(workspaceCalls).toBe(1);
+    expect(summaryCalls).toBe(1);
+
+    const input = {
+      itemId: "item-1",
+      expectedVersion: 2,
+      target: { kind: "bot" as const, botId: "bot-2", chatId: "chat-side" },
+      note: "  Please take over  ",
+    };
+    const failed = await latestHome!.reassignItem(input);
+    expect(failed).toMatchObject({ ok: false });
+    const succeeded = await latestHome!.reassignItem(input);
+    await flushMicrotasks();
+
+    expect(succeeded).toMatchObject({
+      ok: true,
+      value: { handoffStatus: "none", handoffError: null },
+    });
+    expect(reassignPayloads).toHaveLength(2);
+    expect(reassignPayloads[0]?.clientRequestId).toEqual(reassignPayloads[1]?.clientRequestId);
+    expect(reassignPayloads[1]).toEqual({
+      itemId: "item-1",
+      expectedVersion: 2,
+      target: { kind: "bot", botId: "bot-2", chatId: "chat-side" },
+      note: "Please take over",
+      clientRequestId: reassignPayloads[0]?.clientRequestId,
+    });
+    expect(workspaceCalls).toBeGreaterThan(1);
+    expect(summaryCalls).toBeGreaterThan(1);
+    expect(latestHome?.items[0]).toMatchObject({
+      assigneeKind: "owner",
+      assignmentVersion: 2,
+      handoffStatus: "none",
+      handoffError: null,
+    });
+    expect(latestHome?.items[0]?.assignmentEvents).toHaveLength(1);
+    await mountedList.unmount();
+    await mountedHome.unmount();
+  });
+
+  it("removes a reassigned-away item and its comments immediately while the workspace refresh stays pending", async () => {
+    const environmentId = nextEnvironmentId();
+    const betaId = BotId.make("bot-2");
+    installDefaultHomeHandlers(environmentId);
+    const initialItem = itemView({
+      itemId: "item-1",
+      botId: String(BOT_ID),
+      version: 2,
+      assigneeKind: "bot",
+      assignmentVersion: 1,
+      handoffStatus: "none",
+    });
+    const refreshGate = deferred<Record<string, unknown>>();
+    let workspaceCalls = 0;
+    setHandler("bots.workspace.get", () => {
+      workspaceCalls += 1;
+      if (workspaceCalls === 1) {
+        return workspaceSnapshot(environmentId, {
+          items: [initialItem],
+          itemCommentsByItemId: { "item-1": [commentView()] },
+        });
+      }
+      return refreshGate.promise;
+    });
+    setHandler("bots.items.reassign", () => ({
+      item: itemView({
+        ...initialItem,
+        botId: String(betaId),
+        version: 3,
+        assignmentVersion: 2,
+      }),
+      event: assignmentEventView({
+        versionAfter: 3,
+        fromBotId: String(BOT_ID),
+        fromBotName: "Alpha",
+        toBotId: String(betaId),
+        toBotName: "Beta",
+      }),
+      unchanged: false,
+      replayed: false,
+      handoffStatus: "none",
+      handoffError: null,
+    }));
+
+    await mountHome(environmentId);
+    await flushMicrotasks();
+    expect(latestHome?.items.map((item) => item.itemId)).toEqual(["item-1"]);
+    expect(latestHome?.comments["item-1"]).toHaveLength(1);
+
+    const result = await latestHome!.reassignItem({
+      itemId: "item-1",
+      expectedVersion: 2,
+      target: { kind: "bot", botId: betaId },
+    });
+    expect(result).toMatchObject({ ok: true });
+    await flushMicrotasks();
+    expect(workspaceCalls).toBe(2);
+    expect(latestHome?.items).toEqual([]);
+    expect(latestHome?.comments).toEqual({});
+
+    refreshGate.resolve(workspaceSnapshot(environmentId));
+    await flushMicrotasks();
+  });
+
+  it("removes a reassigned-away item and its comments even when the workspace refresh fails", async () => {
+    const environmentId = nextEnvironmentId();
+    const betaId = BotId.make("bot-2");
+    installDefaultHomeHandlers(environmentId);
+    const initialItem = itemView({
+      itemId: "item-1",
+      botId: String(BOT_ID),
+      version: 2,
+      assigneeKind: "bot",
+      assignmentVersion: 1,
+      handoffStatus: "none",
+    });
+    let workspaceCalls = 0;
+    setHandler("bots.workspace.get", () => {
+      workspaceCalls += 1;
+      if (workspaceCalls === 1) {
+        return workspaceSnapshot(environmentId, {
+          items: [initialItem],
+          itemCommentsByItemId: { "item-1": [commentView()] },
+        });
+      }
+      throw new Error("refresh failed");
+    });
+    setHandler("bots.items.reassign", () => ({
+      item: itemView({
+        ...initialItem,
+        botId: String(betaId),
+        version: 3,
+        assignmentVersion: 2,
+      }),
+      event: assignmentEventView({
+        versionAfter: 3,
+        fromBotId: String(BOT_ID),
+        fromBotName: "Alpha",
+        toBotId: String(betaId),
+        toBotName: "Beta",
+      }),
+      unchanged: false,
+      replayed: false,
+      handoffStatus: "none",
+      handoffError: null,
+    }));
+
+    await mountHome(environmentId);
+    await flushMicrotasks();
+    expect(latestHome?.items).toHaveLength(1);
+
+    const result = await latestHome!.reassignItem({
+      itemId: "item-1",
+      expectedVersion: 2,
+      target: { kind: "bot", botId: betaId },
+    });
+    expect(result).toMatchObject({ ok: true });
+    await flushMicrotasks();
+    expect(workspaceCalls).toBe(2);
+    expect(latestHome?.items).toEqual([]);
+    expect(latestHome?.comments).toEqual({});
+  });
+
+  it("ignores a late reassign response after switching to another Bot", async () => {
+    const environmentId = nextEnvironmentId();
+    const betaId = BotId.make("bot-2");
+    installDefaultHomeHandlers(environmentId);
+    const alphaItem = itemView({
+      itemId: "item-1",
+      botId: String(BOT_ID),
+      title: "Ship fix",
+      version: 2,
+      assigneeKind: "bot",
+      assignmentVersion: 1,
+      handoffStatus: "none",
+    });
+    const betaItem = itemView({
+      itemId: "item-1",
+      botId: String(betaId),
+      title: "Updated on Beta",
+      version: 4,
+      assigneeKind: "bot",
+      assignmentVersion: 2,
+      handoffStatus: "notified",
+    });
+    const alphaSnapshot = workspaceSnapshot(environmentId, {
+      items: [alphaItem],
+      itemCommentsByItemId: { "item-1": [commentView({ commentId: "comment-alpha" })] },
+    });
+    const betaSnapshot = workspaceSnapshot(environmentId, {
+      bot: { ...workspaceSnapshot(environmentId).bot, botId: String(betaId), name: "Beta" },
+      homeChat: makeChat(environmentId, { chatId: "chat-b-home", botId: betaId }),
+      chats: [makeChat(environmentId, { chatId: "chat-b-home", botId: betaId })],
+      items: [betaItem],
+      itemCommentsByItemId: { "item-1": [commentView({ commentId: "comment-beta" })] },
+    });
+    setHandler("bots.workspace.get", (payload) =>
+      (payload as { readonly botId: BotId }).botId === BOT_ID ? alphaSnapshot : betaSnapshot,
+    );
+    const reassignGate = deferred<Record<string, unknown>>();
+    setHandler("bots.items.reassign", () => reassignGate.promise);
+
+    const mounted = await mountHome(environmentId, BOT_ID);
+    expect(latestHome?.items).toHaveLength(1);
+    let pendingReassign!: Promise<unknown>;
+    await act(async () => {
+      pendingReassign = latestHomeRaw!.reassignItem({
+        itemId: "item-1",
+        expectedVersion: 2,
+        target: { kind: "bot", botId: betaId },
+      });
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+
+    await mounted.rerender(createElement(HomeProbe, { environmentId, botId: betaId }));
+    await flushMicrotasks();
+    expect(latestHome?.bot?.name).toBe("Beta");
+    expect(latestHome?.items.map((item) => item.title)).toEqual(["Updated on Beta"]);
+    expect(latestHome?.comments["item-1"]?.[0]?.commentId).toBe("comment-beta");
+
+    await act(async () => {
+      reassignGate.resolve({
+        item: itemView({
+          ...alphaItem,
+          botId: String(betaId),
+          version: 3,
+          assignmentVersion: 2,
+        }),
+        event: assignmentEventView({
+          versionAfter: 3,
+          fromBotId: String(BOT_ID),
+          fromBotName: "Alpha",
+          toBotId: String(betaId),
+          toBotName: "Beta",
+        }),
+        unchanged: false,
+        replayed: false,
+        handoffStatus: "notified",
+        handoffError: null,
+      });
+      await pendingReassign;
+    });
+    await flushMicrotasks();
+
+    expect(latestHome?.items.map((item) => item.title)).toEqual(["Updated on Beta"]);
+    expect(latestHome?.comments["item-1"]?.[0]?.commentId).toBe("comment-beta");
+    expect(
+      callsFor("bots.workspace.get").filter(
+        (call) => (call.payload as { readonly botId?: BotId }).botId === betaId,
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("ignores a late getItem response after switching environments", async () => {
+    const envA = nextEnvironmentId();
+    const envB = nextEnvironmentId();
+    installDefaultHomeHandlers(envA);
+    setHandler("bots.proactive.get", () => proactiveSettings(envB));
+    const envAItem = itemView({
+      itemId: "item-1",
+      botId: String(BOT_ID),
+      title: "Alpha item",
+      version: 2,
+    });
+    const envBItem = itemView({
+      itemId: "item-1",
+      botId: String(BOT_ID),
+      title: "Environment B item",
+      version: 5,
+    });
+    const snapshotA = workspaceSnapshot(envA, {
+      items: [envAItem],
+      itemCommentsByItemId: { "item-1": [commentView({ commentId: "comment-env-a" })] },
+    });
+    const snapshotB = workspaceSnapshot(envB, {
+      items: [envBItem],
+      itemCommentsByItemId: { "item-1": [commentView({ commentId: "comment-env-b" })] },
+    });
+    setHandler("bots.workspace.get", (_payload, environmentId) =>
+      environmentId === String(envB) ? snapshotB : snapshotA,
+    );
+    const getItemGate = deferred<Record<string, unknown>>();
+    setHandler("bots.items.get", () => getItemGate.promise);
+
+    const mounted = await mountHome(envA);
+    expect(latestHome?.items[0]?.title).toBe("Alpha item");
+    let pendingGet!: Promise<unknown>;
+    await act(async () => {
+      pendingGet = latestHomeRaw!.getItem({ itemId: "item-1" });
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expect(callsFor("bots.items.get")[0]?.environmentId).toBe(String(envA));
+
+    await mounted.rerender(createElement(HomeProbe, { environmentId: envB, botId: BOT_ID }));
+    await flushMicrotasks();
+    expect(latestHome?.items[0]?.title).toBe("Environment B item");
+    expect(latestHome?.comments["item-1"]?.[0]?.commentId).toBe("comment-env-b");
+
+    await act(async () => {
+      getItemGate.resolve({
+        item: itemView({
+          itemId: "item-1",
+          botId: "bot-2",
+          title: "Moved item",
+          version: 3,
+          assignmentVersion: 1,
+          handoffStatus: "none",
+        }),
+        movedFrom: null,
+        assignmentEvents: [assignmentEventView({ versionAfter: 3 })],
+      });
+      await pendingGet;
+    });
+    await flushMicrotasks();
+
+    expect(latestHome?.items.map((item) => item.title)).toEqual(["Environment B item"]);
+    expect(latestHome?.comments["item-1"]?.[0]?.commentId).toBe("comment-env-b");
+  });
+
+  it("returns only open home and side chats for a reassign target", async () => {
+    const environmentId = nextEnvironmentId();
+    installDefaultHomeHandlers(environmentId);
+    setHandler("bots.chats.list", (payload) => {
+      expect(payload).toEqual({ botId: BotId.make("bot-2"), status: "open" });
+      return {
+        chats: [
+          makeChat(environmentId, { chatId: "chat-b-home", botId: BotId.make("bot-2") }),
+          makeChat(environmentId, {
+            chatId: "chat-side",
+            botId: BotId.make("bot-2"),
+            kind: "side",
+            title: "Release notes",
+          }),
+          makeChat(environmentId, {
+            chatId: "chat-external",
+            botId: BotId.make("bot-2"),
+            kind: "external",
+            title: "External topic",
+          }),
+          makeChat(environmentId, {
+            chatId: "chat-group",
+            botId: BotId.make("bot-2"),
+            kind: "group",
+            title: "Group room",
+          }),
+          makeChat(environmentId, {
+            chatId: "chat-closed-side",
+            botId: BotId.make("bot-2"),
+            kind: "side",
+            status: "closed",
+          }),
+          makeChat(environmentId, {
+            chatId: "chat-archived-side",
+            botId: BotId.make("bot-2"),
+            kind: "side",
+            status: "archived",
+          }),
+        ],
+      };
+    });
+    await mountHome(environmentId);
+    await flushMicrotasks();
+    const result = await latestHome!.loadReassignTargetChats(" bot-2 ");
+    expect(result).toMatchObject({
+      ok: true,
+      value: {
+        chats: [
+          { chatId: "chat-b-home", kind: "home", status: "open" },
+          { chatId: "chat-side", kind: "side", status: "open" },
+        ],
+      },
+    });
+    expect(result?.ok ? result.value.chats.map((chat) => chat.chatId) : []).toEqual([
+      "chat-b-home",
+      "chat-side",
+    ]);
+  });
 });
 
 function makeBotSummary(overrides: Partial<BotSummary> = {}): BotSummary {
@@ -4429,6 +4991,9 @@ function botHomeFixture(overrides: Record<string, unknown> = {}) {
     openSideChat: asyncNoop,
     planImport: asyncNoop,
     proactive: null,
+    getItem: asyncNoop,
+    loadReassignTargetChats: asyncNoop,
+    reassignItem: asyncNoop,
     rebindHomeAuthority: asyncNoop,
     recheckAction: asyncNoop,
     reconfirmCoordinator: asyncNoop,
@@ -9264,6 +9829,279 @@ describe("BotHomeScreen render behavior", () => {
     } finally {
       await mounted.unmount();
     }
+  });
+
+  it("shows Assigned to me for owner items and loads assignment detail on expand", async () => {
+    const getItem = vi.fn(async () => null);
+    configureComponentMocks({
+      home: {
+        items: [itemView({ assigneeKind: "owner", handoffStatus: "none" })],
+        getItem,
+      },
+      botList: { bots: [makeBotSummary()] },
+    });
+    const mounted = await mountBotHome();
+    await click(byLabel(mounted.host, "Open Ship fix"));
+    await flushMicrotasks();
+    expect(getItem).toHaveBeenCalledWith({ itemId: "item-1" });
+    expect(mounted.host.textContent).toContain("Assignee");
+    expect(mounted.host.textContent).toContain("Assigned to me");
+  });
+
+  it("reassigns a bot item to Me from the Assignee sheet", async () => {
+    const reassignItem = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        item: itemView({ assigneeKind: "owner", version: 3, assignmentVersion: 2 }),
+        event: null,
+        unchanged: false,
+        replayed: false,
+        handoffStatus: "none" as const,
+        handoffError: null,
+      },
+    }));
+    configureComponentMocks({
+      home: {
+        items: [itemView({ assigneeKind: "bot", version: 2 })],
+        reassignItem,
+      },
+      botList: {
+        bots: [
+          makeBotSummary(),
+          makeBotSummary({ id: BotId.make("bot-2"), name: "Beta" }),
+          makeBotSummary({ id: BotId.make("bot-3"), name: "Paused", status: "paused" }),
+          makeBotSummary({ id: BotId.make("bot-4"), name: "Archived", status: "archived" }),
+        ],
+      },
+    });
+    const mounted = await mountBotHome();
+    await click(byLabel(mounted.host, "Open Ship fix"));
+    expect(mounted.host.textContent).toContain("Alpha");
+    await click(byLabelPrefix(mounted.host, "Assignee"));
+    const sheet = mounted.host.querySelector('[aria-label="Reassign item"]');
+    expect(sheet).not.toBeNull();
+    expect(sheet!.textContent).toContain("Me");
+    expect(sheet!.textContent).toContain("Beta");
+    expect(sheet!.textContent).not.toContain("Paused");
+    expect(sheet!.textContent).not.toContain("Archived");
+    await click(byLabel(sheet!, "Me"));
+    await click(byLabel(sheet!, "Reassign"));
+    expect(reassignItem).toHaveBeenCalledWith({
+      itemId: "item-1",
+      expectedVersion: 2,
+      target: { kind: "owner" },
+    });
+    expect(mounted.host.querySelector('[aria-label="Reassign item"]')).toBeNull();
+  });
+
+  it("reassigns A to B with a handoff note and only open home or side target chats", async () => {
+    const betaId = BotId.make("bot-2");
+    const loadReassignTargetChats = vi.fn(async (targetBotId: string) => {
+      expect(targetBotId).toBe("bot-2");
+      return {
+        ok: true as const,
+        value: {
+          chats: [
+            makeChat(ENVIRONMENT_ID, {
+              chatId: "chat-b-home",
+              botId: betaId,
+              kind: "home",
+              title: "Beta home",
+              status: "open",
+            }),
+            makeChat(ENVIRONMENT_ID, {
+              chatId: "chat-side",
+              botId: betaId,
+              kind: "side",
+              title: "Release notes",
+              status: "open",
+            }),
+            makeChat(ENVIRONMENT_ID, {
+              chatId: "chat-external",
+              botId: betaId,
+              kind: "external",
+              title: "External topic",
+              status: "open",
+            }),
+            makeChat(ENVIRONMENT_ID, {
+              chatId: "chat-group",
+              botId: betaId,
+              kind: "group",
+              title: "Group room",
+              status: "open",
+            }),
+            makeChat(ENVIRONMENT_ID, {
+              chatId: "chat-closed-side",
+              botId: betaId,
+              kind: "side",
+              title: "Closed side",
+              status: "closed",
+            }),
+            makeChat(ENVIRONMENT_ID, {
+              chatId: "chat-archived-side",
+              botId: betaId,
+              kind: "side",
+              title: "Archived side",
+              status: "archived",
+            }),
+          ],
+        },
+      };
+    });
+    const reassignItem = vi.fn(async () => null);
+    configureComponentMocks({
+      home: {
+        items: [itemView({ assigneeKind: "bot", version: 3 })],
+        loadReassignTargetChats,
+        reassignItem,
+      },
+      botList: {
+        bots: [
+          makeBotSummary(),
+          makeBotSummary({ id: betaId, name: "Beta" }),
+          makeBotSummary({ id: BotId.make("bot-3"), name: "Paused", status: "paused" }),
+        ],
+      },
+    });
+    const mounted = await mountBotHome();
+    await click(byLabel(mounted.host, "Open Ship fix"));
+    await click(byLabelPrefix(mounted.host, "Assignee"));
+    const sheet = mounted.host.querySelector('[aria-label="Reassign item"]');
+    expect(sheet).not.toBeNull();
+    expect(sheet!.textContent).not.toContain("Paused");
+    await click(byLabel(sheet!, "Beta"));
+    await changeInput(inputByLabel(mounted.host, "Handoff note"), "Please take over");
+    await click(byLabel(sheet!, "Target chat"));
+    await flushMicrotasks();
+    expect(loadReassignTargetChats).toHaveBeenCalledWith("bot-2");
+    expect(sheet!.textContent).toContain("Beta home");
+    expect(sheet!.textContent).toContain("Release notes");
+    expect(sheet!.textContent).not.toContain("External topic");
+    expect(sheet!.textContent).not.toContain("Group room");
+    expect(sheet!.textContent).not.toContain("Closed side");
+    expect(sheet!.textContent).not.toContain("Archived side");
+    await click(byLabel(sheet!, "Release notes"));
+    await click(byLabel(sheet!, "Reassign"));
+    expect(reassignItem).toHaveBeenCalledWith({
+      itemId: "item-1",
+      expectedVersion: 3,
+      target: { kind: "bot", botId: "bot-2", chatId: "chat-side" },
+      note: "Please take over",
+    });
+  });
+
+  it("renders localized handoff notification status text and handoff errors", async () => {
+    configureComponentMocks({
+      home: {
+        items: [
+          itemView({
+            itemId: "item-1",
+            title: "Waiting item",
+            handoffStatus: "waiting_to_notify",
+          }),
+          itemView({ itemId: "item-2", title: "Second item", handoffStatus: "notified" }),
+          itemView({
+            itemId: "item-3",
+            title: "Pending item",
+            handoffStatus: "pending_delivery",
+            handoffError: "handoff_action_missing",
+          }),
+        ],
+      },
+      botList: { bots: [makeBotSummary()] },
+    });
+    const mounted = await mountBotHome();
+    await click(byLabel(mounted.host, "Open Waiting item"));
+    await click(byLabel(mounted.host, "Open Second item"));
+    await click(byLabel(mounted.host, "Open Pending item"));
+    const text = mounted.host.textContent ?? "";
+    expect(text).toContain("Reassigned, waiting to notify");
+    expect(text).toContain("Notified");
+    expect(text).toContain("Notification pending");
+    expect(text).toContain("handoff_action_missing");
+  });
+
+  it("renders assignment events timeline and legacy alias in item detail", async () => {
+    const event = assignmentEventView({ note: "Carry over context" });
+    const getItem = vi.fn(async () => ({
+      ok: true as const,
+      value: { item: itemView(), movedFrom: null, assignmentEvents: [event] },
+    }));
+    configureComponentMocks({
+      home: {
+        items: [
+          itemView({
+            legacyAliases: [{ botId: "bot-a", botName: "Planner", number: 4 }],
+          }),
+        ],
+        getItem,
+      },
+      botList: {
+        bots: [makeBotSummary(), makeBotSummary({ id: BotId.make("bot-b"), name: "Beta" })],
+      },
+    });
+    const mounted = await mountBotHome();
+    await click(byLabel(mounted.host, "Open Ship fix"));
+    await flushMicrotasks();
+    expect(getItem).toHaveBeenCalledWith({ itemId: "item-1" });
+    const text = mounted.host.textContent ?? "";
+    expect(text).toContain("From Planner#4");
+    expect(text).toContain("Reassigned from Alpha to Beta");
+    expect(text).toContain("Carry over context");
+  });
+
+  it("shows concrete reassign blocker errors inline and keeps the sheet open", async () => {
+    const blocker = "Target bot Beta is paused; resume it before assigning work to it.";
+    const reassignItem = vi.fn(async () => ({
+      ok: false as const,
+      error: {
+        message: blocker,
+        disabled: false,
+        conflict: { code: "target_bot_paused", message: blocker },
+      },
+    }));
+    configureComponentMocks({
+      home: { items: [itemView({ assigneeKind: "bot", version: 2 })], reassignItem },
+      botList: {
+        bots: [makeBotSummary(), makeBotSummary({ id: BotId.make("bot-2"), name: "Beta" })],
+      },
+    });
+    const mounted = await mountBotHome();
+    await click(byLabel(mounted.host, "Open Ship fix"));
+    await click(byLabelPrefix(mounted.host, "Assignee"));
+    const sheet = mounted.host.querySelector('[aria-label="Reassign item"]');
+    expect(sheet).not.toBeNull();
+    await click(byLabel(sheet!, "Beta"));
+    await click(byLabel(sheet!, "Reassign"));
+    expect(mounted.host.textContent).toContain(
+      "The target Bot is paused. Resume it before assigning work to it.",
+    );
+    expect(mounted.host.textContent).not.toContain("Target bot Beta is paused");
+    expect(mounted.host.querySelector('[aria-label="Reassign item"]')).not.toBeNull();
+  });
+
+  it("surfaces delete_blocked dependency details when deleting a bot", async () => {
+    const blocker =
+      "Bot bot-1 cannot be deleted until these dependencies are migrated or ended: owner item #1 (item-1, working).";
+    const deleteBot = vi.fn(async () => ({
+      ok: false as const,
+      error: {
+        message: blocker,
+        disabled: false,
+        conflict: { code: "delete_blocked", message: blocker },
+      },
+    }));
+    configureComponentMocks({ home: { deleteBot } });
+    const mounted = await mountBotHome();
+    await click(byLabel(mounted.host, "More actions"));
+    await click(byText(mounted.host, "Delete"));
+    expect(mocks.confirmRequests).toHaveLength(1);
+    await act(async () => {
+      mocks.confirmRequests[0]?.onConfirm();
+    });
+    await flushMicrotasks();
+    expect(deleteBot).toHaveBeenCalled();
+    expect(mounted.host.textContent).toContain(blocker);
   });
 });
 
