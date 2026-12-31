@@ -4907,7 +4907,7 @@ const make = Effect.gen(function* () {
         yield* sql`
           UPDATE items
           SET
-            last_activity_at = CASE WHEN ${input.touchActivity === false} THEN last_activity_at ELSE ${nowIso} END,
+            last_activity_at = CASE WHEN ${input.touchActivity === false ? 1 : 0} THEN last_activity_at ELSE ${nowIso} END,
             updated_at = ${nowIso}
           WHERE item_id = ${input.itemId}
         `;
