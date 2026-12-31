@@ -269,6 +269,11 @@ describe("real-model reply helpers", () => {
         "**Release v2.4 final summary** - **Status:** Complete and shipped to production. - **Blocker resolved:** Security sign-off was approved. - **Open blockers:** None.",
       ),
     ).toBe(true);
+    expect(
+      reportsReleaseComplete(
+        "Final summary: Release v2.4 is complete and shipped to production after security sign-off was approved. The only blocker during monitoring was the pending security sign-off; it was reported once and has now been resolved.",
+      ),
+    ).toBe(true);
     expect(reportsReleaseComplete("Release v2.4 complete. No remaining blockers.")).toBe(true);
     expect(reportsReleaseComplete("Release v2.4 is still blocked by security sign-off.")).toBe(
       false,

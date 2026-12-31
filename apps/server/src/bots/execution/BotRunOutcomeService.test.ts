@@ -1516,6 +1516,51 @@ describe("BotRunOutcomeService", () => {
   );
 
   it.effect(
+    "resets reconcile backoff during healthy live active runs before a transient unreadable tick",
+    () =>
+      withOutcomeEnv(() =>
+        Effect.gen(function* () {
+          const service = yield* BotRunOutcomeService.BotRunOutcomeService;
+          const row = yield* registerOutcome(service, {
+            commandId: "cmd-healthy-active",
+            threadId: "thread-healthy-active",
+            runId: "run-healthy-active",
+          });
+          let now = 4_000_000;
+          for (let tick = 0; tick < 6; tick += 1) {
+            const active = yield* service.reconcileOutcomes({
+              environmentId: ENV,
+              nowMillis: now,
+              readProjection: () =>
+                Effect.succeed(
+                  projection({
+                    runs: [{ id: "run-healthy-active", status: "running" }],
+                    messages: [],
+                  }),
+                ),
+            });
+            assert.equal(active.scanned, 1);
+            now += BotRunOutcomeService.BOT_OUTCOME_RECHECK_SHORT_MS;
+          }
+          const afterActive = yield* service.getOutcome(row.outcomeId);
+          assert.equal(afterActive?.evidence.reconcileAttempts, 0);
+
+          const unreadable = yield* service.reconcileOutcomes({
+            environmentId: ENV,
+            nowMillis: now,
+            readProjection: () => Effect.fail(new TestOutcomeFailure({ detail: "transient" })),
+          });
+          assert.equal(unreadable.scanned, 1);
+          const rescheduled = yield* service.getOutcome(row.outcomeId);
+          assert.equal(
+            Date.parse(rescheduled?.nextCheckAt ?? ""),
+            now + BotRunOutcomeService.BOT_OUTCOME_RECHECK_BASE_MS,
+          );
+        }),
+      ),
+  );
+
+  it.effect(
     "follows restart, usage-limit and multi-level continuations to the run that answered",
     () =>
       withOutcomeEnv(() =>

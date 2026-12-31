@@ -1712,6 +1712,7 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
       outcome: BotRunOutcomeRecord,
       delayMs: number,
       extraEvidence: Readonly<Record<string, unknown>>,
+      scheduleOptions?: { readonly resetAttempts?: boolean },
     ) =>
       runDb(
         "reconcileOutcomes.schedule",
@@ -1722,7 +1723,8 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
           );
           const evidence = {
             ...outcome.evidence,
-            reconcileAttempts: attemptCountOf(outcome) + 1,
+            reconcileAttempts:
+              scheduleOptions?.resetAttempts === true ? 0 : attemptCountOf(outcome) + 1,
             lastObservation: { ...extraEvidence, observedAt: nextIso },
           };
           yield* sql`
@@ -1988,6 +1990,8 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
         case "pending": {
           // A still-active run on an `unknown` row gets the normal recheck backoff rather than the
           // one-second live cadence: nothing is waiting on this old result right now.
+          // A healthy live active run resets `reconcileAttempts` so a single transient unreadable
+          // projection later starts at base backoff instead of jumping to the 300s ceiling.
           yield* scheduleNextCheck(
             row,
             correcting ? recheckBackoffMs(attemptCountOf(row)) : BOT_OUTCOME_RECHECK_SHORT_MS,
@@ -1995,6 +1999,7 @@ const makeBotRunOutcomeService = Effect.fn("BotRunOutcomeService.make")(function
               kind: "run_active",
               runId: observation.runId,
             },
+            correcting ? undefined : { resetAttempts: true },
           );
           pendingCount += 1;
           continue;

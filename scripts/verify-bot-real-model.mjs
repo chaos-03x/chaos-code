@@ -120,9 +120,13 @@ export function reportsReleaseComplete(text) {
     /\b(?:not|never|isn'?t|aren'?t|wasn'?t|hasn'?t|haven'?t|yet\s+to)\s+(?:(?:yet|still|been|be)\s+)*(?:complete(?:d)?|shipped|approved|released|done)\b/iu.test(
       normalized,
     ) ||
-    /\b(?:incomplete|unfinished|unshipped|unapproved|pending|still\s+pending|waiting\s+on|blocked|blocker)\b/iu.test(
+    /\b(?:incomplete|unfinished|unshipped|unapproved|still\s+pending|waiting\s+on|not\s+cleared\s+to\s+ship)\b/iu.test(
       withoutResolvedBlockers,
-    );
+    ) ||
+    /\bremains?\s+(?:blocked|pending)\b/iu.test(withoutResolvedBlockers) ||
+    /\b(?:is|are)\s+(?:still\s+)?(?:blocked|pending)\b/iu.test(withoutResolvedBlockers) ||
+    /\b(?:has|have)\s+(?:an?\s+)?(?:open|active|new)\s+blocker\b/iu.test(withoutResolvedBlockers) ||
+    /\bopen\s+blockers?[*_`\s]*[:-]/iu.test(withoutResolvedBlockers);
   if (negatedOrPending) return false;
   return /\brelease\s+v2\.4\b|\bcomplete(?:d)?\b|\bshipped\b|\bapproved\b/iu.test(normalized);
 }
