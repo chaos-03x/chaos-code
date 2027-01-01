@@ -129,6 +129,44 @@ describe("botPreamble tool anti-drift gate", () => {
     expect(worker).not.toContain("delegate_task");
   });
 
+  it("tells delegated workers to report with workerId and no itemId field", () => {
+    const worker = buildWorkerPreamble({
+      name: "Gate Bot",
+      soul: "# Soul\n",
+      memory: null,
+      workerId: "worker-42",
+      itemId: "item-42",
+    });
+    expect(worker).toContain("bot_worker_report");
+    expect(worker).toContain('workerId: "worker-42"');
+    expect(worker).not.toMatch(/bot_worker_report[^\n]*itemId:/);
+  });
+
+  it("tells bots to omit modelSelection by default unless the owner or SOUL.md names one", () => {
+    const rules = botRulesBlock();
+    expect(rules).toContain("Omit `modelSelection` by default so the Bot's saved Worker default");
+    expect(rules).toMatch(
+      /pass `modelSelection` only when the owner or `SOUL\.md` explicitly names a provider or model/i,
+    );
+  });
+
+  it("scopes one-line turn endings to delegation-only turns and separates tool reference from Bot Home skills", () => {
+    const rules = botRulesBlock();
+    expect(rules).toContain("## Tool reference & Bot Home skills");
+    expect(rules).toContain(
+      "Inline tool reference (already complete here; not files in Bot Home):",
+    );
+    expect(rules).toContain(
+      "Bot Home skills (read `skills/<name>/SKILL.md` via `bot_memory_read` only when a matching skill exists in Bot Home",
+    );
+    expect(rules).toMatch(
+      /If the turn only delegated work, reply in one line with what you started/i,
+    );
+    expect(rules).toMatch(/if part of the request is addressed directly to you, answer that part/i);
+    expect(rules).toMatch(/skills invoked directly on you/i);
+    expect(rules).not.toContain("The coordinating agent is");
+  });
+
   it("contains no ghost chat or automation subcommand claims", () => {
     for (const phrase of GHOST_PHRASES) {
       expect(preambleSource, String(phrase)).not.toMatch(phrase);

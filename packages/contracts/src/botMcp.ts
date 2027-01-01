@@ -1075,7 +1075,7 @@ export const BotWorkerDispatchInput = Schema.Struct({
   modelSelection: Schema.optionalKey(
     OrchestratorMcpModelSelection.annotate({
       description:
-        "Provider instance and model for the worker. Must name an enabled, available provider and an advertised model; unknown, disabled, errored, or unauthenticated choices fail closed with invalid_request on the execution target. Omit for a new worker to inherit the Bot's saved Worker default or the unique active caller run's model; a fresh launch with neither fails with an actionable error. An existing worker keeps its model unless this overrides it.",
+        "Omit `modelSelection` by default so the Bot's saved Worker default (or, if unset, the unique active caller run's model) applies to a new worker; pass it only when the owner or `SOUL.md` explicitly names a provider or model. Unknown, disabled, errored or unauthenticated choices fail closed with invalid_request on the execution target; an existing worker keeps its model unless overridden.",
     }),
   ),
   workspaceStrategy: Schema.optionalKey(
