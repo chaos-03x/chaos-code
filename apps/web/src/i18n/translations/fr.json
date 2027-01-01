@@ -6203,6 +6203,7 @@
   "5a42afbd6757501c": "Workers",
   "fe28869e0a9da442": ["The Bot was created, but its chat could not be prepared. ", ["message"]],
   "6af3dc1c5d052bcd": "New group chat",
+  "40da5783925fab16": "Impossible de charger les chats de groupe",
   "09a9981e86938b4b": "Activer le hub d’appareils",
   "65c8a5ecb362f4c0": "Vérifier la prise en charge des simulateurs",
   "3bc2fb870ee200fe": "Autoriser le contrôle par les agents",

@@ -11485,6 +11485,7 @@ describe("aggregated Bots across Chaos machines", () => {
       [String(TARGET_ENVIRONMENT_ID), "Chaos Two", "Target Bot"],
     ]);
 
+    expect(useBotsStore.getState().aggregatedErrors).toEqual({});
     failTarget = true;
     await useBotsStore.getState().loadAggregatedBots();
     expect(
@@ -11496,6 +11497,21 @@ describe("aggregated Bots across Chaos machines", () => {
             entry.bot.name === "Target Bot",
         ),
     ).toBe(true);
+    expect(
+      useBotsStore
+        .getState()
+        .aggregatedBots.some(
+          (entry) =>
+            String(entry.environmentId) === String(ENVIRONMENT_ID) &&
+            entry.bot.name === "Source Bot",
+        ),
+    ).toBe(true);
+    expect(useBotsStore.getState().aggregatedErrors).toEqual({
+      [String(TARGET_ENVIRONMENT_ID)]: "target unavailable",
+    });
+    failTarget = false;
+    await useBotsStore.getState().loadAggregatedBots();
+    expect(useBotsStore.getState().aggregatedErrors).toEqual({});
   });
 
   it("selectBotInEnvironment switches machines without clearing aggregatedBots", async () => {
@@ -16047,5 +16063,299 @@ describe("Bot offer shared change invalidation and model defaults", () => {
     expect(useBotsStore.getState().controller.selectedBot?.workerDefaultModelSelection).toEqual(
       workerSelection,
     );
+  });
+});
+
+describe("Bot remote failure UI states", () => {
+  const noop = () => {};
+  const roots: Array<ReturnType<typeof createRoot>> = [];
+  const containers: HTMLElement[] = [];
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    for (const container of containers.splice(0)) container.remove();
+    globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+  });
+
+  const mount = async (element: ReturnType<typeof createElement>): Promise<HTMLElement> => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    await act(async () => {
+      root.render(element);
+      for (let hop = 0; hop < 10; hop += 1) await Promise.resolve();
+    });
+    return container;
+  };
+
+  const machines = [
+    {
+      environmentId: ENVIRONMENT_ID,
+      label: "Chaos One",
+      connected: true,
+      machine: "server" as const,
+    },
+    {
+      environmentId: TARGET_ENVIRONMENT_ID,
+      label: "Chaos Two",
+      connected: true,
+      machine: "mac-mini" as const,
+    },
+  ];
+
+  it("shows worker error with Retry and hides the No workers empty state", () => {
+    const html = renderToStaticMarkup(
+      createElement(BotWorkerList, {
+        workers: [],
+        controls: [],
+        bots: [botSummary()],
+        query: "",
+        status: "ready",
+        disabled: false,
+        error: null,
+        scanning: false,
+        workerError: "SocketOpenError: DPoP replay",
+        busy: false,
+        onQueryChange: noop,
+        onRetry: noop,
+        onScan: noop,
+        onTakeOver: noop,
+        onHandBack: noop,
+        onOpenThread: noop,
+      }),
+    );
+    expect(html).toContain('data-testid="bot-worker-error"');
+    expect(html).toContain("Could not load workers");
+    expect(html).toContain("SocketOpenError: DPoP replay");
+    expect(html).toContain("Retry");
+    expect(html).not.toContain("No workers");
+  });
+
+  it("shows group chat error with Retry and hides the No group chats empty state", () => {
+    const controller: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      groupsError: "SocketOpenError: DPoP replay",
+    };
+    const html = renderToStaticMarkup(createElement(BotGroupChatPanel, { controller }));
+    expect(html).toContain('data-testid="bot-groups-error"');
+    expect(html).toContain("Could not load group chats");
+    expect(html).toContain("Retry");
+    expect(html).not.toContain("No group chats");
+  });
+
+  it("shows per-machine aggregated errors with Retry without duplicating the active banner", () => {
+    const html = renderToStaticMarkup(
+      createElement(BotTopBar, {
+        bots: [],
+        botEntries: [],
+        activeBotId: null,
+        globalNeedsYou: 0,
+        machines,
+        environmentId: ENVIRONMENT_ID,
+        status: "error",
+        disabled: false,
+        error: "active environment unavailable",
+        aggregatedErrors: {
+          [String(ENVIRONMENT_ID)]: "active environment unavailable",
+          [String(TARGET_ENVIRONMENT_ID)]: "SocketOpenError",
+        },
+        busy: false,
+        onSelectBot: noop,
+        onCreateBot: noop,
+        onRetry: noop,
+        onRetryAggregated: noop,
+      }),
+    );
+    expect(html).toContain('data-testid="bots-unavailable-banner"');
+    expect(html).toContain('data-testid="bots-aggregated-error"');
+    expect(html).toContain("Could not load bots");
+    expect(html).toContain("Chaos Two: SocketOpenError");
+    expect(html).not.toContain("Chaos One: active environment unavailable");
+    expect(html).toContain("Retry");
+  });
+
+  it("hides the No bots empty state while another machine failed to load", () => {
+    const html = renderToStaticMarkup(
+      createElement(BotTopBar, {
+        bots: [],
+        botEntries: [],
+        activeBotId: null,
+        globalNeedsYou: 0,
+        machines,
+        environmentId: ENVIRONMENT_ID,
+        status: "ready",
+        disabled: false,
+        error: null,
+        aggregatedErrors: { [String(TARGET_ENVIRONMENT_ID)]: "SocketOpenError" },
+        busy: false,
+        onSelectBot: noop,
+        onCreateBot: noop,
+        onRetry: noop,
+        onRetryAggregated: noop,
+      }),
+    );
+    expect(html).toContain('data-testid="bots-aggregated-error"');
+    expect(html).toContain("Chaos Two: SocketOpenError");
+    expect(html).not.toContain("No bots");
+  });
+
+  it("reports SSH Bot route rejection as unavailable instead of a disabled runtime", () => {
+    const failure = classifyBotRpcFailure({
+      _tag: "BotRuntimeError",
+      message: "SSH environments cannot send bot requests from this device.",
+    });
+    expect(failure.kind).toBe("unavailable");
+    expect(failure.message).toBe("SSH environments cannot send bot requests from this device.");
+  });
+
+  it("surfaces worker load failures and clears them on Retry", async () => {
+    let fail = true;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        workersList: async () =>
+          fail
+            ? {
+                ok: false,
+                error: { kind: "unavailable", message: "SocketOpenError: DPoP replay" },
+              }
+            : { ok: true, value: { workers: [workerViewFixture()] } },
+      }),
+    );
+    seedSelectedBot();
+    setWorkerScanThreadsForTest([]);
+    await useBotsStore.getState().scanWorkers("scan-failure");
+    expect(useBotsStore.getState().controller.workerError).toBe("SocketOpenError: DPoP replay");
+    expect(useBotsStore.getState().controller.workerScanning).toBe(false);
+    fail = false;
+    await useBotsStore.getState().scanWorkers("scan-retry");
+    expect(useBotsStore.getState().controller.workerError).toBeNull();
+    expect(useBotsStore.getState().controller.shell.workers).toHaveLength(1);
+  });
+
+  it("surfaces group chat load failures and clears them on Retry", async () => {
+    let fail = true;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () =>
+          fail
+            ? {
+                ok: false,
+                error: { kind: "unavailable", message: "SocketOpenError: DPoP replay" },
+              }
+            : { ok: true, value: { groups: [groupFixture()] } },
+      }),
+    );
+    seedSelectedBot();
+    await useBotsStore.getState().loadGroups();
+    expect(useBotsStore.getState().controller.groupsError).toBe("SocketOpenError: DPoP replay");
+    expect(useBotsStore.getState().controller.groups).toEqual([]);
+    fail = false;
+    await useBotsStore.getState().loadGroups();
+    expect(useBotsStore.getState().controller.groupsError).toBeNull();
+    expect(useBotsStore.getState().controller.groups).toHaveLength(1);
+  });
+
+  it("wires each failure Retry button to its callback or loader", async () => {
+    let groupLoads = 0;
+    setBotRpcInvokerFactoryForTest(() =>
+      mockInvoker({
+        groupsList: async () => {
+          groupLoads += 1;
+          return {
+            ok: false,
+            error: { kind: "unavailable", message: "SocketOpenError: DPoP replay" },
+          };
+        },
+      }),
+    );
+    seedSelectedBot();
+    const scan = vi.fn();
+    const retryAggregated = vi.fn();
+    const failedController: BotsControllerState = {
+      ...createInitialBotsControllerState(),
+      environmentId: ENVIRONMENT_ID,
+      selectedBotId: BOT_ID,
+      selectedBot: botRecord(),
+      groupsError: "SocketOpenError: DPoP replay",
+    };
+    await mount(
+      createElement(
+        OwnerWindowContext,
+        { value: window },
+        createElement(
+          "div",
+          null,
+          createElement(BotWorkerList, {
+            workers: [],
+            controls: [],
+            bots: [botSummary()],
+            query: "",
+            status: "ready",
+            disabled: false,
+            error: null,
+            scanning: false,
+            workerError: "SocketOpenError: DPoP replay",
+            busy: false,
+            onQueryChange: noop,
+            onRetry: noop,
+            onScan: scan,
+            onTakeOver: noop,
+            onHandBack: noop,
+            onOpenThread: noop,
+          }),
+          createElement(BotGroupChatPanel, { controller: failedController }),
+          createElement(BotTopBar, {
+            bots: [],
+            botEntries: [],
+            activeBotId: null,
+            globalNeedsYou: 0,
+            machines,
+            environmentId: ENVIRONMENT_ID,
+            status: "ready",
+            disabled: false,
+            error: null,
+            aggregatedErrors: { [String(TARGET_ENVIRONMENT_ID)]: "SocketOpenError" },
+            busy: false,
+            onSelectBot: noop,
+            onCreateBot: noop,
+            onRetry: noop,
+            onRetryAggregated: retryAggregated,
+          }),
+        ),
+      ),
+    );
+    const loadsAfterMount = groupLoads;
+    expect(loadsAfterMount).toBeGreaterThanOrEqual(1);
+    const workerRetry = document.querySelector<HTMLButtonElement>(
+      '[data-testid="bot-worker-error"] button',
+    );
+    const groupRetry = document.querySelector<HTMLButtonElement>(
+      '[data-testid="bot-groups-error"] button',
+    );
+    const aggregatedRetry = document.querySelector<HTMLButtonElement>(
+      '[data-testid="bots-aggregated-error"] button',
+    );
+    expect(workerRetry).not.toBeNull();
+    expect(groupRetry).not.toBeNull();
+    expect(aggregatedRetry).not.toBeNull();
+    await act(async () => {
+      workerRetry?.click();
+      groupRetry?.click();
+      aggregatedRetry?.click();
+      for (let hop = 0; hop < 10; hop += 1) await Promise.resolve();
+    });
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(groupLoads).toBe(loadsAfterMount + 1);
+    expect(retryAggregated).toHaveBeenCalledTimes(1);
   });
 });

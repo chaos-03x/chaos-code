@@ -311,6 +311,8 @@ export interface FakeHostOptions {
   >;
   readonly defaultScopes?: ReadonlyArray<AuthEnvironmentScope>;
   readonly dpopEnabled?: boolean;
+  /** Reject a socket that replays a consumed wsTicket or DPoP upgrade proof. */
+  readonly enforceSingleUseSocketCredentials?: boolean;
 }
 
 export interface FakeSessionOverride {
@@ -330,6 +332,7 @@ export interface FakeHost {
   readonly sockets: Array<FakeWebSocket>;
   readonly activityReports: Array<ClientActivityReportInput>;
   readonly revokedPairingLinks: Array<string>;
+  readonly rejectedSocketReplays: Array<{ readonly url: string; readonly reason: string }>;
   descriptor: ExecutionEnvironmentDescriptor;
   serverConfig: ServerConfigType;
   readonly endpointBehavior: (origin?: string) => HostEndpointBehavior;
@@ -557,6 +560,7 @@ export const makeFakeHost = Effect.fn("ClientTestkit.makeFakeHost")(function* (
   const socketChanges = yield* Queue.unbounded<void>();
   const activityReports: Array<ClientActivityReportInput> = [];
   const revokedPairingLinks: Array<string> = [];
+  const rejectedSocketReplays: Array<{ readonly url: string; readonly reason: string }> = [];
   const customHttpHandlers = new Map<string, HostHttpHandler>();
   const customHttpPatternHandlers = new Map<
     string,
@@ -584,6 +588,9 @@ export const makeFakeHost = Effect.fn("ClientTestkit.makeFakeHost")(function* (
   let tokenCounter = 0;
   let ticketCounter = 0;
   let pairingLinkCounter = 0;
+  const issuedWsTickets = new Set<string>();
+  const consumedWsTickets = new Set<string>();
+  const consumedDpopProofs = new Set<string>();
   const issuedAccessTokens = new Map<
     string,
     { readonly scopes: ReadonlyArray<AuthEnvironmentScope>; readonly tokenType: "DPoP" | "Bearer" }
@@ -729,8 +736,10 @@ export const makeFakeHost = Effect.fn("ClientTestkit.makeFakeHost")(function* (
           );
         }
         const now = yield* Clock.currentTimeMillis;
+        const ticket = `ws-ticket-${++ticketCounter}`;
+        issuedWsTickets.add(ticket);
         return Response.json({
-          ticket: `ws-ticket-${++ticketCounter}`,
+          ticket,
           expiresAt: DateTime.formatIso(DateTime.makeUnsafe(now + 60_000)),
         });
       }
@@ -986,6 +995,32 @@ export const makeFakeHost = Effect.fn("ClientTestkit.makeFakeHost")(function* (
     sockets.push(socket);
     Queue.offerUnsafe(socketChanges, undefined);
 
+    if (options.enforceSingleUseSocketCredentials === true) {
+      const ticket = new URL(url).searchParams.get("wsTicket");
+      const dpop =
+        new URL(url).searchParams.get("dpop") ??
+        Object.entries(headers ?? {}).find(([key]) => key.toLowerCase() === "dpop")?.[1] ??
+        null;
+      let reason: string | null = null;
+      if (ticket !== null && (!issuedWsTickets.has(ticket) || consumedWsTickets.has(ticket))) {
+        reason = "wsTicket";
+      } else if (dpop !== null && consumedDpopProofs.has(dpop)) {
+        reason = "dpop";
+      }
+      if (reason !== null) {
+        rejectedSocketReplays.push({ url, reason });
+        Effect.runForkWith(services)(
+          Effect.yieldNow.pipe(
+            Effect.andThen(Effect.sync(() => socket.failHandshake())),
+            Effect.forkIn(scope),
+          ),
+        );
+        return socket;
+      }
+      if (ticket !== null) consumedWsTickets.add(ticket);
+      if (dpop !== null) consumedDpopProofs.add(dpop);
+    }
+
     const headerSocket = headers === undefined ? "ok" : behavior.headerSockets;
     if (behavior.socketOpenSilent || headerSocket === "ignored") {
       return socket;
@@ -1019,6 +1054,7 @@ export const makeFakeHost = Effect.fn("ClientTestkit.makeFakeHost")(function* (
     sockets,
     activityReports,
     revokedPairingLinks,
+    rejectedSocketReplays,
     get descriptor() {
       return descriptor;
     },

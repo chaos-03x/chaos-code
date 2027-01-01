@@ -1,7 +1,8 @@
 import { useGT } from "gt-react";
-import { ChevronRightIcon, MessagesSquareIcon } from "lucide-react";
+import { ChevronRightIcon, CircleAlertIcon, MessagesSquareIcon, RefreshCwIcon } from "lucide-react";
 import { useEffect } from "react";
 
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "../../ui/alert";
 import { Button } from "../../ui/button";
 import { Empty, EmptyHeader, EmptyTitle } from "../../ui/empty";
 import {
@@ -54,13 +55,31 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
           {gt`Open group chats`}
         </Button>
       </div>
-      {controller.groups.length === 0 ? (
+      {controller.groupsError !== null ? (
+        <Alert variant="error" size="compact" data-testid="bot-groups-error">
+          <CircleAlertIcon aria-hidden />
+          <AlertTitle>{gt`Could not load group chats`}</AlertTitle>
+          <AlertDescription>{controller.groupsError}</AlertDescription>
+          <AlertAction>
+            <Button
+              type="button"
+              size="micro"
+              variant="ghost-muted"
+              onClick={() => void useBotsStore.getState().loadGroups()}
+            >
+              <RefreshCwIcon aria-hidden />
+              {gt`Retry`}
+            </Button>
+          </AlertAction>
+        </Alert>
+      ) : null}
+      {controller.groups.length === 0 && controller.groupsError === null ? (
         <Empty size="compact" className="min-h-0">
           <EmptyHeader>
             <EmptyTitle>{gt`No group chats`}</EmptyTitle>
           </EmptyHeader>
         </Empty>
-      ) : (
+      ) : controller.groups.length > 0 ? (
         <BotPanelList>
           {controller.groups.map((group) => (
             <BotPanelRow
@@ -78,7 +97,7 @@ export function BotGroupChatPanel({ controller }: { readonly controller: BotsCon
             </BotPanelRow>
           ))}
         </BotPanelList>
-      )}
+      ) : null}
     </BotPanelSection>
   );
 }

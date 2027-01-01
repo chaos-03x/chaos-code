@@ -9,10 +9,17 @@ import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { SCRATCH_PROJECT_TITLE } from "@t3tools/client-runtime/state/scratch-project-title";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
-import { LayersIcon, MessagesSquareIcon, PlusIcon } from "lucide-react";
+import {
+  CircleAlertIcon,
+  LayersIcon,
+  MessagesSquareIcon,
+  PlusIcon,
+  RefreshCwIcon,
+} from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
 import { useProjectConfigsReady } from "~/state/entities";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Empty, EmptyHeader, EmptyTitle } from "../ui/empty";
 import {
@@ -428,6 +435,7 @@ export function BotSidebarSection({
         status={bots.controller.status}
         disabled={bots.controller.disabled}
         error={bots.controller.error}
+        aggregatedErrors={bots.aggregatedErrors}
         busy={bots.controller.busy}
         activeThreadLabel={routeThreadTitle}
         activeThreadIsBotBound={activeThreadIsBotBound}
@@ -483,6 +491,7 @@ export function BotSidebarSection({
               }
         }
         onRetry={() => void bots.reload()}
+        onRetryAggregated={() => void useBotsStore.getState().loadAggregatedBots()}
       />
       <BotCreateDialog
         open={bots.ui.createDialogOpen}
@@ -679,9 +688,29 @@ export function BotSidebarGroups() {
             {gt`New group chat`}
           </Button>
         </div>
-        {controller.status === "loading" && controller.groups.length === 0 ? (
+        {controller.groupsError !== null ? (
+          <Alert variant="error" size="compact" data-testid="bot-sidebar-groups-error">
+            <CircleAlertIcon aria-hidden />
+            <AlertTitle>{gt`Could not load group chats`}</AlertTitle>
+            <AlertDescription>{controller.groupsError}</AlertDescription>
+            <AlertAction>
+              <Button
+                type="button"
+                size="micro"
+                variant="ghost-muted"
+                onClick={() => void useBotsStore.getState().loadGroups()}
+              >
+                <RefreshCwIcon aria-hidden />
+                {gt`Retry`}
+              </Button>
+            </AlertAction>
+          </Alert>
+        ) : null}
+        {controller.status === "loading" &&
+        controller.groups.length === 0 &&
+        controller.groupsError === null ? (
           <p className="px-2 py-1 text-sidebar-muted-foreground text-xs">{gt`Loading…`}</p>
-        ) : controller.groups.length === 0 ? (
+        ) : controller.groups.length === 0 && controller.groupsError === null ? (
           <Empty size="compact" className="min-h-0" data-testid="bot-sidebar-groups-empty">
             <EmptyHeader>
               <EmptyTitle>
@@ -691,7 +720,7 @@ export function BotSidebarGroups() {
               </EmptyTitle>
             </EmptyHeader>
           </Empty>
-        ) : (
+        ) : controller.groups.length > 0 ? (
           <ul className="flex flex-col gap-px">
             {controller.groups.map((group) => (
               <li key={group.id} className="min-w-0">
@@ -720,7 +749,7 @@ export function BotSidebarGroups() {
               </li>
             ))}
           </ul>
-        )}
+        ) : null}
         <Button
           type="button"
           variant="ghost-muted"

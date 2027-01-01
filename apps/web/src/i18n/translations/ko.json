@@ -5476,6 +5476,7 @@
   "5a42afbd6757501c": "Workers",
   "fe28869e0a9da442": ["The Bot was created, but its chat could not be prepared. ", ["message"]],
   "6af3dc1c5d052bcd": "New group chat",
+  "40da5783925fab16": "그룹 채팅을 불러오지 못했습니다",
   "09a9981e86938b4b": "기기 허브 사용",
   "65c8a5ecb362f4c0": "시뮬레이터 지원 확인",
   "3bc2fb870ee200fe": "에이전트 제어 허용",

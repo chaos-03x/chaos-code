@@ -40,6 +40,7 @@ export interface BotTopBarProps {
   readonly status: BotRpcStatus;
   readonly disabled: boolean;
   readonly error: string | null;
+  readonly aggregatedErrors?: Readonly<Record<string, string>> | undefined;
   readonly busy: boolean;
   readonly activeThreadLabel?: string | null;
   readonly activeThreadIsBotBound?: boolean | undefined;
@@ -50,6 +51,7 @@ export interface BotTopBarProps {
   readonly onToggleFolderCollapsed?: ((folder: BotFolderView) => void) | undefined;
   readonly onHandToBot?: (() => void) | undefined;
   readonly onRetry: () => void;
+  readonly onRetryAggregated?: (() => void) | undefined;
 }
 
 interface BotTopBarEntry {
@@ -192,6 +194,7 @@ export function BotTopBar({
   status,
   disabled,
   error,
+  aggregatedErrors,
   busy,
   activeThreadLabel,
   activeThreadIsBotBound,
@@ -202,6 +205,7 @@ export function BotTopBar({
   onToggleFolderCollapsed,
   onHandToBot,
   onRetry,
+  onRetryAggregated,
 }: BotTopBarProps) {
   const gt = useGT();
   const [collapsed, setCollapsed] = useState(false);
@@ -254,6 +258,11 @@ export function BotTopBar({
     error !== null &&
     !(transientEnvironmentError && environmentStillConnecting);
   const loading = status === "loading" && effectiveBots.length === 0;
+  const failedMachines = Object.entries(aggregatedErrors ?? {}).flatMap(([failedId, message]) => {
+    if (failedId === String(environmentId) && (showUnavailable || showError)) return [];
+    const label = machines.find((machine) => String(machine.environmentId) === failedId)?.label;
+    return [{ label: label ?? failedId, message }];
+  });
   const noEnvironment = environmentId === null;
   const canCreate = environmentId !== null && !showUnavailable && status !== "loading";
   const handToBotDisabled =
@@ -448,6 +457,29 @@ export function BotTopBar({
             </Alert>
           ) : null}
 
+          {failedMachines.length > 0 ? (
+            <Alert variant="error" size="compact" data-testid="bots-aggregated-error">
+              <CircleAlertIcon />
+              <AlertTitle>
+                <T>Could not load bots</T>
+              </AlertTitle>
+              <AlertDescription>
+                {failedMachines.map(({ label, message }) => `${label}: ${message}`).join(" · ")}
+              </AlertDescription>
+              <AlertAction>
+                <Button
+                  type="button"
+                  size="micro"
+                  variant="ghost-muted"
+                  onClick={onRetryAggregated ?? onRetry}
+                >
+                  <RefreshCwIcon />
+                  <T>Retry</T>
+                </Button>
+              </AlertAction>
+            </Alert>
+          ) : null}
+
           {noEnvironment && !loading ? (
             <p className="px-1 text-2xs text-sidebar-muted-foreground">
               <T>Connect an environment</T>
@@ -592,7 +624,10 @@ export function BotTopBar({
             </div>
           ) : null}
 
-          {status === "ready" && effectiveBots.length === 0 && !showUnavailable ? (
+          {status === "ready" &&
+          effectiveBots.length === 0 &&
+          !showUnavailable &&
+          failedMachines.length === 0 ? (
             <Empty size="compact" className="min-h-0">
               <EmptyHeader>
                 <EmptyTitle>

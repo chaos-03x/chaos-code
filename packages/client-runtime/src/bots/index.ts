@@ -13,6 +13,8 @@ export * from "./botMascot.ts";
 export * from "./chaosBrandMascot.ts";
 export * from "./botCapabilities.ts";
 export * from "./botRpcPool.ts";
+export * from "./botSocketAuthorization.ts";
+export * from "./botRpcClient.ts";
 export * from "./botEnvironmentGuard.ts";
 export * from "./botWorkspaceLoader.ts";
 export * from "./botChangesSync.ts";

@@ -315,7 +315,8 @@ export function BotWorkerList({
       isTransientEnvironmentNotConnected(error) &&
       environmentConnecting === true
     );
-  const empty = filtered.length === 0 && !scanning && !unavailable && !loadError;
+  const empty =
+    filtered.length === 0 && !scanning && !unavailable && !loadError && workerError === null;
   const coordinatorEnvironmentId =
     storeEnvironmentId !== null
       ? String(storeEnvironmentId)
@@ -571,9 +572,23 @@ export function BotWorkerList({
       ) : null}
 
       {workerError !== null && !unavailable && !loadError ? (
-        <p role="status" className="px-1 text-warning-foreground text-xs">
-          {workerError}
-        </p>
+        <Alert variant="error" size="compact" data-testid="bot-worker-error">
+          <CircleAlertIcon />
+          <AlertTitle>{gt`Could not load workers`}</AlertTitle>
+          <AlertDescription>{workerError}</AlertDescription>
+          <AlertAction>
+            <Button
+              type="button"
+              size="micro"
+              variant="ghost-muted"
+              disabled={scanning || busy}
+              onClick={onScan}
+            >
+              <RefreshCwIcon />
+              {gt`Retry`}
+            </Button>
+          </AlertAction>
+        </Alert>
       ) : null}
 
       {status === "loading" && workers.length === 0 ? (

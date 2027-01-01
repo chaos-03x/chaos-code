@@ -6599,6 +6599,7 @@
   "5a42afbd6757501c": "Workers",
   "fe28869e0a9da442": ["The Bot was created, but its chat could not be prepared. ", ["message"]],
   "6af3dc1c5d052bcd": "New group chat",
+  "40da5783925fab16": "Не удалось загрузить групповые чаты",
   "09a9981e86938b4b": "Включите Device Hub",
   "65c8a5ecb362f4c0": "Проверьте поддержку симуляторов",
   "3bc2fb870ee200fe": "Разрешите управление агентам",

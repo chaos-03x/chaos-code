@@ -1,8 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
 import { AuthAccessTokenType } from "@t3tools/contracts/auth";
 import type * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
 import * as Base64Url from "effect/encoding/Base64Url";
 
+import { BOT_WS_METHODS, openBotRpcClient } from "../src/bots/index.ts";
 import { BearerConnectionTarget, RelayConnectionTarget } from "../src/connection/model.ts";
 import { fakeClerkToken } from "../testkit/FakePlatform.ts";
 import type { StoryStep } from "../testkit/story/Runner.ts";
@@ -1126,6 +1130,178 @@ describe("Spec: Authorization, DPoP Renewal, and Relay Auth", () => {
           connectionId: directRenewId,
           directRenewedFrom: "direct-expiring-token",
         }),
+      );
+    },
+  );
+});
+
+describe("Spec: Bot RPC socket authorization", () => {
+  it.effect(
+    "authorizes Bot RPCs freshly beside a main connection, shares one socket for concurrent calls, and re-authorizes after reconnect",
+    () => {
+      const box = Story.Host.define("env-bot-auth", {
+        label: "Bot Auth Box",
+        httpBaseUrl: "http://192.168.1.80:3773",
+        enforceSingleUseSocketCredentials: true,
+      });
+
+      const botSockets = (state: Parameters<StoryStep["run"]>[0]) =>
+        state
+          .host(box)
+          .sockets.filter((socket) =>
+            [BOT_WS_METHODS.list, BOT_WS_METHODS.groupsList, BOT_WS_METHODS.workersList].some(
+              (method) => socket.sentRequests(method).length > 0,
+            ),
+          );
+
+      const callBotRpcs = (label: string): StoryStep =>
+        Story.do(label, (state) =>
+          Effect.gen(function* () {
+            const { rpcClient, scope } = yield* openBotRpcClient(box.environmentId).pipe(
+              Effect.provide(state.runtimeContext()),
+            );
+            const results = yield* Effect.all(
+              [
+                rpcClient[BOT_WS_METHODS.list]({}),
+                rpcClient[BOT_WS_METHODS.groupsList]({}),
+                rpcClient[BOT_WS_METHODS.workersList]({}),
+              ],
+              { concurrency: "unbounded" },
+            );
+            yield* Scope.close(scope, Exit.void);
+            expect(results).toEqual([{ bots: [] }, { groups: [] }, { workers: [] }]);
+            expect(state.host(box).rejectedSocketReplays).toEqual([]);
+          }),
+        );
+
+      return Story.make({ name: "bot-rpc-fresh-authorization", hosts: [box] })(
+        Story.Host.configure(box, "bot RPC handlers", (host) => {
+          host.setRpcHandler(BOT_WS_METHODS.list, ({ socket, request }) =>
+            Effect.sync(() => socket.sendExitSuccess(request.id, { bots: [] })),
+          );
+          host.setRpcHandler(BOT_WS_METHODS.groupsList, ({ socket, request }) =>
+            Effect.sync(() => socket.sendExitSuccess(request.id, { groups: [] })),
+          );
+          host.setRpcHandler(BOT_WS_METHODS.workersList, ({ socket, request }) =>
+            Effect.sync(() => socket.sendExitSuccess(request.id, { workers: [] })),
+          );
+        }),
+        Story.Client.registerBearer(box),
+        Story.Client.awaitConnected(box, { minGeneration: 1 }),
+        callBotRpcs("concurrent Bot RPCs share one freshly authorized socket"),
+        Story.do("expect: one Bot socket and no replayed credentials", (state) => {
+          expect(botSockets(state)).toHaveLength(1);
+          expect(state.host(box).rejectedSocketReplays).toEqual([]);
+        }),
+        Story.Host.dropSockets(box, { code: 1012 }),
+        Story.Client.awaitPhase(box, "backoff"),
+        Story.advance("1 second"),
+        Story.Client.awaitConnected(box, { minGeneration: 2 }),
+        callBotRpcs("Bot RPCs after reconnect mint fresh credentials"),
+        Story.do("expect: a second Bot socket and no replayed credentials", (state) => {
+          expect(botSockets(state)).toHaveLength(2);
+          expect(state.host(box).rejectedSocketReplays).toEqual([]);
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "authorizes Bot RPCs with fresh DPoP tickets and proofs against a replay-rejecting host",
+    () => {
+      const box = Story.Host.define("env-bot-dpop-auth", {
+        label: "Bot DPoP Auth Box",
+        httpBaseUrl: "https://deep-relay.example.test",
+        dpopEnabled: true,
+        enforceSingleUseSocketCredentials: true,
+      });
+
+      const botSockets = (state: Parameters<StoryStep["run"]>[0]) =>
+        state
+          .host(box)
+          .sockets.filter((socket) =>
+            [BOT_WS_METHODS.list, BOT_WS_METHODS.groupsList, BOT_WS_METHODS.workersList].some(
+              (method) => socket.sentRequests(method).length > 0,
+            ),
+          );
+
+      const callBotRpcs = (label: string): StoryStep =>
+        Story.do(label, (state) =>
+          Effect.gen(function* () {
+            const { rpcClient, scope } = yield* openBotRpcClient(box.environmentId).pipe(
+              Effect.provide(state.runtimeContext()),
+            );
+            const results = yield* Effect.all(
+              [
+                rpcClient[BOT_WS_METHODS.list]({}),
+                rpcClient[BOT_WS_METHODS.groupsList]({}),
+                rpcClient[BOT_WS_METHODS.workersList]({}),
+              ],
+              { concurrency: "unbounded" },
+            );
+            yield* Scope.close(scope, Exit.void);
+            expect(results).toEqual([{ bots: [] }, { groups: [] }, { workers: [] }]);
+            expect(state.host(box).rejectedSocketReplays).toEqual([]);
+          }),
+        );
+
+      const expectDistinctDpopSocket = (label: string): StoryStep =>
+        Story.do(label, (state) => {
+          const host = state.host(box);
+          const currentBotSockets = botSockets(state);
+          const botSocket = currentBotSockets.at(-1)!;
+          const mainSocket = host.sockets
+            .filter((socket) => !currentBotSockets.includes(socket))
+            .at(-1)!;
+          const botParams = new URL(botSocket.url).searchParams;
+          const mainParams = new URL(mainSocket.url).searchParams;
+          const botProof = botParams.get("dpop");
+          const mainProof = mainParams.get("dpop");
+          expect(botParams.get("wsTicket")).toBeTruthy();
+          expect(mainParams.get("wsTicket")).toBeTruthy();
+          expect(botProof).toBeTruthy();
+          expect(mainProof).toBeTruthy();
+          expect(botParams.get("wsTicket")).not.toBe(mainParams.get("wsTicket"));
+          expect(botProof).not.toBe(mainProof);
+        });
+
+      return Story.make({
+        name: "bot-rpc-fresh-dpop-authorization",
+        initialCloudAccount: { accountId: "account-1" },
+        hosts: [box],
+      })(
+        Story.Relay.linkHost(box),
+        Story.Host.configure(box, "bot RPC handlers", (host) => {
+          host.setRpcHandler(BOT_WS_METHODS.list, ({ socket, request }) =>
+            Effect.sync(() => socket.sendExitSuccess(request.id, { bots: [] })),
+          );
+          host.setRpcHandler(BOT_WS_METHODS.groupsList, ({ socket, request }) =>
+            Effect.sync(() => socket.sendExitSuccess(request.id, { groups: [] })),
+          );
+          host.setRpcHandler(BOT_WS_METHODS.workersList, ({ socket, request }) =>
+            Effect.sync(() => socket.sendExitSuccess(request.id, { workers: [] })),
+          );
+        }),
+        Story.Client.registerRelay(box),
+        Story.Client.awaitConnected(box, { minGeneration: 1 }),
+        callBotRpcs("concurrent Bot RPCs reuse one freshly authorized DPoP socket"),
+        Story.do("expect: one Bot socket with fresh DPoP credentials and no replays", (state) => {
+          expect(botSockets(state)).toHaveLength(1);
+          expect(state.host(box).rejectedSocketReplays).toEqual([]);
+        }),
+        expectDistinctDpopSocket(
+          "expect: Bot socket minted a DPoP proof distinct from the main socket",
+        ),
+        Story.Host.dropSockets(box, { code: 1012 }),
+        Story.Client.awaitPhase(box, "backoff"),
+        Story.advance("1 second"),
+        Story.Client.awaitConnected(box, { minGeneration: 2 }),
+        callBotRpcs("Bot RPCs after reconnect mint fresh DPoP credentials"),
+        Story.do("expect: a second Bot socket and no replayed DPoP credentials", (state) => {
+          expect(botSockets(state)).toHaveLength(2);
+          expect(state.host(box).rejectedSocketReplays).toEqual([]);
+        }),
+        expectDistinctDpopSocket("expect: reconnected Bot socket minted another fresh DPoP proof"),
       );
     },
   );

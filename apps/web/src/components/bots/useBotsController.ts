@@ -21,8 +21,12 @@ import {
   botHomeWriteIntentsList,
   closedBotHomeWriteIntents,
   botQueryKeys,
+  botSocketPoolTarget,
   buildBotCreateDraft,
+  currentBotSocketConnection,
   filterBotCapableEnvironments,
+  openBotRpcClient,
+  SSH_BOT_ROUTE_UNSUPPORTED_MESSAGE,
   buildBotHomeAuthorityRebindDraft,
   computeGlobalNeedsYouBadge,
   createBotChangesSync,
@@ -40,14 +44,10 @@ import {
   type BotRpcConnectionResolution,
   type BotRpcPooledClient,
   type BotShellState,
+  type BotSocketPoolTarget,
   type BotWorkspaceRpcInvoke,
 } from "@t3tools/client-runtime/bots";
 
-import {
-  EnvironmentRegistry,
-  EnvironmentSupervisor,
-  type PreparedConnection,
-} from "@t3tools/client-runtime/connection";
 import {
   type BotAutomationDeleteResult,
   type BotChangesListInput,
@@ -120,15 +120,9 @@ import { mSource, msg } from "gt-react";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
-import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
-import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcClientError from "effect/rpc/RpcClientError";
-import * as RpcSerialization from "effect/rpc/RpcSerialization";
-import * as Socket from "effect/socket/Socket";
 import { useEffect, useEffectEvent, useRef, useSyncExternalStore } from "react";
 import { create } from "zustand";
 
@@ -1203,7 +1197,10 @@ export function classifyBotRpcFailure(error: unknown): BotFailureInfo {
     case "BotValidationError":
       return { kind: "validation", message, cause: error };
     case "BotRuntimeError":
-      return { kind: "disabled", message, cause: error };
+      // SSH routes cannot carry Bot RPCs from this client; the runtime itself is not disabled.
+      return message === SSH_BOT_ROUTE_UNSUPPORTED_MESSAGE
+        ? { kind: "unavailable", message, cause: error }
+        : { kind: "disabled", message, cause: error };
     case "EnvironmentAuthorizationError":
       return { kind: "unauthorized", message, cause: error };
     case "EnvironmentRpcUnavailableError":
@@ -1701,6 +1698,7 @@ export interface BotsControllerState {
   readonly workerScanning: boolean;
   readonly workerScanKey: string | null;
   readonly workerError: string | null;
+  readonly groupsError: string | null;
 }
 
 export function createInitialBotsControllerState(): BotsControllerState {
@@ -1777,6 +1775,7 @@ export function createInitialBotsControllerState(): BotsControllerState {
     workerScanning: false,
     workerScanKey: null,
     workerError: null,
+    groupsError: null,
   };
 }
 
@@ -1934,6 +1933,7 @@ export type BotsControllerAction =
       readonly revisionId: number | null;
     }
   | { readonly type: "groups-loaded"; readonly groups: ReadonlyArray<BotGroupView> }
+  | { readonly type: "groups-load-failed"; readonly message: string }
   | { readonly type: "group-upserted"; readonly group: BotGroupView }
   | { readonly type: "group-selected"; readonly groupId: string | null }
   | {
@@ -2091,6 +2091,7 @@ export function reduceBotsControllerState(
         notice: null,
         workerError: null,
         workerScanKey: null,
+        groupsError: null,
       };
     case "load-succeeded": {
       if (state.environmentId !== action.environmentId) return state;
@@ -2842,7 +2843,9 @@ export function reduceBotsControllerState(
       if (state.selectedBotId !== action.botId) return state;
       return { ...state, lastTidyRevisionId: action.revisionId };
     case "groups-loaded":
-      return { ...state, groups: [...action.groups] };
+      return { ...state, groups: [...action.groups], groupsError: null };
+    case "groups-load-failed":
+      return { ...state, groupsError: action.message };
     case "group-upserted":
       return {
         ...state,
@@ -3377,54 +3380,12 @@ function parseTemplate(template: {
   };
 }
 
-const botProtocolLayer = (prepared: PreparedConnection) =>
-  Layer.effect(
-    RpcClient.Protocol,
-    RpcClient.makeProtocolSocket({
-      pingInterval: "5 seconds",
-      pingTimeout: "15 seconds",
-      retryTransientErrors: false,
-      retryPolicy: Schedule.recurs(0),
-    }),
-  ).pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        Layer.unwrap(
-          Effect.map(Socket.WebSocketConstructor, (webSocketConstructor) =>
-            Socket.layerWebSocket(prepared.socketUrl, {
-              openTimeout: "15 seconds",
-              ...(prepared.socketHeaders === undefined ? {} : { headers: prepared.socketHeaders }),
-            }).pipe(
-              Layer.provide(Layer.succeed(Socket.WebSocketConstructor, webSocketConstructor)),
-            ),
-          ),
-        ),
-        RpcSerialization.layerJson,
-      ),
-    ),
-  );
-
-function socketHeadersKey(headers: Readonly<Record<string, string>> | undefined): string {
-  if (headers === undefined) return "";
-  return Object.keys(headers)
-    .sort()
-    .map((key) => `${key}:${headers[key] ?? ""}`)
-    .join("\n");
-}
-
-/** Resolves the prepared connection for a pooled bot RPC session. */
+/** Resolves the pooled Bot socket key from the main connection without minting a ticket. */
 async function resolveBotRpcConnection(
   environmentId: EnvironmentId,
-): Promise<BotRpcConnectionResolution<PreparedConnection, BotFailureInfo>> {
+): Promise<BotRpcConnectionResolution<BotSocketPoolTarget, BotFailureInfo>> {
   const program = Effect.gen(function* () {
-    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-    const prepared = yield* registry.run(
-      environmentId,
-      Effect.gen(function* () {
-        const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
-        return Option.getOrNull(yield* SubscriptionRef.get(supervisor.prepared));
-      }),
-    );
+    const prepared = yield* currentBotSocketConnection(environmentId);
     if (prepared === null) {
       return {
         ok: false as const,
@@ -3434,11 +3395,12 @@ async function resolveBotRpcConnection(
         },
       };
     }
+    const target = yield* botSocketPoolTarget(environmentId, prepared);
     return {
       ok: true as const,
-      connection: prepared,
-      wsUrl: prepared.socketUrl,
-      authKey: socketHeadersKey(prepared.socketHeaders),
+      connection: target,
+      wsUrl: target.wsUrl,
+      authKey: target.authKey,
     };
   });
   const exit = await Effect.runPromiseExit(
@@ -3449,27 +3411,20 @@ async function resolveBotRpcConnection(
     : { ok: false, error: classifyBotRpcFailure(Cause.squash(exit.cause)) };
 }
 
-async function openBotRpcClient(
-  _environmentId: EnvironmentId,
-  prepared: PreparedConnection,
+async function openPooledBotRpcClient(
+  environmentId: EnvironmentId,
+  _target: BotSocketPoolTarget,
 ): Promise<BotRpcPooledClient<BotWsRpcClient, Scope.Closeable>> {
-  const program = Effect.gen(function* () {
-    const scope = yield* Scope.make("sequential");
-    return yield* Effect.gen(function* () {
-      const protocolContext = yield* Layer.buildWithScope(botProtocolLayer(prepared), scope);
-      const client = yield* RpcClient.make(BotWsRpcGroup).pipe(
-        Effect.provide(protocolContext),
-        Scope.provide(scope),
-      );
-      return { rpcClient: client, scope };
-    }).pipe(
-      Effect.catchCause((cause) =>
-        Scope.close(scope, Exit.void).pipe(Effect.ignore, Effect.andThen(Effect.failCause(cause))),
-      ),
-    );
-  });
   const exit = await Effect.runPromiseExit(
-    provideAtomRuntime(appAtomRegistry, connectionAtomRuntime)(program),
+    provideAtomRuntime(
+      appAtomRegistry,
+      connectionAtomRuntime,
+    )(
+      openBotRpcClient(environmentId, {
+        pingInterval: "5 seconds",
+        pingTimeout: "15 seconds",
+      }),
+    ),
   );
   if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
   const { rpcClient, scope } = exit.value;
@@ -3485,13 +3440,13 @@ async function openBotRpcClient(
 }
 
 const defaultBotRpcPool = createBotRpcClientPool<
-  PreparedConnection,
+  BotSocketPoolTarget,
   BotWsRpcClient,
   BotFailureInfo,
   Scope.Closeable
 >({
   resolveConnection: resolveBotRpcConnection,
-  openClient: openBotRpcClient,
+  openClient: openPooledBotRpcClient,
   classifyFailure: classifyBotRpcFailure,
   isTransportFailure: isBotRpcTransportFailure,
 });
@@ -4467,6 +4422,7 @@ export interface BotsStore {
   readonly machines: ReadonlyArray<BotMachineOption>;
   readonly aggregatedBots: ReadonlyArray<AggregatedBotEntry>;
   readonly aggregatedLoading: boolean;
+  readonly aggregatedErrors: Readonly<Record<string, string>>;
   readonly setMachines: (machines: ReadonlyArray<BotMachineOption>) => void;
   /** Mirrors `capabilities.bots === true` environments from the connection layer. */
   readonly setBotCapableEnvironments: (environmentIds: ReadonlyArray<EnvironmentId>) => void;
@@ -5242,18 +5198,28 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
       set({
         aggregatedBots: aggregateBotsAcrossEnvironments(preserved),
         aggregatedLoading: false,
+        aggregatedErrors: {},
       });
       return;
     }
     set({ aggregatedLoading: true });
     const settled = await Promise.allSettled(
-      targetMachines.map(async (machine) => ({
-        machine,
-        result: await fetchSummaries(
-          machine.environmentId,
-          defaultInvokerFor(machine.environmentId),
-        ),
-      })),
+      targetMachines.map(async (machine) => {
+        try {
+          return {
+            machine,
+            result: await fetchSummaries(
+              machine.environmentId,
+              defaultInvokerFor(machine.environmentId),
+            ),
+          };
+        } catch (error) {
+          return {
+            machine,
+            result: { ok: false as const, error: classifyBotRpcFailure(error) },
+          };
+        }
+      }),
     );
     if (requestSeq !== aggregatedRequestSeq) return;
     const capable = get().botCapableEnvironmentIds;
@@ -5265,11 +5231,18 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
     const successfulEnvironmentIds = new Set<string>();
     const successfulBotIdsByEnvironment = new Map<string, Array<BotId>>();
     const nextEntries: AggregatedBotEntry[] = [];
+    const nextErrors: Record<string, string> = {};
     for (const outcome of settled) {
       if (outcome.status !== "fulfilled") continue;
       const { machine, result } = outcome.value;
-      if (!result.ok) continue;
       if (!isCapable(String(machine.environmentId))) continue;
+      if (!result.ok) {
+        nextErrors[String(machine.environmentId)] =
+          result.error.kind === "disabled"
+            ? disabledBotsMessage(result.error)
+            : result.error.message;
+        continue;
+      }
       successfulEnvironmentIds.add(String(machine.environmentId));
       const botIds = result.value.summaries.map((summary) => summary.bot.botId);
       successfulBotIdsByEnvironment.set(String(machine.environmentId), botIds);
@@ -5305,6 +5278,7 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
     set({
       aggregatedBots: aggregateBotsAcrossEnvironments([...preserved, ...nextEntries]),
       aggregatedLoading: false,
+      aggregatedErrors: nextErrors,
     });
   };
 
@@ -5477,7 +5451,15 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
     );
     if (!canApply(token)) return;
     if (!result.ok) {
+      const message =
+        result.error.kind === "disabled" ? disabledBotsMessage(result.error) : result.error.message;
       reportActionFailure(result.error);
+      set((state) => ({
+        controller: reduceBotsControllerState(state.controller, {
+          type: "groups-load-failed",
+          message,
+        }),
+      }));
       return;
     }
     set((state) => ({
@@ -6061,6 +6043,7 @@ export const useBotsStore = create<BotsStore>()((set, get, store) => {
     machines: [],
     aggregatedBots: [],
     aggregatedLoading: false,
+    aggregatedErrors: {},
     setMachines: (machines) => set({ machines }),
     setBotCapableEnvironments: (environmentIds) => {
       const nextIds = [...environmentIds];
@@ -8464,6 +8447,7 @@ export function resetBotsStoreForTest(): void {
     machines: [],
     aggregatedBots: [],
     aggregatedLoading: false,
+    aggregatedErrors: {},
   });
 }
 
@@ -8553,6 +8537,7 @@ function useBotsControllerWithInput(input: BotsControllerInput) {
   const ui = useBotsStore((state) => state.ui);
   const aggregatedBots = useBotsStore((state) => state.aggregatedBots);
   const aggregatedLoading = useBotsStore((state) => state.aggregatedLoading);
+  const aggregatedErrors = useBotsStore((state) => state.aggregatedErrors);
   const view = ui.view;
   const selectedBotId = controller.selectedBotId;
   const environmentId = controller.environmentId;
@@ -8818,6 +8803,7 @@ function useBotsControllerWithInput(input: BotsControllerInput) {
     machines,
     aggregatedBots,
     aggregatedLoading,
+    aggregatedErrors,
     view,
     botsSupported,
     selectedBotId,
