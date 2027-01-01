@@ -489,14 +489,16 @@ const errorMessageOf = (cause: unknown): string => {
   return String(cause);
 };
 
-const isDeterministicTargetRejection = (cause: unknown): boolean => {
+export const isDeterministicTargetRejection = (cause: unknown): boolean => {
   let current: unknown = cause;
   for (let depth = 0; depth < 8; depth += 1) {
     if (typeof current !== "object" || current === null) return false;
+    if (BotUpstreamHooks.isBotOrchestrationControlRejectedError(current)) {
+      return current.code !== "control_unavailable";
+    }
     const record = current as { readonly _tag?: unknown; readonly cause?: unknown };
     const tag = typeof record._tag === "string" ? record._tag : "";
     if (
-      tag === "BotOrchestrationControlRejectedError" ||
       tag === "ThreadManagementThreadArchivedError" ||
       tag === "ThreadManagementThreadNotFoundError" ||
       tag === "ThreadManagementRunOutputRejectedError" ||

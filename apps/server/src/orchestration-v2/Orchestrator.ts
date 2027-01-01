@@ -21261,12 +21261,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(origin === undefined ? {} : { botControl: origin }),
           })
           .pipe(
+            // Preserve the tagged rejection itself: its `code`/`reason` decide how a bot dispatch
+            // failure is classified (retryable unknown outcome vs. a deterministic refusal).
             Effect.mapError(
               (cause) =>
                 new OrchestratorCommandRejectedError({
                   commandId: command.commandId,
                   commandType: command.type,
-                  cause: cause.message,
+                  cause,
                 }),
             ),
           );

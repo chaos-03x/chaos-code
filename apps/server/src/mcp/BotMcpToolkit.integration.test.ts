@@ -8,6 +8,7 @@ import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  CommandId,
   EnvironmentId,
   MessageId,
   ProjectId,
@@ -15,7 +16,9 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import { BotWorkerDispatchResult } from "@t3tools/contracts/botMcp";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { ServerProvider } from "@t3tools/contracts/server";
@@ -34,6 +37,11 @@ import * as McpSchema from "effect/ai/McpSchema";
 import * as McpServer from "effect/ai/McpServer";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import {
+  createDeterministicAttachmentId,
+  resolveAttachmentPath,
+  toSafeThreadAttachmentSegment,
+} from "../attachmentStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -137,6 +145,12 @@ interface LayerHarnessOptions {
   readonly offerEventSink?: EventSink.EventSinkV2["Service"] | undefined;
   readonly offerProjectionStore?: ProjectionStore.ProjectionStoreV2["Service"] | undefined;
   readonly providers?: ReadonlyArray<ServerProvider> | undefined;
+  /**
+   * Uses a real Orchestrator control hook instead of the fake sendToThread control check.
+   * "unavailable" serves the production no-op hook, which rejects bot sends with
+   * control_unavailable exactly as a server without a bot control store does.
+   */
+  readonly orchestratorControlHook?: "real" | "unavailable" | undefined;
 }
 
 const layerProjectionThreads = (
@@ -272,23 +286,42 @@ const projectServiceStub = {
   workspaceScanDirectory: Effect.succeed,
 } as unknown as ProjectService.ProjectService["Service"];
 
+const runtimeProjectService = (
+  runtimeState: RuntimeHarnessState,
+): ProjectService.ProjectService["Service"] =>
+  ({
+    getById: (projectId: ProjectId) =>
+      Effect.sync(() => {
+        const workspaceRoot = runtimeState.projectWorkspaceRoots.get(String(projectId));
+        return workspaceRoot === undefined
+          ? Option.none()
+          : Option.some({ id: projectId, workspaceRoot } as never);
+      }),
+    getByWorkspaceRoot: () => Effect.succeedNone,
+    workspaceScanDirectory: Effect.succeed,
+  }) as unknown as ProjectService.ProjectService["Service"];
+
 const layerServerConfigForGit = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-bot-mcp-git-",
 }).pipe(Layer.provide(NodeServices.layer));
 
-const layerGitAndProjectSupport = Layer.merge(
-  GitVcsDriver.layer.pipe(Layer.provide(VcsProcess.layer)),
-  Layer.succeed(ProjectService.ProjectService, projectServiceStub),
-).pipe(
-  Layer.provide(layerServerConfigForGit),
-  Layer.provide(NodeServices.layer),
-  Layer.provide(PlatformNodeCrypto.layer),
-);
+const layerGitAndProjectSupportFor = (projectService: ProjectService.ProjectService["Service"]) =>
+  Layer.merge(
+    GitVcsDriver.layer.pipe(Layer.provide(VcsProcess.layer)),
+    Layer.succeed(ProjectService.ProjectService, projectService),
+  ).pipe(
+    Layer.provide(layerServerConfigForGit),
+    Layer.provide(NodeServices.layer),
+    Layer.provide(PlatformNodeCrypto.layer),
+  );
+
+const layerGitAndProjectSupport = layerGitAndProjectSupportFor(projectServiceStub);
 
 interface RuntimeHarnessState {
   readonly threadLaunches: Array<ThreadLaunchService.ThreadLaunchInput>;
   readonly threadMessages: Array<ThreadManagementService.ThreadManagementSendInput>;
   readonly projectWorkspaceRoots: Map<string, string>;
+  readonly threadShells: Map<string, OrchestrationV2ThreadShell>;
   readonly worktrees: Array<{
     readonly threadId: ThreadId;
     readonly branch: string;
@@ -323,6 +356,7 @@ const makeRuntimeHarnessState = (): RuntimeHarnessState => ({
   threadLaunches: [],
   threadMessages: [],
   projectWorkspaceRoots: new Map(),
+  threadShells: new Map(),
   worktrees: [],
   remotePeer: {
     threads: new Map(),
@@ -365,6 +399,10 @@ const layerConversationTestSupport = (
           launchCount += 1;
           const threadId = ThreadId.make(`thread:bot-mcp-native-${launchCount}`);
           return Effect.sync(() => {
+            let createdWorktreePath: string | null =
+              input.workspaceStrategy.type === "existing_worktree"
+                ? input.workspaceStrategy.worktreePath
+                : null;
             if (input.workspaceStrategy.type === "worktree" && runtimeState !== undefined) {
               const repoRoot = runtimeState.projectWorkspaceRoots.get(String(input.projectId));
               if (repoRoot !== undefined) {
@@ -388,6 +426,7 @@ const layerConversationTestSupport = (
                   ],
                   { stdio: "pipe" },
                 );
+                createdWorktreePath = worktreePath;
                 runtimeState.worktrees.push({
                   threadId,
                   branch,
@@ -395,6 +434,16 @@ const layerConversationTestSupport = (
                   baseRef: input.workspaceStrategy.baseRef,
                 });
               }
+            }
+            if (runtimeState !== undefined) {
+              const shell = McpToolAccessTestkit.liveThreadShell(threadId);
+              runtimeState.threadShells.set(String(threadId), {
+                ...shell,
+                projectId: input.projectId,
+                worktreePath: createdWorktreePath,
+                runtimeMode: input.runtimeMode,
+                interactionMode: input.interactionMode,
+              });
             }
             return {
               threadId,
@@ -609,8 +658,10 @@ const layerRuntimeThreadManagement = (
       );
       return ThreadManagementService.ThreadManagementService.of({
         ...base,
-        getThreadShell: (threadId) =>
-          base.getThreadShell(threadId).pipe(
+        getThreadShell: (threadId) => {
+          const override = runtimeState.threadShells.get(String(threadId));
+          if (override !== undefined) return Effect.succeed(override);
+          return base.getThreadShell(threadId).pipe(
             Effect.map((shell) =>
               shell === null
                 ? null
@@ -620,7 +671,8 @@ const layerRuntimeThreadManagement = (
                     interactionMode: runtimeState.callerInteractionMode ?? shell.interactionMode,
                   },
             ),
-          ),
+          );
+        },
         getThreadProjection: (threadId) => {
           const projection = threadProjections?.[String(threadId)];
           return projection === undefined
@@ -640,6 +692,32 @@ const layerRuntimeThreadManagement = (
           Effect.gen(function* () {
             const before = runtimeState.beforeSendToThread;
             if (before !== undefined) yield* before(input);
+            if (input.botControl !== undefined) {
+              const control = yield* Effect.serviceOption(ThreadControlStore.ThreadControlStore);
+              if (Option.isSome(control)) {
+                const state = yield* control.value
+                  .getState(environmentId, input.threadId)
+                  .pipe(Effect.orDie);
+                const valid =
+                  state.state === "bot_managed" &&
+                  state.botId === input.botControl.botId &&
+                  state.bindingId === input.botControl.bindingId &&
+                  state.controlVersion === input.botControl.expectedControlVersion;
+                if (!valid) {
+                  return yield* Effect.fail(
+                    new BotUpstreamHooks.BotOrchestrationControlRejectedError({
+                      threadId: String(input.threadId),
+                      commandId: String(input.commandId),
+                      reason: `Thread ${input.threadId} is ${state.state} at control version ${state.controlVersion}; bot control version ${input.botControl.expectedControlVersion} was rejected.`,
+                      code:
+                        state.state === "user_taken_over"
+                          ? "thread_not_bot_managed"
+                          : "stale_control",
+                    }) as never,
+                  );
+                }
+              }
+            }
             runtimeState.threadMessages.push(input);
             const runId = RunId.make(
               `run:bot-mcp-native:${input.threadId}:${String(input.commandId)}`,
@@ -664,6 +742,61 @@ const layerRuntimeThreadManagement = (
               turnItem: null,
               delivery: "queued" as const,
             } satisfies ThreadManagementService.ThreadManagementSendResult;
+          }),
+      });
+    }),
+  ).pipe(Layer.provide(McpToolAccessTestkit.liveThreadsLayer));
+
+/**
+ * The real ThreadManagementService (backed by a real Orchestrator) for the control-hook tests.
+ * `sendToThread` delegates to the real dispatch path; the optional `beforeSendToThread` hook only
+ * simulates a concurrent takeover, never a fabricated rejection.
+ */
+const layerRealOrchestratorThreadManagement = (
+  runtimeState: RuntimeHarnessState,
+  threadProjections?: LayerHarnessOptions["threadProjections"],
+) =>
+  Layer.effect(
+    ThreadManagementService.ThreadManagementService,
+    Effect.gen(function* () {
+      const base = yield* ThreadManagementService.ThreadManagementService;
+      return ThreadManagementService.ThreadManagementService.of({
+        ...base,
+        getThreadShell: (threadId) => {
+          const override = runtimeState.threadShells.get(String(threadId));
+          if (override !== undefined) return Effect.succeed(override);
+          return base.getThreadShell(threadId).pipe(
+            Effect.map((shell) =>
+              shell === null
+                ? null
+                : {
+                    ...shell,
+                    runtimeMode: runtimeState.callerRuntimeMode ?? shell.runtimeMode,
+                    interactionMode: runtimeState.callerInteractionMode ?? shell.interactionMode,
+                  },
+            ),
+          );
+        },
+        getThreadProjection: (threadId) => {
+          const projection = threadProjections?.[String(threadId)];
+          return projection === undefined
+            ? base.getThreadProjection(threadId)
+            : Effect.succeed({
+                ...McpToolAccessTestkit.idleThreadProjection(
+                  McpToolAccessTestkit.liveThreadShell(threadId),
+                ),
+                runs: projection.runs,
+                messages: projection.messages,
+                ...(projection.providerThreads === undefined
+                  ? {}
+                  : { providerThreads: projection.providerThreads }),
+              } as never);
+        },
+        sendToThread: (input) =>
+          Effect.gen(function* () {
+            const before = runtimeState.beforeSendToThread;
+            if (before !== undefined) yield* before(input);
+            return yield* base.sendToThread(input);
           }),
       });
     }),
@@ -825,16 +958,29 @@ const layerRuntimeHarness = (
   stateDir: string,
   options?: LayerHarnessOptions,
   runtimeState: RuntimeHarnessState = makeRuntimeHarnessState(),
-) =>
-  McpHttpServer.layerBotToolkit.pipe(
+) => {
+  const orchestratorControlHook = options?.orchestratorControlHook;
+  const threadManagementLayer =
+    orchestratorControlHook === undefined
+      ? layerRuntimeThreadManagement(runtimeState, options?.threadProjections)
+      : layerRealOrchestratorThreadManagement(runtimeState, options?.threadProjections);
+  const baseLayer = McpHttpServer.layerBotToolkit.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-    Layer.provideMerge(layerRuntimeThreadManagement(runtimeState, options?.threadProjections)),
+    Layer.provideMerge(threadManagementLayer),
     Layer.provideMerge(
       CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
     ),
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(PlatformNodeCrypto.layer),
-    Layer.provideMerge(layerGitAndProjectSupport),
+    Layer.provideMerge(layerGitAndProjectSupportFor(runtimeProjectService(runtimeState))),
+  );
+  const withControlHook =
+    orchestratorControlHook === "unavailable"
+      ? baseLayer.pipe(Layer.provideMerge(BotUpstreamHooks.layerBotOrchestrationControlHookNoop))
+      : orchestratorControlHook === "real"
+        ? baseLayer.pipe(Layer.provideMerge(BotRuntimeLayer.layerBotOrchestrationControlHook))
+        : baseLayer;
+  return withControlHook.pipe(
     Layer.provideMerge(BotRuntimeLayer.layerWithOptions({ stateDir, disabled: false })),
     Layer.provideMerge(
       layerConversationTestSupport(
@@ -846,6 +992,7 @@ const layerRuntimeHarness = (
     Layer.provideMerge(layerFakePeerLinks(runtimeState)),
     Layer.orDie,
   );
+};
 
 const callTool = (
   name: string,
@@ -861,6 +1008,8 @@ const callTool = (
         Effect.provideService(McpSchema.McpServerClient, client),
       );
   });
+
+const decodeBotWorkerDispatchResult = Schema.decodeUnknownEffect(BotWorkerDispatchResult);
 
 const declaredFailure = (result: McpSchema.CallToolResult) => {
   const text = result.content[0];
@@ -888,7 +1037,11 @@ const withRuntimeDir = <A, E>(
   ) => Effect.Effect<
     A,
     E,
-    BotRuntimeLayer.BotRuntimeServices | McpServer.McpServer | FileSystem.FileSystem | Path.Path
+    | BotRuntimeLayer.BotRuntimeServices
+    | McpServer.McpServer
+    | ThreadManagementService.ThreadManagementService
+    | FileSystem.FileSystem
+    | Path.Path
   >,
   options?: LayerHarnessOptions,
 ): Effect.Effect<A, E | PlatformError.PlatformError> =>
@@ -899,6 +1052,46 @@ const withRuntimeDir = <A, E>(
     const runtimeState = makeRuntimeHarnessState();
     return yield* use(stateDir, runtimeState).pipe(
       Effect.provide(layerRuntimeHarness(stateDir, options, runtimeState)),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          yield* BotRuntimeLayer.makeBotStateDirWritable(stateDir);
+          yield* fs.remove(stateDir, { recursive: true, force: true }).pipe(Effect.ignore);
+        }).pipe(Effect.ignore),
+      ),
+      Effect.provideService(Path.Path, path),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped);
+
+const withAttachmentRuntimeDir = <A, E>(
+  use: (
+    stateDir: string,
+    runtimeState: RuntimeHarnessState,
+    config: ServerConfig.ServerConfig["Service"],
+  ) => Effect.Effect<
+    A,
+    E,
+    | BotRuntimeLayer.BotRuntimeServices
+    | McpServer.McpServer
+    | ThreadManagementService.ThreadManagementService
+    | FileSystem.FileSystem
+    | Path.Path
+  >,
+  options?: LayerHarnessOptions,
+): Effect.Effect<A, E | PlatformError.PlatformError> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const stateDir = yield* fs.makeTempDirectory({ prefix: "t3-bot-mcp-attachment-runtime-" });
+    const runtimeState = makeRuntimeHarnessState();
+    const configContext = yield* Effect.scoped(
+      Layer.build(ServerConfig.layerTest(process.cwd(), NodePath.join(stateDir, "server-config"))),
+    );
+    const config = Context.get(configContext, ServerConfig.ServerConfig);
+    const layer = layerRuntimeHarness(stateDir, options, runtimeState).pipe(
+      Layer.provideMerge(Layer.succeed(ServerConfig.ServerConfig, config)),
+    );
+    return yield* use(stateDir, runtimeState, config).pipe(
+      Effect.provide(layer),
       Effect.ensuring(
         Effect.gen(function* () {
           yield* BotRuntimeLayer.makeBotStateDirWritable(stateDir);
@@ -957,6 +1150,61 @@ const seedWorkerDispatchContext = (
     const itemId = (createdItem.structuredContent as { item: { itemId: string } }).item.itemId;
     return { chatId, itemId };
   });
+
+/** Creates a real Orchestrator thread that the real control hook can gate a send on. */
+const createOrchestratorWorkerThread = (commandPrefix: string, threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    yield* threads.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make(`${commandPrefix}:create`),
+      threadId,
+      projectId: ProjectId.make("project:mcp-test"),
+      title: "Real orchestrator worker",
+      modelSelection: { instanceId: providerInstanceId, model: "mock-model" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+  });
+
+const TINY_PNG_BYTES = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  "base64",
+);
+
+const sha256Hex = (bytes: Uint8Array): string =>
+  NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+
+const setBotProjectBindings = (
+  botId: string,
+  bindings: ReadonlyArray<{
+    readonly projectId: string;
+    readonly workspaceRoot?: string | null;
+    readonly isPrimary?: boolean;
+  }>,
+) =>
+  Effect.gen(function* () {
+    const db = yield* BotDatabase.BotDatabase;
+    yield* db.transaction(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql`
+          UPDATE bots
+          SET project_bindings_json = ${JSON.stringify(bindings)}
+          WHERE bot_id = ${botId}
+        `,
+      ),
+    );
+  });
+
+const writeTinyPng = (filePath: string): void => {
+  NodeFS.mkdirSync(NodePath.dirname(filePath), { recursive: true });
+  NodeFS.writeFileSync(filePath, TINY_PNG_BYTES);
+};
 
 const seededAt = "2026-01-01T00:00:00.000Z";
 
@@ -7864,6 +8112,58 @@ it.effect(
 );
 
 it.effect(
+  "bot_worker_dispatch rejects an existing_worktree named through the raw caller workspaceRoot even with attachments",
+  () =>
+    withAttachmentRuntimeDir((stateDir, runtime) =>
+      Effect.gen(function* () {
+        const repoServerside = NodePath.join(stateDir, "trusted-repo");
+        const otherRepoDir = NodePath.join(stateDir, "other-repo");
+        createTestGitRepo(repoServerside);
+        createTestGitRepo(otherRepoDir);
+        runtime.projectWorkspaceRoots.set("project:git-repo", repoServerside);
+        const botId = "bot-local-untrusted-existing-worktree";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(
+          botId,
+          "untrusted-existing-worktree",
+        );
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        const otherRepoFile = NodePath.join(otherRepoDir, "secret.txt");
+        NodeFS.writeFileSync(otherRepoFile, "not for this project\n", "utf8");
+        const otherWorktreePath = NodePath.join(stateDir, "other-linked-worktree");
+        runGit(otherRepoDir, ["worktree", "add", "-b", "other-linked", otherWorktreePath, "main"]);
+        for (const worktreePath of [otherRepoDir, otherWorktreePath]) {
+          const rejected = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: `untrusted-existing-worktree-${NodePath.basename(worktreePath)}`,
+              itemId,
+              chatId,
+              projectId: "project:git-repo",
+              // Raw caller input points at an arbitrary repository with its own worktrees.
+              workspaceRoot: otherRepoDir,
+              workspaceStrategy: { type: "existing_worktree", worktreePath },
+              attachments: [{ path: otherRepoFile }],
+              payload: { prompt: "Enter another project's worktree with an attachment" },
+            },
+            boundScope,
+          );
+          expect(rejected.isError, worktreePath).toBe(true);
+          expect(declaredFailure(rejected), worktreePath).toMatchObject({
+            _tag: "OrchestratorMcpFailure",
+            code: "invalid_request",
+          });
+          expect(String(declaredFailure(rejected)?.["message"]), worktreePath).toContain(
+            "worktreePath must be one of the project's git worktrees",
+          );
+        }
+        expect(runtime.threadLaunches).toHaveLength(0);
+        expect(runtime.threadMessages).toHaveLength(0);
+      }),
+    ),
+);
+
+it.effect(
   "bot_worker_dispatch isolates two parallel worktree workers in distinct git worktrees and branches",
   () =>
     withRuntimeDir((stateDir, runtime) =>
@@ -8244,6 +8544,1434 @@ it.effect(
           workerThreadId: workerRows[0]!.worker_thread_id,
           dispatchStatus: "launched",
         });
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch forwards caller-thread image and workspace file attachments to a local worker",
+  () =>
+    withAttachmentRuntimeDir((stateDir, runtime, config) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-attachments";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "local-attachments");
+        const callerSegment = toSafeThreadAttachmentSegment(String(boundThreadId));
+        expect(callerSegment).toBeTruthy();
+        const imagePath = NodePath.join(
+          config.attachmentsDir,
+          `${callerSegment}-${NodeCrypto.randomUUID()}.png`,
+        );
+        writeTinyPng(imagePath);
+        const workspaceDir = NodePath.join(stateDir, "workspace-attachments");
+        NodeFS.mkdirSync(workspaceDir, { recursive: true });
+        const workspaceFile = NodePath.join(workspaceDir, "notes.txt");
+        const workspaceBytes = Buffer.from("hello worker\n", "utf8");
+        NodeFS.writeFileSync(workspaceFile, workspaceBytes);
+        yield* setBotProjectBindings(botId, [
+          { projectId: "project:attachments-workspace", workspaceRoot: workspaceDir },
+        ]);
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+
+        const dispatched = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "local-attachments-dispatch",
+            itemId,
+            chatId,
+            workspaceRoot: workspaceDir,
+            attachments: [{ path: imagePath }, { path: workspaceFile, mediaType: "text/plain" }],
+            payload: { prompt: "Review the attached image and file" },
+          },
+          boundScope,
+        );
+        expect(dispatched.isError, JSON.stringify(declaredFailure(dispatched))).toBe(false);
+        const content = dispatched.structuredContent as {
+          readonly workerThreadId: string;
+          readonly bindingId: string;
+        };
+        const workerThreadId = ThreadId.make(content.workerThreadId);
+        expect(runtime.threadLaunches).toHaveLength(1);
+        expect(runtime.threadMessages).toHaveLength(1);
+        const sent = runtime.threadMessages[0];
+        expect(sent?.botControl).toEqual({
+          botId,
+          bindingId: content.bindingId,
+          expectedControlVersion: 1,
+        });
+        expect(sent?.attachments).toHaveLength(2);
+        const [imageAttachment, fileAttachment] = sent?.attachments ?? [];
+        const expectedImageId = `${createDeterministicAttachmentId(
+          String(workerThreadId),
+          `local-attachments-dispatch:0:${sha256Hex(TINY_PNG_BYTES)}`,
+        )}-png`;
+        expect(imageAttachment).toMatchObject({
+          type: "image",
+          id: expectedImageId,
+          name: NodePath.basename(imagePath),
+          mimeType: "image/png",
+          sizeBytes: TINY_PNG_BYTES.byteLength,
+        });
+        const expectedFileId = `${createDeterministicAttachmentId(
+          String(workerThreadId),
+          `local-attachments-dispatch:1:${sha256Hex(workspaceBytes)}`,
+        )}-txt`;
+        expect(fileAttachment).toMatchObject({
+          type: "file",
+          id: expectedFileId,
+          name: "notes.txt",
+          mimeType: "text/plain",
+          sizeBytes: workspaceBytes.byteLength,
+        });
+        const storedImagePath = resolveAttachmentPath({
+          attachmentsDir: config.attachmentsDir,
+          attachment: imageAttachment!,
+        });
+        expect(storedImagePath).toBeTruthy();
+        expect(NodeFS.readFileSync(storedImagePath!).equals(TINY_PNG_BYTES)).toBe(true);
+        const storedFilePath = resolveAttachmentPath({
+          attachmentsDir: config.attachmentsDir,
+          attachment: fileAttachment!,
+        });
+        expect(storedFilePath).toBeTruthy();
+        expect(NodeFS.readFileSync(storedFilePath!, "utf8")).toBe("hello worker\n");
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch allows an attachment owned by another chat thread of the target bot",
+  () =>
+    withAttachmentRuntimeDir((stateDir, runtime, config) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-chat-attachment";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "chat-attachment");
+        const ownedThreadId = "thread-owned-chat-attachment";
+        yield* seedChatRow({
+          botId,
+          chatId: "chat-owned-attachment",
+          kind: "side",
+          metadataJson: JSON.stringify({ threadId: ownedThreadId }),
+        });
+        const ownedSegment = toSafeThreadAttachmentSegment(ownedThreadId);
+        expect(ownedSegment).toBeTruthy();
+        const attachmentPath = NodePath.join(
+          config.attachmentsDir,
+          `${ownedSegment}-${NodeCrypto.randomUUID()}.png`,
+        );
+        writeTinyPng(attachmentPath);
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+
+        const dispatched = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "chat-owned-attachment-dispatch",
+            itemId,
+            chatId,
+            attachments: [{ path: attachmentPath }],
+            payload: { prompt: "Use the chat attachment" },
+          },
+          boundScope,
+        );
+        expect(dispatched.isError, JSON.stringify(declaredFailure(dispatched))).toBe(false);
+        expect(runtime.threadMessages[0]?.attachments).toHaveLength(1);
+        expect(runtime.threadMessages[0]?.attachments[0]).toMatchObject({
+          type: "image",
+          name: NodePath.basename(attachmentPath),
+          mimeType: "image/png",
+        });
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch forwards attachments on a follow-up to an existing local worker thread",
+  () =>
+    withAttachmentRuntimeDir((stateDir, runtime, config) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-attachment-followup";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "attachment-followup");
+        const callerSegment = toSafeThreadAttachmentSegment(String(boundThreadId));
+        expect(callerSegment).toBeTruthy();
+        const imagePath = NodePath.join(
+          config.attachmentsDir,
+          `${callerSegment}-${NodeCrypto.randomUUID()}.png`,
+        );
+        writeTinyPng(imagePath);
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+
+        const first = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "local-followup-launch",
+            itemId,
+            chatId,
+            payload: { prompt: "Launch the local worker" },
+          },
+          boundScope,
+        );
+        expect(first.isError, JSON.stringify(declaredFailure(first))).toBe(false);
+        const workerThreadId = String(
+          (first.structuredContent as { readonly workerThreadId: string }).workerThreadId,
+        );
+        const followUp = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "local-followup-attachment",
+            itemId,
+            chatId,
+            workerThreadId,
+            attachments: [{ path: imagePath }],
+            payload: { prompt: "Follow up with the image" },
+          },
+          boundScope,
+        );
+        expect(followUp.isError, JSON.stringify(declaredFailure(followUp))).toBe(false);
+        expect(runtime.threadLaunches).toHaveLength(1);
+        expect(runtime.threadMessages).toHaveLength(2);
+        expect(runtime.threadMessages[1]?.threadId).toBe(ThreadId.make(workerThreadId));
+        expect(runtime.threadMessages[1]?.attachments).toHaveLength(1);
+        expect(runtime.threadMessages[1]?.attachments[0]).toMatchObject({
+          type: "image",
+          name: NodePath.basename(imagePath),
+          mimeType: "image/png",
+        });
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch writes the same deterministic attachment when retried after a lost prompt reply",
+  () =>
+    withAttachmentRuntimeDir((stateDir, runtime, config) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-attachment-retry";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "attachment-retry");
+        const workspaceDir = NodePath.join(stateDir, "workspace-retry");
+        NodeFS.mkdirSync(workspaceDir, { recursive: true });
+        const workspaceFile = NodePath.join(workspaceDir, "retry.txt");
+        const workspaceBytes = Buffer.from("retry bytes\n", "utf8");
+        NodeFS.writeFileSync(workspaceFile, workspaceBytes);
+        yield* setBotProjectBindings(botId, [
+          { projectId: "project:attachment-retry", workspaceRoot: workspaceDir },
+        ]);
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        runtime.beforeSendToThread = () => Effect.die(new Error("simulated lost prompt reply"));
+        const args = {
+          clientRequestId: "local-attachment-retry-dispatch",
+          itemId,
+          chatId,
+          workspaceRoot: workspaceDir,
+          attachments: [{ path: workspaceFile }],
+          payload: { prompt: "Retry with the attachment" },
+        };
+
+        const failed = yield* callTool("bot_worker_dispatch", args, boundScope);
+        expect(failed.isError).toBe(true);
+        expect(declaredFailure(failed)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "orchestration_error",
+        });
+        expect(runtime.threadLaunches).toHaveLength(1);
+        expect(runtime.threadMessages).toHaveLength(0);
+        const db = yield* BotDatabase.BotDatabase;
+        const workerRows = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly worker_thread_id: string }>`
+                SELECT worker_thread_id
+                FROM bot_workers
+                WHERE bot_id = ${botId} AND dispatch_id = ${"local-attachment-retry-dispatch"}
+              `,
+          ),
+        );
+        const workerThreadId = ThreadId.make(workerRows[0]!.worker_thread_id);
+        const expectedId = `${createDeterministicAttachmentId(
+          String(workerThreadId),
+          `local-attachment-retry-dispatch:0:${sha256Hex(workspaceBytes)}`,
+        )}-txt`;
+        const expectedPath = NodePath.join(config.attachmentsDir, `${expectedId}.txt`);
+        expect(NodeFS.existsSync(expectedPath)).toBe(true);
+        expect(NodeFS.readFileSync(expectedPath, "utf8")).toBe("retry bytes\n");
+
+        runtime.beforeSendToThread = undefined;
+        const retried = yield* callTool("bot_worker_dispatch", args, boundScope);
+        expect(retried.isError, JSON.stringify(declaredFailure(retried))).toBe(false);
+        expect(runtime.threadLaunches).toHaveLength(1);
+        expect(runtime.threadMessages).toHaveLength(1);
+        expect(runtime.threadMessages[0]?.attachments[0]).toMatchObject({
+          type: "file",
+          id: expectedId,
+          name: "retry.txt",
+          mimeType: "application/octet-stream",
+          sizeBytes: Buffer.byteLength("retry bytes\n"),
+        });
+        const storedPath = resolveAttachmentPath({
+          attachmentsDir: config.attachmentsDir,
+          attachment: runtime.threadMessages[0]!.attachments[0]!,
+        });
+        expect(storedPath).toBe(expectedPath);
+        expect(NodeFS.readFileSync(storedPath!, "utf8")).toBe("retry bytes\n");
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch rejects missing, directory, escaping, out-of-bounds and other-thread local attachments",
+  () =>
+    withAttachmentRuntimeDir((stateDir, runtime, config) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-attachment-fence";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "attachment-fence");
+        const workspaceDir = NodePath.join(stateDir, "workspace-fence");
+        NodeFS.mkdirSync(workspaceDir, { recursive: true });
+        const missingPath = NodePath.join(workspaceDir, "missing.txt");
+        const directoryPath = NodePath.join(workspaceDir, "nested");
+        NodeFS.mkdirSync(directoryPath, { recursive: true });
+        const evilSiblingDir = `${workspaceDir}-evil`;
+        NodeFS.mkdirSync(evilSiblingDir, { recursive: true });
+        const outsidePath = NodePath.join(evilSiblingDir, "host.txt");
+        NodeFS.writeFileSync(outsidePath, "outside\n", "utf8");
+        const symlinkPath = NodePath.join(workspaceDir, "escape.txt");
+        NodeFS.symlinkSync(outsidePath, symlinkPath);
+        const otherThreadSegment = toSafeThreadAttachmentSegment("thread-other-owner");
+        expect(otherThreadSegment).toBeTruthy();
+        const otherThreadPath = NodePath.join(
+          config.attachmentsDir,
+          `${otherThreadSegment}-${NodeCrypto.randomUUID()}.png`,
+        );
+        writeTinyPng(otherThreadPath);
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+
+        const cases: ReadonlyArray<readonly [string, string]> = [
+          ["missing", missingPath],
+          ["directory", directoryPath],
+          ["symlink-escape", symlinkPath],
+          ["out-of-bounds", outsidePath],
+          ["other-thread", otherThreadPath],
+        ];
+        for (const [name, path] of cases) {
+          const rejected = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: `local-attachment-fence-${name}`,
+              itemId,
+              chatId,
+              workspaceRoot: workspaceDir,
+              attachments: [{ path }],
+              payload: { prompt: `Reject ${name}` },
+            },
+            boundScope,
+          );
+          expect(rejected.isError, name).toBe(true);
+          const failure = declaredFailure(rejected);
+          expect(failure, name).toMatchObject({
+            _tag: "OrchestratorMcpFailure",
+            code: "invalid_request",
+          });
+          expect(String(failure?.["message"]), name).toContain("Attachment");
+        }
+        expect(runtime.threadLaunches).toHaveLength(0);
+        expect(runtime.threadMessages).toHaveLength(0);
+      }),
+    ),
+);
+
+it.effect("bot_worker_dispatch rejects oversized local image and file attachments", () =>
+  withAttachmentRuntimeDir((stateDir, runtime) =>
+    Effect.gen(function* () {
+      const botId = "bot-local-attachment-limits";
+      const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "attachment-limits");
+      const workspaceDir = NodePath.join(stateDir, "workspace-limits");
+      NodeFS.mkdirSync(workspaceDir, { recursive: true });
+      const largeImagePath = NodePath.join(workspaceDir, "large.png");
+      NodeFS.writeFileSync(largeImagePath, TINY_PNG_BYTES);
+      NodeFS.truncateSync(largeImagePath, 10 * 1024 * 1024 + 1);
+      const largeFilePath = NodePath.join(workspaceDir, "large.bin");
+      NodeFS.writeFileSync(largeFilePath, Buffer.alloc(0));
+      NodeFS.truncateSync(largeFilePath, 50 * 1024 * 1024 + 1);
+      yield* setBotProjectBindings(botId, [
+        { projectId: "project:attachment-limits", workspaceRoot: workspaceDir },
+      ]);
+      runtime.threadLaunches.splice(0);
+      runtime.threadMessages.splice(0);
+
+      for (const [name, path] of [
+        ["image", largeImagePath],
+        ["file", largeFilePath],
+      ] as const) {
+        const rejected = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: `local-attachment-limit-${name}`,
+            itemId,
+            chatId,
+            workspaceRoot: workspaceDir,
+            attachments: [{ path }],
+            payload: { prompt: `Reject oversized ${name}` },
+          },
+          boundScope,
+        );
+        expect(rejected.isError, name).toBe(true);
+        expect(declaredFailure(rejected), name).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+        expect(String(declaredFailure(rejected)?.["message"]), name).toContain("too large");
+      }
+      expect(runtime.threadLaunches).toHaveLength(0);
+      expect(runtime.threadMessages).toHaveLength(0);
+    }),
+  ),
+);
+
+it.effect(
+  "bot_worker_dispatch blocks a taken-over worker follow-up with attachments without sending it",
+  () =>
+    withAttachmentRuntimeDir((_stateDir, runtime, config) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-taken-over-attachment";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "taken-over-attachment");
+        const callerSegment = toSafeThreadAttachmentSegment(String(boundThreadId));
+        expect(callerSegment).toBeTruthy();
+        const imagePath = NodePath.join(
+          config.attachmentsDir,
+          `${callerSegment}-${NodeCrypto.randomUUID()}.png`,
+        );
+        writeTinyPng(imagePath);
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        const launched = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "taken-over-launch",
+            itemId,
+            chatId,
+            payload: { prompt: "Launch the worker" },
+          },
+          boundScope,
+        );
+        expect(launched.isError, JSON.stringify(declaredFailure(launched))).toBe(false);
+        const workerThreadId = String(
+          (launched.structuredContent as { readonly workerThreadId: string }).workerThreadId,
+        );
+        const handoff = yield* BotHandoffService.BotHandoffService;
+        yield* handoff.takeOverWorker({
+          workerEnvironmentId: environmentId,
+          workerThreadId: ThreadId.make(workerThreadId),
+        });
+        const followUp = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "taken-over-followup",
+            itemId,
+            chatId,
+            workerThreadId,
+            attachments: [{ path: imagePath }],
+            payload: { prompt: "Follow up after takeover" },
+          },
+          boundScope,
+        );
+        expect(followUp.isError).toBe(true);
+        expect(runtime.threadMessages).toHaveLength(1);
+        expect(runtime.threadLaunches).toHaveLength(1);
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch records blocked and sends nothing when sendToThread rejects stale bot control",
+  () =>
+    withAttachmentRuntimeDir((_stateDir, runtime, config) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-stale-control";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "stale-control");
+        const callerSegment = toSafeThreadAttachmentSegment(String(boundThreadId));
+        expect(callerSegment).toBeTruthy();
+        const imagePath = NodePath.join(
+          config.attachmentsDir,
+          `${callerSegment}-${NodeCrypto.randomUUID()}.png`,
+        );
+        writeTinyPng(imagePath);
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        const launched = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "stale-control-launch",
+            itemId,
+            chatId,
+            payload: { prompt: "Launch the worker" },
+          },
+          boundScope,
+        );
+        expect(launched.isError, JSON.stringify(declaredFailure(launched))).toBe(false);
+        const workerThreadId = String(
+          (launched.structuredContent as { readonly workerThreadId: string }).workerThreadId,
+        );
+        const control = yield* ThreadControlStore.ThreadControlStore;
+        runtime.beforeSendToThread = () =>
+          control
+            .takeOverByUser(environmentId, ThreadId.make(workerThreadId))
+            .pipe(Effect.orDie, Effect.asVoid);
+        const followUp = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "stale-control-followup",
+            itemId,
+            chatId,
+            workerThreadId,
+            attachments: [{ path: imagePath }],
+            payload: { prompt: "Follow up with stale control" },
+          },
+          boundScope,
+        );
+        runtime.beforeSendToThread = undefined;
+        expect(followUp.isError).toBe(true);
+        expect(declaredFailure(followUp)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+        expect(runtime.threadMessages).toHaveLength(1);
+        const db = yield* BotDatabase.BotDatabase;
+        const workerRows = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly dispatch_status: string }>`
+                SELECT dispatch_status
+                FROM bot_workers
+                WHERE bot_id = ${botId} AND dispatch_id = ${"stale-control-followup"}
+              `,
+          ),
+        );
+        expect(workerRows[0]?.dispatch_status).toBe("blocked");
+        const outboxRows = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly action_id: string }>`
+                SELECT action_id
+                FROM bot_outbox_actions
+                WHERE operation_id = ${"stale-control-followup"}
+              `,
+          ),
+        );
+        expect(outboxRows).toHaveLength(0);
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch blocks with invalid_request through the real Orchestrator control hook after a takeover",
+  () =>
+    withAttachmentRuntimeDir(
+      (stateDir, runtime) =>
+        Effect.gen(function* () {
+          const botId = "bot-real-orchestrator-takeover";
+          const { chatId, itemId } = yield* seedWorkerDispatchContext(
+            botId,
+            "real-orchestrator-takeover",
+          );
+          const workspaceDir = NodePath.join(stateDir, "workspace-real-orchestrator");
+          NodeFS.mkdirSync(workspaceDir, { recursive: true });
+          const workspaceFile = NodePath.join(workspaceDir, "followup.txt");
+          NodeFS.writeFileSync(workspaceFile, "follow-up bytes\n", "utf8");
+          yield* setBotProjectBindings(botId, [
+            { projectId: "project:mcp-test", workspaceRoot: workspaceDir },
+          ]);
+          const workerThreadId = ThreadId.make("thread-real-orchestrator-takeover");
+          yield* createOrchestratorWorkerThread("real-orchestrator-takeover", workerThreadId);
+          const control = yield* ThreadControlStore.ThreadControlStore;
+          runtime.beforeSendToThread = (input) =>
+            control.takeOverByUser(environmentId, input.threadId).pipe(Effect.orDie, Effect.asVoid);
+          runtime.threadLaunches.splice(0);
+          runtime.threadMessages.splice(0);
+          const args = {
+            clientRequestId: "real-orchestrator-takeover",
+            itemId,
+            chatId,
+            workerThreadId,
+            attachments: [{ path: workspaceFile }],
+            payload: { prompt: "Follow up after a real takeover" },
+          };
+          const rejected = yield* callTool("bot_worker_dispatch", args, boundScope);
+          runtime.beforeSendToThread = undefined;
+          expect(rejected.isError).toBe(true);
+          expect(declaredFailure(rejected)).toMatchObject({
+            _tag: "OrchestratorMcpFailure",
+            code: "invalid_request",
+          });
+          expect(String(declaredFailure(rejected)?.["message"])).toContain("user_taken_over");
+          const db = yield* BotDatabase.BotDatabase;
+          const selectWorker = () =>
+            db.transaction(
+              Effect.flatMap(
+                SqlClient.SqlClient,
+                (sql) =>
+                  sql<{
+                    readonly dispatch_status: string;
+                    readonly outbox_action_id: string;
+                  }>`
+                    SELECT dispatch_status, outbox_action_id
+                    FROM bot_workers
+                    WHERE bot_id = ${botId} AND dispatch_id = ${"real-orchestrator-takeover"}
+                  `,
+              ),
+            );
+          const afterRejected = yield* selectWorker();
+          expect(afterRejected).toHaveLength(1);
+          expect(afterRejected[0]?.dispatch_status).toBe("blocked");
+          expect(afterRejected[0]?.outbox_action_id.length).toBeGreaterThan(0);
+          // Non-retryable: the same clientRequestId replays the blocked record rather than
+          // re-dispatching through the Orchestrator.
+          const replay = yield* callTool("bot_worker_dispatch", args, boundScope);
+          expect(replay.isError, JSON.stringify(declaredFailure(replay))).toBe(false);
+          expect(replay.structuredContent).toMatchObject({
+            replayed: true,
+            dispatchStatus: "blocked",
+          });
+          expect(runtime.threadLaunches).toHaveLength(0);
+        }),
+      { orchestratorControlHook: "real" },
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch records unknown_outcome orchestration_error when the real Orchestrator control store is unavailable",
+  () =>
+    withAttachmentRuntimeDir(
+      (stateDir, runtime) =>
+        Effect.gen(function* () {
+          const botId = "bot-real-orchestrator-unavailable";
+          const { chatId, itemId } = yield* seedWorkerDispatchContext(
+            botId,
+            "real-orchestrator-unavailable",
+          );
+          const workspaceDir = NodePath.join(stateDir, "workspace-real-orchestrator-unavailable");
+          NodeFS.mkdirSync(workspaceDir, { recursive: true });
+          const workspaceFile = NodePath.join(workspaceDir, "followup.txt");
+          NodeFS.writeFileSync(workspaceFile, "follow-up bytes\n", "utf8");
+          yield* setBotProjectBindings(botId, [
+            { projectId: "project:mcp-test", workspaceRoot: workspaceDir },
+          ]);
+          const workerThreadId = ThreadId.make("thread-real-orchestrator-unavailable");
+          yield* createOrchestratorWorkerThread("real-orchestrator-unavailable", workerThreadId);
+          runtime.threadLaunches.splice(0);
+          runtime.threadMessages.splice(0);
+          const args = {
+            clientRequestId: "real-orchestrator-unavailable",
+            itemId,
+            chatId,
+            workerThreadId,
+            attachments: [{ path: workspaceFile }],
+            payload: { prompt: "Follow up while the control store is unavailable" },
+          };
+          const failed = yield* callTool("bot_worker_dispatch", args, boundScope);
+          expect(failed.isError).toBe(true);
+          expect(declaredFailure(failed)).toMatchObject({
+            _tag: "OrchestratorMcpFailure",
+            code: "orchestration_error",
+          });
+          expect(String(declaredFailure(failed)?.["message"])).toContain(
+            "Bot control is unavailable",
+          );
+          const db = yield* BotDatabase.BotDatabase;
+          const workerRows = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly dispatch_status: string; readonly outbox_action_id: string }>`
+                  SELECT dispatch_status, outbox_action_id
+                  FROM bot_workers
+                  WHERE bot_id = ${botId} AND dispatch_id = ${"real-orchestrator-unavailable"}
+                `,
+            ),
+          );
+          expect(workerRows).toHaveLength(1);
+          expect(workerRows[0]?.dispatch_status).toBe("unknown_outcome");
+          expect(workerRows[0]?.outbox_action_id.length).toBeGreaterThan(0);
+          const outboxRows = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly action_id: string }>`
+                  SELECT action_id
+                  FROM bot_outbox_actions
+                  WHERE action_id = ${workerRows[0]?.outbox_action_id ?? ""}
+                `,
+            ),
+          );
+          expect(outboxRows).toHaveLength(0);
+          // Retryable: the same clientRequestId re-attempts the adapter and fails the same way.
+          const retried = yield* callTool("bot_worker_dispatch", args, boundScope);
+          expect(retried.isError).toBe(true);
+          expect(declaredFailure(retried)).toMatchObject({
+            _tag: "OrchestratorMcpFailure",
+            code: "orchestration_error",
+          });
+          const afterRetry = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly dispatch_status: string }>`
+                  SELECT dispatch_status
+                  FROM bot_workers
+                  WHERE bot_id = ${botId} AND dispatch_id = ${"real-orchestrator-unavailable"}
+                `,
+            ),
+          );
+          expect(afterRetry).toHaveLength(1);
+          expect(afterRetry[0]?.dispatch_status).toBe("unknown_outcome");
+          expect(runtime.threadLaunches).toHaveLength(0);
+        }),
+      { orchestratorControlHook: "unavailable" },
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch replays a blocked adapter failure with the assigned non-empty outboxActionId",
+  () => {
+    const launchControl = { failNext: false };
+    return withRuntimeDir(
+      (_stateDir, runtime) =>
+        Effect.gen(function* () {
+          const botId = "bot-blocked-adapter-replay";
+          const { chatId, itemId } = yield* seedWorkerDispatchContext(
+            botId,
+            "blocked-adapter-replay",
+          );
+          runtime.threadLaunches.splice(0);
+          runtime.threadMessages.splice(0);
+          launchControl.failNext = true;
+          const args = {
+            clientRequestId: "blocked-adapter-replay",
+            itemId,
+            chatId,
+            payload: { prompt: "Fail the launch adapter once" },
+          };
+          const blocked = yield* callTool("bot_worker_dispatch", args, boundScope);
+          expect(blocked.isError).toBe(true);
+          expect(declaredFailure(blocked)).toMatchObject({
+            _tag: "OrchestratorMcpFailure",
+            code: "invalid_request",
+          });
+          const db = yield* BotDatabase.BotDatabase;
+          const firstRows = yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql<{ readonly dispatch_status: string; readonly outbox_action_id: string }>`
+                  SELECT dispatch_status, outbox_action_id
+                  FROM bot_workers
+                  WHERE bot_id = ${botId} AND dispatch_id = ${"blocked-adapter-replay"}
+                `,
+            ),
+          );
+          expect(firstRows).toHaveLength(1);
+          expect(firstRows[0]?.dispatch_status).toBe("blocked");
+          expect(firstRows[0]?.outbox_action_id.length).toBeGreaterThan(0);
+          const replay = yield* callTool("bot_worker_dispatch", args, boundScope);
+          expect(replay.isError, JSON.stringify(declaredFailure(replay))).toBe(false);
+          const content = yield* decodeBotWorkerDispatchResult(replay.structuredContent).pipe(
+            Effect.orDie,
+          );
+          expect(content.replayed).toBe(true);
+          expect(content.dispatchStatus).toBe("blocked");
+          expect(content.outboxActionId).toBe(firstRows[0]?.outbox_action_id);
+          expect(content.outboxActionId.length).toBeGreaterThan(0);
+          // The replay never re-ran the failed launch adapter.
+          expect(runtime.threadLaunches).toHaveLength(1);
+          expect(runtime.threadMessages).toHaveLength(0);
+          // A legacy row with no stored outbox id still projects a deterministic non-empty id.
+          yield* db.transaction(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) =>
+                sql`
+                  UPDATE bot_workers
+                  SET outbox_action_id = ''
+                  WHERE bot_id = ${botId} AND dispatch_id = ${"blocked-adapter-replay"}
+                `,
+            ),
+          );
+          const legacyReplay = yield* callTool("bot_worker_dispatch", args, boundScope);
+          expect(legacyReplay.isError, JSON.stringify(declaredFailure(legacyReplay))).toBe(false);
+          const legacyContent = yield* decodeBotWorkerDispatchResult(
+            legacyReplay.structuredContent,
+          ).pipe(Effect.orDie);
+          expect(legacyContent.replayed).toBe(true);
+          expect(legacyContent.dispatchStatus).toBe("blocked");
+          expect(legacyContent.outboxActionId).toBe(`worker-action:${legacyContent.workerId}`);
+        }),
+      { launchControl },
+    );
+  },
+);
+
+it.effect(
+  "retries a known-thread attachment follow-up after unknown_outcome, completes its outbox record and replays it",
+  () =>
+    withAttachmentRuntimeDir((stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-known-adapter-retry";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "known-adapter-retry");
+        const workspaceDir = NodePath.join(stateDir, "workspace-known-adapter-retry");
+        NodeFS.mkdirSync(workspaceDir, { recursive: true });
+        const workspaceFile = NodePath.join(workspaceDir, "followup.txt");
+        NodeFS.writeFileSync(workspaceFile, "follow-up bytes\n", "utf8");
+        yield* setBotProjectBindings(botId, [
+          { projectId: "project:known-adapter-retry", workspaceRoot: workspaceDir },
+        ]);
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        const launched = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "known-adapter-retry-launch",
+            itemId,
+            chatId,
+            payload: { prompt: "Launch the worker" },
+          },
+          boundScope,
+        );
+        expect(launched.isError, JSON.stringify(declaredFailure(launched))).toBe(false);
+        const workerThreadId = String(
+          (launched.structuredContent as { readonly workerThreadId: string }).workerThreadId,
+        );
+        runtime.beforeSendToThread = () => Effect.die(new Error("simulated lost prompt reply"));
+        const args = {
+          clientRequestId: "known-adapter-retry",
+          itemId,
+          chatId,
+          workerThreadId,
+          attachments: [{ path: workspaceFile }],
+          payload: { prompt: "Follow up with the attachment" },
+        };
+        const failed = yield* callTool("bot_worker_dispatch", args, boundScope);
+        expect(failed.isError).toBe(true);
+        expect(declaredFailure(failed)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "orchestration_error",
+        });
+        expect(runtime.threadMessages).toHaveLength(1);
+        const db = yield* BotDatabase.BotDatabase;
+        const failedRows = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly dispatch_status: string }>`
+                SELECT dispatch_status
+                FROM bot_workers
+                WHERE bot_id = ${botId} AND dispatch_id = ${"known-adapter-retry"}
+              `,
+          ),
+        );
+        expect(failedRows[0]?.dispatch_status).toBe("unknown_outcome");
+        const failedOutbox = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly action_id: string }>`
+                SELECT action_id
+                FROM bot_outbox_actions
+                WHERE operation_id = ${"known-adapter-retry"}
+              `,
+          ),
+        );
+        expect(failedOutbox).toHaveLength(0);
+
+        runtime.beforeSendToThread = undefined;
+        const retried = yield* callTool("bot_worker_dispatch", args, boundScope);
+        expect(retried.isError, JSON.stringify(declaredFailure(retried))).toBe(false);
+        const content = retried.structuredContent as {
+          readonly workerId: string;
+          readonly outboxActionId: string;
+          readonly dispatchStatus: string;
+          readonly replayed: boolean;
+        };
+        expect(content.replayed).toBe(false);
+        expect(content.dispatchStatus).toBe("launched");
+        expect(runtime.threadMessages).toHaveLength(2);
+        expect(runtime.threadMessages[1]?.attachments).toHaveLength(1);
+        const outboxRows = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{
+                readonly status: string;
+                readonly command_id: string | null;
+                readonly target_thread_id: string | null;
+              }>`
+                SELECT status, command_id, target_thread_id
+                FROM bot_outbox_actions
+                WHERE action_id = ${content.outboxActionId}
+              `,
+          ),
+        );
+        expect(outboxRows).toHaveLength(1);
+        expect(outboxRows[0]).toMatchObject({
+          status: "completed",
+          target_thread_id: workerThreadId,
+        });
+        expect(outboxRows[0]?.command_id).toBe(runtime.threadMessages[1]?.commandId);
+
+        const third = yield* callTool("bot_worker_dispatch", args, boundScope);
+        expect(third.isError, JSON.stringify(declaredFailure(third))).toBe(false);
+        const thirdContent = third.structuredContent as typeof content;
+        expect(thirdContent.replayed).toBe(true);
+        expect(thirdContent.workerId).toBe(content.workerId);
+        expect(thirdContent.outboxActionId).toBe(content.outboxActionId);
+        expect(runtime.threadMessages).toHaveLength(2);
+      }),
+    ),
+);
+
+it.effect("keeps attachment-free local follow-ups pending in BotActionOutbox until drained", () =>
+  withRuntimeDir((_stateDir, runtime) =>
+    Effect.gen(function* () {
+      const botId = "bot-local-followup-outbox";
+      const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "followup-outbox");
+      runtime.threadLaunches.splice(0);
+      runtime.threadMessages.splice(0);
+      const launched = yield* callTool(
+        "bot_worker_dispatch",
+        {
+          clientRequestId: "followup-outbox-launch",
+          itemId,
+          chatId,
+          payload: { prompt: "Launch the worker" },
+        },
+        boundScope,
+      );
+      expect(launched.isError, JSON.stringify(declaredFailure(launched))).toBe(false);
+      const workerThreadId = String(
+        (launched.structuredContent as { readonly workerThreadId: string }).workerThreadId,
+      );
+      runtime.threadMessages.splice(0);
+      const followUp = yield* callTool(
+        "bot_worker_dispatch",
+        {
+          clientRequestId: "followup-outbox",
+          itemId,
+          chatId,
+          workerThreadId,
+          payload: { prompt: "Stay on the outbox until drained" },
+        },
+        boundScope,
+      );
+      expect(followUp.isError, JSON.stringify(declaredFailure(followUp))).toBe(false);
+      const content = followUp.structuredContent as {
+        readonly outboxActionId: string;
+        readonly dispatchStatus: string;
+      };
+      expect(content.dispatchStatus).toBe("planned");
+      expect(runtime.threadMessages).toHaveLength(0);
+      const db = yield* BotDatabase.BotDatabase;
+      const pendingRows = yield* db.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql<{ readonly status: string }>`
+                SELECT status
+                FROM bot_outbox_actions
+                WHERE action_id = ${content.outboxActionId}
+              `,
+        ),
+      );
+      expect(pendingRows[0]?.status).toBe("pending");
+
+      yield* BotRuntimeLayer.runBotBackgroundTick(environmentId);
+      expect(runtime.threadMessages).toHaveLength(1);
+      expect(runtime.threadMessages[0]?.threadId).toBe(ThreadId.make(workerThreadId));
+      const completedRows = yield* db.transaction(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql<{ readonly status: string }>`
+                SELECT status
+                FROM bot_outbox_actions
+                WHERE action_id = ${content.outboxActionId}
+              `,
+        ),
+      );
+      expect(completedRows[0]?.status).toBe("accepted");
+    }),
+  ),
+);
+
+it.effect(
+  "bot_worker_dispatch rejects an attachment whose thread segment only shares a caller prefix",
+  () =>
+    withAttachmentRuntimeDir((_stateDir, runtime, config) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-segment-collision";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "segment-collision");
+        const callerThreadId = ThreadId.make("thread-abc");
+        const callerSessionId = "session-thread-abc";
+        yield* bindSession({
+          botId,
+          threadId: callerThreadId,
+          providerSessionId: callerSessionId,
+        });
+        const scope = threadScope(callerThreadId, callerSessionId);
+        const collisionSegment = toSafeThreadAttachmentSegment("thread-abc-def");
+        expect(collisionSegment).toBe("thread-abc-def");
+        const collisionPath = NodePath.join(
+          config.attachmentsDir,
+          `${collisionSegment}-${NodeCrypto.randomUUID()}.png`,
+        );
+        writeTinyPng(collisionPath);
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        const rejected = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "segment-collision",
+            itemId,
+            chatId,
+            attachments: [{ path: collisionPath }],
+            payload: { prompt: "Reject the prefix collision" },
+          },
+          scope,
+        );
+        expect(rejected.isError).toBe(true);
+        expect(declaredFailure(rejected)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+        expect(String(declaredFailure(rejected)?.["message"])).toContain("outside");
+        expect(runtime.threadLaunches).toHaveLength(0);
+        expect(runtime.threadMessages).toHaveLength(0);
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch follows the existing worker shell project and workspace on a follow-up",
+  () =>
+    withAttachmentRuntimeDir((stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-second-project-followup";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "second-project");
+        const primaryDir = NodePath.join(stateDir, "primary-workspace");
+        const secondaryDir = NodePath.join(stateDir, "secondary-workspace");
+        const secondaryWorktree = NodePath.join(stateDir, "secondary-worktree");
+        NodeFS.mkdirSync(primaryDir, { recursive: true });
+        NodeFS.mkdirSync(secondaryDir, { recursive: true });
+        NodeFS.mkdirSync(secondaryWorktree, { recursive: true });
+        const primaryFile = NodePath.join(primaryDir, "primary.txt");
+        const secondaryFile = NodePath.join(secondaryDir, "secondary.txt");
+        const worktreeFile = NodePath.join(secondaryWorktree, "worktree.txt");
+        NodeFS.writeFileSync(primaryFile, "primary\n", "utf8");
+        NodeFS.writeFileSync(secondaryFile, "secondary\n", "utf8");
+        NodeFS.writeFileSync(worktreeFile, "worktree\n", "utf8");
+        yield* setBotProjectBindings(botId, [
+          { projectId: "project-primary", workspaceRoot: primaryDir, isPrimary: true },
+          { projectId: "project-secondary", workspaceRoot: secondaryDir },
+        ]);
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        const launched = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "second-project-launch",
+            itemId,
+            chatId,
+            payload: { prompt: "Launch the worker in the primary project" },
+          },
+          boundScope,
+        );
+        expect(launched.isError, JSON.stringify(declaredFailure(launched))).toBe(false);
+        expect(runtime.threadLaunches[0]?.projectId).toBe(ProjectId.make("project-primary"));
+        const workerThreadId = String(
+          (launched.structuredContent as { readonly workerThreadId: string }).workerThreadId,
+        );
+        const shell = McpToolAccessTestkit.liveThreadShell(ThreadId.make(workerThreadId));
+        runtime.threadShells.set(workerThreadId, {
+          ...shell,
+          projectId: ProjectId.make("project-secondary"),
+          worktreePath: secondaryWorktree,
+        });
+        runtime.threadMessages.splice(0);
+
+        const followUp = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "second-project-followup",
+            itemId,
+            chatId,
+            workerThreadId,
+            attachments: [{ path: worktreeFile }, { path: secondaryFile }],
+            payload: { prompt: "Follow up in the second project" },
+          },
+          boundScope,
+        );
+        expect(followUp.isError, JSON.stringify(declaredFailure(followUp))).toBe(false);
+        expect(runtime.threadMessages).toHaveLength(1);
+        expect(runtime.threadMessages[0]?.projectId).toBe(ProjectId.make("project-secondary"));
+        expect(runtime.threadMessages[0]?.attachments).toHaveLength(2);
+
+        const primaryRejected = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "second-project-primary-reject",
+            itemId,
+            chatId,
+            workerThreadId,
+            attachments: [{ path: primaryFile }],
+            payload: { prompt: "Do not read the primary project file" },
+          },
+          boundScope,
+        );
+        expect(primaryRejected.isError).toBe(true);
+        expect(declaredFailure(primaryRejected)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+        expect(runtime.threadMessages).toHaveLength(1);
+
+        const mismatch = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "second-project-mismatch",
+            itemId,
+            chatId,
+            workerThreadId,
+            projectId: "project-primary",
+            attachments: [{ path: secondaryFile }],
+            payload: { prompt: "Explicit project must match the shell" },
+          },
+          boundScope,
+        );
+        expect(mismatch.isError).toBe(true);
+        expect(declaredFailure(mismatch)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+        expect(String(declaredFailure(mismatch)?.["message"])).toContain("belongs to project");
+        expect(runtime.threadMessages).toHaveLength(1);
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch refuses an attachment reachable only through raw target.workspaceRoot",
+  () =>
+    withAttachmentRuntimeDir((stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-untrusted-root";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "untrusted-root");
+        const boundDir = NodePath.join(stateDir, "bound-workspace");
+        const untrustedDir = NodePath.join(stateDir, "untrusted-workspace");
+        NodeFS.mkdirSync(boundDir, { recursive: true });
+        NodeFS.mkdirSync(untrustedDir, { recursive: true });
+        const untrustedFile = NodePath.join(untrustedDir, "secret.txt");
+        NodeFS.writeFileSync(untrustedFile, "not reachable via the fence\n", "utf8");
+        yield* setBotProjectBindings(botId, [
+          { projectId: "project-bound-root", workspaceRoot: boundDir },
+        ]);
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        const rejected = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "untrusted-root",
+            itemId,
+            chatId,
+            workspaceRoot: untrustedDir,
+            attachments: [{ path: untrustedFile }],
+            payload: { prompt: "Try the raw workspaceRoot as an attachment fence" },
+          },
+          boundScope,
+        );
+        expect(rejected.isError).toBe(true);
+        expect(declaredFailure(rejected)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "invalid_request",
+        });
+        expect(String(declaredFailure(rejected)?.["message"])).toContain("outside");
+        expect(runtime.threadLaunches).toHaveLength(0);
+        expect(runtime.threadMessages).toHaveLength(0);
+      }),
+    ),
+);
+
+it.effect(
+  "content-addressed worker attachment ids keep changed bytes separate from the cached original",
+  () =>
+    withAttachmentRuntimeDir((stateDir, runtime, config) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-changed-bytes";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "changed-bytes");
+        const workspaceDir = NodePath.join(stateDir, "workspace-changed-bytes");
+        NodeFS.mkdirSync(workspaceDir, { recursive: true });
+        const sourceFile = NodePath.join(workspaceDir, "data.txt");
+        const firstBytes = Buffer.from("first bytes\n", "utf8");
+        const secondBytes = Buffer.from("second bytes\n", "utf8");
+        NodeFS.writeFileSync(sourceFile, firstBytes);
+        yield* setBotProjectBindings(botId, [
+          { projectId: "project:changed-bytes", workspaceRoot: workspaceDir },
+        ]);
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+        runtime.beforeSendToThread = () => Effect.die(new Error("simulated lost prompt reply"));
+        const args = {
+          clientRequestId: "changed-bytes-dispatch",
+          itemId,
+          chatId,
+          workerThreadId: undefined,
+          attachments: [{ path: sourceFile }],
+          payload: { prompt: "Attach the first bytes" },
+        };
+        const failed = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: args.clientRequestId,
+            itemId,
+            chatId,
+            attachments: args.attachments,
+            payload: args.payload,
+          },
+          boundScope,
+        );
+        expect(failed.isError).toBe(true);
+        const db = yield* BotDatabase.BotDatabase;
+        const workerRows = yield* db.transaction(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql<{ readonly worker_thread_id: string }>`
+                SELECT worker_thread_id
+                FROM bot_workers
+                WHERE bot_id = ${botId} AND dispatch_id = ${args.clientRequestId}
+              `,
+          ),
+        );
+        const workerThreadId = ThreadId.make(workerRows[0]!.worker_thread_id);
+        const firstId = `${createDeterministicAttachmentId(
+          String(workerThreadId),
+          `changed-bytes-dispatch:0:${sha256Hex(firstBytes)}`,
+        )}-txt`;
+        const secondId = `${createDeterministicAttachmentId(
+          String(workerThreadId),
+          `changed-bytes-dispatch:0:${sha256Hex(secondBytes)}`,
+        )}-txt`;
+        expect(firstId).not.toBe(secondId);
+        const firstPath = NodePath.join(config.attachmentsDir, `${firstId}.txt`);
+        const secondPath = NodePath.join(config.attachmentsDir, `${secondId}.txt`);
+        expect(NodeFS.readFileSync(firstPath, "utf8")).toBe("first bytes\n");
+
+        NodeFS.writeFileSync(sourceFile, secondBytes);
+        runtime.beforeSendToThread = undefined;
+        const retried = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: args.clientRequestId,
+            itemId,
+            chatId,
+            attachments: args.attachments,
+            payload: args.payload,
+          },
+          boundScope,
+        );
+        expect(retried.isError, JSON.stringify(declaredFailure(retried))).toBe(false);
+        expect(runtime.threadMessages).toHaveLength(1);
+        expect(runtime.threadMessages[0]?.attachments[0]?.id).toBe(secondId);
+        expect(NodeFS.readFileSync(firstPath, "utf8")).toBe("first bytes\n");
+        expect(NodeFS.readFileSync(secondPath, "utf8")).toBe("second bytes\n");
+        expect(
+          NodeFS.readdirSync(config.attachmentsDir).filter((name) => name.endsWith(".part")),
+        ).toEqual([]);
+      }),
+    ),
+);
+
+it.effect(
+  "bot_worker_dispatch rejects invalid attachment media types, empty images and mismatched bytes",
+  () =>
+    withAttachmentRuntimeDir((stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-invalid-attachment";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "invalid-attachment");
+        const workspaceDir = NodePath.join(stateDir, "workspace-invalid-attachment");
+        NodeFS.mkdirSync(workspaceDir, { recursive: true });
+        const emptyImage = NodePath.join(workspaceDir, "empty.png");
+        NodeFS.writeFileSync(emptyImage, Buffer.alloc(0));
+        const textFile = NodePath.join(workspaceDir, "note.txt");
+        NodeFS.writeFileSync(textFile, "plain text\n", "utf8");
+        yield* setBotProjectBindings(botId, [
+          { projectId: "project:invalid-attachment", workspaceRoot: workspaceDir },
+        ]);
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+
+        const cases: ReadonlyArray<{
+          readonly key: string;
+          readonly path: string;
+          readonly mediaType?: string;
+          readonly message: string;
+        }> = [
+          { key: "empty-image", path: emptyImage, message: "empty" },
+          {
+            key: "malformed-media-type",
+            path: textFile,
+            mediaType: "text/plain; charset=utf-8",
+            message: "valid MIME",
+          },
+          {
+            key: "declared-png-text",
+            path: textFile,
+            mediaType: "image/png",
+            message: "image/png",
+          },
+        ];
+        for (const testCase of cases) {
+          const rejected = yield* callTool(
+            "bot_worker_dispatch",
+            {
+              clientRequestId: `invalid-attachment-${testCase.key}`,
+              itemId,
+              chatId,
+              attachments: [
+                {
+                  path: testCase.path,
+                  ...(testCase.mediaType === undefined ? {} : { mediaType: testCase.mediaType }),
+                },
+              ],
+              payload: { prompt: `Reject ${testCase.key}` },
+            },
+            boundScope,
+          );
+          expect(rejected.isError, testCase.key).toBe(true);
+          expect(declaredFailure(rejected), testCase.key).toMatchObject({
+            _tag: "OrchestratorMcpFailure",
+            code: "invalid_request",
+          });
+          expect(String(declaredFailure(rejected)?.["message"]), testCase.key).toContain(
+            testCase.message,
+          );
+        }
+
+        const tooMany = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "invalid-attachment-too-many",
+            itemId,
+            chatId,
+            attachments: Array.from({ length: 101 }, (_, index) => ({
+              path: NodePath.join(workspaceDir, `missing-${index}.txt`),
+            })),
+            payload: { prompt: "Reject too many attachments" },
+          },
+          boundScope,
+        );
+        expect(tooMany.isError).toBe(true);
+        expect(String(declaredFailure(tooMany)?.["message"])).toContain("up to 100");
+        expect(runtime.threadLaunches).toHaveLength(0);
+        expect(runtime.threadMessages).toHaveLength(0);
+      }),
+    ),
+);
+
+it.effect("bot_worker_dispatch enforces the 100 MiB total attachment budget before streaming", () =>
+  withAttachmentRuntimeDir((stateDir, runtime) =>
+    Effect.gen(function* () {
+      const botId = "bot-local-total-budget";
+      const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "total-budget");
+      const workspaceDir = NodePath.join(stateDir, "workspace-total-budget");
+      NodeFS.mkdirSync(workspaceDir, { recursive: true });
+      const paths = [1, 2, 3].map((index) => {
+        const path = NodePath.join(workspaceDir, `chunk-${index}.bin`);
+        NodeFS.writeFileSync(path, Buffer.alloc(0));
+        NodeFS.truncateSync(path, 40 * 1024 * 1024);
+        return path;
+      });
+      yield* setBotProjectBindings(botId, [
+        { projectId: "project:total-budget", workspaceRoot: workspaceDir },
+      ]);
+      runtime.threadLaunches.splice(0);
+      runtime.threadMessages.splice(0);
+      const rejected = yield* callTool(
+        "bot_worker_dispatch",
+        {
+          clientRequestId: "total-budget",
+          itemId,
+          chatId,
+          attachments: paths.map((path) => ({ path })),
+          payload: { prompt: "Reject the oversized total" },
+        },
+        boundScope,
+      );
+      expect(rejected.isError).toBe(true);
+      expect(declaredFailure(rejected)).toMatchObject({
+        _tag: "OrchestratorMcpFailure",
+        code: "invalid_request",
+      });
+      expect(String(declaredFailure(rejected)?.["message"])).toContain("100 MiB");
+      expect(runtime.threadLaunches).toHaveLength(0);
+      expect(runtime.threadMessages).toHaveLength(0);
+    }),
+  ),
+);
+
+it.effect(
+  "bot_worker_dispatch refuses local attachments without ServerConfig while empty dispatches still launch",
+  () =>
+    withRuntimeDir((stateDir, runtime) =>
+      Effect.gen(function* () {
+        const botId = "bot-local-attachment-no-config";
+        const { chatId, itemId } = yield* seedWorkerDispatchContext(botId, "attachment-no-config");
+        const workspaceDir = NodePath.join(stateDir, "workspace-no-config");
+        NodeFS.mkdirSync(workspaceDir, { recursive: true });
+        const workspaceFile = NodePath.join(workspaceDir, "note.txt");
+        NodeFS.writeFileSync(workspaceFile, "no config\n", "utf8");
+        runtime.threadLaunches.splice(0);
+        runtime.threadMessages.splice(0);
+
+        const rejected = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "local-attachment-no-config",
+            itemId,
+            chatId,
+            workspaceRoot: workspaceDir,
+            attachments: [{ path: workspaceFile }],
+            payload: { prompt: "Cannot forward without config" },
+          },
+          boundScope,
+        );
+        expect(rejected.isError).toBe(true);
+        expect(declaredFailure(rejected)).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "capability_denied",
+        });
+        expect(String(declaredFailure(rejected)?.["message"]).toLowerCase()).toContain(
+          "attachments",
+        );
+        expect(runtime.threadLaunches).toHaveLength(0);
+        expect(runtime.threadMessages).toHaveLength(0);
+
+        const launched = yield* callTool(
+          "bot_worker_dispatch",
+          {
+            clientRequestId: "local-no-attachments-no-config",
+            itemId,
+            chatId,
+            workspaceRoot: workspaceDir,
+            payload: { prompt: "Launch without attachments" },
+          },
+          boundScope,
+        );
+        expect(launched.isError, JSON.stringify(declaredFailure(launched))).toBe(false);
+        expect(runtime.threadLaunches).toHaveLength(1);
+        expect(runtime.threadMessages).toHaveLength(1);
+        expect(runtime.threadMessages[0]?.attachments).toEqual([]);
       }),
     ),
 );

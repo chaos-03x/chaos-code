@@ -27,6 +27,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import * as BotUpstreamHooks from "../bots/runtime/BotUpstreamHooks.ts";
 import * as OrchestrationMcp from "../mcp/OrchestratorMcpService.ts";
 import { OrchestratorCommandRejectedError } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
@@ -60,7 +61,9 @@ const refusalOf = (cause: unknown): string | undefined =>
   isRejected(cause)
     ? typeof cause.cause === "string"
       ? cause.cause
-      : undefined
+      : BotUpstreamHooks.isBotOrchestrationControlRejectedError(cause.cause)
+        ? cause.cause.message
+        : undefined
     : isLaunchError(cause)
       ? refusalOf(cause.cause)
       : undefined;

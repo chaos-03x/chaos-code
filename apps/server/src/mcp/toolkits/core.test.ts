@@ -49,6 +49,7 @@ import {
   threadCreatedEvent,
 } from "../../../testkit/PersistenceFixtures.ts";
 import * as AssetSigner from "../../assets/AssetSigner.ts";
+import * as BotUpstreamHooks from "../../bots/runtime/BotUpstreamHooks.ts";
 import * as ServerConfig from "../../config.ts";
 import { CodexProviderCapabilities } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as EffectWorker from "../../orchestration-v2/EffectWorker.ts";
@@ -259,6 +260,18 @@ it("bounds public command rejections and redacts internal dispatch causes", () =
       new OrchestratorCommandRejectedError({ ...command, cause: "Run is not queued." }),
     ).message,
   ).toBe("Run is not queued.");
+  const controlError = new BotUpstreamHooks.BotOrchestrationControlRejectedError({
+    threadId: String(threadId),
+    commandId: String(command.commandId),
+    reason: "Thread is user_taken_over, not bot_managed.",
+    code: "thread_not_bot_managed",
+  });
+  expect(
+    dispatchFailure(new OrchestratorCommandRejectedError({ ...command, cause: controlError })),
+  ).toMatchObject({
+    code: "orchestration_error",
+    message: controlError.message,
+  });
   const busy = new OrchestratorProviderSelectionBusyError({
     commandId: command.commandId,
     threadId,

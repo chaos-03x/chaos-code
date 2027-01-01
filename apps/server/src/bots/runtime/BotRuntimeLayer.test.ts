@@ -1,7 +1,10 @@
+import { CommandId } from "@t3tools/contracts/baseSchemas";
 import { assert, describe, it } from "@effect/vitest";
 
+import { OrchestratorCommandRejectedError } from "../../orchestration-v2/Orchestrator.ts";
 import * as BotGroupService from "../groups/BotGroupService.ts";
-import { botGroupTurnPrompt } from "./BotRuntimeLayer.ts";
+import { botGroupTurnPrompt, isDeterministicTargetRejection } from "./BotRuntimeLayer.ts";
+import * as BotUpstreamHooks from "./BotUpstreamHooks.ts";
 
 const message = (
   overrides: Partial<BotGroupService.BotGroupMessageRecord> &
@@ -172,5 +175,34 @@ describe("botGroupTurnPrompt", () => {
       prompt,
       "Room messages in this topic, oldest first:\nowner: @Alice legacy question",
     );
+  });
+});
+
+describe("isDeterministicTargetRejection", () => {
+  const wrapControlRejection = (code: BotUpstreamHooks.BotOrchestrationControlRejectionCode) =>
+    new OrchestratorCommandRejectedError({
+      commandId: CommandId.make("command-control-test"),
+      commandType: "message.dispatch",
+      cause: new BotUpstreamHooks.BotOrchestrationControlRejectedError({
+        threadId: "thread-control-test",
+        commandId: "command-control-test",
+        reason: `Rejected (${code})`,
+        code,
+      }),
+    });
+
+  it("treats control_unavailable as ambiguous rather than a deterministic rejection", () => {
+    assert.isFalse(isDeterministicTargetRejection(wrapControlRejection("control_unavailable")));
+  });
+
+  it("treats deterministic control rejection codes as target rejections", () => {
+    for (const code of [
+      "thread_not_bot_managed",
+      "stale_control",
+      "quarantined",
+      "missing_bot_control",
+    ] as const) {
+      assert.isTrue(isDeterministicTargetRejection(wrapControlRejection(code)), code);
+    }
   });
 });

@@ -2669,6 +2669,98 @@ describe("BotHandoffService", () => {
   );
 
   it.effect(
+    "retries an adapter-backed known-thread dispatch after unknown_outcome without a pending outbox row",
+    () =>
+      withTempDir((stateDir) =>
+        withHandoff(
+          stateDir,
+          Effect.gen(function* () {
+            const handoff = yield* BotHandoffService.BotHandoffService;
+            const repository = yield* BotRepository.BotRepository;
+            const bots = yield* BotService.BotService;
+            const created = yield* bots.createBotBlank({ name: "Known Thread Adapter Bot" });
+            const bot = created.bot;
+            const home = yield* bots.openOrGetHomeChat(bot.botId);
+            const item = yield* repository.createItem({
+              botId: bot.botId,
+              chatId: home.chatId,
+              title: "Retry a known-thread follow-up",
+            });
+            const workerThread = ThreadId.make("thread-adapter-known");
+            let adapterCalls = 0;
+            let promptCalls = 0;
+            const input: BotHandoffService.DispatchWorkerForItemInput = {
+              botId: bot.botId,
+              itemId: item.itemId,
+              chatId: home.chatId,
+              workerEnvironmentId: sourceEnvironment,
+              workerThreadId: workerThread,
+              dispatchId: "dispatch-known-adapter",
+              commandId: "command-known-adapter",
+              payload: { prompt: "Follow up on the reserved thread" },
+              botEpoch: bot.activeEpoch,
+              idempotencyKey: "dispatch-known-adapter-key",
+              localLaunchAdapter: () => {
+                adapterCalls += 1;
+                return {
+                  ok: true,
+                  threadId: workerThread,
+                  deferredPrompt: () => {
+                    promptCalls += 1;
+                    if (promptCalls === 1) {
+                      return Effect.succeed({
+                        ok: false,
+                        code: "unknown_outcome",
+                        message: "prompt reply was lost",
+                        retryable: true,
+                      });
+                    }
+                    return Effect.succeed({
+                      ok: true,
+                      acceptedCommandKey: "accepted-known-adapter",
+                      runId: "run-known-adapter",
+                    });
+                  },
+                };
+              },
+            };
+
+            const lost = yield* Effect.flip(handoff.dispatchWorkerForItem(input));
+            assert.equal(lost._tag, "BotHandoffCapabilityError");
+            if (lost._tag !== "BotHandoffCapabilityError") return;
+            assert.equal(lost.code, "unknown_outcome");
+            assert.equal(lost.retryable, true);
+            assert.equal(adapterCalls, 1);
+            assert.equal(promptCalls, 1);
+            assert.equal((yield* outboxRowsForKey(input.idempotencyKey)).length, 0);
+            const failedWorkers = yield* handoff.listWorkers({ itemId: item.itemId });
+            assert.equal(failedWorkers.length, 1);
+            assert.equal(failedWorkers[0]?.dispatchStatus, "unknown_outcome");
+
+            const retried = yield* handoff.dispatchWorkerForItem(input);
+            assert.equal(adapterCalls, 2);
+            assert.equal(promptCalls, 2);
+            assert.equal(retried.replayed, false);
+            assert.equal(retried.dispatchStatus, "launched");
+            assert.equal(retried.workerId, failedWorkers[0]?.workerId);
+            const outboxRows = yield* outboxRowsForKey(input.idempotencyKey);
+            assert.equal(outboxRows.length, 1);
+            assert.equal(outboxRows[0]?.action_id, retried.outboxActionId);
+            assert.equal(outboxRows[0]?.status, "completed");
+            assert.equal(outboxRows[0]?.command_id, "accepted-known-adapter");
+            assert.equal(outboxRows[0]?.target_thread_id, workerThread);
+
+            const replay = yield* handoff.dispatchWorkerForItem(input);
+            assert.equal(replay.replayed, true);
+            assert.equal(replay.workerId, retried.workerId);
+            assert.equal(replay.outboxActionId, retried.outboxActionId);
+            assert.equal(adapterCalls, 2);
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
     "retries a blank planned dispatch after a crash with the persisted dispatch and command ids",
     () =>
       withTempDir((stateDir) =>

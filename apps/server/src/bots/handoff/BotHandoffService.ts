@@ -909,7 +909,10 @@ const rowToWorkerDispatchResult = (row: WorkerRow, replayed: boolean): WorkerDis
   dispatchId: row.dispatch_id || row.idempotency_key,
   commandId: row.command_id,
   bindingId: row.binding_id,
-  outboxActionId: row.outbox_action_id,
+  // Legacy rows predating the assigned id still project a deterministic non-empty id so the
+  // MCP result keeps its non-empty contract on a replay.
+  outboxActionId:
+    row.outbox_action_id.length > 0 ? row.outbox_action_id : `worker-action:${row.worker_id}`,
   botEpoch: Number(row.bot_epoch),
   controlVersion: Number(row.control_version),
   dispatchStatus: asDispatchStatus(row.dispatch_status),
@@ -1150,6 +1153,20 @@ const recordCompletedOutboxAction = Effect.fn("BotHandoffService.recordCompleted
     return actionId;
   },
 );
+
+const rejectPendingOutboxAction = Effect.fnUntraced(function* (actionId: string, reason: string) {
+  if (actionId.length === 0) return;
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ readonly status: string }>`
+    SELECT status
+    FROM bot_outbox_actions
+    WHERE action_id = ${actionId}
+    LIMIT 1
+  `;
+  const status = rows[0]?.status;
+  if (status !== "pending") return;
+  yield* BotActionOutbox.reject(actionId, reason);
+});
 
 const movedError = (message: string): Error => {
   const error = new Error(`${LINEAGE_PARENT_CHANGED}: ${message}`);
@@ -2093,7 +2110,7 @@ const make = Effect.gen(function* () {
           // reply) re-invokes the same deterministic adapter with the persisted dispatch id and
           // command id so the target replays its own idempotent record.
           if (
-            !knownThread &&
+            (!knownThread || adapter !== undefined) &&
             (existing.dispatch_status === "planned" ||
               existing.dispatch_status === "unknown_outcome")
           ) {
@@ -2193,7 +2210,7 @@ const make = Effect.gen(function* () {
                 ${dispatch.commandId},
                 ${commandType},
                 ${bindingId},
-                '',
+                ${outboxActionId},
                 ${normalized.botEpoch},
                 0,
                 'planned',
@@ -2260,42 +2277,18 @@ const make = Effect.gen(function* () {
           });
         }
 
-        const action: BotActionOutbox.BotOutboxActionInput = {
-          actionId: outboxActionId,
-          idempotencyKey,
-          targetEnvironmentId: dispatch.targetEnvironmentId,
-          targetThreadId: dispatch.workerThreadId as ThreadId,
-          commandType,
-          payload: WorkerModelSelection.withWorkerDispatchMetadata(
-            normalized.payload,
-            freshMetadata,
-          ),
-          operationId: dispatch.dispatchId,
-          stepKey: "dispatch",
-          commandId: dispatch.commandId,
-          itemId: dispatch.itemId,
-          botId: dispatch.botId,
-          botEpoch: normalized.botEpoch,
-          controlVersion: bound.controlVersion,
-          bindingId,
-          authority: yield* BotHomeWriterGuard.localOutboxAuthority(sql, {
-            botId: dispatch.botId,
-            localMachineId,
-          }).pipe(Effect.orElseSucceed(() => "coordinator" as const)),
-        };
-
-        const enqueued = yield* BotActionOutbox.enqueueWithBusinessEffect(
-          action,
-          Effect.gen(function* () {
-            const txSql = yield* SqlClient.SqlClient;
-            yield* repository.linkItemResource({
-              itemId: dispatch.itemId,
-              kind: BOT_HANDOFF_WORKER_LINK_KIND,
-              ref: `${dispatch.targetEnvironmentId}:${dispatch.workerThreadId}`,
-              label: `Worker thread ${dispatch.workerThreadId} on ${dispatch.targetEnvironmentId}`,
-            });
-            const insertedAt = DateTime.formatIso(yield* DateTime.now);
-            yield* txSql`
+        const insertKnownThreadWorkerRow = Effect.fn(
+          "BotHandoffService.insertKnownThreadWorkerRow",
+        )(function* (outboxActionIdForRow: string) {
+          const txSql = yield* SqlClient.SqlClient;
+          yield* repository.linkItemResource({
+            itemId: dispatch.itemId,
+            kind: BOT_HANDOFF_WORKER_LINK_KIND,
+            ref: `${dispatch.targetEnvironmentId}:${dispatch.workerThreadId}`,
+            label: `Worker thread ${dispatch.workerThreadId} on ${dispatch.targetEnvironmentId}`,
+          });
+          const insertedAt = DateTime.formatIso(yield* DateTime.now);
+          yield* txSql`
                 INSERT INTO bot_workers (
                   worker_id,
                   idempotency_key,
@@ -2336,7 +2329,7 @@ const make = Effect.gen(function* () {
                   ${dispatch.commandId},
                   ${commandType},
                   ${bindingId},
-                  ${outboxActionId},
+                  ${outboxActionIdForRow},
                   ${normalized.botEpoch},
                   ${bound.controlVersion},
                   'planned',
@@ -2346,8 +2339,45 @@ const make = Effect.gen(function* () {
                   ${insertedAt}
                 )
               `;
-          }),
-        );
+        });
+
+        let resultOutboxActionId = outboxActionId;
+        if (adapter === undefined) {
+          const action: BotActionOutbox.BotOutboxActionInput = {
+            actionId: outboxActionId,
+            idempotencyKey,
+            targetEnvironmentId: dispatch.targetEnvironmentId,
+            targetThreadId: dispatch.workerThreadId as ThreadId,
+            commandType,
+            payload: WorkerModelSelection.withWorkerDispatchMetadata(
+              normalized.payload,
+              freshMetadata,
+            ),
+            operationId: dispatch.dispatchId,
+            stepKey: "dispatch",
+            commandId: dispatch.commandId,
+            itemId: dispatch.itemId,
+            botId: dispatch.botId,
+            botEpoch: normalized.botEpoch,
+            controlVersion: bound.controlVersion,
+            bindingId,
+            authority: yield* BotHomeWriterGuard.localOutboxAuthority(sql, {
+              botId: dispatch.botId,
+              localMachineId,
+            }).pipe(Effect.orElseSucceed(() => "coordinator" as const)),
+          };
+          const enqueued = yield* BotActionOutbox.enqueueWithBusinessEffect(
+            action,
+            insertKnownThreadWorkerRow(outboxActionId),
+          );
+          resultOutboxActionId = enqueued.actionId;
+        } else {
+          // An adapter-backed dispatch records its completed outbox row only after the target
+          // accepts the prompt; a pending row here would race the local drainer or stick rejected
+          // when the adapter retries its own idempotent launch. The assigned id is still stored on
+          // the worker row so a blocked/failed replay returns the same non-empty id.
+          yield* insertKnownThreadWorkerRow(outboxActionId);
+        }
         const insertedRows = yield* sql<WorkerRow>`
             SELECT * FROM bot_workers WHERE worker_id = ${workerId} LIMIT 1
           `;
@@ -2372,10 +2402,10 @@ const make = Effect.gen(function* () {
           kind: "fresh" as const,
           result: {
             ...rowToWorkerDispatchResult(inserted, false),
-            outboxActionId: enqueued.actionId,
+            outboxActionId: resultOutboxActionId,
           },
           bindingId,
-          outboxActionId: enqueued.actionId,
+          outboxActionId: resultOutboxActionId,
         };
       }),
     );
@@ -2438,9 +2468,7 @@ const make = Effect.gen(function* () {
             SET dispatch_status = ${failedStatus}, updated_at = ${nowIso}
             WHERE worker_id = ${persisted.result.workerId}
           `;
-          if (knownThread) {
-            yield* BotActionOutbox.reject(persisted.outboxActionId, outcome.message);
-          }
+          yield* rejectPendingOutboxAction(persisted.outboxActionId, outcome.message);
           yield* appendHandoffChangeWithSql(sql, {
             resourceKind: "item",
             resourceId: `worker:${persisted.result.workerId}`,
@@ -2469,7 +2497,7 @@ const make = Effect.gen(function* () {
             SET dispatch_status = 'failed', updated_at = ${nowIso}
             WHERE worker_id = ${persisted.result.workerId}
           `;
-          yield* BotActionOutbox.reject(
+          yield* rejectPendingOutboxAction(
             persisted.outboxActionId,
             `dispatch adapter accepted thread ${acceptedThreadId}, not the reserved ${dispatch.workerThreadId}`,
           );
@@ -2521,7 +2549,7 @@ const make = Effect.gen(function* () {
                 updated_at = ${nowIso}
               WHERE worker_id = ${persisted.result.workerId}
             `;
-            yield* BotActionOutbox.reject(
+            yield* rejectPendingOutboxAction(
               persisted.outboxActionId,
               `Thread ${acceptedThreadId} belongs to ${currentControl.state}; the dispatch did not start there.`,
             ).pipe(Effect.ignore);
@@ -2590,6 +2618,13 @@ const make = Effect.gen(function* () {
         botEpoch: normalized.botEpoch,
       });
       if (!promptOutcome.ok) {
+        const failedPromptStatus: WorkerDispatchStatus =
+          promptOutcome.code === "unknown_outcome"
+            ? "unknown_outcome"
+            : promptOutcome.code === "target_rejected" ||
+                promptOutcome.code === "capability_unavailable"
+              ? "blocked"
+              : "failed";
         yield* database.transaction(
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
@@ -2597,16 +2632,14 @@ const make = Effect.gen(function* () {
             yield* sql`
               UPDATE bot_workers
               SET
-                dispatch_status = 'unknown_outcome',
+                dispatch_status = ${failedPromptStatus},
                 worker_thread_id = ${acceptedThreadId},
                 remote_thread_key = ${String(acceptedThreadId)},
                 control_version = ${boundVersion},
                 updated_at = ${nowIso}
               WHERE worker_id = ${persisted.result.workerId}
             `;
-            if (knownThread) {
-              yield* BotActionOutbox.reject(persisted.outboxActionId, promptOutcome.message);
-            }
+            yield* rejectPendingOutboxAction(persisted.outboxActionId, promptOutcome.message);
             yield* appendHandoffChangeWithSql(sql, {
               resourceKind: "item",
               resourceId: `worker:${persisted.result.workerId}`,
@@ -2638,46 +2671,31 @@ const make = Effect.gen(function* () {
         const nowIso = DateTime.formatIso(yield* DateTime.now);
         const acceptedCommandKey = promptSuccess.acceptedCommandKey;
         const runId = promptSuccess.runId ?? null;
-        let outboxActionId = persisted.outboxActionId;
-        if (!knownThread) {
-          outboxActionId = yield* recordCompletedOutboxAction({
-            localMachineId,
-            action: {
-              actionId: outboxActionId,
-              idempotencyKey,
-              targetEnvironmentId: dispatch.targetEnvironmentId,
-              targetThreadId: acceptedThreadId,
-              commandType,
-              payload: WorkerModelSelection.withWorkerDispatchMetadata(
-                target.payload,
-                targetMetadata,
-              ),
-              operationId: target.dispatchId,
-              stepKey: "dispatch",
-              commandId: acceptedCommandKey,
-              itemId: dispatch.itemId,
-              botId: dispatch.botId,
-              botEpoch: normalized.botEpoch,
-              controlVersion: boundVersion,
-              bindingId: persisted.bindingId,
-            },
-            acceptedCommandKey,
-            runId,
-            nowIso,
-          });
-        } else {
-          yield* sql`
-            UPDATE bot_outbox_actions
-            SET
-              status = 'completed',
-              command_id = ${acceptedCommandKey},
-              run_id = ${runId},
-              attempt_number = CASE WHEN attempt_number < 1 THEN 1 ELSE attempt_number END,
-              last_error = NULL,
-              updated_at = ${nowIso}
-            WHERE action_id = ${outboxActionId}
-          `;
-        }
+        const outboxActionId = yield* recordCompletedOutboxAction({
+          localMachineId,
+          action: {
+            actionId: persisted.outboxActionId,
+            idempotencyKey,
+            targetEnvironmentId: dispatch.targetEnvironmentId,
+            targetThreadId: acceptedThreadId,
+            commandType,
+            payload: WorkerModelSelection.withWorkerDispatchMetadata(
+              target.payload,
+              targetMetadata,
+            ),
+            operationId: target.dispatchId,
+            stepKey: "dispatch",
+            commandId: acceptedCommandKey,
+            itemId: dispatch.itemId,
+            botId: dispatch.botId,
+            botEpoch: normalized.botEpoch,
+            controlVersion: boundVersion,
+            bindingId: persisted.bindingId,
+          },
+          acceptedCommandKey,
+          runId,
+          nowIso,
+        });
         yield* sql`
           UPDATE bot_workers
           SET

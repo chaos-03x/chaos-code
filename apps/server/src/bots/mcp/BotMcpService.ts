@@ -1,6 +1,8 @@
-// oxlint-disable effecttsgo/node-builtin-import -- randomUUID mints local bot entity ids; sha256 mirrors PeerForwarding's scoped request key; realpathSync validates worktree paths.
+// oxlint-disable effecttsgo/node-builtin-import -- randomUUID mints local bot entity ids; sha256 mirrors PeerForwarding's scoped request key; realpathSync validates worktree paths and streaming attachment stores use node:fs/promises.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 
 import {
   CommandId,
@@ -85,11 +87,21 @@ import {
   type BotWorkerReportResult,
 } from "@t3tools/contracts/botMcp";
 import { canonicalJsonDigest } from "@t3tools/contracts/canonicalDigest";
+import {
+  ChatAttachmentId,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+  getProviderAttachmentLimitError,
+  type ChatAttachment,
+} from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { isProviderAvailable, type ServerProvider } from "@t3tools/contracts/server";
+import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -101,6 +113,15 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
+import {
+  attachmentFileExtension,
+  createDeterministicAttachmentId,
+  parseThreadSegmentFromAttachmentId,
+  resolveAttachmentPath,
+  toSafeThreadAttachmentSegment,
+} from "../../attachmentStore.ts";
+import * as ServerConfig from "../../config.ts";
+import { inferImageExtension } from "../../imageMime.ts";
 import { LOOK_AROUND_REFUSAL } from "../automations/botLookAroundPrompt.ts";
 import * as BotAutomationService from "../automations/BotAutomationService.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
@@ -137,6 +158,7 @@ import * as BotMemoryState from "../memory/memoryState.ts";
 import * as BotMemoryWriteGuard from "../memory/memoryWriteGuard.ts";
 import * as BotDatabase from "../persistence/BotDatabase.ts";
 import * as BotConversationService from "../runtime/BotConversationService.ts";
+import * as BotUpstreamHooks from "../runtime/BotUpstreamHooks.ts";
 import * as BotRepository from "../store/BotRepository.ts";
 import {
   allocateNextItemNumberWithSql,
@@ -1764,11 +1786,39 @@ const localUncertainErrorTags = new Set([
   "ThreadManagementDurableRunProjectionError",
 ]);
 
+const BOT_CONTROL_REJECTION_CAUSE_DEPTH = 8;
+
+/**
+ * The Orchestrator wraps a control rejection in `OrchestratorCommandRejectedError`, and the
+ * thread-management / dispatch layers may wrap it once more. Walk the cause chain so a
+ * deterministic takeover or an unavailable control store keeps its original classification.
+ */
+const findBotOrchestrationControlRejection = (
+  error: unknown,
+): BotUpstreamHooks.BotOrchestrationControlRejectedError | undefined => {
+  let current: unknown = error;
+  for (let depth = 0; depth <= BOT_CONTROL_REJECTION_CAUSE_DEPTH; depth += 1) {
+    if (BotUpstreamHooks.isBotOrchestrationControlRejectedError(current)) return current;
+    if (typeof current !== "object" || current === null || !("cause" in current)) return undefined;
+    const cause = (current as { readonly cause?: unknown }).cause;
+    if (cause === current) return undefined;
+    current = cause;
+  }
+  return undefined;
+};
+
 const classifyLocalWorkerError = (
   error: unknown,
 ): BotHandoffService.WorkerDispatchFailureOutcome => {
   const message = describeAdapterError(error);
   if (isOrchestratorMcpFailure(error)) return classifyRemoteWorkerError(error);
+  const controlRejection = findBotOrchestrationControlRejection(error);
+  if (controlRejection !== undefined) {
+    const rejectionMessage = controlRejection.message;
+    return controlRejection.code === "control_unavailable"
+      ? { ok: false, code: "unknown_outcome", message: rejectionMessage, retryable: true }
+      : { ok: false, code: "target_rejected", message: rejectionMessage, retryable: false };
+  }
   const tag = errorTagOf(error);
   if (
     tag === "ScratchUnavailableError" ||
@@ -1781,12 +1831,664 @@ const classifyLocalWorkerError = (
     return { ok: false, code: "unknown_outcome", message, retryable: true };
   }
   if (tag === "ThreadLaunchError" || (tag !== undefined && tag.startsWith("ThreadManagement"))) {
-    return { ok: false, code: "target_rejected", message };
+    return { ok: false, code: "target_rejected", message, retryable: false };
   }
   return { ok: false, code: "unknown_outcome", message, retryable: true };
 };
 
+type LocalWorkerAttachmentFailure = {
+  readonly ok: false;
+  readonly code: "target_rejected" | "attachments_unsupported" | "unknown_outcome";
+  readonly message: string;
+  readonly retryable: boolean;
+};
+
+interface PreparedWorkerAttachment {
+  readonly index: number;
+  readonly sourcePath: string;
+  readonly realPath: string;
+  readonly dev: number;
+  readonly ino: number;
+  readonly sizeBytes: number;
+  readonly name: string;
+  readonly mimeType: string;
+  readonly type: "image" | "file";
+}
+
+type PreparedWorkerAttachments =
+  | { readonly ok: true; readonly attachments: ReadonlyArray<PreparedWorkerAttachment> }
+  | LocalWorkerAttachmentFailure;
+
+type InspectWorkerAttachmentsInput = {
+  readonly attachments: ReadonlyArray<{
+    readonly path: string;
+    readonly name?: string | undefined;
+    readonly mediaType?: string | undefined;
+  }>;
+  readonly attachmentsDir: string;
+  readonly allowedThreadIds: ReadonlyArray<string>;
+  readonly workspaceRoots: ReadonlyArray<string>;
+};
+
+const WORKER_ATTACHMENT_FALLBACK_MIME_TYPE = "application/octet-stream";
+const WORKER_ATTACHMENT_NAME_MAX_CHARS = 255;
+const WORKER_ATTACHMENT_MIME_TYPE_MAX_CHARS = 100;
+const WORKER_ATTACHMENT_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
+const WORKER_ATTACHMENT_HEADER_BYTES = 64;
+const WORKER_ATTACHMENT_CHUNK_BYTES = 64 * 1024;
+const WORKER_ATTACHMENT_MIME_PATTERN = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i;
+const WORKER_ATTACHMENT_NAME_CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
+const WORKER_ATTACHMENT_NO_FOLLOW_FLAG = NodeFS.constants.O_NOFOLLOW ?? 0;
+
+const rejectWorkerAttachment = (message: string): LocalWorkerAttachmentFailure => ({
+  ok: false,
+  code: "target_rejected",
+  message,
+  retryable: false,
+});
+
+class WorkerAttachmentFsError extends Schema.TaggedError<WorkerAttachmentFsError>()(
+  "WorkerAttachmentFsError",
+  {
+    operation: Schema.String,
+    reason: Schema.String,
+  },
+) {
+  override get message(): string {
+    return this.reason;
+  }
+}
+
+const unknownWorkerAttachment = (message: string): LocalWorkerAttachmentFailure => ({
+  ok: false,
+  code: "unknown_outcome",
+  message,
+  retryable: true,
+});
+
+const errorCodeOf = (error: unknown): string | undefined =>
+  typeof error === "object" && error !== null && "code" in error
+    ? typeof (error as { readonly code?: unknown }).code === "string"
+      ? (error as { readonly code: string }).code
+      : undefined
+    : undefined;
+
+const isStrictPathChild = (root: string, candidate: string): boolean => {
+  const relative = NodePath.relative(root, candidate);
+  return (
+    relative.length > 0 &&
+    relative !== ".." &&
+    !relative.startsWith(`..${NodePath.sep}`) &&
+    !NodePath.isAbsolute(relative)
+  );
+};
+
+const realDirectoryOrNull = async (candidate: string): Promise<string | null> => {
+  try {
+    const resolved = await NodeFSP.realpath(candidate);
+    const stat = await NodeFSP.stat(resolved);
+    return stat.isDirectory() ? resolved : null;
+  } catch {
+    return null;
+  }
+};
+
+const parseDeclaredWorkerMediaType = (
+  value: string | undefined,
+): { readonly ok: true; readonly value: string | null } | LocalWorkerAttachmentFailure => {
+  const declared = optionalTrimmed(value);
+  if (declared === null) return { ok: true, value: null };
+  if (
+    declared.length > WORKER_ATTACHMENT_MIME_TYPE_MAX_CHARS ||
+    !WORKER_ATTACHMENT_MIME_PATTERN.test(declared)
+  ) {
+    return rejectWorkerAttachment(`Attachment media type '${declared}' is not a valid MIME type.`);
+  }
+  const lower = declared.toLowerCase();
+  return { ok: true, value: lower === "image/jpg" ? "image/jpeg" : lower };
+};
+
+const inspectWorkerAttachmentsAsync = async (
+  input: InspectWorkerAttachmentsInput,
+): Promise<PreparedWorkerAttachments> => {
+  if (input.attachments.length > PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
+    return rejectWorkerAttachment(
+      `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message or question response.`,
+    );
+  }
+  const attachmentsDirReal = await realDirectoryOrNull(input.attachmentsDir);
+  const allowedSegments = new Set<string>();
+  for (const threadId of input.allowedThreadIds) {
+    const segment = toSafeThreadAttachmentSegment(threadId);
+    if (segment !== null) allowedSegments.add(segment);
+  }
+  const workspaceRootsReal = new Set<string>();
+  for (const root of input.workspaceRoots) {
+    const realRoot = await realDirectoryOrNull(root);
+    if (realRoot !== null) workspaceRootsReal.add(realRoot);
+  }
+  const prepared: Array<PreparedWorkerAttachment> = [];
+  let totalBytes = 0;
+  for (const [index, attachment] of input.attachments.entries()) {
+    const sourcePath = attachment.path;
+    if (sourcePath.length === 0 || sourcePath.trim().length === 0) {
+      return rejectWorkerAttachment("An attachment has an empty path.");
+    }
+    if (sourcePath.includes("\0")) {
+      return rejectWorkerAttachment(`Attachment path '${sourcePath}' contains a NUL byte.`);
+    }
+    const path = sourcePath.trim();
+    let realPath: string;
+    try {
+      realPath = await NodeFSP.realpath(path);
+    } catch {
+      return rejectWorkerAttachment(
+        `Attachment '${sourcePath}' was not found or cannot be resolved.`,
+      );
+    }
+    let handle: NodeFSP.FileHandle;
+    try {
+      handle = await NodeFSP.open(
+        realPath,
+        NodeFS.constants.O_RDONLY | WORKER_ATTACHMENT_NO_FOLLOW_FLAG,
+      );
+    } catch {
+      return rejectWorkerAttachment(`Attachment '${sourcePath}' could not be inspected.`);
+    }
+    try {
+      const fdStat = await handle.stat();
+      if (!fdStat.isFile()) {
+        return rejectWorkerAttachment(`Attachment '${sourcePath}' is not a regular file.`);
+      }
+      let linkStat: NodeFS.Stats;
+      try {
+        linkStat = await NodeFSP.lstat(realPath);
+      } catch {
+        return rejectWorkerAttachment(`Attachment '${sourcePath}' could not be inspected.`);
+      }
+      if (linkStat.isSymbolicLink() || linkStat.dev !== fdStat.dev || linkStat.ino !== fdStat.ino) {
+        return rejectWorkerAttachment(`Attachment '${sourcePath}' changed while it was inspected.`);
+      }
+      let recheckedPath: string;
+      try {
+        recheckedPath = await NodeFSP.realpath(path);
+      } catch {
+        return rejectWorkerAttachment(`Attachment '${sourcePath}' could not be inspected.`);
+      }
+      if (recheckedPath !== realPath) {
+        return rejectWorkerAttachment(`Attachment '${sourcePath}' changed while it was inspected.`);
+      }
+      const basename = NodePath.basename(realPath);
+      const parsedSegment = parseThreadSegmentFromAttachmentId(basename.split(".", 1)[0] ?? "");
+      const inAttachmentsDir =
+        attachmentsDirReal !== null &&
+        NodePath.dirname(realPath) === attachmentsDirReal &&
+        !basename.toLowerCase().endsWith(".part") &&
+        parsedSegment !== null &&
+        allowedSegments.has(parsedSegment);
+      const inWorkspace = [...workspaceRootsReal].some((root) => isStrictPathChild(root, realPath));
+      if (!inAttachmentsDir && !inWorkspace) {
+        return rejectWorkerAttachment(
+          `Attachment '${sourcePath}' is outside this worker's allowed attachment and workspace directories.`,
+        );
+      }
+      if (fdStat.size === 0) {
+        return rejectWorkerAttachment(`Attachment '${sourcePath}' is empty.`);
+      }
+      if (fdStat.size > PROVIDER_SEND_TURN_MAX_FILE_BYTES) {
+        return rejectWorkerAttachment(
+          `Attachment '${sourcePath}' is too large; attachments can be up to 50 MiB.`,
+        );
+      }
+      if (totalBytes + fdStat.size > WORKER_ATTACHMENT_MAX_TOTAL_BYTES) {
+        return rejectWorkerAttachment("Attachments can total at most 100 MiB per worker dispatch.");
+      }
+      const headerLength = Math.min(WORKER_ATTACHMENT_HEADER_BYTES, fdStat.size);
+      const headerBuffer = Buffer.allocUnsafe(headerLength);
+      let headerRead = 0;
+      while (headerRead < headerLength) {
+        const read = await handle.read(
+          headerBuffer,
+          headerRead,
+          headerLength - headerRead,
+          headerRead,
+        );
+        if (read.bytesRead <= 0) break;
+        headerRead += read.bytesRead;
+      }
+      if (headerRead !== headerLength) {
+        return rejectWorkerAttachment(`Attachment '${sourcePath}' could not be read.`);
+      }
+      const header = headerBuffer.subarray(0, headerRead);
+      const name = optionalTrimmed(attachment.name) ?? basename;
+      if (name.length === 0 || name.length > WORKER_ATTACHMENT_NAME_MAX_CHARS) {
+        return rejectWorkerAttachment(
+          `Attachment name for '${sourcePath}' must be between 1 and ${WORKER_ATTACHMENT_NAME_MAX_CHARS} characters.`,
+        );
+      }
+      if (
+        WORKER_ATTACHMENT_NAME_CONTROL_PATTERN.test(name) ||
+        name.includes("/") ||
+        name.includes("\\")
+      ) {
+        return rejectWorkerAttachment(
+          `Attachment name '${name}' contains characters that are not allowed.`,
+        );
+      }
+      const declaredResult = parseDeclaredWorkerMediaType(attachment.mediaType);
+      if (!declaredResult.ok) return declaredResult;
+      const declared = declaredResult.value;
+      const sniffed = imageMimeTypeFromBytes(header);
+      let mimeType: string;
+      let type: "image" | "file";
+      if (sniffed !== null) {
+        if (declared !== null && declared.startsWith("image/") && declared !== sniffed) {
+          return rejectWorkerAttachment(
+            `Attachment '${sourcePath}' declares ${declared} but its bytes are ${sniffed}.`,
+          );
+        }
+        mimeType = sniffed;
+        type = "image";
+      } else if (declared === "image/svg+xml" && NodePath.extname(name).toLowerCase() === ".svg") {
+        mimeType = declared;
+        type = "image";
+      } else if (
+        (declared === "image/heic" || declared === "image/heif") &&
+        /\.hei[cf]$/i.test(name)
+      ) {
+        mimeType = declared;
+        type = "image";
+      } else if (declared !== null && declared.startsWith("image/")) {
+        return rejectWorkerAttachment(
+          `Attachment '${sourcePath}' declares ${declared} but its bytes are not a supported image.`,
+        );
+      } else {
+        mimeType = declared ?? WORKER_ATTACHMENT_FALLBACK_MIME_TYPE;
+        type = "file";
+      }
+      if (type === "image" && fdStat.size > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
+        return rejectWorkerAttachment(
+          `Attachment '${sourcePath}' is too large; images can be up to 10 MiB.`,
+        );
+      }
+      totalBytes += fdStat.size;
+      prepared.push({
+        index,
+        sourcePath,
+        realPath,
+        dev: fdStat.dev,
+        ino: fdStat.ino,
+        sizeBytes: fdStat.size,
+        name,
+        mimeType,
+        type,
+      });
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  }
+  const limitError = getProviderAttachmentLimitError(
+    prepared.map((attachment) => ({ type: attachment.type, sizeBytes: attachment.sizeBytes })),
+  );
+  if (limitError !== undefined) {
+    return rejectWorkerAttachment(limitError);
+  }
+  return { ok: true, attachments: prepared };
+};
+
+const inspectWorkerAttachments = (
+  input: InspectWorkerAttachmentsInput,
+): Effect.Effect<PreparedWorkerAttachments> =>
+  Effect.tryPromise({
+    try: () => inspectWorkerAttachmentsAsync(input),
+    catch: (error) =>
+      new WorkerAttachmentFsError({
+        operation: "inspect",
+        reason: describeAdapterError(error),
+      }),
+  }).pipe(
+    Effect.catch((error) =>
+      Effect.succeed<PreparedWorkerAttachments>(
+        unknownWorkerAttachment(`Could not inspect worker attachments: ${error.reason}`),
+      ),
+    ),
+  );
+
+const verifyStoredWorkerAttachment = async (
+  destination: string,
+  expectedSize: number,
+  expectedDigest: string,
+): Promise<
+  { readonly ok: true } | { readonly ok: false; readonly failure: LocalWorkerAttachmentFailure }
+> => {
+  try {
+    const linkStat = await NodeFSP.lstat(destination);
+    if (linkStat.isSymbolicLink() || !linkStat.isFile() || linkStat.size !== expectedSize) {
+      return {
+        ok: false,
+        failure: rejectWorkerAttachment(
+          `Stored attachment '${NodePath.basename(destination)}' does not match this dispatch.`,
+        ),
+      };
+    }
+    const handle = await NodeFSP.open(
+      destination,
+      NodeFS.constants.O_RDONLY | WORKER_ATTACHMENT_NO_FOLLOW_FLAG,
+    );
+    try {
+      const fdStat = await handle.stat();
+      if (
+        !fdStat.isFile() ||
+        fdStat.dev !== linkStat.dev ||
+        fdStat.ino !== linkStat.ino ||
+        fdStat.size !== expectedSize
+      ) {
+        return {
+          ok: false,
+          failure: rejectWorkerAttachment(
+            `Stored attachment '${NodePath.basename(destination)}' changed while it was verified.`,
+          ),
+        };
+      }
+      const hash = NodeCrypto.createHash("sha256");
+      const buffer = Buffer.allocUnsafe(WORKER_ATTACHMENT_CHUNK_BYTES);
+      let position = 0;
+      while (position < expectedSize) {
+        const read = await handle.read(
+          buffer,
+          0,
+          Math.min(buffer.byteLength, expectedSize - position),
+          position,
+        );
+        if (read.bytesRead <= 0) break;
+        position += read.bytesRead;
+        hash.update(buffer.subarray(0, read.bytesRead));
+      }
+      if (position !== expectedSize || hash.digest("hex") !== expectedDigest) {
+        return {
+          ok: false,
+          failure: rejectWorkerAttachment(
+            `Stored attachment '${NodePath.basename(destination)}' does not match this dispatch.`,
+          ),
+        };
+      }
+      return { ok: true };
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      failure: unknownWorkerAttachment(
+        `Could not verify stored attachment '${NodePath.basename(destination)}': ${describeAdapterError(error)}`,
+      ),
+    };
+  }
+};
+
+const materializeWorkerAttachmentsAsync = async (input: {
+  readonly attachments: ReadonlyArray<PreparedWorkerAttachment>;
+  readonly attachmentsDir: string;
+  readonly threadId: ThreadId;
+  readonly dispatchId: string;
+}): Promise<
+  | { readonly ok: true; readonly attachments: ReadonlyArray<ChatAttachment> }
+  | LocalWorkerAttachmentFailure
+> => {
+  const materialized: Array<ChatAttachment> = [];
+  const newlyPublishedPaths: Array<string> = [];
+  let totalMaterializedBytes = 0;
+  await NodeFSP.mkdir(input.attachmentsDir, { recursive: true });
+  const cleanupPublished = async () => {
+    for (const published of newlyPublishedPaths.splice(0)) {
+      await NodeFSP.unlink(published).catch(() => undefined);
+    }
+  };
+  const fail = async (
+    failure: LocalWorkerAttachmentFailure,
+  ): Promise<LocalWorkerAttachmentFailure> => {
+    await cleanupPublished();
+    return failure;
+  };
+  try {
+    for (const prepared of input.attachments) {
+      let sourceHandle: NodeFSP.FileHandle | null = null;
+      let partHandle: NodeFSP.FileHandle | null = null;
+      let partPath: string | null = null;
+      try {
+        try {
+          sourceHandle = await NodeFSP.open(
+            prepared.realPath,
+            NodeFS.constants.O_RDONLY | WORKER_ATTACHMENT_NO_FOLLOW_FLAG,
+          );
+        } catch {
+          return await fail(
+            rejectWorkerAttachment(`Attachment '${prepared.sourcePath}' could not be read.`),
+          );
+        }
+        const fdStat = await sourceHandle.stat();
+        if (!fdStat.isFile() || fdStat.dev !== prepared.dev || fdStat.ino !== prepared.ino) {
+          return await fail(
+            rejectWorkerAttachment(
+              `Attachment '${prepared.sourcePath}' changed after it was inspected.`,
+            ),
+          );
+        }
+        const linkStat = await NodeFSP.lstat(prepared.realPath);
+        if (
+          linkStat.isSymbolicLink() ||
+          linkStat.dev !== prepared.dev ||
+          linkStat.ino !== prepared.ino
+        ) {
+          return await fail(
+            rejectWorkerAttachment(
+              `Attachment '${prepared.sourcePath}' changed after it was inspected.`,
+            ),
+          );
+        }
+        const rechecked = await NodeFSP.realpath(prepared.sourcePath.trim());
+        if (rechecked !== prepared.realPath) {
+          return await fail(
+            rejectWorkerAttachment(
+              `Attachment '${prepared.sourcePath}' changed after it was inspected.`,
+            ),
+          );
+        }
+        if (fdStat.size === 0 || fdStat.size !== prepared.sizeBytes) {
+          return await fail(
+            rejectWorkerAttachment(
+              `Attachment '${prepared.sourcePath}' changed after it was inspected.`,
+            ),
+          );
+        }
+        const maxBytes =
+          prepared.type === "image"
+            ? PROVIDER_SEND_TURN_MAX_IMAGE_BYTES
+            : PROVIDER_SEND_TURN_MAX_FILE_BYTES;
+        if (fdStat.size > maxBytes) {
+          return await fail(
+            rejectWorkerAttachment(
+              `Attachment '${prepared.sourcePath}' is too large for its type.`,
+            ),
+          );
+        }
+        if (totalMaterializedBytes + fdStat.size > WORKER_ATTACHMENT_MAX_TOTAL_BYTES) {
+          return await fail(
+            rejectWorkerAttachment("Attachments can total at most 100 MiB per worker dispatch."),
+          );
+        }
+        partPath = NodePath.join(
+          input.attachmentsDir,
+          `.bot-worker-${NodeCrypto.randomUUID()}.part`,
+        );
+        partHandle = await NodeFSP.open(partPath, "wx");
+        const hash = NodeCrypto.createHash("sha256");
+        const chunk = Buffer.allocUnsafe(WORKER_ATTACHMENT_CHUNK_BYTES);
+        let bytesReadTotal = 0;
+        let position = 0;
+        while (true) {
+          const read = await sourceHandle.read(chunk, 0, chunk.byteLength, position);
+          if (read.bytesRead <= 0) break;
+          bytesReadTotal += read.bytesRead;
+          if (
+            bytesReadTotal > fdStat.size ||
+            bytesReadTotal > maxBytes ||
+            totalMaterializedBytes + bytesReadTotal > WORKER_ATTACHMENT_MAX_TOTAL_BYTES
+          ) {
+            return await fail(
+              rejectWorkerAttachment(
+                `Attachment '${prepared.sourcePath}' changed while it was being copied.`,
+              ),
+            );
+          }
+          hash.update(chunk.subarray(0, read.bytesRead));
+          let written = 0;
+          while (written < read.bytesRead) {
+            const write = await partHandle.write(
+              chunk,
+              written,
+              read.bytesRead - written,
+              position + written,
+            );
+            if (write.bytesWritten <= 0) {
+              throw new Error("The attachment part file could not be written.");
+            }
+            written += write.bytesWritten;
+          }
+          position += read.bytesRead;
+        }
+        if (
+          bytesReadTotal !== fdStat.size ||
+          bytesReadTotal !== prepared.sizeBytes ||
+          bytesReadTotal <= 0
+        ) {
+          return await fail(
+            rejectWorkerAttachment(
+              `Attachment '${prepared.sourcePath}' changed while it was being copied.`,
+            ),
+          );
+        }
+        await partHandle.sync();
+        await partHandle.close();
+        partHandle = null;
+        const digest = hash.digest("hex");
+        const baseId = createDeterministicAttachmentId(
+          String(input.threadId),
+          `${input.dispatchId}:${prepared.index}:${digest}`,
+        );
+        if (baseId === null) {
+          return await fail(
+            rejectWorkerAttachment(
+              `Could not create an attachment identifier for worker thread ${input.threadId}.`,
+            ),
+          );
+        }
+        const extension =
+          prepared.type === "image"
+            ? inferImageExtension({ mimeType: prepared.mimeType, fileName: prepared.name })
+            : attachmentFileExtension(prepared.name);
+        const normalizedExtension = extension.replace(/^\./, "").toLowerCase();
+        const idSuffix = /^[a-z0-9]{1,10}$/.test(normalizedExtension) ? normalizedExtension : "bin";
+        const id = ChatAttachmentId.make(`${baseId}-${idSuffix}`);
+        const shared = {
+          id,
+          name: prepared.name,
+          mimeType: prepared.mimeType,
+          sizeBytes: bytesReadTotal,
+        };
+        const attachment: ChatAttachment =
+          prepared.type === "image" ? { type: "image", ...shared } : { type: "file", ...shared };
+        const destination = resolveAttachmentPath({
+          attachmentsDir: input.attachmentsDir,
+          attachment,
+        });
+        if (destination === null) {
+          return await fail(
+            rejectWorkerAttachment(
+              `Could not resolve a storage path for attachment '${prepared.name}'.`,
+            ),
+          );
+        }
+        await NodeFSP.mkdir(NodePath.dirname(destination), { recursive: true });
+        let publishedNew = false;
+        let alreadyExists = false;
+        try {
+          await NodeFSP.link(partPath, destination);
+          publishedNew = true;
+        } catch (error) {
+          if (errorCodeOf(error) === "EEXIST") {
+            alreadyExists = true;
+          } else {
+            try {
+              await NodeFSP.copyFile(partPath, destination, NodeFS.constants.COPYFILE_EXCL);
+              publishedNew = true;
+            } catch (copyError) {
+              if (errorCodeOf(copyError) === "EEXIST") {
+                alreadyExists = true;
+              } else {
+                return await fail(
+                  unknownWorkerAttachment(
+                    `Could not store attachment '${prepared.name}': ${describeAdapterError(copyError)}`,
+                  ),
+                );
+              }
+            }
+          }
+        }
+        if (publishedNew) newlyPublishedPaths.push(destination);
+        if (alreadyExists) {
+          const verified = await verifyStoredWorkerAttachment(destination, bytesReadTotal, digest);
+          if (!verified.ok) return await fail(verified.failure);
+        }
+        totalMaterializedBytes += bytesReadTotal;
+        materialized.push(attachment);
+      } catch (error) {
+        return await fail(
+          unknownWorkerAttachment(
+            `Could not store attachment '${prepared.name}': ${describeAdapterError(error)}`,
+          ),
+        );
+      } finally {
+        if (partHandle !== null) await partHandle.close().catch(() => undefined);
+        if (sourceHandle !== null) await sourceHandle.close().catch(() => undefined);
+        if (partPath !== null) await NodeFSP.unlink(partPath).catch(() => undefined);
+      }
+    }
+  } catch (error) {
+    return await fail(
+      unknownWorkerAttachment(`Could not store worker attachments: ${describeAdapterError(error)}`),
+    );
+  }
+  return { ok: true, attachments: materialized };
+};
+
+const materializeWorkerAttachments = (input: {
+  readonly attachments: ReadonlyArray<PreparedWorkerAttachment>;
+  readonly attachmentsDir: string;
+  readonly threadId: ThreadId;
+  readonly dispatchId: string;
+}): Effect.Effect<
+  | { readonly ok: true; readonly attachments: ReadonlyArray<ChatAttachment> }
+  | LocalWorkerAttachmentFailure
+> =>
+  Effect.tryPromise({
+    try: () => materializeWorkerAttachmentsAsync(input),
+    catch: (error) =>
+      new WorkerAttachmentFsError({
+        operation: "materialize",
+        reason: describeAdapterError(error),
+      }),
+  }).pipe(
+    Effect.catch((error) =>
+      Effect.succeed(
+        unknownWorkerAttachment(`Could not store worker attachments: ${error.reason}`),
+      ),
+    ),
+  );
+
 interface LocalWorkerLaunchServices {
+  readonly scope: McpInvocationContext.McpInvocationScope;
+  readonly serverConfig: ServerConfig.ServerConfig["Service"] | undefined;
   readonly threadLaunch: ThreadLaunchService.ThreadLaunchService["Service"] | undefined;
   readonly managedProjectFolders:
     | ManagedProjectFolders.ManagedProjectFolders["Service"]
@@ -1832,69 +2534,96 @@ const localWorkerLaunchAdapter =
     const sendCommandId = stableWorkerCommandId("bot-worker-send", target.botId, target.dispatchId);
     const promptText = workerPromptText(target.payload);
     const title = workerTitle(promptText);
-    const sendPrompt = (
-      threadId: ThreadId,
-      projectId: ProjectId,
-      modelSelection?: ModelSelection,
-    ) =>
-      threadManagement
-        .sendToThread({
-          projectId,
-          commandId: CommandId.make(sendCommandId),
-          threadId,
-          messageId: MessageId.make(sendCommandId),
-          text: promptText,
-          attachments: [],
-          ...(modelSelection === undefined ? {} : { modelSelection }),
-          mode: "queue",
-          createdBy: "agent",
-          creationSource: "mcp",
-        })
-        .pipe(
-          Effect.provideService(DispatchModeLimit, { runtimeMode, interactionMode }),
-          Effect.map((sent) => ({
-            ok: true as const,
-            acceptedCommandKey: sendCommandId,
-            runId: String(sent.run.id),
-          })),
-          Effect.catch((error) => Effect.succeed(classifyLocalWorkerError(error))),
-          Effect.catchDefect((defect) =>
-            Effect.succeed({
-              ok: false as const,
-              code: "unknown_outcome" as const,
-              message: describeAdapterError(defect),
-              retryable: true,
-            }),
-          ),
-        );
     return Effect.gen(function* () {
+      const serverConfig = services.serverConfig;
+      if (target.attachments.length > PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
+        return {
+          ok: false as const,
+          code: "target_rejected" as const,
+          message: `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message or question response.`,
+          retryable: false,
+        };
+      }
+      if (target.attachments.length > 0 && serverConfig === undefined) {
+        return {
+          ok: false as const,
+          code: "attachments_unsupported" as const,
+          message:
+            "Local worker dispatch cannot forward attachments because this server has no attachments directory configured.",
+          retryable: false,
+        };
+      }
       const explicitProjectId = optionalTrimmed(target.projectId);
-      let projectId: ProjectId | null =
+      const explicitProjectIdValue =
         explicitProjectId === null ? null : ProjectId.make(explicitProjectId);
-      let boundWorkspaceRoot: string | null = null;
-      if (projectId === null && repository !== undefined) {
-        const bot = yield* repository.getBot(target.botId);
-        const firstBinding = bot.projectBindings[0];
-        const boundProjectId = optionalTrimmed(firstBinding?.projectId);
-        if (boundProjectId !== null) {
-          projectId = ProjectId.make(boundProjectId);
-          boundWorkspaceRoot = optionalTrimmed(firstBinding?.workspaceRoot);
+      let repositoryBot: BotRepository.BotRecord | undefined;
+      if (repository !== undefined) {
+        repositoryBot = yield* repository.getBot(target.botId);
+      }
+      let existingShell: OrchestrationV2ThreadShell | null = null;
+      if (target.workerThreadId !== null) {
+        existingShell = yield* threadManagement.getThreadShell(target.workerThreadId);
+        if (existingShell === null) {
+          return {
+            ok: false as const,
+            code: "target_rejected" as const,
+            message: `Worker thread ${target.workerThreadId} was not found on this server.`,
+            retryable: false,
+          };
+        }
+        if (explicitProjectIdValue !== null && explicitProjectIdValue !== existingShell.projectId) {
+          return {
+            ok: false as const,
+            code: "target_rejected" as const,
+            message: `Worker thread ${target.workerThreadId} belongs to project ${existingShell.projectId}, not ${explicitProjectIdValue}.`,
+            retryable: false,
+          };
         }
       }
-      const scratchFallback = projectId === null;
+      let projectId: ProjectId | null =
+        existingShell !== null ? existingShell.projectId : explicitProjectIdValue;
+      if (existingShell === null && projectId === null && repositoryBot !== undefined) {
+        const firstBinding = repositoryBot.projectBindings[0];
+        const boundProjectId = optionalTrimmed(firstBinding?.projectId);
+        if (boundProjectId !== null) projectId = ProjectId.make(boundProjectId);
+      }
+      const scratchFallback = existingShell === null && projectId === null;
+      let scratchWorkspaceRoot: string | null = null;
       if (projectId === null) {
         const scratch = yield* managedProjectFolders.ensureScratchProject;
         projectId = scratch.projectId;
+        const scratchRoot = yield* managedProjectFolders.scratchRoot.pipe(
+          Effect.orElseSucceed((): Option.Option<string> => Option.none()),
+        );
+        if (Option.isSome(scratchRoot)) {
+          scratchWorkspaceRoot = optionalTrimmed(scratchRoot.value);
+        }
       }
       const resolvedProjectId = projectId;
-      let workspaceRoot: string | null =
-        optionalTrimmed(target.workspaceRoot) ?? (scratchFallback ? null : boundWorkspaceRoot);
-      if (workspaceRoot === null && !scratchFallback && services.projectService !== undefined) {
+      const matchingBinding = repositoryBot?.projectBindings.find(
+        (binding) => optionalTrimmed(binding.projectId) === String(resolvedProjectId),
+      );
+      const bindingWorkspaceRoot = optionalTrimmed(matchingBinding?.workspaceRoot);
+      let projectWorkspaceRoot: string | null = null;
+      if (services.projectService !== undefined) {
         const project = yield* services.projectService
           .getById(resolvedProjectId)
           .pipe(Effect.orElseSucceed(() => Option.none()));
-        if (Option.isSome(project)) workspaceRoot = project.value.workspaceRoot;
+        if (Option.isSome(project)) {
+          projectWorkspaceRoot = optionalTrimmed(project.value.workspaceRoot);
+        }
       }
+      // Only roots the server resolved itself may validate an existing worktree: the raw
+      // target.workspaceRoot is caller input and must never enter the attachment fence or the
+      // git worktree registry check.
+      const trustedProjectRoot = projectWorkspaceRoot ?? bindingWorkspaceRoot;
+      let workspaceRoot: string | null =
+        existingShell !== null
+          ? (optionalTrimmed(existingShell.worktreePath) ??
+            projectWorkspaceRoot ??
+            bindingWorkspaceRoot)
+          : (optionalTrimmed(target.workspaceRoot) ??
+            (scratchFallback ? null : (bindingWorkspaceRoot ?? projectWorkspaceRoot)));
       const requestedWorkspaceStrategy = target.workspaceStrategy;
       if (
         requestedWorkspaceStrategy !== undefined &&
@@ -1945,7 +2674,7 @@ const localWorkerLaunchAdapter =
           // Same fence as t3_thread_launch: an existing worktree must be a worktree Git registered
           // for this project, never an arbitrary host directory the model names.
           const git = services.gitVcsDriver;
-          if (git === undefined || workspaceRoot === null) {
+          if (git === undefined || trustedProjectRoot === null) {
             return yield* invalidRequest(
               "worktreePath must be one of the project's git worktrees. t3_worktree_list shows them.",
             );
@@ -1959,7 +2688,7 @@ const localWorkerLaunchAdapter =
               }
             });
           const registered = yield* git
-            .listWorktreePaths(workspaceRoot)
+            .listWorktreePaths(trustedProjectRoot)
             .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
           const requested = yield* real(requestedWorkspaceStrategy.worktreePath);
           let matched: string | null = null;
@@ -1984,6 +2713,122 @@ const localWorkerLaunchAdapter =
         workspaceStrategy.type === "existing_worktree"
           ? workspaceStrategy.worktreePath
           : (workspaceRoot ?? undefined);
+      let preparedAttachments: ReadonlyArray<PreparedWorkerAttachment> = [];
+      const attachmentsDir = serverConfig?.attachmentsDir ?? null;
+      if (target.attachments.length > 0) {
+        if (attachmentsDir === null) {
+          return {
+            ok: false as const,
+            code: "attachments_unsupported" as const,
+            message:
+              "Local worker dispatch cannot forward attachments because this server has no attachments directory configured.",
+            retryable: false,
+          };
+        }
+        const allowedThreadIds = new Set<string>();
+        const callerThread = McpInvocationContext.callerThread(services.scope);
+        if (callerThread !== undefined) allowedThreadIds.add(String(callerThread.threadId));
+        if (services.scope.thread !== undefined) {
+          allowedThreadIds.add(String(services.scope.thread.threadId));
+        }
+        if (repository !== undefined) {
+          const chats = yield* repository.listChats(target.botId);
+          for (const chat of chats) {
+            const chatThreadId = chat.metadata["threadId"];
+            if (typeof chatThreadId === "string" && chatThreadId.trim().length > 0) {
+              allowedThreadIds.add(chatThreadId.trim());
+            }
+          }
+        }
+        // Only server-resolved roots are fenced: raw target.workspaceRoot is caller input and must
+        // never let a follow-up or launch attach arbitrary host files.
+        const workspaceRoots: Array<string> = [];
+        if (existingShell !== null) {
+          const worktreePath = optionalTrimmed(existingShell.worktreePath);
+          if (worktreePath !== null) workspaceRoots.push(worktreePath);
+          if (projectWorkspaceRoot !== null) workspaceRoots.push(projectWorkspaceRoot);
+          if (bindingWorkspaceRoot !== null) workspaceRoots.push(bindingWorkspaceRoot);
+        } else {
+          if (projectWorkspaceRoot !== null) workspaceRoots.push(projectWorkspaceRoot);
+          if (bindingWorkspaceRoot !== null) workspaceRoots.push(bindingWorkspaceRoot);
+          if (scratchFallback && scratchWorkspaceRoot !== null) {
+            workspaceRoots.push(scratchWorkspaceRoot);
+          }
+          if (workspaceStrategy.type === "existing_worktree") {
+            workspaceRoots.push(workspaceStrategy.worktreePath);
+          }
+        }
+        const prepared = yield* inspectWorkerAttachments({
+          attachments: target.attachments,
+          attachmentsDir,
+          allowedThreadIds: [...allowedThreadIds],
+          workspaceRoots,
+        });
+        if (!prepared.ok) return prepared;
+        preparedAttachments = prepared.attachments;
+      }
+      const sendPrompt = Effect.fn("BotMcpService.localWorkerSendPrompt")(function* (
+        threadId: ThreadId,
+        projectId: ProjectId,
+        context: BotHandoffService.WorkerDispatchPromptContext,
+        modelSelection?: ModelSelection,
+      ) {
+        let attachments: ReadonlyArray<ChatAttachment> = [];
+        if (preparedAttachments.length > 0) {
+          if (attachmentsDir === null) {
+            return {
+              ok: false as const,
+              code: "attachments_unsupported" as const,
+              message:
+                "Local worker dispatch cannot forward attachments because this server has no attachments directory configured.",
+              retryable: false,
+            };
+          }
+          const materialized = yield* materializeWorkerAttachments({
+            attachments: preparedAttachments,
+            attachmentsDir,
+            threadId,
+            dispatchId: target.dispatchId,
+          });
+          if (!materialized.ok) return materialized;
+          attachments = materialized.attachments;
+        }
+        return yield* threadManagement
+          .sendToThread({
+            projectId,
+            commandId: CommandId.make(sendCommandId),
+            threadId,
+            messageId: MessageId.make(sendCommandId),
+            text: promptText,
+            attachments,
+            ...(modelSelection === undefined ? {} : { modelSelection }),
+            mode: "queue",
+            createdBy: "agent",
+            creationSource: "mcp",
+            botControl: {
+              botId: target.botId,
+              bindingId: context.bindingId,
+              expectedControlVersion: context.controlVersion,
+            },
+          })
+          .pipe(
+            Effect.provideService(DispatchModeLimit, { runtimeMode, interactionMode }),
+            Effect.map((sent) => ({
+              ok: true as const,
+              acceptedCommandKey: sendCommandId,
+              runId: String(sent.run.id),
+            })),
+            Effect.catch((error) => Effect.succeed(classifyLocalWorkerError(error))),
+            Effect.catchDefect((defect) =>
+              Effect.succeed({
+                ok: false as const,
+                code: "unknown_outcome" as const,
+                message: describeAdapterError(defect),
+                retryable: true,
+              }),
+            ),
+          );
+      });
       if (target.modelSelection !== undefined) {
         const validated = yield* validateWorkerModelSelection(
           OrchestrationMcp.withWorkspaceModels(providers, cwd),
@@ -1994,7 +2839,8 @@ const localWorkerLaunchAdapter =
           return {
             ok: true as const,
             threadId: existingThreadId,
-            deferredPrompt: () => sendPrompt(existingThreadId, resolvedProjectId, validated),
+            deferredPrompt: (context: BotHandoffService.WorkerDispatchPromptContext) =>
+              sendPrompt(existingThreadId, resolvedProjectId, context, validated),
           };
         }
         const launched = yield* threadLaunch
@@ -2013,7 +2859,8 @@ const localWorkerLaunchAdapter =
         return {
           ok: true as const,
           threadId: launched.threadId,
-          deferredPrompt: () => sendPrompt(launched.threadId, resolvedProjectId, validated),
+          deferredPrompt: (context: BotHandoffService.WorkerDispatchPromptContext) =>
+            sendPrompt(launched.threadId, resolvedProjectId, context, validated),
         };
       }
       if (target.workerThreadId !== null) {
@@ -2021,7 +2868,8 @@ const localWorkerLaunchAdapter =
         return {
           ok: true as const,
           threadId: existingThreadId,
-          deferredPrompt: () => sendPrompt(existingThreadId, resolvedProjectId),
+          deferredPrompt: (context: BotHandoffService.WorkerDispatchPromptContext) =>
+            sendPrompt(existingThreadId, resolvedProjectId, context),
         };
       }
       return {
@@ -6789,7 +7637,7 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
         ? yield* resolveCallerRunModelSelection(binding, scope)
         : undefined;
     const localLaunchAdapter =
-      launchesThread && localTarget
+      localTarget && (launchesThread || (input.attachments?.length ?? 0) > 0)
         ? yield* Effect.gen(function* () {
             const threadManagement = yield* resolveThreadManagement();
             if (threadManagement === undefined) {
@@ -6811,7 +7659,12 @@ const makeBotMcpService = Effect.fn("BotMcpService.make")(function* (
               caller.limits.interactionMode,
               undefined,
             );
+            const serverConfig = Option.getOrUndefined(
+              yield* Effect.serviceOption(ServerConfig.ServerConfig),
+            );
             return localWorkerLaunchAdapter({
+              scope,
+              serverConfig,
               threadLaunch: yield* resolveThreadLaunch(),
               managedProjectFolders: yield* resolveManagedProjectFolders(),
               threadManagement,

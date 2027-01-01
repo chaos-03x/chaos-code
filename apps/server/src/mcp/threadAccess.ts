@@ -30,6 +30,7 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
 
+import * as BotUpstreamHooks from "../bots/runtime/BotUpstreamHooks.ts";
 import type { OrchestratorV2Error } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -169,29 +170,46 @@ export const unavailable = () =>
 
 export const dispatchFailure = (
   error: OrchestratorV2Error | ThreadManagement.ThreadManagementProviderInstanceDisabledError,
-) =>
-  error._tag === "ThreadManagementProviderInstanceDisabledError" ||
-  error._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
-  error._tag === "OrchestratorProviderSelectionBusyError"
-    ? new OrchestratorMcpFailure({ code: "invalid_request", message: error.message })
-    : error._tag === "OrchestratorSteerBlockedByQuestionError" ||
-        error._tag === "OrchestratorSubagentThreadReadOnlyError" ||
-        error._tag === "OrchestratorThreadMovedError"
-      ? new OrchestratorMcpFailure({ code: "thread_not_sendable", message: error.message })
-      : (error._tag === "OrchestratorDispatchError" ||
-            error._tag === "OrchestratorCommandRejectedError") &&
-          typeof error.cause === "string" &&
-          error.cause.length > 0
-        ? new OrchestratorMcpFailure({
-            code: "orchestration_error",
-            message: Array.from(error.cause).slice(0, 1000).join(""),
-          })
-        : error._tag === "OrchestratorCommandPreviouslyRejectedError"
-          ? new OrchestratorMcpFailure({
-              code: "orchestration_error",
-              message: Array.from(error.detail).slice(0, 1000).join(""),
-            })
-          : unavailable();
+) => {
+  if (
+    error._tag === "ThreadManagementProviderInstanceDisabledError" ||
+    error._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
+    error._tag === "OrchestratorProviderSelectionBusyError"
+  ) {
+    return new OrchestratorMcpFailure({ code: "invalid_request", message: error.message });
+  }
+  if (
+    error._tag === "OrchestratorSteerBlockedByQuestionError" ||
+    error._tag === "OrchestratorSubagentThreadReadOnlyError" ||
+    error._tag === "OrchestratorThreadMovedError"
+  ) {
+    return new OrchestratorMcpFailure({ code: "thread_not_sendable", message: error.message });
+  }
+  if (
+    error._tag === "OrchestratorDispatchError" ||
+    error._tag === "OrchestratorCommandRejectedError"
+  ) {
+    const causeMessage =
+      typeof error.cause === "string"
+        ? error.cause
+        : BotUpstreamHooks.isBotOrchestrationControlRejectedError(error.cause)
+          ? error.cause.message
+          : "";
+    return causeMessage.length > 0
+      ? new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: Array.from(causeMessage).slice(0, 1000).join(""),
+        })
+      : unavailable();
+  }
+  if (error._tag === "OrchestratorCommandPreviouslyRejectedError") {
+    return new OrchestratorMcpFailure({
+      code: "orchestration_error",
+      message: Array.from(error.detail).slice(0, 1000).join(""),
+    });
+  }
+  return unavailable();
+};
 
 export interface CallerLimits {
   readonly runtimeMode: RuntimeMode;
